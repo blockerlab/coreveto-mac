@@ -1,0 +1,17 @@
+stages:
+  - audit
+  - test
+
+source_security_audit:
+  stage: audit
+  tags:
+    - saas-macos-medium-m1
+  script:
+    - bash ./scripts/audit-source.sh
+
+macos_unit_tests:
+  stage: test
+  tags:
+    - saas-macos-medium-m1
+  script:
+    - bash ./scripts/test.sh

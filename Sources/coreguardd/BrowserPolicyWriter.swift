@@ -1,0 +1,607 @@
+import CorePolicy
+import Darwin
+import Foundation
+
+/// Writes native enterprise browser policy files for Chrome, Edge, Brave, and Firefox.
+public struct BrowserPolicyWriter: Sendable {
+    public struct ChromiumBrowserTarget: Sendable {
+        public let domainIdentifier: String
+        public let plistFileName: String
+        public let incognitoPolicyKey: String
+        public let isEdge: Bool
+    }
+
+    private struct ExtensionMapping: Sendable {
+        let chromiumID: String?
+        let edgeID: String?
+        let firefoxID: String?
+        let firefoxInstallURL: String?
+    }
+
+    public static let chromiumTargets: [ChromiumBrowserTarget] = [
+        ChromiumBrowserTarget(
+            domainIdentifier: "com.google.Chrome",
+            plistFileName: "com.google.Chrome.plist",
+            incognitoPolicyKey: "IncognitoModeAvailability",
+            isEdge: false
+        ),
+        ChromiumBrowserTarget(
+            domainIdentifier: "com.microsoft.Edge",
+            plistFileName: "com.microsoft.Edge.plist",
+            incognitoPolicyKey: "InPrivateModeAvailability",
+            isEdge: true
+        ),
+        ChromiumBrowserTarget(
+            domainIdentifier: "com.brave.Browser",
+            plistFileName: "com.brave.Browser.plist",
+            incognitoPolicyKey: "IncognitoModeAvailability",
+            isEdge: false
+        ),
+    ]
+
+    private static let knownExtensions: [String: ExtensionMapping] = [
+        "ublock origin": ExtensionMapping(
+            chromiumID: "cjpalhdlnbpafiamejdnhcphjbkeiagm",
+            edgeID: "odfafepnkmbhccpbejgmiehpchacaeak",
+            firefoxID: "uBlock0@raymondhill.net",
+            firefoxInstallURL: "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"
+        ),
+        "ublock origin lite": ExtensionMapping(
+            chromiumID: "ddkjiahejlhfcafbddmgiahcphecmpfh",
+            edgeID: "ddkjannfhhnihujecfhbmklehcfjeoed",
+            firefoxID: "uBOLite@raymondhill.net",
+            firefoxInstallURL: "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin-lite/latest.xpi"
+        ),
+        "plucky lite": ExtensionMapping(
+            chromiumID: nil,
+            edgeID: "mbiehjpcjnckjbpegnahbjgeddpmeigj",
+            firefoxID: nil,
+            firefoxInstallURL: nil
+        ),
+        "plucky": ExtensionMapping(
+            chromiumID: nil,
+            edgeID: "mbiehjpcjnckjbpegnahbjgeddpmeigj",
+            firefoxID: nil,
+            firefoxInstallURL: nil
+        ),
+    ]
+
+    /// Separates static structural locks (placed in `.mobileconfig` when installed) from live dynamic rules
+    /// (written to `/Library/Managed Preferences/` so `cfprefsd` merges both without key conflict).
+    public enum ChromiumPolicyScope: Sendable {
+        case staticStructuralLocks
+        case dynamicLiveRules
+        case all
+    }
+
+    private let runner: any CommandExecuting
+    private let fileFlags: any FileFlagControlling
+    private let notifyPreferencesDaemon: Bool
+
+    public init(
+        runner: any CommandExecuting = ProcessCommandRunner(),
+        fileFlags: any FileFlagControlling = DarwinFileFlagController(),
+        notifyPreferencesDaemon: Bool = false
+    ) {
+        self.runner = runner
+        self.fileFlags = fileFlags
+        self.notifyPreferencesDaemon = notifyPreferencesDaemon
+    }
+
+    /// Returns domain-keyed enterprise policy dictionaries shared across Managed Preferences plists
+    /// and `.mobileconfig` `com.apple.ManagedClient.preferences` payloads.
+    public func chromiumPolicyPayloads(
+        for config: PolicyConfiguration,
+        remoteBundle: RemoteBlocklistBundle = .empty,
+        scope: ChromiumPolicyScope = .all
+    ) -> [(domain: String, settings: [String: Any])] {
+        Self.chromiumTargets.map { target in
+            (
+                target.domainIdentifier,
+                buildChromiumPolicyDictionary(
+                    target: target,
+                    config: config,
+                    remoteBundle: remoteBundle,
+                    scope: scope
+                )
+            )
+        }
+    }
+
+    /// Synchronizes managed policies for Chrome, Edge, Brave, and Firefox from `config`.
+    /// When `coreguard-browsers.mobileconfig` is installed, pass `chromiumScope: .dynamicLiveRules`
+    /// so static structural keys stay locked by `.mobileconfig` while live blocklists/allowlists
+    /// hot-reload in `/Library/Managed Preferences/` via `cfprefsd` without key overlap.
+    public func sync(
+        config: PolicyConfiguration,
+        in env: EnforcementEnvironment,
+        remoteBundle: RemoteBlocklistBundle = .empty,
+        writeFirefoxIfMissingBundle: Bool = false,
+        chromiumScope: ChromiumPolicyScope = .all,
+        lockImmutable: Bool = false
+    ) throws {
+        let managed = config.browserHardening.managedBrowsersEnabled
+
+        try FileManager.default.createDirectory(
+            at: env.managedPreferencesDirectory,
+            withIntermediateDirectories: true
+        )
+
+        var anyChromiumChanged = false
+        for target in Self.chromiumTargets {
+            let plistURL = env.managedPreferencesDirectory.appendingPathComponent(target.plistFileName, isDirectory: false)
+            try? fileFlags.setSystemImmutable(false, at: plistURL)
+            if managed {
+                let dict = buildChromiumPolicyDictionary(
+                    target: target,
+                    config: config,
+                    remoteBundle: remoteBundle,
+                    scope: chromiumScope
+                )
+                if dict.isEmpty {
+                    if try removeIfExists(plistURL) {
+                        anyChromiumChanged = true
+                    }
+                } else {
+                    let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+                    if try writeIfChanged(data: data, to: plistURL, permissions: 0o644) {
+                        anyChromiumChanged = true
+                    }
+                    if lockImmutable {
+                        try? fileFlags.setSystemImmutable(true, at: plistURL)
+                    }
+                }
+            } else {
+                if try removeIfExists(plistURL) {
+                    anyChromiumChanged = true
+                }
+            }
+        }
+        if anyChromiumChanged && (notifyPreferencesDaemon || env.requiresRootForSystemPaths) {
+            _ = try? runner.run(executable: "/usr/bin/killall", arguments: ["-HUP", "cfprefsd"])
+        }
+
+        let firefoxBundleExists = FileManager.default.fileExists(atPath: env.firefoxAppBundleURL.path)
+        try? fileFlags.setSystemImmutable(false, at: env.firefoxPoliciesURL)
+        if managed && (firefoxBundleExists || writeFirefoxIfMissingBundle) {
+            let policiesObject = buildFirefoxPoliciesJSON(config: config, remoteBundle: remoteBundle)
+            let data = try JSONSerialization.data(
+                withJSONObject: policiesObject,
+                options: [.prettyPrinted, .sortedKeys]
+            )
+            try FileManager.default.createDirectory(
+                at: env.firefoxPoliciesURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try writeIfChanged(data: data, to: env.firefoxPoliciesURL, permissions: 0o644)
+            if lockImmutable {
+                try? fileFlags.setSystemImmutable(true, at: env.firefoxPoliciesURL)
+            }
+        } else {
+            try removeIfExists(env.firefoxPoliciesURL)
+        }
+    }
+
+    /// Removes all browser policy files managed by CoreGuard.
+    public func teardown(in env: EnforcementEnvironment) throws {
+        var anyChromiumRemoved = false
+        for target in Self.chromiumTargets {
+            let plistURL = env.managedPreferencesDirectory.appendingPathComponent(target.plistFileName, isDirectory: false)
+            try? fileFlags.setSystemImmutable(false, at: plistURL)
+            if try removeIfExists(plistURL) {
+                anyChromiumRemoved = true
+            }
+        }
+        if anyChromiumRemoved && (notifyPreferencesDaemon || env.requiresRootForSystemPaths) {
+            _ = try? runner.run(executable: "/usr/bin/killall", arguments: ["-HUP", "cfprefsd"])
+        }
+        try? fileFlags.setSystemImmutable(false, at: env.firefoxPoliciesURL)
+        try removeIfExists(env.firefoxPoliciesURL)
+    }
+
+    private func buildChromiumPolicyDictionary(
+        target: ChromiumBrowserTarget,
+        config: PolicyConfiguration,
+        remoteBundle: RemoteBlocklistBundle = .empty,
+        scope: ChromiumPolicyScope = .all
+    ) -> [String: Any] {
+        var policy: [String: Any] = [:]
+
+        if scope == .staticStructuralLocks || scope == .all {
+            if config.browserHardening.disableIncognito {
+                policy[target.incognitoPolicyKey] = 1
+            }
+            if config.browserHardening.disableHistoryDeletion {
+                policy["AllowDeletingBrowserHistory"] = false
+            }
+            if config.browserHardening.disableGuestAndProfileCreation {
+                policy["BrowserGuestModeEnabled"] = false
+                policy["BrowserAddPersonEnabled"] = false
+            }
+            if config.browserHardening.disableDeveloperTools {
+                policy["DeveloperToolsAvailability"] = 2
+            }
+            if config.browserHardening.textOnlyNoImagesMode {
+                policy["DefaultImagesSetting"] = 2
+            }
+            if config.webFilter.safeSearchEnforced {
+                policy["ForceGoogleSafeSearch"] = true
+                if target.isEdge {
+                    policy["ForceBingSafeSearch"] = 2
+                }
+            }
+            if config.browserHardening.youtubeMode == .strict || config.browserHardening.strictYouTubeRestrict {
+                policy["ForceYouTubeRestrict"] = 2
+            } else if config.browserHardening.youtubeMode == .moderate {
+                policy["ForceYouTubeRestrict"] = 1
+            }
+            if config.browserHardening.forceBrowserDoH && config.dns.enforcementEnabled {
+                policy["DnsOverHttpsMode"] = "secure"
+                policy["DnsOverHttpsTemplates"] = config.dns.provider.serverURL
+            }
+        }
+
+        if scope == .dynamicLiveRules || scope == .all {
+            if config.browserHardening.textOnlyNoImagesMode, !config.dns.allowedDomains.isEmpty {
+                policy["ImagesAllowedForUrls"] = config.dns.allowedDomains.sorted().map { "https://\($0)" }
+            }
+
+            let forceList = resolveChromiumForceList(
+                extensions: config.browserHardening.forceExtensions,
+                target: target
+            )
+            if !forceList.isEmpty {
+                policy["ExtensionInstallForcelist"] = forceList
+            }
+
+            if config.browserHardening.blockUnapprovedExtensions {
+                policy["ExtensionInstallBlocklist"] = ["*"]
+                let allowedIDs = forceList.compactMap { entry -> String? in
+                    let id = entry.split(separator: ";", maxSplits: 1).first.map(String.init) ?? ""
+                    return BrowserExtensionParser.isValidChromiumExtensionID(id) ? id : nil
+                }
+                if !allowedIDs.isEmpty {
+                    policy["ExtensionInstallAllowlist"] = Array(Set(allowedIDs)).sorted()
+                }
+            }
+
+            let urlBlocks = buildChromiumURLBlocklist(config: config, remoteBundle: remoteBundle)
+            if !urlBlocks.isEmpty {
+                policy["URLBlocklist"] = Array(urlBlocks.prefix(1_000))
+            }
+
+            let urlAllows = config.webFilter.allowedWebPatterns.sorted()
+            if !urlAllows.isEmpty {
+                policy["URLAllowlist"] = Array(urlAllows.prefix(1_000))
+            }
+        }
+
+        return policy
+    }
+
+    private func appendUnique(_ items: [String], into result: inout [String], seen: inout Set<String>, limit: Int = 1_000) {
+        for item in items {
+            guard result.count < limit else { break }
+            if seen.insert(item).inserted {
+                result.append(item)
+            }
+        }
+    }
+
+    /// Returns `true` when pure host-only domains without sub-path exceptions are already enforced
+    /// at `/etc/hosts` and browser-internal secure DoH is NOT bypassing `/etc/hosts`, freeing all
+    /// 1,000 Chromium/Firefox policy slots for escape routes, SafeSearch locks, URL substrings,
+    /// keywords, path patterns, and sub-path allowlist exceptions.
+    static func canReclaimPureHostsDomains(for config: PolicyConfiguration) -> Bool {
+        let browserInternalDoHBypassesHosts = config.browserHardening.forceBrowserDoH && config.dns.enforcementEnabled
+        return config.webFilter.hostsProtectionEnabled && !browserInternalDoHBypassesHosts
+    }
+
+    private static func isPureHostCoveredByHosts(
+        _ entry: String,
+        exceptionHosts: Set<String>
+    ) -> Bool {
+        let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty,
+              !trimmed.contains("*"),
+              !trimmed.contains("/"),
+              !trimmed.contains(":"),
+              !trimmed.contains("?"),
+              trimmed.contains(".")
+        else {
+            return false
+        }
+        if exceptionHosts.contains(trimmed) {
+            return false
+        }
+        if exceptionHosts.contains(where: { $0.hasSuffix(".\(trimmed)") || trimmed.hasSuffix(".\($0)") }) {
+            return false
+        }
+        return true
+    }
+
+    private func buildChromiumURLBlocklist(
+        config: PolicyConfiguration,
+        remoteBundle: RemoteBlocklistBundle = .empty
+    ) -> [String] {
+        var blocks: [String] = []
+        var seen = Set<String>()
+        let reclaimHostsDomains = Self.canReclaimPureHostsDomains(for: config)
+        let exceptionHosts = Set(config.webFilter.allowedWebPatterns.compactMap { WebFilterPolicy.extractHost(from: $0) })
+
+        if config.browserHardening.blockInternalBrowserEscapeRoutes {
+            appendUnique([
+                "brave://extensions",
+                "brave://flags",
+                "chrome://extensions",
+                "chrome://flags",
+                "chrome://settings/security",
+                "edge://extensions",
+                "edge://flags",
+                "edge://settings/privacy",
+                "edge://settings/profiles",
+            ], into: &blocks, seen: &seen)
+        }
+        if config.browserHardening.blockInstallerDownloads {
+            appendUnique(["*://*/*.dmg*", "*://*/*.pkg*"], into: &blocks, seen: &seen)
+        }
+        if config.webFilter.safeSearchEnforced && config.browserHardening.lockSafeSearchURLParameters {
+            appendUnique(SearchEngineCatalog.safeSearchBypassURLPatterns, into: &blocks, seen: &seen)
+        }
+        // Telegram/Reddit/Discord/etc. web switches stay in the browser policy even when /etc/hosts also
+        // blocks them: browser host rules cover every subdomain (e.g. blog.tumblr.com) while hosts cannot.
+        appendUnique(config.webFilter.mixedServiceBlockedDomains.sorted(), into: &blocks, seen: &seen)
+
+        let userDomainsToInclude = reclaimHostsDomains
+            ? config.webFilter.blockedDomains.sorted().filter { !Self.isPureHostCoveredByHosts($0, exceptionHosts: exceptionHosts) }
+            : config.webFilter.blockedDomains.sorted()
+        appendUnique(userDomainsToInclude, into: &blocks, seen: &seen)
+        appendUnique(config.webFilter.blockedKeywords.sorted().map { "*://*/*\($0)*" }, into: &blocks, seen: &seen)
+        appendUnique(remoteBundle.urlSubstrings.map { "*://*/*\($0)*" }, into: &blocks, seen: &seen)
+
+        var packDomains = Set<String>()
+        for pack in config.webFilter.enabledCategoryPacks {
+            packDomains.formUnion(pack.domains)
+        }
+        packDomains.formUnion(
+            SearchEngineCatalog.blockedSearchDomains(
+                mode: config.webFilter.searchEngineMode,
+                approvedIDs: config.webFilter.approvedSearchEngineIDs
+            )
+        )
+        let packToInclude = reclaimHostsDomains
+            ? packDomains.sorted().filter { !Self.isPureHostCoveredByHosts($0, exceptionHosts: exceptionHosts) }
+            : packDomains.sorted()
+        appendUnique(packToInclude, into: &blocks, seen: &seen)
+
+        if !reclaimHostsDomains {
+            appendUnique(remoteBundle.highPriorityDomains, into: &blocks, seen: &seen)
+            appendUnique(remoteBundle.domains, into: &blocks, seen: &seen)
+        } else {
+            let highPriorityExceptions = remoteBundle.highPriorityDomains.filter {
+                !Self.isPureHostCoveredByHosts($0, exceptionHosts: exceptionHosts)
+            }
+            let remoteExceptions = remoteBundle.domains.filter {
+                !Self.isPureHostCoveredByHosts($0, exceptionHosts: exceptionHosts)
+            }
+            appendUnique(highPriorityExceptions, into: &blocks, seen: &seen)
+            appendUnique(remoteExceptions, into: &blocks, seen: &seen)
+        }
+        return blocks
+    }
+
+    private func buildFirefoxPoliciesJSON(
+        config: PolicyConfiguration,
+        remoteBundle: RemoteBlocklistBundle = .empty
+    ) -> [String: Any] {
+        var policies: [String: Any] = [:]
+        var preferences: [String: Any] = [:]
+
+        if config.browserHardening.disableIncognito {
+            policies["DisablePrivateBrowsing"] = true
+        }
+        if config.browserHardening.disableHistoryDeletion {
+            policies["DisableForgetButton"] = true
+            preferences["privacy.sanitize.sanitizeOnShutdown"] = [
+                "Value": false,
+                "Status": "locked",
+            ]
+            preferences["places.history.enabled"] = [
+                "Value": true,
+                "Status": "locked",
+            ]
+        }
+        if config.browserHardening.disableGuestAndProfileCreation {
+            policies["DisableProfileImport"] = true
+            policies["DisableFirefoxAccounts"] = true
+        }
+        if config.browserHardening.disableDeveloperTools {
+            policies["DisableDeveloperTools"] = true
+        }
+        if config.browserHardening.textOnlyNoImagesMode {
+            preferences["permissions.default.image"] = [
+                "Value": 2,
+                "Status": "locked",
+            ]
+        }
+        if !preferences.isEmpty {
+            policies["Preferences"] = preferences
+        }
+        if config.browserHardening.forceBrowserDoH && config.dns.enforcementEnabled {
+            policies["DNSOverHTTPS"] = [
+                "Enabled": true,
+                "ProviderURL": config.dns.provider.serverURL,
+                "Locked": true,
+            ]
+        }
+
+        var extensionSettings = resolveFirefoxExtensionSettings(extensions: config.browserHardening.forceExtensions)
+        if config.browserHardening.blockUnapprovedExtensions {
+            extensionSettings["*"] = ["installation_mode": "blocked"]
+        }
+        if !extensionSettings.isEmpty {
+            policies["ExtensionSettings"] = extensionSettings
+        }
+
+        let toFirefoxPattern: (String) -> String = { raw in
+            if raw == "*" { return "<all_urls>" }
+            return raw.contains("/") ? "*://\(raw)*" : "*://\(raw)/*"
+        }
+
+        var patterns: [String] = []
+        var seen = Set<String>()
+        let reclaimHostsDomains = Self.canReclaimPureHostsDomains(for: config)
+        let exceptionHosts = Set(config.webFilter.allowedWebPatterns.compactMap { WebFilterPolicy.extractHost(from: $0) })
+
+        if config.browserHardening.blockInternalBrowserEscapeRoutes {
+            appendUnique(["about:addons", "about:config", "about:profiles"], into: &patterns, seen: &seen)
+        }
+        if config.browserHardening.blockInstallerDownloads {
+            appendUnique(["*://*/*.dmg*", "*://*/*.pkg*"], into: &patterns, seen: &seen)
+        }
+        if config.webFilter.safeSearchEnforced && config.browserHardening.lockSafeSearchURLParameters {
+            appendUnique(SearchEngineCatalog.safeSearchBypassURLPatterns, into: &patterns, seen: &seen)
+        }
+        // `*.domain` match patterns cover the domain itself plus every subdomain in Firefox.
+        appendUnique(
+            config.webFilter.mixedServiceBlockedDomains.sorted().map { "*://*.\($0)/*" },
+            into: &patterns,
+            seen: &seen
+        )
+        let userDomainsToInclude = reclaimHostsDomains
+            ? config.webFilter.blockedDomains.sorted().filter { !Self.isPureHostCoveredByHosts($0, exceptionHosts: exceptionHosts) }
+            : config.webFilter.blockedDomains.sorted()
+        appendUnique(userDomainsToInclude.map(toFirefoxPattern), into: &patterns, seen: &seen)
+        appendUnique(config.webFilter.blockedKeywords.sorted().map { "*://*/*\($0)*" }, into: &patterns, seen: &seen)
+        appendUnique(remoteBundle.urlSubstrings.map { "*://*/*\($0)*" }, into: &patterns, seen: &seen)
+
+        var packDomains = Set<String>()
+        for pack in config.webFilter.enabledCategoryPacks {
+            packDomains.formUnion(pack.domains)
+        }
+        packDomains.formUnion(
+            SearchEngineCatalog.blockedSearchDomains(
+                mode: config.webFilter.searchEngineMode,
+                approvedIDs: config.webFilter.approvedSearchEngineIDs
+            )
+        )
+        let packToInclude = reclaimHostsDomains
+            ? packDomains.sorted().filter { !Self.isPureHostCoveredByHosts($0, exceptionHosts: exceptionHosts) }
+            : packDomains.sorted()
+        appendUnique(packToInclude.map(toFirefoxPattern), into: &patterns, seen: &seen)
+
+        if !reclaimHostsDomains {
+            appendUnique(remoteBundle.highPriorityDomains.map(toFirefoxPattern), into: &patterns, seen: &seen)
+            appendUnique(remoteBundle.domains.map(toFirefoxPattern), into: &patterns, seen: &seen)
+        } else {
+            let highPriorityExceptions = remoteBundle.highPriorityDomains.filter {
+                !Self.isPureHostCoveredByHosts($0, exceptionHosts: exceptionHosts)
+            }
+            let remoteExceptions = remoteBundle.domains.filter {
+                !Self.isPureHostCoveredByHosts($0, exceptionHosts: exceptionHosts)
+            }
+            appendUnique(highPriorityExceptions.map(toFirefoxPattern), into: &patterns, seen: &seen)
+            appendUnique(remoteExceptions.map(toFirefoxPattern), into: &patterns, seen: &seen)
+        }
+
+        let exceptions = config.webFilter.allowedWebPatterns.sorted().map { raw in
+            raw.contains("/") ? "*://\(raw)*" : "*://\(raw)/*"
+        }
+        if !patterns.isEmpty || !exceptions.isEmpty {
+            var filter: [String: Any] = [
+                "Block": Array(patterns.prefix(1_000)),
+            ]
+            if !exceptions.isEmpty {
+                filter["Exceptions"] = Array(exceptions.prefix(1_000))
+            }
+            policies["WebsiteFilter"] = filter
+        }
+
+        return ["policies": policies]
+    }
+
+    private func resolveChromiumForceList(
+        extensions: Set<String>,
+        target: ChromiumBrowserTarget
+    ) -> [String] {
+        let defaultUpdateURL = target.isEdge
+            ? BrowserExtensionParser.edgeUpdateURL
+            : BrowserExtensionParser.chromeUpdateURL
+
+        var results: [String] = []
+        var seen = Set<String>()
+        for raw in extensions.sorted() {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let resolved: String?
+            if let mapped = Self.knownExtensions[trimmed.lowercased()] {
+                if let id = target.isEdge ? mapped.edgeID : mapped.chromiumID {
+                    resolved = "\(id);\(defaultUpdateURL)"
+                } else {
+                    resolved = nil
+                }
+            } else if let parsed = BrowserExtensionParser.parse(trimmed), let id = parsed.extensionID {
+                if let explicitUpdateURL = parsed.updateURL, parsed.store != .firefoxAddons {
+                    resolved = "\(id);\(explicitUpdateURL)"
+                } else if BrowserExtensionParser.isValidChromiumExtensionID(id) {
+                    resolved = "\(id);\(defaultUpdateURL)"
+                } else {
+                    resolved = nil
+                }
+            } else {
+                resolved = nil
+            }
+            if let resolved, seen.insert(resolved).inserted {
+                results.append(resolved)
+            }
+        }
+        return results
+    }
+
+    private func resolveFirefoxExtensionSettings(extensions: Set<String>) -> [String: Any] {
+        var settings: [String: Any] = [:]
+        for raw in extensions.sorted() {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let mapped = Self.knownExtensions[trimmed.lowercased()],
+               let firefoxID = mapped.firefoxID,
+               let firefoxInstallURL = mapped.firefoxInstallURL
+            {
+                settings[firefoxID] = [
+                    "installation_mode": "force_installed",
+                    "install_url": firefoxInstallURL,
+                ]
+            } else if let parsed = BrowserExtensionParser.parse(trimmed),
+                      parsed.store == .firefoxAddons,
+                      let geckoID = parsed.extensionID
+            {
+                settings[geckoID] = [
+                    "installation_mode": "force_installed",
+                ]
+            } else if trimmed.contains("@") {
+                settings[trimmed] = [
+                    "installation_mode": "force_installed",
+                ]
+            }
+        }
+        return settings
+    }
+
+    @discardableResult
+    private func writeIfChanged(data: Data, to url: URL, permissions: mode_t) throws -> Bool {
+        if let existing = try? Data(contentsOf: url), existing == data {
+            return false
+        }
+        try data.write(to: url, options: [.atomic])
+        _ = Darwin.chmod(url.path, permissions)
+        return true
+    }
+
+    @discardableResult
+    private func removeIfExists(_ url: URL) throws -> Bool {
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+            return true
+        }
+        return false
+    }
+}

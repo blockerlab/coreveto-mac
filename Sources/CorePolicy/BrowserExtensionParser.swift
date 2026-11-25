@@ -1,0 +1,206 @@
+import Foundation
+
+/// Store source inferred when parsing a browser extension entry or web store URL.
+public enum ExtensionStoreKind: String, Equatable, Sendable {
+    case chromeWebStore = "Chrome Web Store"
+    case edgeAddons = "Microsoft Edge Add-ons"
+    case firefoxAddons = "Firefox Add-ons"
+    case builtInPreset = "Built-In Preset"
+    case custom = "Custom"
+}
+
+/// Result of parsing a user-provided extension name, store URL, or extension identifier.
+public struct ParsedBrowserExtension: Equatable, Sendable {
+    public let normalizedRule: String
+    public let extensionID: String?
+    public let updateURL: String?
+    public let store: ExtensionStoreKind
+    public let friendlyName: String?
+
+    public init(
+        normalizedRule: String,
+        extensionID: String?,
+        updateURL: String?,
+        store: ExtensionStoreKind,
+        friendlyName: String?
+    ) {
+        self.normalizedRule = normalizedRule
+        self.extensionID = extensionID
+        self.updateURL = updateURL
+        self.store = store
+        self.friendlyName = friendlyName
+    }
+}
+
+/// Parses Chrome Web Store URLs, Microsoft Edge Add-ons URLs, Firefox Gecko IDs,
+/// `id;update_url` pairs, and built-in extension names into normalized policy rules.
+public enum BrowserExtensionParser {
+    public static let chromeUpdateURL = "https://clients2.google.com/service/update2/crx"
+    public static let edgeUpdateURL = "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
+
+    private static let builtInPresets: [String: String] = [
+        "ublock origin": "uBlock Origin",
+        "ublock origin lite": "uBlock Origin Lite",
+        "plucky lite": "Plucky Lite",
+        "plucky": "Plucky Lite",
+    ]
+
+    private static let builtInChromiumExtensionIDs: [String: Set<String>] = [
+        "ublock origin": [
+            "cjpalhdlnbpafiamejdnhcphjbkeiagm",
+            "odfafepnkmbhccpbejgmiehpchacaeak",
+        ],
+        "ublock origin lite": [
+            "ddkjiahejlhfcafbddmgiahcphecmpfh",
+            "ddkjannfhhnihujecfhbmklehcfjeoed",
+        ],
+        "plucky lite": [
+            "mbiehjpcjnckjbpegnahbjgeddpmeigj",
+        ],
+        "plucky": [
+            "mbiehjpcjnckjbpegnahbjgeddpmeigj",
+        ],
+    ]
+
+    /// Returns all known 32-character Chromium/Edge extension IDs associated with a preset or rule string.
+    public static func knownExtensionIDs(for raw: String) -> Set<String> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if let presetIDs = builtInChromiumExtensionIDs[trimmed.lowercased()] {
+            return presetIDs
+        }
+        if let parsed = parse(trimmed),
+           let id = parsed.extensionID,
+           isValidChromiumExtensionID(id)
+        {
+            return [id]
+        }
+        return []
+    }
+
+    public static func isValidChromiumExtensionID(_ candidate: String) -> Bool {
+        guard candidate.count == 32 else { return false }
+        return candidate.unicodeScalars.allSatisfy { scalar in
+            scalar.value >= 97 && scalar.value <= 112 // lowercase ASCII 'a'...'p'
+        }
+    }
+
+    public static func parse(_ rawInput: String) -> ParsedBrowserExtension? {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let canonicalPreset = builtInPresets[trimmed.lowercased()] {
+            return ParsedBrowserExtension(
+                normalizedRule: canonicalPreset,
+                extensionID: nil,
+                updateURL: nil,
+                store: .builtInPreset,
+                friendlyName: canonicalPreset
+            )
+        }
+
+        if let semicolonIdx = trimmed.firstIndex(of: ";") {
+            let left = trimmed[..<semicolonIdx].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let right = trimmed[trimmed.index(after: semicolonIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if isValidChromiumExtensionID(left), !right.isEmpty {
+                let lowerURL = right.lowercased()
+                let store: ExtensionStoreKind
+                if lowerURL.contains("edge.microsoft.com") {
+                    store = .edgeAddons
+                } else if lowerURL.contains("clients2.google.com") {
+                    store = .chromeWebStore
+                } else {
+                    store = .custom
+                }
+                return ParsedBrowserExtension(
+                    normalizedRule: "\(left);\(right)",
+                    extensionID: left,
+                    updateURL: right,
+                    store: store,
+                    friendlyName: nil
+                )
+            }
+        }
+
+        if let url = URL(string: trimmed), let host = url.host?.lowercased() {
+            let segments = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+            if host == "chromewebstore.google.com" || host == "chrome.google.com" {
+                if let match = extractStoreMatch(from: segments, ignoredSlugs: ["detail", "webstore", "category", "extensions"]) {
+                    return ParsedBrowserExtension(
+                        normalizedRule: "\(match.id);\(chromeUpdateURL)",
+                        extensionID: match.id,
+                        updateURL: chromeUpdateURL,
+                        store: .chromeWebStore,
+                        friendlyName: match.friendlyName
+                    )
+                }
+            } else if host == "microsoftedge.microsoft.com" {
+                if let match = extractStoreMatch(from: segments, ignoredSlugs: ["detail", "addons", "category"]) {
+                    return ParsedBrowserExtension(
+                        normalizedRule: "\(match.id);\(edgeUpdateURL)",
+                        extensionID: match.id,
+                        updateURL: edgeUpdateURL,
+                        store: .edgeAddons,
+                        friendlyName: match.friendlyName
+                    )
+                }
+            }
+        }
+
+        let lower = trimmed.lowercased()
+        if isValidChromiumExtensionID(lower) {
+            return ParsedBrowserExtension(
+                normalizedRule: lower,
+                extensionID: lower,
+                updateURL: nil,
+                store: .custom,
+                friendlyName: nil
+            )
+        }
+
+        if trimmed.contains("@"),
+           !trimmed.contains("://"),
+           trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
+        {
+            return ParsedBrowserExtension(
+                normalizedRule: trimmed,
+                extensionID: trimmed,
+                updateURL: nil,
+                store: .firefoxAddons,
+                friendlyName: nil
+            )
+        }
+
+        return ParsedBrowserExtension(
+            normalizedRule: trimmed,
+            extensionID: nil,
+            updateURL: nil,
+            store: .custom,
+            friendlyName: nil
+        )
+    }
+
+    private static func extractStoreMatch(
+        from segments: [String],
+        ignoredSlugs: Set<String>
+    ) -> (id: String, friendlyName: String?)? {
+        guard let idx = segments.lastIndex(where: { isValidChromiumExtensionID($0.lowercased()) }) else {
+            return nil
+        }
+        let id = segments[idx].lowercased()
+        var friendlyName: String? = nil
+        if idx > 0 {
+            let rawSlug = segments[idx - 1]
+            let decoded = rawSlug.removingPercentEncoding ?? rawSlug
+            if !decoded.isEmpty, !ignoredSlugs.contains(decoded.lowercased()) {
+                let words = decoded
+                    .replacingOccurrences(of: "-", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !words.isEmpty {
+                    friendlyName = words.capitalized
+                }
+            }
+        }
+        return (id: id, friendlyName: friendlyName)
+    }
+}

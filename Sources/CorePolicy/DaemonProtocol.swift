@@ -1,0 +1,490 @@
+import Foundation
+
+/// Wire snapshot returned by `coreguardd` over the Unix domain socket.
+public struct DaemonSnapshot: Codable, Equatable, Sendable {
+    public let daemonVersion: String
+    public let pid: Int32
+    public let isRunningAsRoot: Bool
+    public let serverTimestamp: Date
+    public let hasPasscodeConfigured: Bool
+    public let configuration: PolicyConfiguration
+    public let cooldown: CooldownSettings
+    public let pendingChanges: [PendingChange]
+    public let uninstallAuthorizedAt: Date?
+    public let profileRemovalAuthorizedUntil: Date?
+    public let installedProfileIdentifiers: Set<String>
+    public let dnsProfileRemovalPasscodeConfigured: Bool
+    public let browserProfileRemovalPasscodeConfigured: Bool
+    public let remoteListsStatus: RemoteBlocklistStatus
+    public let demotedAdminUsers: Set<String>
+    public let resourceProtectorErrors: [String: String]
+    public let daemonHasFullDiskAccess: Bool
+    public let captivePortalGraceActive: Bool
+    public let captivePortalGraceRemainingSeconds: TimeInterval?
+    public let stats: EnforcementStats
+    public let auditLog: [AuditEntry]
+
+    public init(
+        daemonVersion: String,
+        pid: Int32,
+        isRunningAsRoot: Bool,
+        serverTimestamp: Date,
+        engine: PolicyEngine,
+        installedProfileIdentifiers: Set<String> = [],
+        dnsProfileRemovalPasscodeConfigured: Bool = false,
+        browserProfileRemovalPasscodeConfigured: Bool = false,
+        remoteListsStatus: RemoteBlocklistStatus = RemoteBlocklistStatus(),
+        resourceProtectorErrors: [String: String] = [:],
+        daemonHasFullDiskAccess: Bool = false,
+        captivePortalGraceActive: Bool = false,
+        captivePortalGraceRemainingSeconds: TimeInterval? = nil
+    ) {
+        self.daemonVersion = daemonVersion
+        self.pid = pid
+        self.isRunningAsRoot = isRunningAsRoot
+        self.serverTimestamp = serverTimestamp
+        self.hasPasscodeConfigured = engine.passcodeDigest != nil
+        self.configuration = engine.configuration
+        self.cooldown = engine.cooldown
+        self.pendingChanges = engine.pendingChanges
+        self.uninstallAuthorizedAt = engine.uninstallAuthorizedAt
+        self.profileRemovalAuthorizedUntil = engine.profileRemovalAuthorizedUntil
+        self.installedProfileIdentifiers = installedProfileIdentifiers
+        self.dnsProfileRemovalPasscodeConfigured = dnsProfileRemovalPasscodeConfigured
+        self.browserProfileRemovalPasscodeConfigured = browserProfileRemovalPasscodeConfigured
+        self.remoteListsStatus = remoteListsStatus
+        self.demotedAdminUsers = engine.demotedAdminUsers
+        self.resourceProtectorErrors = resourceProtectorErrors
+        self.daemonHasFullDiskAccess = daemonHasFullDiskAccess
+        self.captivePortalGraceActive = captivePortalGraceActive
+        self.captivePortalGraceRemainingSeconds = captivePortalGraceRemainingSeconds
+        self.stats = engine.stats
+        self.auditLog = engine.auditLog
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.daemonVersion = try container.decode(String.self, forKey: .daemonVersion)
+        self.pid = try container.decode(Int32.self, forKey: .pid)
+        self.isRunningAsRoot = try container.decode(Bool.self, forKey: .isRunningAsRoot)
+        self.serverTimestamp = try container.decode(Date.self, forKey: .serverTimestamp)
+        self.hasPasscodeConfigured = try container.decode(Bool.self, forKey: .hasPasscodeConfigured)
+        self.configuration = try container.decode(PolicyConfiguration.self, forKey: .configuration)
+        self.cooldown = try container.decode(CooldownSettings.self, forKey: .cooldown)
+        self.pendingChanges = try container.decode([PendingChange].self, forKey: .pendingChanges)
+        self.uninstallAuthorizedAt = try container.decodeIfPresent(Date.self, forKey: .uninstallAuthorizedAt)
+        self.profileRemovalAuthorizedUntil = try container.decodeIfPresent(Date.self, forKey: .profileRemovalAuthorizedUntil)
+        self.installedProfileIdentifiers = try container.decodeIfPresent(Set<String>.self, forKey: .installedProfileIdentifiers) ?? []
+        self.dnsProfileRemovalPasscodeConfigured = try container.decodeIfPresent(Bool.self, forKey: .dnsProfileRemovalPasscodeConfigured) ?? false
+        self.browserProfileRemovalPasscodeConfigured = try container.decodeIfPresent(Bool.self, forKey: .browserProfileRemovalPasscodeConfigured) ?? false
+        self.remoteListsStatus = try container.decodeIfPresent(RemoteBlocklistStatus.self, forKey: .remoteListsStatus) ?? RemoteBlocklistStatus()
+        self.demotedAdminUsers = try container.decodeIfPresent(Set<String>.self, forKey: .demotedAdminUsers) ?? []
+        self.resourceProtectorErrors = try container.decodeIfPresent([String: String].self, forKey: .resourceProtectorErrors) ?? [:]
+        self.daemonHasFullDiskAccess = try container.decodeIfPresent(Bool.self, forKey: .daemonHasFullDiskAccess) ?? false
+        self.captivePortalGraceActive = try container.decodeIfPresent(Bool.self, forKey: .captivePortalGraceActive) ?? false
+        self.captivePortalGraceRemainingSeconds = try container.decodeIfPresent(TimeInterval.self, forKey: .captivePortalGraceRemainingSeconds)
+        self.stats = try container.decodeIfPresent(EnforcementStats.self, forKey: .stats) ?? EnforcementStats()
+        self.auditLog = try container.decode([AuditEntry].self, forKey: .auditLog)
+    }
+}
+
+/// Typed IPC requests sent from `CoreGuardApp` to `coreguardd` over `/var/run/coreguard.sock`.
+public enum DaemonRequest: Codable, Equatable, Sendable {
+    case ping
+    case getSnapshot
+    case submitAction(PolicyActionDTO)
+    case confirmPendingChange(id: UUID)
+    case overridePendingChange(id: UUID, passcode: String)
+    case cancelPendingChange(id: UUID)
+    case reportKeywordViolation(pid: Int32, processName: String, keyword: String)
+    case reportBrowserKeywordRedirected(pid: Int32, processName: String, keyword: String, actionDescription: String)
+    case reportSettingsTamperViolation(pid: Int32, paneName: String)
+    case reportSafariURLViolation(pid: Int32, urlString: String, reason: String)
+    case reportAXHeartbeat(accessibilityGranted: Bool)
+    case reportProcessLaunchCheck(pid: Int32)
+    case syncRemoteBlocklistsNow
+    case getRemoteBlocklistBundle
+    case exportMobileConfig(kind: MobileConfigProfileKind)
+    case revealProfileRemovalPasscodes(overridePasscode: String?)
+    case importBackup(CoreGuardBackupPayload)
+    case reapplyResourceProtector
+    case executeUninstall
+}
+
+/// Codable transport DTO mirroring `PolicyAction` across the Unix socket boundary.
+public enum PolicyActionDTO: Codable, Equatable, Sendable {
+    case setStandardDelay(TimeInterval)
+    case setCriticalMinimumDelay(TimeInterval)
+    case setPermitDirectTightening(Bool)
+    case setPasscode(newPasscode: String, currentPasscode: String?)
+    case clearPasscode(currentPasscode: String?)
+    case setDNSEnforcement(Bool)
+    case setDNSProvider(DNSProvider)
+    case setPFPortBlock(Bool)
+    case setCaptivePortalBypassAllowed(Bool)
+    case setFirewallMode(FirewallMode)
+    case setBlockQUICAndDoHBypassIPs(Bool)
+    case addAllowedDomains([String])
+    case removeAllowedDomains([String])
+    case addBlockedDomains([String])
+    case removeBlockedDomains([String])
+    case addAllowedWebPatterns([String])
+    case removeAllowedWebPatterns([String])
+    case addBlockedKeywords([String])
+    case removeBlockedKeywords([String])
+    case addIgnoredKeywords([String])
+    case removeIgnoredKeywords([String])
+    case setAllowlistExemptsKeywords(Bool)
+    case setAutoTrustSafeAppleApps(Bool)
+    case addTrustedScannerApps([String])
+    case removeTrustedScannerApps([String])
+    case setSafeSearchEnforced(Bool)
+    case setHostsProtectionEnabled(Bool)
+    case setCategoryPack(BlocklistCategoryPack, enabled: Bool)
+    case setMixedServiceBlock(MixedService, scope: MixedServiceScope?)
+    case setKeywordScope(KeywordBlockingScope)
+    case setSearchEngineMode(SearchEngineEnforcementMode)
+    case setApprovedSearchEngines(Set<String>)
+    case setRemoteListsEnabled(Bool)
+    case setRemoteListsBaseURL(String)
+    case setRemoteAutoSync(enabled: Bool, intervalHours: Int)
+    case setRemoteFeedGroup(RemoteFeedGroup, enabled: Bool)
+    case setRemoteSearchEngineFeedMode(RemoteSearchEngineFeedMode)
+    case setManagedBrowsersEnabled(Bool)
+    case setDisableIncognito(Bool)
+    case setDisableHistoryDeletion(Bool)
+    case setDisableGuestAndProfileCreation(Bool)
+    case setDisableDeveloperTools(Bool)
+    case setTextOnlyNoImagesMode(Bool)
+    case addForcedExtensions([String])
+    case removeForcedExtensions([String])
+    case setForceBrowserDoH(Bool)
+    case setBlockUnmanagedBrowsers(Bool)
+    case setAutoDetectHeuristicBrowsers(Bool)
+    case setAllowSafari(Bool)
+    case setBlockEmbeddedWebViewApps(Bool)
+    case addBlockedBrowserNames([String])
+    case removeBlockedBrowserNames([String])
+    case setBlockInternalBrowserEscapeRoutes(Bool)
+    case setBlockInstallerDownloads(Bool)
+    case setStrictYouTubeRestrict(Bool)
+    case setYouTubeMode(YouTubeRestrictionMode)
+    case setLockSafeSearchURLParameters(Bool)
+    case setBlockICloudPrivateRelay(Bool)
+    case setAllowedManagedBrowsers(Set<ManagedBrowserKind>)
+    case setBlockUnapprovedExtensions(Bool)
+    case setProtectForcedExtensionSettingsOnDisk(Bool)
+    case setFocusModeEnabled(Bool)
+    case addAlwaysBlockedApps([String])
+    case removeAlwaysBlockedApps([String])
+    case addBlockedApps([String])
+    case removeBlockedApps([String])
+    case lockFocusSession(until: Date)
+    case setDailySchedule(DailyScheduleWindow)
+    case setDailyAllowance(DailyAllowanceConfig)
+    case startAllowanceBreak(minutes: Int)
+    case endAllowanceBreakEarly
+    case setNewAppGuardMode(NewAppGuardMode, baselineApprovedApps: Set<String>)
+    case approveNewApp(identifier: String, isBrowserOrWebEngine: Bool)
+    case revokeApprovedApp(identifier: String)
+    case protectApp(ProtectedAppEntry)
+    case unprotectApp(id: String)
+    case requestProtectedAppUpdateWindow(id: String, durationMinutes: Int)
+    case endProtectedAppUpdateWindow(id: String)
+    case protectFolder(ProtectedFolderEntry)
+    case unprotectFolder(id: String)
+    case setDaemonProtectionEnabled(Bool)
+    case setSystemTimeAndAuthProtectionEnabled(Bool)
+    case setCLISelfProtectionLevel(CLISelfProtectionLevel)
+    case setBlockTerminalAndActivityMonitor(Bool)
+    case setLockEnforcementFilesImmutable(Bool)
+    case setBlockVPNAndProxyApps(Bool)
+    case setProtectSensitiveSettingsPanes(Bool)
+    case addBlockedSettingsItems([String])
+    case removeBlockedSettingsItems([String])
+    case setSettingsRuleCustomDelay(rule: String, delaySeconds: TimeInterval?)
+    case setDemoteAdminWhileLocked(Bool)
+    case setAdminPrivilegeCustomDelay(TimeInterval?)
+    case requestTemporaryAdminWindow(durationMinutes: Int)
+    case endTemporaryAdminWindow
+    case requestProfileRemovalPasscode
+    case requestUninstall
+
+    public init(_ action: PolicyAction) {
+        switch action {
+        case let .setStandardDelay(value): self = .setStandardDelay(value)
+        case let .setCriticalMinimumDelay(value): self = .setCriticalMinimumDelay(value)
+        case let .setPermitDirectTightening(value): self = .setPermitDirectTightening(value)
+        case let .setPasscode(newPasscode, currentPasscode):
+            self = .setPasscode(newPasscode: newPasscode, currentPasscode: currentPasscode)
+        case let .clearPasscode(currentPasscode):
+            self = .clearPasscode(currentPasscode: currentPasscode)
+        case let .setDNSEnforcement(value): self = .setDNSEnforcement(value)
+        case let .setDNSProvider(value): self = .setDNSProvider(value)
+        case let .setPFPortBlock(value): self = .setPFPortBlock(value)
+        case let .setCaptivePortalBypassAllowed(value): self = .setCaptivePortalBypassAllowed(value)
+        case let .setFirewallMode(value): self = .setFirewallMode(value)
+        case let .setBlockQUICAndDoHBypassIPs(value): self = .setBlockQUICAndDoHBypassIPs(value)
+        case let .addAllowedDomains(value): self = .addAllowedDomains(value)
+        case let .removeAllowedDomains(value): self = .removeAllowedDomains(value)
+        case let .addBlockedDomains(value): self = .addBlockedDomains(value)
+        case let .removeBlockedDomains(value): self = .removeBlockedDomains(value)
+        case let .addAllowedWebPatterns(value): self = .addAllowedWebPatterns(value)
+        case let .removeAllowedWebPatterns(value): self = .removeAllowedWebPatterns(value)
+        case let .addBlockedKeywords(value): self = .addBlockedKeywords(value)
+        case let .removeBlockedKeywords(value): self = .removeBlockedKeywords(value)
+        case let .addIgnoredKeywords(value): self = .addIgnoredKeywords(value)
+        case let .removeIgnoredKeywords(value): self = .removeIgnoredKeywords(value)
+        case let .setAllowlistExemptsKeywords(value): self = .setAllowlistExemptsKeywords(value)
+        case let .setAutoTrustSafeAppleApps(value): self = .setAutoTrustSafeAppleApps(value)
+        case let .addTrustedScannerApps(value): self = .addTrustedScannerApps(value)
+        case let .removeTrustedScannerApps(value): self = .removeTrustedScannerApps(value)
+        case let .setSafeSearchEnforced(value): self = .setSafeSearchEnforced(value)
+        case let .setHostsProtectionEnabled(value): self = .setHostsProtectionEnabled(value)
+        case let .setCategoryPack(pack, enabled): self = .setCategoryPack(pack, enabled: enabled)
+        case let .setMixedServiceBlock(service, scope): self = .setMixedServiceBlock(service, scope: scope)
+        case let .setKeywordScope(value): self = .setKeywordScope(value)
+        case let .setSearchEngineMode(value): self = .setSearchEngineMode(value)
+        case let .setApprovedSearchEngines(value): self = .setApprovedSearchEngines(value)
+        case let .setRemoteListsEnabled(value): self = .setRemoteListsEnabled(value)
+        case let .setRemoteListsBaseURL(value): self = .setRemoteListsBaseURL(value)
+        case let .setRemoteAutoSync(enabled, interval): self = .setRemoteAutoSync(enabled: enabled, intervalHours: interval)
+        case let .setRemoteFeedGroup(group, enabled): self = .setRemoteFeedGroup(group, enabled: enabled)
+        case let .setRemoteSearchEngineFeedMode(value): self = .setRemoteSearchEngineFeedMode(value)
+        case let .setManagedBrowsersEnabled(value): self = .setManagedBrowsersEnabled(value)
+        case let .setDisableIncognito(value): self = .setDisableIncognito(value)
+        case let .setDisableHistoryDeletion(value): self = .setDisableHistoryDeletion(value)
+        case let .setDisableGuestAndProfileCreation(value): self = .setDisableGuestAndProfileCreation(value)
+        case let .setDisableDeveloperTools(value): self = .setDisableDeveloperTools(value)
+        case let .setTextOnlyNoImagesMode(value): self = .setTextOnlyNoImagesMode(value)
+        case let .addForcedExtensions(value): self = .addForcedExtensions(value)
+        case let .removeForcedExtensions(value): self = .removeForcedExtensions(value)
+        case let .setForceBrowserDoH(value): self = .setForceBrowserDoH(value)
+        case let .setBlockUnmanagedBrowsers(value): self = .setBlockUnmanagedBrowsers(value)
+        case let .setAutoDetectHeuristicBrowsers(value): self = .setAutoDetectHeuristicBrowsers(value)
+        case let .setAllowSafari(value): self = .setAllowSafari(value)
+        case let .setBlockEmbeddedWebViewApps(value): self = .setBlockEmbeddedWebViewApps(value)
+        case let .addBlockedBrowserNames(value): self = .addBlockedBrowserNames(value)
+        case let .removeBlockedBrowserNames(value): self = .removeBlockedBrowserNames(value)
+        case let .setBlockInternalBrowserEscapeRoutes(value): self = .setBlockInternalBrowserEscapeRoutes(value)
+        case let .setBlockInstallerDownloads(value): self = .setBlockInstallerDownloads(value)
+        case let .setStrictYouTubeRestrict(value): self = .setStrictYouTubeRestrict(value)
+        case let .setYouTubeMode(value): self = .setYouTubeMode(value)
+        case let .setLockSafeSearchURLParameters(value): self = .setLockSafeSearchURLParameters(value)
+        case let .setBlockICloudPrivateRelay(value): self = .setBlockICloudPrivateRelay(value)
+        case let .setAllowedManagedBrowsers(value): self = .setAllowedManagedBrowsers(value)
+        case let .setBlockUnapprovedExtensions(value): self = .setBlockUnapprovedExtensions(value)
+        case let .setProtectForcedExtensionSettingsOnDisk(value): self = .setProtectForcedExtensionSettingsOnDisk(value)
+        case let .setFocusModeEnabled(value): self = .setFocusModeEnabled(value)
+        case let .addAlwaysBlockedApps(value): self = .addAlwaysBlockedApps(value)
+        case let .removeAlwaysBlockedApps(value): self = .removeAlwaysBlockedApps(value)
+        case let .addBlockedApps(value): self = .addBlockedApps(value)
+        case let .removeBlockedApps(value): self = .removeBlockedApps(value)
+        case let .lockFocusSession(until): self = .lockFocusSession(until: until)
+        case let .setDailySchedule(schedule): self = .setDailySchedule(schedule)
+        case let .setDailyAllowance(allowance): self = .setDailyAllowance(allowance)
+        case let .startAllowanceBreak(minutes): self = .startAllowanceBreak(minutes: minutes)
+        case .endAllowanceBreakEarly: self = .endAllowanceBreakEarly
+        case let .setNewAppGuardMode(mode, baseline):
+            self = .setNewAppGuardMode(mode, baselineApprovedApps: baseline)
+        case let .approveNewApp(identifier, isBrowser):
+            self = .approveNewApp(identifier: identifier, isBrowserOrWebEngine: isBrowser)
+        case let .revokeApprovedApp(identifier):
+            self = .revokeApprovedApp(identifier: identifier)
+        case let .protectApp(entry): self = .protectApp(entry)
+        case let .unprotectApp(id): self = .unprotectApp(id: id)
+        case let .requestProtectedAppUpdateWindow(id, durationMinutes):
+            self = .requestProtectedAppUpdateWindow(id: id, durationMinutes: durationMinutes)
+        case let .endProtectedAppUpdateWindow(id):
+            self = .endProtectedAppUpdateWindow(id: id)
+        case let .protectFolder(entry): self = .protectFolder(entry)
+        case let .unprotectFolder(id): self = .unprotectFolder(id: id)
+        case let .setDaemonProtectionEnabled(value): self = .setDaemonProtectionEnabled(value)
+        case let .setSystemTimeAndAuthProtectionEnabled(value):
+            self = .setSystemTimeAndAuthProtectionEnabled(value)
+        case let .setCLISelfProtectionLevel(level):
+            self = .setCLISelfProtectionLevel(level)
+        case let .setBlockTerminalAndActivityMonitor(value):
+            self = .setBlockTerminalAndActivityMonitor(value)
+        case let .setLockEnforcementFilesImmutable(value):
+            self = .setLockEnforcementFilesImmutable(value)
+        case let .setBlockVPNAndProxyApps(value):
+            self = .setBlockVPNAndProxyApps(value)
+        case let .setProtectSensitiveSettingsPanes(value):
+            self = .setProtectSensitiveSettingsPanes(value)
+        case let .addBlockedSettingsItems(items):
+            self = .addBlockedSettingsItems(items)
+        case let .removeBlockedSettingsItems(items):
+            self = .removeBlockedSettingsItems(items)
+        case let .setSettingsRuleCustomDelay(rule, delaySeconds):
+            self = .setSettingsRuleCustomDelay(rule: rule, delaySeconds: delaySeconds)
+        case let .setDemoteAdminWhileLocked(value):
+            self = .setDemoteAdminWhileLocked(value)
+        case let .setAdminPrivilegeCustomDelay(delaySeconds):
+            self = .setAdminPrivilegeCustomDelay(delaySeconds)
+        case let .requestTemporaryAdminWindow(durationMinutes):
+            self = .requestTemporaryAdminWindow(durationMinutes: durationMinutes)
+        case .endTemporaryAdminWindow:
+            self = .endTemporaryAdminWindow
+        case .requestProfileRemovalPasscode: self = .requestProfileRemovalPasscode
+        case .requestUninstall: self = .requestUninstall
+        }
+    }
+
+    public var policyAction: PolicyAction {
+        switch self {
+        case let .setStandardDelay(value): return .setStandardDelay(value)
+        case let .setCriticalMinimumDelay(value): return .setCriticalMinimumDelay(value)
+        case let .setPermitDirectTightening(value): return .setPermitDirectTightening(value)
+        case let .setPasscode(newPasscode, currentPasscode):
+            return .setPasscode(newPasscode: newPasscode, currentPasscode: currentPasscode)
+        case let .clearPasscode(currentPasscode):
+            return .clearPasscode(currentPasscode: currentPasscode)
+        case let .setDNSEnforcement(value): return .setDNSEnforcement(value)
+        case let .setDNSProvider(value): return .setDNSProvider(value)
+        case let .setPFPortBlock(value): return .setPFPortBlock(value)
+        case let .setCaptivePortalBypassAllowed(value): return .setCaptivePortalBypassAllowed(value)
+        case let .setFirewallMode(value): return .setFirewallMode(value)
+        case let .setBlockQUICAndDoHBypassIPs(value): return .setBlockQUICAndDoHBypassIPs(value)
+        case let .addAllowedDomains(value): return .addAllowedDomains(value)
+        case let .removeAllowedDomains(value): return .removeAllowedDomains(value)
+        case let .addBlockedDomains(value): return .addBlockedDomains(value)
+        case let .removeBlockedDomains(value): return .removeBlockedDomains(value)
+        case let .addAllowedWebPatterns(value): return .addAllowedWebPatterns(value)
+        case let .removeAllowedWebPatterns(value): return .removeAllowedWebPatterns(value)
+        case let .addBlockedKeywords(value): return .addBlockedKeywords(value)
+        case let .removeBlockedKeywords(value): return .removeBlockedKeywords(value)
+        case let .addIgnoredKeywords(value): return .addIgnoredKeywords(value)
+        case let .removeIgnoredKeywords(value): return .removeIgnoredKeywords(value)
+        case let .setAllowlistExemptsKeywords(value): return .setAllowlistExemptsKeywords(value)
+        case let .setAutoTrustSafeAppleApps(value): return .setAutoTrustSafeAppleApps(value)
+        case let .addTrustedScannerApps(value): return .addTrustedScannerApps(value)
+        case let .removeTrustedScannerApps(value): return .removeTrustedScannerApps(value)
+        case let .setSafeSearchEnforced(value): return .setSafeSearchEnforced(value)
+        case let .setHostsProtectionEnabled(value): return .setHostsProtectionEnabled(value)
+        case let .setCategoryPack(pack, enabled): return .setCategoryPack(pack, enabled: enabled)
+        case let .setMixedServiceBlock(service, scope): return .setMixedServiceBlock(service, scope: scope)
+        case let .setKeywordScope(value): return .setKeywordScope(value)
+        case let .setSearchEngineMode(value): return .setSearchEngineMode(value)
+        case let .setApprovedSearchEngines(value): return .setApprovedSearchEngines(value)
+        case let .setRemoteListsEnabled(value): return .setRemoteListsEnabled(value)
+        case let .setRemoteListsBaseURL(value): return .setRemoteListsBaseURL(value)
+        case let .setRemoteAutoSync(enabled, interval): return .setRemoteAutoSync(enabled: enabled, intervalHours: interval)
+        case let .setRemoteFeedGroup(group, enabled): return .setRemoteFeedGroup(group, enabled: enabled)
+        case let .setRemoteSearchEngineFeedMode(value): return .setRemoteSearchEngineFeedMode(value)
+        case let .setManagedBrowsersEnabled(value): return .setManagedBrowsersEnabled(value)
+        case let .setDisableIncognito(value): return .setDisableIncognito(value)
+        case let .setDisableHistoryDeletion(value): return .setDisableHistoryDeletion(value)
+        case let .setDisableGuestAndProfileCreation(value): return .setDisableGuestAndProfileCreation(value)
+        case let .setDisableDeveloperTools(value): return .setDisableDeveloperTools(value)
+        case let .setTextOnlyNoImagesMode(value): return .setTextOnlyNoImagesMode(value)
+        case let .addForcedExtensions(value): return .addForcedExtensions(value)
+        case let .removeForcedExtensions(value): return .removeForcedExtensions(value)
+        case let .setForceBrowserDoH(value): return .setForceBrowserDoH(value)
+        case let .setBlockUnmanagedBrowsers(value): return .setBlockUnmanagedBrowsers(value)
+        case let .setAutoDetectHeuristicBrowsers(value): return .setAutoDetectHeuristicBrowsers(value)
+        case let .setAllowSafari(value): return .setAllowSafari(value)
+        case let .setBlockEmbeddedWebViewApps(value): return .setBlockEmbeddedWebViewApps(value)
+        case let .addBlockedBrowserNames(value): return .addBlockedBrowserNames(value)
+        case let .removeBlockedBrowserNames(value): return .removeBlockedBrowserNames(value)
+        case let .setBlockInternalBrowserEscapeRoutes(value): return .setBlockInternalBrowserEscapeRoutes(value)
+        case let .setBlockInstallerDownloads(value): return .setBlockInstallerDownloads(value)
+        case let .setStrictYouTubeRestrict(value): return .setStrictYouTubeRestrict(value)
+        case let .setYouTubeMode(value): return .setYouTubeMode(value)
+        case let .setLockSafeSearchURLParameters(value): return .setLockSafeSearchURLParameters(value)
+        case let .setBlockICloudPrivateRelay(value): return .setBlockICloudPrivateRelay(value)
+        case let .setAllowedManagedBrowsers(value): return .setAllowedManagedBrowsers(value)
+        case let .setBlockUnapprovedExtensions(value): return .setBlockUnapprovedExtensions(value)
+        case let .setProtectForcedExtensionSettingsOnDisk(value): return .setProtectForcedExtensionSettingsOnDisk(value)
+        case let .setFocusModeEnabled(value): return .setFocusModeEnabled(value)
+        case let .addAlwaysBlockedApps(value): return .addAlwaysBlockedApps(value)
+        case let .removeAlwaysBlockedApps(value): return .removeAlwaysBlockedApps(value)
+        case let .addBlockedApps(value): return .addBlockedApps(value)
+        case let .removeBlockedApps(value): return .removeBlockedApps(value)
+        case let .lockFocusSession(until): return .lockFocusSession(until: until)
+        case let .setDailySchedule(schedule): return .setDailySchedule(schedule)
+        case let .setDailyAllowance(allowance): return .setDailyAllowance(allowance)
+        case let .startAllowanceBreak(minutes): return .startAllowanceBreak(minutes: minutes)
+        case .endAllowanceBreakEarly: return .endAllowanceBreakEarly
+        case let .setNewAppGuardMode(mode, baseline):
+            return .setNewAppGuardMode(mode, baselineApprovedApps: baseline)
+        case let .approveNewApp(identifier, isBrowser):
+            return .approveNewApp(identifier: identifier, isBrowserOrWebEngine: isBrowser)
+        case let .revokeApprovedApp(identifier):
+            return .revokeApprovedApp(identifier: identifier)
+        case let .protectApp(entry): return .protectApp(entry)
+        case let .unprotectApp(id): return .unprotectApp(id: id)
+        case let .requestProtectedAppUpdateWindow(id, durationMinutes):
+            return .requestProtectedAppUpdateWindow(id: id, durationMinutes: durationMinutes)
+        case let .endProtectedAppUpdateWindow(id):
+            return .endProtectedAppUpdateWindow(id: id)
+        case let .protectFolder(entry): return .protectFolder(entry)
+        case let .unprotectFolder(id): return .unprotectFolder(id: id)
+        case let .setDaemonProtectionEnabled(value): return .setDaemonProtectionEnabled(value)
+        case let .setSystemTimeAndAuthProtectionEnabled(value):
+            return .setSystemTimeAndAuthProtectionEnabled(value)
+        case let .setCLISelfProtectionLevel(level):
+            return .setCLISelfProtectionLevel(level)
+        case let .setBlockTerminalAndActivityMonitor(value):
+            return .setBlockTerminalAndActivityMonitor(value)
+        case let .setLockEnforcementFilesImmutable(value):
+            return .setLockEnforcementFilesImmutable(value)
+        case let .setBlockVPNAndProxyApps(value):
+            return .setBlockVPNAndProxyApps(value)
+        case let .setProtectSensitiveSettingsPanes(value):
+            return .setProtectSensitiveSettingsPanes(value)
+        case let .addBlockedSettingsItems(items):
+            return .addBlockedSettingsItems(items)
+        case let .removeBlockedSettingsItems(items):
+            return .removeBlockedSettingsItems(items)
+        case let .setSettingsRuleCustomDelay(rule, delaySeconds):
+            return .setSettingsRuleCustomDelay(rule: rule, delaySeconds: delaySeconds)
+        case let .setDemoteAdminWhileLocked(value):
+            return .setDemoteAdminWhileLocked(value)
+        case let .setAdminPrivilegeCustomDelay(delaySeconds):
+            return .setAdminPrivilegeCustomDelay(delaySeconds)
+        case let .requestTemporaryAdminWindow(durationMinutes):
+            return .requestTemporaryAdminWindow(durationMinutes: durationMinutes)
+        case .endTemporaryAdminWindow:
+            return .endTemporaryAdminWindow
+        case .requestProfileRemovalPasscode: return .requestProfileRemovalPasscode
+        case .requestUninstall: return .requestUninstall
+        }
+    }
+}
+
+/// Typed IPC responses returned by `coreguardd`.
+public enum DaemonResponse: Codable, Equatable, Sendable {
+    case pong(version: String)
+    case snapshot(DaemonSnapshot)
+    case actionApplied(message: String, snapshot: DaemonSnapshot)
+    case actionQueued(PendingChange, snapshot: DaemonSnapshot)
+    case mobileConfigExported(MobileConfigExportPayload, snapshot: DaemonSnapshot)
+    case profilePasscodesRevealed(RevealedProfilePasscodes, snapshot: DaemonSnapshot)
+    case remoteBlocklistBundle(RemoteBlocklistBundle, snapshot: DaemonSnapshot)
+    case noOp(snapshot: DaemonSnapshot)
+    case error(message: String)
+}
+
+/// Helper JSON codec configured consistently for IPC and state persistence.
+public enum CoreGuardCodec {
+    public static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }
+
+    public static func makePrettyEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return encoder
+    }
+
+    public static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+}

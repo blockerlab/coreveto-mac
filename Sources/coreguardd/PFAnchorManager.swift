@@ -1,0 +1,278 @@
+import CorePolicy
+import Darwin
+import Foundation
+
+/// Manages `/etc/pf.anchors/coreguard` and `/etc/pf.conf` anchor wiring for DNS lock,
+/// QUIC/DoH anti-bypass, Allowlist-Only mode, and Internet Blackout curfews.
+public struct PFAnchorManager: Sendable {
+    public static let knownUnfilteredDoHIPs: [String] = [
+        "1.1.1.1",
+        "1.0.0.1",
+        "8.8.8.8",
+        "8.8.4.4",
+        "9.9.9.10",
+        "149.112.112.10",
+        "208.67.222.222",
+        "208.67.220.220",
+    ]
+
+    private static let beginMarker = "# BEGIN COREGUARD ANCHOR"
+    private static let endMarker = "# END COREGUARD ANCHOR"
+    private static let pfctlExecutable = "/sbin/pfctl"
+
+    private let runner: any CommandExecuting
+    private let fileFlags: any FileFlagControlling
+
+    public init(
+        runner: any CommandExecuting = ProcessCommandRunner(),
+        fileFlags: any FileFlagControlling = DarwinFileFlagController()
+    ) {
+        self.runner = runner
+        self.fileFlags = fileFlags
+    }
+
+    /// Validates that `address` is a well-formed IPv4 or IPv6 literal before embedding in a pf rule.
+    public static func isValidIPAddress(_ address: String) -> Bool {
+        var ipv4 = in_addr()
+        if address.withCString({ inet_pton(AF_INET, $0, &ipv4) }) == 1 {
+            return true
+        }
+        var ipv6 = in6_addr()
+        if address.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 {
+            return true
+        }
+        return false
+    }
+
+    /// Builds the baseline pf anchor ruleset allowing port 53/853 only to loopback and `allowedIPs`.
+    public func generateAnchorRules(allowedIPs: [String]) throws -> String {
+        let policy = DNSPolicy(
+            enforcementEnabled: true,
+            provider: .customDoH(displayName: "Custom", serverURL: "https://dns.example/dns-query", serverAddresses: allowedIPs),
+            pfPortBlockEnabled: true,
+            firewallMode: .standard,
+            blockQUICAndDoHBypassIPs: false
+        )
+        return try generateAnchorRules(dnsPolicy: policy, scheduleActiveBlackout: false)
+    }
+
+    /// Builds the complete pf anchor ruleset including QUIC/DoH blocks, Allowlist-Only mode, or Blackout curfew.
+    public func generateAnchorRules(
+        dnsPolicy: DNSPolicy,
+        scheduleActiveBlackout: Bool = false,
+        dohBypassTableFilePath: String? = nil
+    ) throws -> String {
+        let cleaned = dnsPolicy.provider.serverAddresses.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard !cleaned.isEmpty else {
+            throw EnforcementError.invalidIPAddress("<empty>")
+        }
+        for ip in cleaned where !Self.isValidIPAddress(ip) {
+            throw EnforcementError.invalidIPAddress(ip)
+        }
+
+        let ipList = cleaned.joined(separator: ", ")
+        var lines: [String] = [
+            "# CoreGuard DNS & Firewall Anchor — managed by coreguardd",
+            "pass quick on lo0 all",
+            "table <coreguard_allowed_dns> persist { \(ipList) }",
+            "pass out quick proto { tcp, udp } from any to <coreguard_allowed_dns> port { 53, 853 }",
+            "block return out quick proto { tcp, udp } from any to any port { 53, 853 }",
+        ]
+
+        let antiBypassActive = dnsPolicy.blockQUICAndDoHBypassIPs || dnsPolicy.firewallMode != .standard
+        if antiBypassActive {
+            if let tablePath = dohBypassTableFilePath,
+               !tablePath.isEmpty,
+               !tablePath.contains("\""),
+               !tablePath.contains("\n"),
+               !tablePath.contains("\r")
+            {
+                lines.append("table <coreguard_doh_bypass_ips> persist file \"\(tablePath)\"")
+                lines.append("block return out quick proto { tcp, udp } from any to <coreguard_doh_bypass_ips> port 443")
+            } else {
+                let allowedSet = Set(cleaned)
+                let rogueDoH = Self.knownUnfilteredDoHIPs.filter { !allowedSet.contains($0) }
+                if !rogueDoH.isEmpty {
+                    lines.append("table <coreguard_doh_bypass> persist { \(rogueDoH.joined(separator: ", ")) }")
+                    lines.append("block return out quick proto { tcp, udp } from any to <coreguard_doh_bypass> port 443")
+                }
+            }
+            lines.append("block return out quick proto udp from any to any port 443")
+        }
+
+        if dnsPolicy.firewallMode == .internetBlackout || scheduleActiveBlackout {
+            lines.append("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443")
+            lines.append("block return out quick proto { tcp, udp } from any to any port { 80, 443 }")
+        } else if dnsPolicy.firewallMode == .allowlistOnly {
+            let extraAllowedIPs = dnsPolicy.allowedDomains
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter(Self.isValidIPAddress)
+                .sorted()
+            let allowlistIPs = (cleaned + extraAllowedIPs).joined(separator: ", ")
+            lines.append("table <coreguard_allowlist> persist { \(allowlistIPs) }")
+            lines.append("pass out quick proto tcp from any to <coreguard_allowlist> port { 80, 443 }")
+            lines.append("block return out quick proto { tcp, udp } from any to any port { 80, 443 }")
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    public func sync(
+        active: Bool,
+        provider: DNSProvider,
+        in env: EnforcementEnvironment
+    ) throws {
+        let policy = DNSPolicy(
+            enforcementEnabled: active,
+            provider: provider,
+            pfPortBlockEnabled: active
+        )
+        try sync(active: active, dnsPolicy: policy, scheduleActiveBlackout: false, in: env)
+    }
+
+    /// Enables or flushes the pf firewall anchor according to `active` and `dnsPolicy`,
+    /// returning `true` if external PF drift (`Status: Disabled`) was detected and self-healed.
+    @discardableResult
+    public func sync(
+        active: Bool,
+        dnsPolicy: DNSPolicy,
+        scheduleActiveBlackout: Bool = false,
+        dynamicDoHBypassIPs: [String] = [],
+        lockImmutable: Bool = false,
+        in env: EnforcementEnvironment
+    ) throws -> Bool {
+        if active {
+            var driftDetected = false
+            if let info = try? runner.run(executable: Self.pfctlExecutable, arguments: ["-s", "info"]),
+               info.stdout.localizedCaseInsensitiveContains("Status: Disabled")
+            {
+                driftDetected = true
+            }
+
+            let antiBypassActive = dnsPolicy.blockQUICAndDoHBypassIPs || dnsPolicy.firewallMode != .standard
+            var resolvedTablePath: String?
+            if antiBypassActive && !dynamicDoHBypassIPs.isEmpty {
+                let allowedSet = Set(dnsPolicy.provider.serverAddresses.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                let mergedIPs = Array(
+                    Set(Self.knownUnfilteredDoHIPs + dynamicDoHBypassIPs)
+                        .filter { Self.isValidIPAddress($0) && !allowedSet.contains($0) }
+                ).sorted()
+                if !mergedIPs.isEmpty {
+                    let tableDir = env.dohBypassTableFileURL.deletingLastPathComponent()
+                    try FileManager.default.createDirectory(at: tableDir, withIntermediateDirectories: true)
+                    let desiredTable = mergedIPs.joined(separator: "\n") + "\n"
+                    let existingTable = try? String(contentsOf: env.dohBypassTableFileURL, encoding: .utf8)
+                    if existingTable != desiredTable {
+                        try? fileFlags.setSystemImmutable(false, at: env.dohBypassTableFileURL)
+                        try Data(desiredTable.utf8).write(to: env.dohBypassTableFileURL, options: [.atomic])
+                        _ = Darwin.chmod(env.dohBypassTableFileURL.path, 0o644)
+                    }
+                    resolvedTablePath = env.dohBypassTableFileURL.path
+                }
+            }
+
+            let rules = try generateAnchorRules(
+                dnsPolicy: dnsPolicy,
+                scheduleActiveBlackout: scheduleActiveBlackout,
+                dohBypassTableFilePath: resolvedTablePath
+            )
+            let anchorDir = env.pfAnchorURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: anchorDir, withIntermediateDirectories: true)
+
+            let existingRules = try? String(contentsOf: env.pfAnchorURL, encoding: .utf8)
+            if existingRules != rules + "\n" {
+                try? fileFlags.setSystemImmutable(false, at: env.pfAnchorURL)
+                try Data((rules + "\n").utf8).write(to: env.pfAnchorURL, options: [.atomic])
+                _ = Darwin.chmod(env.pfAnchorURL.path, 0o644)
+            }
+
+            let checkResult = try runner.run(
+                executable: Self.pfctlExecutable,
+                arguments: ["-n", "-f", env.pfAnchorURL.path]
+            )
+            guard checkResult.exitCode == 0 else {
+                throw EnforcementError.commandFailed(
+                    executable: Self.pfctlExecutable,
+                    exitCode: checkResult.exitCode,
+                    stderr: checkResult.stderr
+                )
+            }
+
+            let anchorBlock = """
+            anchor "\(env.pfAnchorName)"
+            load anchor "\(env.pfAnchorName)" from "\(env.pfAnchorURL.path)"
+            """
+            try? fileFlags.setSystemImmutable(false, at: env.pfConfURL)
+            _ = try ManagedMarkerFile.upsert(
+                in: env.pfConfURL,
+                beginMarker: Self.beginMarker,
+                endMarker: Self.endMarker,
+                body: anchorBlock,
+                permissions: 0o644
+            )
+
+            let loadResult = try runner.run(
+                executable: Self.pfctlExecutable,
+                arguments: ["-a", env.pfAnchorName, "-f", env.pfAnchorURL.path]
+            )
+            guard loadResult.exitCode == 0 else {
+                throw EnforcementError.commandFailed(
+                    executable: Self.pfctlExecutable,
+                    exitCode: loadResult.exitCode,
+                    stderr: loadResult.stderr
+                )
+            }
+
+            _ = try? runner.run(executable: Self.pfctlExecutable, arguments: ["-E"])
+
+            if lockImmutable {
+                try? fileFlags.setSystemImmutable(true, at: env.pfAnchorURL)
+                try? fileFlags.setSystemImmutable(true, at: env.pfConfURL)
+                if resolvedTablePath != nil {
+                    try? fileFlags.setSystemImmutable(true, at: env.dohBypassTableFileURL)
+                }
+            } else {
+                try? fileFlags.setSystemImmutable(false, at: env.pfAnchorURL)
+                try? fileFlags.setSystemImmutable(false, at: env.pfConfURL)
+                try? fileFlags.setSystemImmutable(false, at: env.dohBypassTableFileURL)
+            }
+
+            return driftDetected
+        } else {
+            try? fileFlags.setSystemImmutable(false, at: env.pfAnchorURL)
+            try? fileFlags.setSystemImmutable(false, at: env.pfConfURL)
+            try? fileFlags.setSystemImmutable(false, at: env.dohBypassTableFileURL)
+            _ = try? runner.run(
+                executable: Self.pfctlExecutable,
+                arguments: ["-a", env.pfAnchorName, "-F", "all"]
+            )
+            return false
+        }
+    }
+
+    /// Completely tears down the pf anchor and removes CoreGuard lines from `/etc/pf.conf`.
+    public func teardown(in env: EnforcementEnvironment) throws {
+        try? fileFlags.setSystemImmutable(false, at: env.pfAnchorURL)
+        try? fileFlags.setSystemImmutable(false, at: env.pfConfURL)
+        try? fileFlags.setSystemImmutable(false, at: env.dohBypassTableFileURL)
+        _ = try? runner.run(
+            executable: Self.pfctlExecutable,
+            arguments: ["-a", env.pfAnchorName, "-F", "all"]
+        )
+        if FileManager.default.fileExists(atPath: env.pfAnchorURL.path) {
+            try FileManager.default.removeItem(at: env.pfAnchorURL)
+        }
+        if FileManager.default.fileExists(atPath: env.dohBypassTableFileURL.path) {
+            try FileManager.default.removeItem(at: env.dohBypassTableFileURL)
+        }
+        if FileManager.default.fileExists(atPath: env.pfConfURL.path) {
+            _ = try ManagedMarkerFile.upsert(
+                in: env.pfConfURL,
+                beginMarker: Self.beginMarker,
+                endMarker: Self.endMarker,
+                body: nil,
+                permissions: 0o644
+            )
+        }
+    }
+}

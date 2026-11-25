@@ -1,0 +1,1061 @@
+import CorePolicy
+import Darwin
+import Foundation
+import OSLog
+
+public struct SystemBootClockReading: Sendable {
+    public let wallNow: Date
+    public let continuousSeconds: TimeInterval
+    public let bootSessionID: String
+
+    public init(wallNow: Date, continuousSeconds: TimeInterval, bootSessionID: String) {
+        self.wallNow = wallNow
+        self.continuousSeconds = continuousSeconds
+        self.bootSessionID = bootSessionID
+    }
+
+    public static func current() -> SystemBootClockReading {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        let denom = max(UInt64(info.denom), 1)
+        let nanos = (Double(mach_continuous_time()) * Double(info.numer)) / Double(denom)
+        let continuousSeconds = nanos / 1_000_000_000.0
+
+        var size: Int = 0
+        sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0)
+        var bootSessionID = "unknown"
+        if size > 0 {
+            var buffer = [CChar](repeating: 0, count: size)
+            if sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 {
+                let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+                bootSessionID = String(decoding: bytes, as: UTF8.self)
+            }
+        }
+        return SystemBootClockReading(
+            wallNow: Date(),
+            continuousSeconds: continuousSeconds,
+            bootSessionID: bootSessionID
+        )
+    }
+}
+
+/// Actor owning persistent policy state and serializing all mutations in `coreguardd`.
+public actor DaemonStateActor {
+    public static let version = CoreGuardPaths.daemonVersion
+    private static let logger = Logger(subsystem: "com.blockerlab.coreguard", category: "state")
+
+    private var engine: PolicyEngine
+    private var lockbox: ProfileLockboxStore
+    private let remoteSyncManager: RemoteBlocklistSyncManager
+    private let dohBypassSyncManager: DoHBypassIPSyncManager
+    private let mobileConfigGenerator = MobileConfigGenerator()
+    private let profileInspector: any InstalledProfileChecking
+    private let stateDirectoryURL: URL
+    private let stateFileURL: URL
+    private let coordinator: EnforcementCoordinator
+    private let clockReader: @Sendable () -> SystemBootClockReading
+    private let consoleUserProvider: @Sendable () -> ConsoleUserSession?
+    private let agentRunner: any CommandExecuting
+    private let fullDiskAccessProbe: any FullDiskAccessProbing
+    private let fileFlags: any FileFlagControlling
+    private let launchAgentPlistURL: URL
+    private let enableAgentWatchdog: Bool
+    private let enableDoHBypassAutoSync: Bool
+    private nonisolated let fileTamperWatcher: FileTamperWatcher?
+    private var lastAXHeartbeatAt: Date?
+    private var lastAgentKickstartAt: Date?
+    private var lastServiceEnableAt: Date?
+    private var lastScreenTimeAgentCheckAt: Date?
+    private var latestResourceProtectorErrors: [String: String] = [:]
+    private var cachedFullDiskAccessGranted: Bool = false
+    private var previousFullDiskAccessGranted: Bool?
+    private var previousAccessibilityGranted: Bool?
+    private var latestAccessibilityGranted: Bool = false
+    private var lastFullDiskAccessCheckAt: Date?
+    private var recentKeywordTermPIDs: [pid_t: Date] = [:]
+    private var latestCaptiveGraceActive: Bool = false
+    private var latestCaptiveGraceRemainingSeconds: TimeInterval? = nil
+    private let uninstallHandler: (@Sendable () async -> Void)?
+
+    public init(
+        stateDirectoryPath: String,
+        coordinator: EnforcementCoordinator? = nil,
+        profileInspector: any InstalledProfileChecking = SystemProfileInspector(),
+        remoteURLFetcher: any RemoteURLFetching = URLSessionRemoteFetcher(),
+        clockReader: @escaping @Sendable () -> SystemBootClockReading = { .current() },
+        consoleUserProvider: @escaping @Sendable () -> ConsoleUserSession? = { ConsoleSessionInspector.activeConsoleUser() },
+        agentRunner: any CommandExecuting = ProcessCommandRunner(),
+        fullDiskAccessProbe: any FullDiskAccessProbing = DarwinFullDiskAccessProbe(),
+        fileFlags: (any FileFlagControlling)? = nil,
+        launchAgentPlistURL: URL = URL(fileURLWithPath: CoreGuardPaths.launchAgentPlistPath),
+        enableAgentWatchdog: Bool? = nil,
+        enableDoHBypassAutoSync: Bool? = nil,
+        enableFileTamperWatcher: Bool = true,
+        uninstallHandler: (@Sendable () async -> Void)? = nil
+    ) throws {
+        let stateDirURL = URL(fileURLWithPath: stateDirectoryPath, isDirectory: true)
+        self.stateDirectoryURL = stateDirURL
+        self.stateFileURL = stateDirURL.appendingPathComponent("state.json", isDirectory: false)
+        self.profileInspector = profileInspector
+        self.remoteSyncManager = RemoteBlocklistSyncManager(
+            stateDirectoryURL: stateDirURL,
+            fetcher: remoteURLFetcher
+        )
+        self.dohBypassSyncManager = DoHBypassIPSyncManager(
+            stateDirectoryURL: stateDirURL,
+            fetcher: remoteURLFetcher
+        )
+        self.coordinator = coordinator ?? EnforcementCoordinator(
+            environment: .production(stateDirectoryURL: stateDirURL),
+            profileInspector: profileInspector,
+            consoleUserProvider: consoleUserProvider
+        )
+        self.clockReader = clockReader
+        self.consoleUserProvider = consoleUserProvider
+        self.agentRunner = agentRunner
+        self.fullDiskAccessProbe = fullDiskAccessProbe
+        self.launchAgentPlistURL = launchAgentPlistURL
+        let isProductionRoot = stateDirectoryPath == CoreGuardPaths.stateDirectoryPath && geteuid() == 0
+        let resolvedFileFlags = fileFlags ?? DarwinFileFlagController(requiresRoot: isProductionRoot)
+        self.fileFlags = resolvedFileFlags
+        self.enableAgentWatchdog = enableAgentWatchdog ?? isProductionRoot
+        self.enableDoHBypassAutoSync = enableDoHBypassAutoSync ?? isProductionRoot
+        self.uninstallHandler = uninstallHandler
+
+        try FileManager.default.createDirectory(
+            at: stateDirURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        self.lockbox = try ProfileLockboxStore(stateDirectoryURL: stateDirURL)
+
+        if FileManager.default.fileExists(atPath: stateFileURL.path) {
+            let data = try Data(contentsOf: stateFileURL)
+            self.engine = try CoreGuardCodec.makeDecoder().decode(PolicyEngine.self, from: data)
+            Self.logger.info("Loaded CoreGuard state from \(self.stateFileURL.path, privacy: .public)")
+        } else {
+            self.engine = PolicyEngine()
+            try Self.persist(
+                engine: self.engine,
+                to: stateFileURL,
+                fileFlags: resolvedFileFlags,
+                lockImmutable: false
+            )
+            Self.logger.info("Initialized fresh CoreGuard state at \(self.stateFileURL.path, privacy: .public)")
+        }
+
+        if enableFileTamperWatcher {
+            final class ActorRefBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private weak var _actor: DaemonStateActor?
+                var actor: DaemonStateActor? {
+                    get { lock.withLock { _actor } }
+                    set { lock.withLock { _actor = newValue } }
+                }
+            }
+            let box = ActorRefBox()
+            let watcher = FileTamperWatcher { path in
+                guard let actor = box.actor else { return }
+                Task {
+                    await actor.handleExternalFileTamper(path: path)
+                }
+            }
+            self.fileTamperWatcher = watcher
+            box.actor = self
+        } else {
+            self.fileTamperWatcher = nil
+        }
+    }
+
+    deinit {
+        fileTamperWatcher?.stopAll()
+    }
+
+    public func stopWatchers() {
+        fileTamperWatcher?.stopAll()
+    }
+
+    public func reconcileNow(forceProtectorReapply: Bool = false) async {
+        let now = checkClockTamperAndPrune()
+        _ = refreshFullDiskAccessStatus(at: now, force: true)
+        if remoteSyncManager.isAutoSyncDue(for: engine.configuration.remoteLists, at: now) {
+            _ = await remoteSyncManager.syncNow(for: engine.configuration.remoteLists, at: now)
+        }
+        let needsDoHBypassList = engine.configuration.dns.blockQUICAndDoHBypassIPs || engine.configuration.dns.firewallMode != .standard
+        if enableDoHBypassAutoSync && needsDoHBypassList && dohBypassSyncManager.isSyncDue(at: now) {
+            _ = await dohBypassSyncManager.syncNow(at: now)
+        }
+        let dynamicDoHIPs = needsDoHBypassList ? dohBypassSyncManager.currentIPs() : []
+        let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
+        fileTamperWatcher?.beginInternalWrite()
+        let guardContext = settingsGuardContext(at: now)
+        let report = await coordinator.reconcile(
+            with: engine.configuration,
+            remoteBundle: remoteBundle,
+            dynamicDoHBypassIPs: dynamicDoHIPs,
+            uninstallAuthorized: engine.isUninstallAuthorized,
+            dnsRemovalPasscode: lockbox.passcode(for: .dns),
+            browserRemovalPasscode: lockbox.passcode(for: .browsers),
+            trackedDemotedUsers: engine.demotedAdminUsers,
+            trackedResourceOwnerships: engine.protectedResourceOwnerships,
+            settingsGuardContext: guardContext,
+            forceProtectorReapply: forceProtectorReapply,
+            at: now
+        )
+        applyAdminPrivilegeSyncReport(report.adminPrivilegeSync, at: now)
+        applyResourceProtectorSyncReport(report.resourceProtectorSync, at: now)
+        applyCaptivePortalReport(report)
+        if !engine.isUninstallAuthorized {
+            let watchedURLs = await coordinator.watchedSystemFileURLs(for: engine.configuration, at: now)
+            fileTamperWatcher?.updateWatchedPaths(watchedURLs)
+        } else {
+            fileTamperWatcher?.stopAll()
+        }
+        fileTamperWatcher?.endInternalWrite()
+
+        if report.pfDriftSelfHealed {
+            engine.recordEnforcementEvent(
+                summary: "Self-healed PF firewall anchor after external disable detection",
+                at: now
+            )
+            engine.recordBlockedEvent(
+                BlockedEventRecord(
+                    timestamp: now,
+                    kind: .tamperAttempt,
+                    target: "Packet Filter (pfctl)",
+                    reason: "External PF disable detected; CoreGuard restored DNS/firewall anchor"
+                )
+            )
+            try? persistCurrentState()
+        }
+
+        checkLaunchAgentWatchdogIfNeeded(at: now)
+        ensureBackgroundServicesEnabledIfNeeded(at: now)
+        ensureScreenTimeAgentRunningIfNeeded(at: now)
+    }
+
+    /// Re-asserts `launchctl enable` for CoreGuard's LaunchDaemon and LaunchAgent on non-MDM Macs
+    /// once per hour so flipping a background-item entry in `disabled.plist` is healed without spamming launchd.
+    public func ensureBackgroundServicesEnabledIfNeeded(at now: Date = Date()) {
+        guard enableAgentWatchdog,
+              !engine.isUninstallAuthorized,
+              engine.configuration.shields.daemonProtectionEnabled
+        else {
+            return
+        }
+        let throttleOK = lastServiceEnableAt.map { now.timeIntervalSince($0) >= 3_600 } ?? true
+        guard throttleOK else {
+            return
+        }
+        lastServiceEnableAt = now
+
+        _ = try? agentRunner.run(
+            executable: "/bin/launchctl",
+            arguments: ["enable", "system/\(CoreGuardPaths.launchDaemonLabel)"]
+        )
+        if let consoleUser = consoleUserProvider() {
+            _ = try? agentRunner.run(
+                executable: "/bin/launchctl",
+                arguments: ["enable", "gui/\(consoleUser.uid)/\(CoreGuardPaths.launchAgentLabel)"]
+            )
+            if engine.configuration.shields.hasActiveScreenTimeLocks {
+                _ = try? agentRunner.run(
+                    executable: "/bin/launchctl",
+                    arguments: ["enable", "gui/\(consoleUser.uid)/com.apple.ScreenTimeAgent"]
+                )
+            }
+        }
+    }
+
+    /// Re-starts `com.apple.ScreenTimeAgent` if stopped/killed when Screen Time Guard locks are active.
+    /// Never passes `-k` so a healthy running ScreenTimeAgent is never interrupted.
+    public func ensureScreenTimeAgentRunningIfNeeded(at now: Date = Date()) {
+        guard enableAgentWatchdog,
+              !engine.isUninstallAuthorized,
+              engine.configuration.hasActiveRestrictions,
+              engine.configuration.shields.hasActiveScreenTimeLocks,
+              let consoleUser = consoleUserProvider()
+        else {
+            return
+        }
+        let throttleOK = lastScreenTimeAgentCheckAt.map { now.timeIntervalSince($0) >= 30 } ?? true
+        guard throttleOK else {
+            return
+        }
+        lastScreenTimeAgentCheckAt = now
+
+        _ = try? agentRunner.run(
+            executable: "/bin/launchctl",
+            arguments: ["kickstart", "gui/\(consoleUser.uid)/com.apple.ScreenTimeAgent"]
+        )
+    }
+
+    private func handleExternalFileTamper(path: String) async {
+        guard !engine.isUninstallAuthorized, engine.configuration.hasActiveRestrictions else {
+            return
+        }
+        let now = Date()
+        let fileName = URL(fileURLWithPath: path).lastPathComponent
+        engine.recordEnforcementEvent(
+            summary: "kqueue restored protected file after external modification (\(fileName))",
+            at: now
+        )
+        engine.recordBlockedEvent(
+            BlockedEventRecord(
+                timestamp: now,
+                kind: .tamperAttempt,
+                target: fileName,
+                reason: "External modification detected by kqueue on \(path)"
+            )
+        )
+        try? persistCurrentState()
+        await reconcileNow(forceProtectorReapply: true)
+    }
+
+    public func checkLaunchAgentWatchdogIfNeeded(at now: Date = Date()) {
+        guard enableAgentWatchdog, !engine.isUninstallAuthorized else {
+            return
+        }
+        let needsAXContinuity = engine.configuration.hasActiveRestrictions
+            && (engine.configuration.webFilter.keywordScope == .browsersAndWindowContent
+                || engine.configuration.shields.protectSensitiveSettingsPanesWhenLocked)
+        guard needsAXContinuity,
+              let consoleUser = consoleUserProvider(),
+              FileManager.default.fileExists(atPath: launchAgentPlistURL.path)
+        else {
+            return
+        }
+
+        let heartbeatMissingOrStale = lastAXHeartbeatAt.map { now.timeIntervalSince($0) > 30 } ?? true
+        let throttleOK = lastAgentKickstartAt.map { now.timeIntervalSince($0) >= 30 } ?? true
+        guard heartbeatMissingOrStale && throttleOK else {
+            return
+        }
+
+        lastAgentKickstartAt = now
+        let guiDomain = "gui/\(consoleUser.uid)"
+        // Do not pass -k so an already-running CoreGuardApp GUI instance is never killed.
+        let kickstart = try? agentRunner.run(
+            executable: "/bin/launchctl",
+            arguments: ["kickstart", "\(guiDomain)/\(CoreGuardPaths.launchAgentLabel)"]
+        )
+        if kickstart == nil || kickstart?.exitCode != 0 {
+            _ = try? agentRunner.run(
+                executable: "/bin/launchctl",
+                arguments: ["bootstrap", guiDomain, launchAgentPlistURL.path]
+            )
+        }
+
+        engine.recordEnforcementEvent(
+            summary: "Restarted CoreGuard GUI AX scanner agent for user '\(consoleUser.username)' after missed heartbeat",
+            at: now
+        )
+        engine.recordBlockedEvent(
+            BlockedEventRecord(
+                timestamp: now,
+                kind: .tamperAttempt,
+                target: "CoreGuardAXAgent",
+                reason: "GUI scanner heartbeat expired (>6s); agent kickstarted"
+            )
+        )
+        try? persistCurrentState()
+    }
+
+    public func syncRemoteBlocklistsNow() async -> (bundle: RemoteBlocklistBundle, status: RemoteBlocklistStatus) {
+        let now = checkClockTamperAndPrune()
+        let result = await remoteSyncManager.syncNow(for: engine.configuration.remoteLists, at: now)
+        let needsDoHBypassList = engine.configuration.dns.blockQUICAndDoHBypassIPs || engine.configuration.dns.firewallMode != .standard
+        if enableDoHBypassAutoSync && needsDoHBypassList {
+            _ = await dohBypassSyncManager.syncNow(at: now)
+        }
+        let dynamicDoHIPs = needsDoHBypassList ? dohBypassSyncManager.currentIPs() : []
+        let report = await coordinator.reconcile(
+            with: engine.configuration,
+            remoteBundle: result.bundle,
+            dynamicDoHBypassIPs: dynamicDoHIPs,
+            uninstallAuthorized: engine.isUninstallAuthorized,
+            dnsRemovalPasscode: lockbox.passcode(for: .dns),
+            browserRemovalPasscode: lockbox.passcode(for: .browsers),
+            trackedDemotedUsers: engine.demotedAdminUsers,
+            trackedResourceOwnerships: engine.protectedResourceOwnerships,
+            at: now
+        )
+        applyAdminPrivilegeSyncReport(report.adminPrivilegeSync, at: now)
+        applyResourceProtectorSyncReport(report.resourceProtectorSync, at: now)
+        applyCaptivePortalReport(report)
+        return result
+    }
+
+    private func settingsGuardContext(at now: Date) -> SettingsExtensionGuardContext {
+        let allowProfiles = engine.isProfileRemovalAuthorized(at: now)
+            || profileInspector.installedProfileIdentifiers().isEmpty
+        let allowPrivacy = !latestAccessibilityGranted
+            || !cachedFullDiskAccessGranted
+            || !latestResourceProtectorErrors.isEmpty
+        return SettingsExtensionGuardContext(
+            allowPrivacySecurityExtension: allowPrivacy,
+            allowProfilesExtension: allowProfiles
+        )
+    }
+
+    public func enforceProcessesNow() async {
+        let now = checkClockTamperAndPrune()
+        _ = refreshFullDiskAccessStatus(at: now)
+        let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
+        let outcome = await coordinator.enforceProcesses(
+            with: engine.configuration,
+            remoteBundle: remoteBundle,
+            uninstallAuthorized: engine.isUninstallAuthorized,
+            settingsGuardContext: settingsGuardContext(at: now),
+            at: now
+        )
+        if !outcome.terminatedDescriptions.isEmpty {
+            for desc in outcome.terminatedDescriptions {
+                let isTamperEvent = desc.contains("(Anti-Tamper Shield)")
+                    || desc.contains("(VPN & Proxy Bypass Shield)")
+                    || desc.contains("(Locked Settings Extension:")
+                engine.recordBlockedEvent(
+                    BlockedEventRecord(
+                        timestamp: now,
+                        kind: isTamperEvent ? .tamperAttempt : .processTerminated,
+                        target: desc,
+                        reason: isTamperEvent
+                            ? "Anti-tamper shield terminated bypass or tamper tool"
+                            : "Process enforcement terminated matching target"
+                    )
+                )
+            }
+            try? persistCurrentState()
+        }
+        checkLaunchAgentWatchdogIfNeeded(at: now)
+        ensureBackgroundServicesEnabledIfNeeded(at: now)
+    }
+
+    private func checkClockTamperAndPrune() -> Date {
+        let reading = clockReader()
+        let previousBootID = engine.monotonicClockAnchor?.bootSessionID
+        let skew = engine.defendClockTamper(
+            wallNow: reading.wallNow,
+            continuousSeconds: reading.continuousSeconds,
+            bootSessionID: reading.bootSessionID
+        )
+        let expired = engine.pruneExpiredPendingChanges(at: reading.wallNow)
+        if previousBootID != reading.bootSessionID || skew != nil || !expired.isEmpty {
+            try? persistCurrentState()
+        }
+        return reading.wallNow
+    }
+
+    public func handle(_ request: DaemonRequest) async -> DaemonResponse {
+        if case .ping = request {
+            return .pong(version: Self.version)
+        }
+        let now = checkClockTamperAndPrune()
+
+        switch request {
+        case .ping:
+            return .pong(version: Self.version)
+
+        case .getSnapshot:
+            return .snapshot(makeSnapshot(at: now))
+
+        case let .submitAction(dto):
+            do {
+                var action = dto.policyAction
+                if case let .setNewAppGuardMode(mode, baseline) = action,
+                   mode != .off,
+                   baseline.isEmpty,
+                   engine.configuration.appBlocker.newAppGuardMode == .off
+                {
+                    let scanned = AppBundleInspector.scanInstalledAppIdentifiers()
+                    action = .setNewAppGuardMode(mode, baselineApprovedApps: scanned)
+                }
+
+                let outcome = try engine.submit(action, at: now)
+                try persistCurrentState()
+                let isRemoteURLChange: Bool
+                if case .setRemoteListsBaseURL = action {
+                    isRemoteURLChange = true
+                } else {
+                    isRemoteURLChange = false
+                }
+                let isImmediateResourceAction: Bool
+                switch (outcome, action) {
+                case (.appliedImmediately, .protectApp),
+                     (.appliedImmediately, .unprotectApp),
+                     (.appliedImmediately, .requestProtectedAppUpdateWindow),
+                     (.appliedImmediately, .endProtectedAppUpdateWindow),
+                     (.appliedImmediately, .protectFolder),
+                     (.appliedImmediately, .unprotectFolder):
+                    isImmediateResourceAction = true
+                default:
+                    isImmediateResourceAction = false
+                }
+                if isImmediateResourceAction {
+                    await syncResourceProtectorImmediately(forceReapply: true, at: now)
+                }
+                scheduleAsyncReconcile(forceRemoteSync: isRemoteURLChange)
+
+                switch outcome {
+                case let .appliedImmediately(entry):
+                    return .actionApplied(message: entry.summary, snapshot: makeSnapshot(at: now))
+                case let .queuedPending(change):
+                    return .actionQueued(change, snapshot: makeSnapshot(at: now))
+                case .noOp:
+                    return .noOp(snapshot: makeSnapshot(at: now))
+                }
+            } catch {
+                try? persistCurrentState()
+                return .error(message: error.localizedDescription)
+            }
+
+        case let .confirmPendingChange(id):
+            do {
+                let entry = try engine.confirmPendingChange(id: id, at: now)
+                try persistCurrentState()
+                await syncResourceProtectorImmediately(forceReapply: false, at: now)
+                scheduleAsyncReconcile()
+                return .actionApplied(message: entry.summary, snapshot: makeSnapshot(at: now))
+            } catch {
+                try? persistCurrentState()
+                return .error(message: error.localizedDescription)
+            }
+
+        case let .overridePendingChange(id, passcode):
+            do {
+                let entry = try engine.overridePendingChange(id: id, passcode: passcode, at: now)
+                try persistCurrentState()
+                await syncResourceProtectorImmediately(forceReapply: false, at: now)
+                scheduleAsyncReconcile()
+                return .actionApplied(message: entry.summary, snapshot: makeSnapshot(at: now))
+            } catch {
+                try? persistCurrentState()
+                return .error(message: error.localizedDescription)
+            }
+
+        case let .cancelPendingChange(id):
+            do {
+                let entry = try engine.cancelPendingChange(id: id, at: now)
+                try persistCurrentState()
+                return .actionApplied(message: entry.summary, snapshot: makeSnapshot(at: now))
+            } catch {
+                return .error(message: error.localizedDescription)
+            }
+
+        case let .reportKeywordViolation(pid, processName, keyword):
+            guard engine.configuration.webFilter.keywordScope == .browsersAndWindowContent else {
+                return .error(message: "Window content keyword enforcement is disabled.")
+            }
+            let normalizedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
+            let matchesLocal = engine.configuration.webFilter.blockedKeywords.contains(normalizedKeyword)
+            let matchesRemote = remoteBundle.keywords.contains(normalizedKeyword)
+            guard matchesLocal || matchesRemote else {
+                return .error(message: "Reported keyword is not in the active blocklist.")
+            }
+            recentKeywordTermPIDs = recentKeywordTermPIDs.filter { now.timeIntervalSince($0.value) <= 15 }
+            let shouldForceKill = recentKeywordTermPIDs[pid].map { now.timeIntervalSince($0) <= 10 } ?? false
+            let terminated = ProcessEnforcer().terminateImmediatelyIfPermitted(
+                pid: pid,
+                config: engine.configuration,
+                forceKill: shouldForceKill
+            )
+            if shouldForceKill {
+                recentKeywordTermPIDs.removeValue(forKey: pid)
+            } else {
+                recentKeywordTermPIDs[pid] = now
+            }
+            let summary = terminated
+                ? "Closed '\(processName)' (PID \(pid)) — matched keyword '\(normalizedKeyword)'"
+                : "Detected in '\(processName)' (PID \(pid)) — matched keyword '\(normalizedKeyword)'"
+            engine.recordEnforcementEvent(summary: summary, at: now)
+            engine.recordBlockedEvent(
+                BlockedEventRecord(
+                    timestamp: now,
+                    kind: .keywordMatch,
+                    target: normalizedKeyword,
+                    reason: "\(processName) (PID \(pid))"
+                )
+            )
+            try? persistCurrentState()
+            return .actionApplied(message: summary, snapshot: makeSnapshot(at: now))
+
+        case let .reportBrowserKeywordRedirected(pid, processName, keyword, actionDescription):
+            guard engine.configuration.webFilter.keywordScope == .browsersAndWindowContent else {
+                return .error(message: "Window content keyword enforcement is disabled.")
+            }
+            let normalizedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
+            let matchesLocal = engine.configuration.webFilter.blockedKeywords.contains(normalizedKeyword)
+            let matchesRemote = remoteBundle.keywords.contains(normalizedKeyword)
+            guard matchesLocal || matchesRemote else {
+                return .error(message: "Reported keyword is not in the active blocklist.")
+            }
+            let rawAction = actionDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanAction = rawAction.isEmpty ? "Redirected tab to about:blank" : rawAction
+            let summary = "\(cleanAction) in '\(processName)' (PID \(pid)) — matched keyword '\(normalizedKeyword)'"
+            engine.recordEnforcementEvent(summary: summary, at: now)
+            engine.recordBlockedEvent(
+                BlockedEventRecord(
+                    timestamp: now,
+                    kind: .keywordMatch,
+                    target: normalizedKeyword,
+                    reason: "\(processName): \(cleanAction)"
+                )
+            )
+            try? persistCurrentState()
+            return .actionApplied(message: summary, snapshot: makeSnapshot(at: now))
+
+        case let .reportSettingsTamperViolation(pid, paneName):
+            let cleanPane = paneName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanPane.isEmpty else {
+                return .noOp(snapshot: makeSnapshot(at: now))
+            }
+            let lowerPane = cleanPane.lowercased()
+            let isTerminalTamper = lowerPane.contains("terminal tamper")
+            guard engine.configuration.hasActiveRestrictions,
+                  engine.configuration.shields.protectSensitiveSettingsPanesWhenLocked
+                    || (isTerminalTamper && engine.configuration.shields.daemonProtectionEnabled)
+            else {
+                return .error(message: "System Settings pane tamper protection is disabled.")
+            }
+            let isProfilePane = lowerPane.contains("profile") || lowerPane.contains("device management")
+            if isProfilePane && (engine.isProfileRemovalAuthorized(at: now) || profileInspector.installedProfileIdentifiers().isEmpty) {
+                return .noOp(snapshot: makeSnapshot(at: now))
+            }
+            let hasFDA = refreshFullDiskAccessStatus(at: now, force: true)
+            let isAccessibilityPane = lowerPane.contains("accessibility")
+            let isRecoverablePrivacyPane = !isAccessibilityPane && (
+                lowerPane.contains("full disk access")
+                    || lowerPane.contains("app management")
+                    || lowerPane.contains("privacy & security")
+            )
+            if isRecoverablePrivacyPane && (!hasFDA || !latestResourceProtectorErrors.isEmpty) {
+                return .noOp(snapshot: makeSnapshot(at: now))
+            }
+            let terminated = ProcessEnforcer().terminateImmediatelyIfPermitted(pid: pid, config: engine.configuration)
+            let summary = terminated
+                ? "Closed System Settings (PID \(pid)) to protect locked '\(cleanPane)' pane"
+                : "Detected access attempt to locked System Settings pane '\(cleanPane)' (PID \(pid))"
+            engine.recordEnforcementEvent(summary: summary, at: now)
+            engine.recordBlockedEvent(
+                BlockedEventRecord(
+                    timestamp: now,
+                    kind: .tamperAttempt,
+                    target: cleanPane,
+                    reason: "Protected System Settings pane blocked (PID \(pid))"
+                )
+            )
+            try? persistCurrentState()
+            return .actionApplied(message: summary, snapshot: makeSnapshot(at: now))
+
+        case let .reportSafariURLViolation(pid, urlString, reason):
+            guard engine.configuration.hasActiveRestrictions,
+                  engine.configuration.browserHardening.allowSafari
+            else {
+                return .error(message: "Safari URL guard is inactive.")
+            }
+            let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
+            let evaluation = RuleEvaluator.evaluateSafariURL(
+                urlString,
+                configuration: engine.configuration,
+                remoteBundle: remoteBundle,
+                at: now
+            )
+            guard evaluation.isBlocked else {
+                return .error(message: "Reported Safari URL does not match any active filter rule.")
+            }
+            let summary = "Blocked Safari navigation (\(evaluation.summary))"
+            engine.recordEnforcementEvent(summary: summary, at: now)
+            engine.recordBlockedEvent(
+                BlockedEventRecord(
+                    timestamp: now,
+                    kind: .keywordMatch,
+                    target: urlString,
+                    reason: reason.isEmpty ? "Safari (PID \(pid)): \(evaluation.summary)" : reason
+                )
+            )
+            try? persistCurrentState()
+            return .actionApplied(message: summary, snapshot: makeSnapshot(at: now))
+
+        case let .reportAXHeartbeat(accessibilityGranted):
+            lastAXHeartbeatAt = now
+            let previousAX = previousAccessibilityGranted
+            previousAccessibilityGranted = accessibilityGranted
+            latestAccessibilityGranted = accessibilityGranted
+            if previousAX == true && !accessibilityGranted && engine.configuration.hasActiveRestrictions && !engine.isUninstallAuthorized {
+                engine.recordEnforcementEvent(
+                    summary: "External Accessibility permission revocation detected",
+                    at: now
+                )
+                engine.recordBlockedEvent(
+                    BlockedEventRecord(
+                        timestamp: now,
+                        kind: .tamperAttempt,
+                        target: "Accessibility",
+                        reason: "macOS Accessibility permission for CoreGuard was revoked while shields were active"
+                    )
+                )
+                try? persistCurrentState()
+            }
+            return .noOp(snapshot: makeSnapshot(at: now))
+
+        case .reportProcessLaunchCheck:
+            await enforceProcessesNow()
+            return .noOp(snapshot: makeSnapshot(at: now))
+
+        case .syncRemoteBlocklistsNow:
+            guard engine.configuration.remoteLists.enabled else {
+                return .error(message: "Enable GitLab Remote Blocklists first before syncing.")
+            }
+            scheduleAsyncReconcile(forceRemoteSync: true)
+            return .actionApplied(
+                message: "Syncing remote filter lists from \(engine.configuration.remoteLists.baseURL)...",
+                snapshot: makeSnapshot(at: now)
+            )
+
+        case .getRemoteBlocklistBundle:
+            let (bundle, status) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
+            return .remoteBlocklistBundle(bundle, snapshot: makeSnapshot(at: now, remoteStatus: status))
+
+        case let .exportMobileConfig(kind):
+            do {
+                let installed = profileInspector.installedProfileIdentifiers()
+                if installed.contains(kind.profileIdentifier) && !engine.isProfileRemovalAuthorized(at: now) {
+                    throw PolicyError.profileAlreadyInstalledNeedsUnlock(kind.displayName)
+                }
+                let removalPasscode = try lockbox.ensurePasscode(for: kind)
+                let data: Data
+                let note: String
+                switch kind {
+                case .dns:
+                    data = try mobileConfigGenerator.generateProfileData(
+                        for: engine.configuration.dns.provider,
+                        removalPasscode: removalPasscode
+                    )
+                    note = "macOS will prompt for your Mac login/Touch ID to install, and will lock removal behind CoreGuard's random removal password."
+                case .browsers:
+                    let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
+                    data = try mobileConfigGenerator.generateBrowserProfileData(
+                        for: engine.configuration,
+                        remoteBundle: remoteBundle,
+                        removalPasscode: removalPasscode
+                    )
+                    note = "Enforces Chrome, Edge, and Brave managed policies via macOS Configuration Profiles locked with a CoreGuard removal password."
+                }
+                let payload = MobileConfigExportPayload(
+                    kind: kind,
+                    fileName: kind.fileName,
+                    profileData: data,
+                    hasRemovalPasscode: true,
+                    note: note
+                )
+                return .mobileConfigExported(payload, snapshot: makeSnapshot(at: now, installedProfiles: installed))
+            } catch {
+                return .error(message: error.localizedDescription)
+            }
+
+        case let .revealProfileRemovalPasscodes(overridePasscode):
+            do {
+                let authorizedUntil = try engine.authorizeProfileRemovalAccess(
+                    overridePasscode: overridePasscode,
+                    at: now
+                )
+                try persistCurrentState()
+                let revealed = RevealedProfilePasscodes(
+                    dnsRemovalPasscode: lockbox.passcode(for: .dns),
+                    browserRemovalPasscode: lockbox.passcode(for: .browsers),
+                    authorizedUntil: authorizedUntil
+                )
+                return .profilePasscodesRevealed(revealed, snapshot: makeSnapshot(at: now))
+            } catch {
+                try? persistCurrentState()
+                return .error(message: error.localizedDescription)
+            }
+
+        case let .importBackup(backup):
+            let scanned = AppBundleInspector.scanInstalledAppIdentifiers()
+            let (applied, queued) = engine.importBackup(backup, baselineApps: scanned, at: now)
+            try? persistCurrentState()
+            scheduleAsyncReconcile()
+            let message = "Backup imported: \(applied) rule(s) applied immediately, \(queued) loosening change(s) queued under Cooldown."
+            return .actionApplied(message: message, snapshot: makeSnapshot(at: now))
+
+        case .reapplyResourceProtector:
+            _ = refreshFullDiskAccessStatus(at: now, force: true)
+            await syncResourceProtectorImmediately(forceReapply: true, at: now)
+            scheduleAsyncReconcile()
+            let errCount = latestResourceProtectorErrors.count
+            let message = errCount == 0
+                ? "Verified and locked all protected apps & folders."
+                : "Protection re-checked with \(errCount) macOS permission error(s) — grant Full Disk Access / App Management below."
+            return .actionApplied(message: message, snapshot: makeSnapshot(at: now))
+
+        case .executeUninstall:
+            guard engine.isUninstallAuthorized else {
+                return .error(message: "Uninstall is not authorized. Wait out the Cooldown Delay or verify your SHA-256 override passcode first.")
+            }
+
+            let config = engine.configuration
+            let coordinator = self.coordinator
+            let uninstallHandler = self.uninstallHandler
+            let trackedDemotedUsers = engine.demotedAdminUsers
+            let trackedResourceOwnerships = engine.protectedResourceOwnerships
+            let installedIDs = profileInspector.installedProfileIdentifiers()
+            let hasRemainingProfiles = MobileConfigProfileKind.allCases.contains {
+                installedIDs.contains($0.profileIdentifier)
+            }
+            fileTamperWatcher?.stopAll()
+            try? fileFlags.setSystemImmutable(false, at: stateFileURL)
+            if hasRemainingProfiles {
+                engine.recordEnforcementEvent(
+                    summary: "Preserved profile lockbox during uninstall because installed CoreGuard configuration profiles remain on disk.",
+                    at: now
+                )
+            } else {
+                try? lockbox.clearAll()
+            }
+            let snapshot = makeSnapshot(at: now, installedProfiles: installedIDs)
+            Task {
+                // Allow socket server to flush the final response frame before removing socket & booting out.
+                try? await Task.sleep(for: .milliseconds(150))
+                let uninstallFinishedAt = Date()
+                let report = await coordinator.reconcile(
+                    with: config,
+                    uninstallAuthorized: true,
+                    trackedDemotedUsers: trackedDemotedUsers,
+                    trackedResourceOwnerships: trackedResourceOwnerships,
+                    at: uninstallFinishedAt
+                )
+                self.applyAdminPrivilegeSyncReport(report.adminPrivilegeSync, at: uninstallFinishedAt)
+                self.applyResourceProtectorSyncReport(report.resourceProtectorSync, at: uninstallFinishedAt)
+                if let uninstallHandler {
+                    await uninstallHandler()
+                }
+            }
+            return .actionApplied(message: "Uninstall authorized; removing CoreGuard protection and daemon.", snapshot: snapshot)
+        }
+    }
+
+    private func applyAdminPrivilegeSyncReport(_ syncResult: AdminPrivilegeSyncResult, at now: Date) {
+        guard !syncResult.demotedUsers.isEmpty || !syncResult.restoredUsers.isEmpty else {
+            return
+        }
+        engine.applyAdminPrivilegeSync(
+            demoted: syncResult.demotedUsers,
+            restored: syncResult.restoredUsers,
+            at: now
+        )
+        try? persistCurrentState()
+    }
+
+    private func syncResourceProtectorImmediately(forceReapply: Bool, at now: Date = Date()) async {
+        fileTamperWatcher?.beginInternalWrite()
+        let result = await coordinator.syncResourceProtectionNow(
+            with: engine.configuration,
+            uninstallAuthorized: engine.isUninstallAuthorized,
+            trackedResourceOwnerships: engine.protectedResourceOwnerships,
+            forceReapply: forceReapply,
+            at: now
+        )
+        applyResourceProtectorSyncReport(result, at: now)
+        if !engine.isUninstallAuthorized {
+            let watchedURLs = await coordinator.watchedSystemFileURLs(for: engine.configuration, at: now)
+            fileTamperWatcher?.updateWatchedPaths(watchedURLs)
+        }
+        fileTamperWatcher?.endInternalWrite()
+    }
+
+    private func applyCaptivePortalReport(_ report: EnforcementReport) {
+        latestCaptiveGraceActive = report.inCaptiveGrace
+        latestCaptiveGraceRemainingSeconds = report.captiveGraceRemainingSeconds
+    }
+
+    private func applyResourceProtectorSyncReport(_ syncResult: ResourceProtectorSyncResult, at now: Date = Date()) {
+        latestResourceProtectorErrors = syncResult.lockErrorsByPath
+        let ownershipsChanged = !syncResult.addedOwnerships.isEmpty || !syncResult.restoredPaths.isEmpty
+        if ownershipsChanged {
+            engine.updateProtectedResourceOwnerships(
+                added: syncResult.addedOwnerships,
+                removedPaths: syncResult.restoredPaths
+            )
+        }
+
+        var signatureChanged = false
+        for event in syncResult.appSignatureEvents {
+            if engine.recordProtectedAppSignatureState(
+                id: event.appID,
+                pinnedTeamID: event.pinnedTeamID,
+                clearExpiredUpdateWindow: event.clearExpiredUpdateWindow,
+                verificationWarning: event.verificationWarning,
+                shouldUpdateWarning: event.shouldUpdateWarning
+            ) {
+                signatureChanged = true
+            }
+            if event.isTamperAlert {
+                let detail = event.verificationWarning ?? "Protected app signature mismatch"
+                engine.recordEnforcementEvent(summary: detail, at: now)
+                engine.recordBlockedEvent(
+                    BlockedEventRecord(
+                        timestamp: now,
+                        kind: .tamperAttempt,
+                        target: event.displayName,
+                        reason: detail
+                    )
+                )
+                signatureChanged = true
+            } else if event.clearExpiredUpdateWindow {
+                engine.recordEnforcementEvent(
+                    summary: "Verified signature and re-locked protected app after update window: \(event.displayName)",
+                    at: now
+                )
+                signatureChanged = true
+            }
+        }
+
+        if ownershipsChanged || signatureChanged {
+            try? persistCurrentState()
+        }
+    }
+
+    private func scheduleAsyncReconcile(forceRemoteSync: Bool = false) {
+        let config = engine.configuration
+        let uninstallAuthorized = engine.isUninstallAuthorized
+        let dnsPasscode = lockbox.passcode(for: .dns)
+        let browserPasscode = lockbox.passcode(for: .browsers)
+        let trackedDemotedUsers = engine.demotedAdminUsers
+        let trackedResourceOwnerships = engine.protectedResourceOwnerships
+        let coordinator = self.coordinator
+        let remoteSyncManager = self.remoteSyncManager
+        let dohBypassSyncManager = self.dohBypassSyncManager
+        let enableDoHBypassAutoSync = self.enableDoHBypassAutoSync
+        let watcher = self.fileTamperWatcher
+        let guardContext = settingsGuardContext(at: Date())
+        Task {
+            if config.remoteLists.enabled && !config.remoteLists.activeFeeds.isEmpty {
+                let (_, status) = remoteSyncManager.currentBundleAndStatus(for: config.remoteLists)
+                let hasMissingFeed = config.remoteLists.activeFeeds.contains { status.count(for: $0) == 0 }
+                if forceRemoteSync || hasMissingFeed {
+                    _ = await remoteSyncManager.syncNow(for: config.remoteLists, at: Date())
+                }
+            }
+            let needsDoHBypassList = config.dns.blockQUICAndDoHBypassIPs || config.dns.firewallMode != .standard
+            if enableDoHBypassAutoSync && needsDoHBypassList && dohBypassSyncManager.isSyncDue(at: Date()) {
+                _ = await dohBypassSyncManager.syncNow(at: Date())
+            }
+            let dynamicDoHIPs = needsDoHBypassList ? dohBypassSyncManager.currentIPs() : []
+            let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: config.remoteLists)
+            watcher?.beginInternalWrite()
+            let reconcileAt = Date()
+            let report = await coordinator.reconcile(
+                with: config,
+                remoteBundle: remoteBundle,
+                dynamicDoHBypassIPs: dynamicDoHIPs,
+                uninstallAuthorized: uninstallAuthorized,
+                dnsRemovalPasscode: dnsPasscode,
+                browserRemovalPasscode: browserPasscode,
+                trackedDemotedUsers: trackedDemotedUsers,
+                trackedResourceOwnerships: trackedResourceOwnerships,
+                settingsGuardContext: guardContext,
+                at: reconcileAt
+            )
+            self.applyAdminPrivilegeSyncReport(report.adminPrivilegeSync, at: reconcileAt)
+            self.applyResourceProtectorSyncReport(report.resourceProtectorSync, at: reconcileAt)
+            self.applyCaptivePortalReport(report)
+            if !uninstallAuthorized {
+                let watchedURLs = await coordinator.watchedSystemFileURLs(for: config, at: reconcileAt)
+                watcher?.updateWatchedPaths(watchedURLs)
+            } else {
+                watcher?.stopAll()
+            }
+            watcher?.endInternalWrite()
+        }
+    }
+
+    private func refreshFullDiskAccessStatus(at now: Date, force: Bool = false) -> Bool {
+        if !force,
+           let lastCheck = lastFullDiskAccessCheckAt,
+           now.timeIntervalSince(lastCheck) < 2.0
+        {
+            return cachedFullDiskAccessGranted
+        }
+        let previous = previousFullDiskAccessGranted
+        let granted = fullDiskAccessProbe.hasFullDiskAccess()
+        cachedFullDiskAccessGranted = granted
+        previousFullDiskAccessGranted = granted
+        lastFullDiskAccessCheckAt = now
+        if previous != true && granted && !latestResourceProtectorErrors.isEmpty {
+            Task {
+                await self.reconcileNow(forceProtectorReapply: true)
+            }
+        }
+        if previous == true && !granted && engine.configuration.hasActiveRestrictions && !engine.isUninstallAuthorized {
+            engine.recordEnforcementEvent(
+                summary: "External Full Disk Access permission revocation detected",
+                at: now
+            )
+            engine.recordBlockedEvent(
+                BlockedEventRecord(
+                    timestamp: now,
+                    kind: .tamperAttempt,
+                    target: "Full Disk Access",
+                    reason: "macOS Full Disk Access for coreguardd was revoked while shields were active"
+                )
+            )
+            try? persistCurrentState()
+        }
+        return granted
+    }
+
+    private func makeSnapshot(
+        at now: Date,
+        installedProfiles: Set<String>? = nil,
+        remoteStatus: RemoteBlocklistStatus? = nil
+    ) -> DaemonSnapshot {
+        let installed = installedProfiles ?? profileInspector.installedProfileIdentifiers()
+        let resolvedRemoteStatus = remoteStatus ?? remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists).status
+        let hasFDA = refreshFullDiskAccessStatus(at: now)
+        return DaemonSnapshot(
+            daemonVersion: Self.version,
+            pid: getpid(),
+            isRunningAsRoot: geteuid() == 0,
+            serverTimestamp: now,
+            engine: engine,
+            installedProfileIdentifiers: installed,
+            dnsProfileRemovalPasscodeConfigured: lockbox.passcode(for: .dns) != nil,
+            browserProfileRemovalPasscodeConfigured: lockbox.passcode(for: .browsers) != nil,
+            remoteListsStatus: resolvedRemoteStatus,
+            resourceProtectorErrors: latestResourceProtectorErrors,
+            daemonHasFullDiskAccess: hasFDA,
+            captivePortalGraceActive: latestCaptiveGraceActive,
+            captivePortalGraceRemainingSeconds: latestCaptiveGraceRemainingSeconds
+        )
+    }
+
+    private func persistCurrentState() throws {
+        fileTamperWatcher?.beginInternalWrite()
+        defer { fileTamperWatcher?.endInternalWrite() }
+        let lockImmutable = engine.configuration.shields.daemonProtectionEnabled && !engine.isUninstallAuthorized
+        try Self.persist(
+            engine: engine,
+            to: stateFileURL,
+            fileFlags: fileFlags,
+            lockImmutable: lockImmutable
+        )
+    }
+
+    private static func persist(
+        engine: PolicyEngine,
+        to fileURL: URL,
+        fileFlags: any FileFlagControlling,
+        lockImmutable: Bool
+    ) throws {
+        try? fileFlags.setSystemImmutable(false, at: fileURL)
+        let data = try CoreGuardCodec.makePrettyEncoder().encode(engine)
+        try data.write(to: fileURL, options: [.atomic])
+        _ = chmod(fileURL.path, 0o600)
+        if lockImmutable {
+            try? fileFlags.setSystemImmutable(true, at: fileURL)
+        }
+    }
+}

@@ -1,0 +1,4757 @@
+import AppKit
+import ApplicationServices
+import CorePolicy
+import Darwin
+import Foundation
+import Security
+import os
+
+public struct KeywordWindowMatch: Equatable, Sendable {
+    public let pid: pid_t
+    public let processName: String
+    public let keyword: String
+    public let bundleIdentifier: String?
+    public let isFrontmost: Bool
+
+    public init(
+        pid: pid_t,
+        processName: String,
+        keyword: String,
+        bundleIdentifier: String? = nil,
+        isFrontmost: Bool = true
+    ) {
+        self.pid = pid
+        self.processName = processName
+        self.keyword = keyword
+        self.bundleIdentifier = bundleIdentifier
+        self.isFrontmost = isFrontmost
+    }
+}
+
+public struct SettingsPaneTamperMatch: Equatable, Sendable {
+    public let pid: pid_t
+    public let paneName: String
+}
+
+public struct SafariURLViolationMatch: Equatable, Sendable {
+    public let pid: pid_t
+    public let urlString: String
+    public let reason: String
+    public let redirectedViaAX: Bool
+}
+
+/// Optional Accessibility (`AXUIElement`) scanner inspecting active app window titles,
+/// browser URLs, and shallow visible text elements for blocked keywords using word boundaries.
+public struct InputInterceptionDecision: Equatable, Sendable {
+    public let shouldBlock: Bool
+    public let reason: String?
+
+    public init(shouldBlock: Bool, reason: String? = nil) {
+        self.shouldBlock = shouldBlock
+        self.reason = reason
+    }
+}
+
+public struct ScreenTimeApplyResult: Equatable, Sendable {
+    public let appliedItems: [String]
+    public let summary: String
+
+    public init(appliedItems: [String], summary: String) {
+        self.appliedItems = appliedItems
+        self.summary = summary
+    }
+}
+
+public struct DetectedElementCandidate: Equatable, Identifiable, Sendable {
+    public let name: String
+    public let roleDescription: String
+    public let isSwitch: Bool
+    public let isSwitchOn: Bool?
+    public let suggestedMode: SettingsControlLockMode
+    public let currentValue: String?
+
+    public var id: String { "\(roleDescription)|\(name.lowercased())|\((currentValue ?? "").lowercased())" }
+
+    public init(
+        name: String,
+        roleDescription: String,
+        isSwitch: Bool,
+        isSwitchOn: Bool?,
+        suggestedMode: SettingsControlLockMode,
+        currentValue: String? = nil
+    ) {
+        self.name = name
+        self.roleDescription = roleDescription
+        self.isSwitch = isSwitch
+        self.isSwitchOn = isSwitchOn
+        self.suggestedMode = suggestedMode
+        self.currentValue = currentValue
+    }
+}
+
+public struct DetectedSettingsElement: Equatable, Sendable {
+    public let name: String
+    public let roleDescription: String
+    public let isSwitch: Bool
+    public let isSwitchOn: Bool?
+    public let suggestedMode: SettingsControlLockMode
+    public let currentValue: String?
+    public let appName: String
+    public let alternativeCandidates: [DetectedElementCandidate]
+
+    public init(
+        name: String,
+        roleDescription: String,
+        isSwitch: Bool,
+        isSwitchOn: Bool?,
+        suggestedMode: SettingsControlLockMode,
+        currentValue: String? = nil,
+        appName: String = "System Settings",
+        alternativeCandidates: [DetectedElementCandidate] = []
+    ) {
+        self.name = name
+        self.roleDescription = roleDescription
+        self.isSwitch = isSwitch
+        self.isSwitchOn = isSwitchOn
+        self.suggestedMode = suggestedMode
+        self.currentValue = currentValue
+        self.appName = appName
+        self.alternativeCandidates = alternativeCandidates
+    }
+}
+
+public struct DiscoveredScreenTimeControl: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let roleDescription: String
+    public let isSwitch: Bool
+    public let isSwitchOn: Bool?
+    public let currentValue: String?
+    public let suggestedMode: SettingsControlLockMode
+    public let suggestedLockedValue: String?
+    public let isRecommended: Bool
+    public let recommendationReason: String?
+    public let encodedRule: String
+
+    public init(
+        id: String,
+        title: String,
+        roleDescription: String,
+        isSwitch: Bool,
+        isSwitchOn: Bool?,
+        currentValue: String?,
+        suggestedMode: SettingsControlLockMode,
+        suggestedLockedValue: String?,
+        isRecommended: Bool,
+        recommendationReason: String?,
+        encodedRule: String
+    ) {
+        self.id = id
+        self.title = title
+        self.roleDescription = roleDescription
+        self.isSwitch = isSwitch
+        self.isSwitchOn = isSwitchOn
+        self.currentValue = currentValue
+        self.suggestedMode = suggestedMode
+        self.suggestedLockedValue = suggestedLockedValue
+        self.isRecommended = isRecommended
+        self.recommendationReason = recommendationReason
+        self.encodedRule = encodedRule
+    }
+}
+
+public enum ContentKeywordScanner {
+    @MainActor private static var lastTamperControlTrigger: (timestamp: Date, reason: String)?
+    @MainActor private static var lastLegitimatePermissionInteractionAt: Date?
+    @MainActor private static var cachedSettingsAppexPIDs: (timestamp: Date, pids: [pid_t])?
+    @MainActor private static var lastControlEnforcePressAt: [String: Date] = [:]
+    private static let exemptBundleIDs: Set<String> = [
+        "com.apple.finder",
+        "com.apple.systempreferences",
+        "com.blockerlab.coreguard",
+        "com.blockerlab.coreguard.app",
+    ]
+
+    public static func isAccessibilityGranted() -> Bool {
+        AXIsProcessTrusted()
+    }
+
+    /// Prompts macOS to register `CoreGuard` in System Settings -> Privacy & Security -> Accessibility
+    /// (without blocking) and opens the Accessibility pane directly.
+    @MainActor
+    public static func promptAccessibilityRegistration() {
+        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+    }
+
+    @MainActor
+    public static func openAccessibilitySettings() {
+        promptAccessibilityRegistration()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public static func findMatchingKeyword(
+        in texts: [String],
+        keywords: Set<String>,
+        ignoredKeywords: Set<String> = [],
+        allowedWebPatterns: Set<String> = [],
+        allowlistExemptsKeywords: Bool = true
+    ) -> String? {
+        KeywordMatcher.findMatch(
+            in: texts,
+            blockedKeywords: keywords,
+            ignoredKeywords: ignoredKeywords,
+            allowedWebPatterns: allowedWebPatterns,
+            allowlistExemptsKeywords: allowlistExemptsKeywords
+        )
+    }
+
+    public static func matchingSensitiveSettingsPane(
+        inWindowTitle title: String,
+        axIdentifier: String? = nil,
+        axDocument: String? = nil,
+        allowProfilesPane: Bool,
+        allowPrivacyPermissionsPanes: Bool = false,
+        allowAccessibilityPane: Bool = false,
+        blockedSettingsItems: Set<String> = ShieldProtectionPolicy.defaultBlockedSettingsItems
+    ) -> String? {
+        let lowerTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerID = (axIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerDoc = (axDocument ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let blocked = Set(
+            blockedSettingsItems
+                .compactMap(ShieldProtectionPolicy.parseSettingsRule)
+                .filter { $0.mode == .block }
+                .map(\.target)
+        )
+
+        let blockAXWholePane = blocked.contains("accessibility") || blocked.contains("privacy & security")
+        if lowerID.contains("privacy_accessibility")
+            || lowerDoc.contains("privacy_accessibility")
+            || lowerTitle == "accessibility"
+            || lowerTitle.contains("accessibility")
+        {
+            return (blockAXWholePane && !allowAccessibilityPane) ? "Privacy & Security (Accessibility)" : nil
+        }
+
+        let blockPrivacyWholePane = blocked.contains("privacy & security")
+            || blocked.contains("full disk access")
+            || blocked.contains("app management")
+        if lowerID.contains("privacy_allfiles")
+            || lowerDoc.contains("privacy_allfiles")
+            || lowerTitle == "full disk access"
+            || lowerTitle.contains("full disk access")
+        {
+            return (blockPrivacyWholePane && !allowPrivacyPermissionsPanes) ? "Privacy & Security (Full Disk Access)" : nil
+        }
+        if lowerID.contains("privacy_appbundles")
+            || lowerDoc.contains("privacy_appbundles")
+            || lowerTitle == "app management"
+            || lowerTitle.contains("app management")
+        {
+            return (blockPrivacyWholePane && !allowPrivacyPermissionsPanes) ? "Privacy & Security (App Management)" : nil
+        }
+        if lowerID.contains("privacy_automation")
+            || lowerDoc.contains("privacy_automation")
+            || lowerTitle == "automation"
+            || lowerID.contains("privacy_devtools")
+            || lowerDoc.contains("privacy_devtools")
+            || lowerTitle == "developer tools"
+        {
+            return (blockPrivacyWholePane && !allowPrivacyPermissionsPanes) ? "Privacy & Security (Automation / Developer Tools)" : nil
+        }
+        if lowerID.contains("privacysecurity")
+            || lowerID.contains("com.apple.preference.security")
+            || lowerDoc.contains("privacysecurity")
+            || lowerDoc.contains("com.apple.preference.security")
+            || lowerTitle == "privacy & security"
+            || lowerTitle.contains("privacy & security")
+        {
+            return (blockPrivacyWholePane && !allowPrivacyPermissionsPanes) ? "Privacy & Security" : nil
+        }
+
+        if blocked.contains("date & time"),
+           lowerID.contains("com.apple.date-time-settings.extension")
+            || lowerDoc.contains("com.apple.date-time-settings.extension")
+            || lowerTitle == "date & time" || lowerTitle.contains("date & time")
+        {
+            return "Date & Time"
+        }
+        if blocked.contains("users & groups"),
+           lowerID.contains("com.apple.users-groups-settings.extension")
+            || lowerDoc.contains("com.apple.users-groups-settings.extension")
+            || lowerTitle == "users & groups" || lowerTitle.contains("users & groups")
+        {
+            return "Users & Groups"
+        }
+        if blocked.contains("login items & extensions") || blocked.contains("login items"),
+           lowerID.contains("com.apple.loginitems-settings.extension")
+            || lowerID.contains("com.apple.login-items-settings")
+            || lowerDoc.contains("com.apple.loginitems-settings.extension")
+            || lowerDoc.contains("com.apple.login-items-settings")
+            || lowerTitle == "login items"
+            || lowerTitle.contains("login items")
+            || lowerTitle.contains("background items")
+        {
+            return "Login Items & Extensions"
+        }
+        if blocked.contains("startup disk"),
+           lowerID.contains("com.apple.startup-disk-settings.extension")
+            || lowerDoc.contains("com.apple.startup-disk-settings.extension")
+            || lowerTitle == "startup disk" || lowerTitle.contains("startup disk")
+        {
+            return "Startup Disk"
+        }
+        if blocked.contains("vpn"),
+           lowerID.contains("com.apple.vpn-settings.extension")
+            || lowerID.contains("com.apple.networkextensionsettingsui.nesettingsuiextension")
+            || lowerDoc.contains("com.apple.vpn-settings.extension")
+            || lowerDoc.contains("com.apple.networkextensionsettingsui.nesettingsuiextension")
+            || lowerTitle == "vpn"
+        {
+            return "VPN"
+        }
+        if blocked.contains("sharing"),
+           lowerID.contains("com.apple.sharing-settings.extension")
+            || lowerDoc.contains("com.apple.sharing-settings.extension")
+            || lowerTitle == "sharing"
+        {
+            return "Sharing"
+        }
+        if !allowProfilesPane,
+           blocked.contains("device management / profiles")
+            || blocked.contains("profiles")
+            || blocked.contains("device management"),
+           lowerID.contains("com.apple.profiles-settings.extension")
+            || lowerDoc.contains("com.apple.profiles-settings.extension")
+            || lowerTitle == "profiles" || lowerTitle == "device management"
+            || lowerTitle.hasPrefix("device management") || lowerTitle.hasPrefix("profiles")
+        {
+            return "Device Management / Profiles"
+        }
+
+        if blocked.contains("touch id & password"),
+           lowerID.contains("touch-id") || lowerTitle == "touch id & password" || lowerTitle.contains("touch id & password")
+        {
+            return "Touch ID & Password"
+        }
+        if blocked.contains("screen time"),
+           lowerID.contains("screen-time") || lowerID.contains("screentime") || lowerTitle == "screen time" || lowerTitle.contains("screen time")
+        {
+            return "Screen Time"
+        }
+        if blocked.contains("firewall"),
+           lowerID.contains("firewall") || lowerTitle == "firewall"
+        {
+            return "Firewall"
+        }
+
+        let standardPaneKeys: Set<String> = [
+            "accessibility",
+            "privacy & security",
+            "full disk access",
+            "app management",
+            "date & time",
+            "users & groups",
+            "login items & extensions",
+            "login items",
+            "startup disk",
+            "vpn",
+            "sharing",
+            "device management / profiles",
+            "profiles",
+            "device management",
+            "touch id & password",
+            "screen time",
+            "firewall",
+        ]
+        for customItem in blocked.sorted() where !standardPaneKeys.contains(customItem) && customItem.count >= 3 {
+            if customItem == "apple account sign out" {
+                continue
+            }
+            if let parsed = ShieldProtectionPolicy.parseSettingsRule(customItem), parsed.mode != .block {
+                continue
+            }
+            let terms = ShieldProtectionPolicy.settingsRuleMatchTerms(forTarget: customItem)
+                .map(ShieldProtectionPolicy.normalizeMatchText)
+                .filter { !$0.isEmpty }
+            let normTitle = ShieldProtectionPolicy.normalizeMatchText(lowerTitle)
+            let normID = ShieldProtectionPolicy.normalizeMatchText(lowerID)
+            let normDoc = ShieldProtectionPolicy.normalizeMatchText(lowerDoc)
+            if terms.contains(where: { term in
+                normTitle == term
+                    || normTitle.contains(term)
+                    || normID.contains(term)
+                    || normDoc.contains(term)
+            }) {
+                return customItem
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    public static func scanSensitiveSettingsPanes(
+        allowProfilesPane: Bool,
+        allowPrivacyPermissionsPanes: Bool = false,
+        allowAccessibilityPane: Bool = false,
+        blockedSettingsItems: Set<String> = ShieldProtectionPolicy.defaultBlockedSettingsItems,
+        allowAuthPopups: Bool = false
+    ) -> SettingsPaneTamperMatch? {
+        guard isAccessibilityGranted(),
+              let settingsApp = runningSystemSettingsApp()
+        else {
+            return nil
+        }
+
+        let pid = settingsApp.processIdentifier
+        let axApp = AXUIElementCreateApplication(pid)
+        let windowsToCheck = allSettingsWindows(for: axApp)
+        let normalizedBlocked = Set(blockedSettingsItems.map(ShieldProtectionPolicy.normalizeSettingsItem).filter { !$0.isEmpty })
+
+        for window in windowsToCheck {
+            var titleRef: CFTypeRef?
+            var idRef: CFTypeRef?
+            var docRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRef)
+            _ = AXUIElementCopyAttributeValue(window, kAXIdentifierAttribute as CFString, &idRef)
+            _ = AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &docRef)
+
+            let title = titleRef as? String ?? ""
+            let axID = idRef as? String
+            let axDoc = docRef as? String
+            if let matchedPane = matchingSensitiveSettingsPane(
+                inWindowTitle: title,
+                axIdentifier: axID,
+                axDocument: axDoc,
+                allowProfilesPane: allowProfilesPane,
+                allowPrivacyPermissionsPanes: allowPrivacyPermissionsPanes,
+                allowAccessibilityPane: allowAccessibilityPane,
+                blockedSettingsItems: blockedSettingsItems
+            ) {
+                return SettingsPaneTamperMatch(pid: pid, paneName: matchedPane)
+            }
+
+            let headerCandidates = collectSettingsWindowHeaderCandidates(from: window)
+            let (detailSampleRoots, appexRoots) = collectExtensionAndDetailRoots(for: window)
+            let combinedExtensionRoots = detailSampleRoots + appexRoots
+            let normalizedParsedRules = normalizedBlocked.compactMap(ShieldProtectionPolicy.parseSettingsRule)
+
+            _ = detectSettingsAdminSheetTamper(
+                in: window,
+                axApp: axApp,
+                additionalRoots: appexRoots + detailSampleRoots,
+                headerCandidates: headerCandidates,
+                blockedItems: normalizedBlocked,
+                allowProfilesPane: allowProfilesPane,
+                allowAuthPopups: allowAuthPopups
+            )
+
+            let winFrame = windowFrame(of: window)
+
+            enforceVisibleLockedSwitches(
+                roots: [window] + combinedExtensionRoots,
+                windowFrame: winFrame,
+                parsedRules: normalizedParsedRules
+            )
+
+            enforceVisibleLockedValues(
+                roots: [window] + combinedExtensionRoots,
+                windowFrame: winFrame,
+                parsedRules: normalizedParsedRules
+            )
+
+            if let subPaneHit = detectOpenBlockedScreenTimeSubPane(
+                roots: combinedExtensionRoots,
+                headerCandidates: headerCandidates,
+                mainWindow: window,
+                appexWindows: appexRoots,
+                blockedRules: normalizedParsedRules.filter { $0.mode == .block }
+            ) {
+                return SettingsPaneTamperMatch(pid: pid, paneName: subPaneHit)
+            }
+
+            if let surgicalHit = detectSurgicalControlTamper(
+                in: window,
+                axApp: axApp,
+                pid: pid,
+                blockedItems: normalizedBlocked,
+                headerCandidates: headerCandidates,
+                isSystemSettings: true
+            ) {
+                return SettingsPaneTamperMatch(pid: pid, paneName: surgicalHit)
+            }
+
+            for (index, header) in headerCandidates.enumerated() {
+                if let matchedPane = matchingSensitiveSettingsPane(
+                    inWindowTitle: header,
+                    allowProfilesPane: allowProfilesPane,
+                    allowPrivacyPermissionsPanes: allowPrivacyPermissionsPanes,
+                    allowAccessibilityPane: allowAccessibilityPane,
+                    blockedSettingsItems: blockedSettingsItems
+                ) {
+                    // If the match is a sub-page / sheet (more specific than the left-sidebar parent pane)
+                    // and a Back / Done / Cancel button exists, press it first to exit the sub-page cleanly.
+                    if index == 0 && headerCandidates.count > 1 {
+                        if pressBackOrDismissButton(inWindow: window) {
+                            return nil
+                        }
+                    }
+                    return SettingsPaneTamperMatch(pid: pid, paneName: matchedPane)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Enforces custom switch locks (`lock_on:` / `lock_off:`) and custom blocked buttons/rows/sub-pages
+    /// in whatever non-CoreGuard application is currently frontmost.
+    public static func shouldExemptFromCustomElementGuard(bundleIdentifier: String?) -> Bool {
+        let bid = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return bid == "com.apple.systempreferences"
+            || bid == "com.blockerlab.coreguard"
+            || bid == "com.blockerlab.coreguard.app"
+    }
+
+    private static let ignoredLiveDiscoveryTitles: Set<String> = [
+        "done", "cancel", "ok", "close", "help", "?",
+        "customize", "customize...", "customize…",
+        "back", "next", "continue", "skip", "edit",
+        "options", "options...", "options…",
+    ]
+
+    private static let recommendedScreenTimeKeywords: [(tokens: [String], reason: String)] = [
+        (["app & website activity", "app and website activity"], "Core master switch governing Screen Time tracking & limits."),
+        (["content & privacy", "content and privacy"], "Master switch required for adult web filtering and preference locks."),
+        (["web content", "limit adult"], "Restricts adult websites in Safari and WebKit browsers."),
+        (["downtime"], "Prevents disabling or modifying Screen Time Downtime schedules."),
+        (["app limits"], "Prevents removing per-app daily time limits."),
+        (["always allowed"], "Prevents adding restricted apps to Always Allowed."),
+        (["communication safety"], "Keeps Apple Communication Safety filtering turned ON."),
+        (["communication limits"], "Locks allowed communication contacts during limits."),
+        (["screen distance"], "Locks screen-distance health reminders ON."),
+    ]
+
+    public static func classifyDiscoveredScreenTimeControl(
+        title rawTitle: String,
+        role: String,
+        subrole: String,
+        isSwitchOn: Bool? = nil,
+        currentValue: String? = nil
+    ) -> DiscoveredScreenTimeControl? {
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return nil }
+        let normalized = ShieldProtectionPolicy.normalizeSettingsTarget(trimmed)
+        guard !normalized.isEmpty, !ignoredLiveDiscoveryTitles.contains(normalized) else {
+            return nil
+        }
+
+        let roleDescription: String
+        let isSwitch: Bool
+        let suggestedMode: SettingsControlLockMode
+        let suggestedLockedValue: String?
+
+        if role == "AXCheckBox" || subrole == "AXSwitch" {
+            roleDescription = "Switch"
+            isSwitch = true
+            suggestedMode = .lockOn
+            suggestedLockedValue = nil
+        } else if role == "AXPopUpButton" || role == "AXMenuButton" || role == "AXRadioButton" {
+            roleDescription = "Option"
+            isSwitch = false
+            if normalized.contains("web content") || normalized.contains("adult") {
+                suggestedMode = .lockValue
+                suggestedLockedValue = "limit adult websites"
+            } else if let cleanValue = currentValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !cleanValue.isEmpty
+            {
+                suggestedMode = .lockValue
+                suggestedLockedValue = cleanValue.lowercased()
+            } else {
+                suggestedMode = .block
+                suggestedLockedValue = nil
+            }
+        } else if role == "AXButton" || role == "AXDisclosureTriangle" {
+            roleDescription = "Control / Sub-Pane"
+            isSwitch = false
+            suggestedMode = .block
+            suggestedLockedValue = nil
+        } else {
+            return nil
+        }
+
+        let encoded = ShieldProtectionPolicy.encodeSettingsRule(
+            target: normalized,
+            mode: suggestedMode,
+            lockedValue: suggestedLockedValue
+        )
+        guard !encoded.isEmpty else { return nil }
+
+        let matchedRec = recommendedScreenTimeKeywords.first { entry in
+            entry.tokens.contains { normalized.contains($0) }
+        }
+
+        return DiscoveredScreenTimeControl(
+            id: encoded,
+            title: trimmed,
+            roleDescription: roleDescription,
+            isSwitch: isSwitch,
+            isSwitchOn: isSwitch ? isSwitchOn : nil,
+            currentValue: currentValue,
+            suggestedMode: suggestedMode,
+            suggestedLockedValue: suggestedLockedValue,
+            isRecommended: matchedRec != nil,
+            recommendationReason: matchedRec?.reason,
+            encodedRule: encoded
+        )
+    }
+
+    @MainActor
+    public static func scanOpenScreenTimeControls() -> [DiscoveredScreenTimeControl] {
+        guard isAccessibilityGranted(),
+              let settingsApp = runningSystemSettingsApp()
+        else {
+            return []
+        }
+
+        let axApp = AXUIElementCreateApplication(settingsApp.processIdentifier)
+        let windows = allSettingsWindows(for: axApp)
+        guard !windows.isEmpty else { return [] }
+
+        var discoveredByID: [String: DiscoveredScreenTimeControl] = [:]
+        var seenTargets = Set<String>()
+
+        for window in windows {
+            let frame = windowFrame(of: window)
+            let (detailSampleRoots, appexRoots) = collectExtensionAndDetailRoots(for: window)
+            let roots = appexRoots.isEmpty
+                ? (detailSampleRoots + [window])
+                : (appexRoots + detailSampleRoots + [window])
+
+            var queue: [(element: AXUIElement, depth: Int)] = roots.map { ($0, 0) }
+            var visited: [AXUIElement] = []
+            var visitedCount = 0
+
+            while !queue.isEmpty && visitedCount < 450 {
+                let (elem, depth) = queue.removeFirst()
+                if visited.contains(where: { CFEqual($0, elem) }) {
+                    continue
+                }
+                visited.append(elem)
+                visitedCount += 1
+
+                let (role, subrole) = axRoleAndSubrole(of: elem)
+                let isInteractiveControl = role == "AXCheckBox"
+                    || subrole == "AXSwitch"
+                    || role == "AXPopUpButton"
+                    || role == "AXMenuButton"
+                    || role == "AXRadioButton"
+                    || role == "AXButton"
+                    || role == "AXDisclosureTriangle"
+
+                if isInteractiveControl,
+                   isAXElementEnabled(elem),
+                   isAXElementVisible(elem, within: frame)
+                {
+                    let labels = collectControlAndRowLabels(for: elem, maxHops: 4)
+                    if let bestLabel = labels.first(where: { label in
+                        isMeaningfulControlLabel(label)
+                            && label.caseInsensitiveCompare("Screen Time") != .orderedSame
+                            && !ignoredLiveDiscoveryTitles.contains(ShieldProtectionPolicy.normalizeSettingsTarget(label))
+                    }) {
+                        let toggleState: Bool? = (role == "AXCheckBox" || subrole == "AXSwitch")
+                            ? isAXToggleOn(elem)
+                            : nil
+                        let rawVal = readAXControlValue(of: elem)
+                        if let control = classifyDiscoveredScreenTimeControl(
+                            title: bestLabel,
+                            role: role,
+                            subrole: subrole,
+                            isSwitchOn: toggleState,
+                            currentValue: rawVal
+                        ) {
+                            let targetKey = ShieldProtectionPolicy.normalizeSettingsTarget(control.title)
+                            if seenTargets.insert(targetKey).inserted {
+                                discoveredByID[control.id] = control
+                            }
+                        }
+                    }
+                }
+
+                if depth < 10 {
+                    for child in axVisibleOrDirectChildren(of: elem, maxCount: 40) {
+                        queue.append((child, depth + 1))
+                    }
+                }
+            }
+        }
+
+        return discoveredByID.values.sorted { lhs, rhs in
+            if lhs.isRecommended != rhs.isRecommended {
+                return lhs.isRecommended && !rhs.isRecommended
+            }
+            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+        }
+    }
+
+    /// Scans UI elements of non-System-Settings frontmost apps so custom `.block`, `.lockOn`, and `.lockOff`
+    /// Element Picker rules enforce reliably inside any app window, not just System Settings.
+    @MainActor
+    public static func scanFrontmostAppCustomElements(
+        blockedSettingsItems: Set<String>
+    ) {
+        guard isAccessibilityGranted(),
+              let frontApp = NSWorkspace.shared.frontmostApplication
+        else {
+            return
+        }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let pid = frontApp.processIdentifier
+        guard pid > 1, pid != selfPID else { return }
+        if shouldExemptFromCustomElementGuard(bundleIdentifier: frontApp.bundleIdentifier) {
+            return
+        }
+
+        let normalizedBlocked = Set(blockedSettingsItems.map(ShieldProtectionPolicy.normalizeSettingsItem).filter { !$0.isEmpty })
+        let axApp = AXUIElementCreateApplication(pid)
+        let firstWindow = allSettingsWindows(for: axApp).first
+        _ = detectSurgicalControlTamper(
+            in: firstWindow,
+            axApp: axApp,
+            pid: pid,
+            blockedItems: normalizedBlocked,
+            headerCandidates: [],
+            isSystemSettings: false
+        )
+    }
+
+    @MainActor
+    public static func detectCurrentSettingsItemName() -> String? {
+        if let elem = detectHoveredOrFocusedSettingsElement() {
+            return elem.name
+        }
+        guard isAccessibilityGranted(),
+              let settingsApp = runningSystemSettingsApp()
+        else {
+            return nil
+        }
+
+        let axApp = AXUIElementCreateApplication(settingsApp.processIdentifier)
+        let windows = allSettingsWindows(for: axApp)
+        if let firstWin = windows.first {
+            let headers = collectSettingsWindowHeaderCandidates(from: firstWin)
+            if let meaningful = headers.first(where: {
+                let lower = $0.lowercased()
+                return lower != "system settings" && lower != "system preferences"
+            }) {
+                return meaningful
+            }
+            var titleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(firstWin, kAXTitleAttribute as CFString, &titleRef) == .success,
+               let t = (titleRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !t.isEmpty
+            {
+                return t
+            }
+        }
+        return nil
+    }
+
+    /// Inspects the element currently hovered by the mouse cursor (or focused/active sub-pane) across
+    /// System Settings (including out-of-process ExtensionKit `.appex` sub-panes like Screen Time -> Communication Limits)
+    /// and any frontmost macOS app, returning the most specific element plus all candidate hierarchy layers.
+    @MainActor
+    public static func detectHoveredOrFocusedSettingsElement() -> DetectedSettingsElement? {
+        guard isAccessibilityGranted() else {
+            return nil
+        }
+
+        var candidates: [DetectedElementCandidate] = []
+        var seenCandidateIDs = Set<String>()
+        func addCandidate(
+            name: String,
+            roleDescription: String,
+            isSwitch: Bool,
+            isSwitchOn: Bool?,
+            suggestedMode: SettingsControlLockMode,
+            currentValue: String? = nil
+        ) {
+            let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isMeaningfulControlLabel(cleaned) else { return }
+            let cleanedVal = currentValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedVal = (cleanedVal?.isEmpty == false && isMeaningfulControlLabel(cleanedVal!)) ? cleanedVal : nil
+            let candidate = DetectedElementCandidate(
+                name: cleaned,
+                roleDescription: roleDescription,
+                isSwitch: isSwitch,
+                isSwitchOn: isSwitchOn,
+                suggestedMode: suggestedMode,
+                currentValue: normalizedVal
+            )
+            if seenCandidateIDs.insert(candidate.id).inserted {
+                candidates.append(candidate)
+            }
+        }
+
+        var resolvedAppName = "System Settings"
+        var inspectSeeds: [AXUIElement] = []
+
+        if let hovered = hoveredSystemWideAXElement() {
+            inspectSeeds.append(hovered.element)
+            resolvedAppName = appDisplayName(forPID: hovered.pid)
+        }
+
+        let systemWide = AXUIElementCreateSystemWide()
+        var sysFocusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &sysFocusedRef) == .success,
+           let sysFocused = sysFocusedRef
+        {
+            let focusedAX = (sysFocused as! AXUIElement)
+            var focusedPID: pid_t = 0
+            if AXUIElementGetPid(focusedAX, &focusedPID) == .success,
+               focusedPID != ProcessInfo.processInfo.processIdentifier
+            {
+                if !inspectSeeds.contains(where: { CFEqual($0, focusedAX) }) {
+                    inspectSeeds.append(focusedAX)
+                }
+            }
+        }
+
+        if let settingsApp = runningSystemSettingsApp() {
+            let axSettings = AXUIElementCreateApplication(settingsApp.processIdentifier)
+            var focusedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axSettings, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+               let focused = focusedRef
+            {
+                let focusedAX = (focused as! AXUIElement)
+                if !inspectSeeds.contains(where: { CFEqual($0, focusedAX) }) {
+                    inspectSeeds.append(focusedAX)
+                }
+            }
+        }
+
+        for seed in inspectSeeds {
+            let chain = ancestorChain(from: seed, maxHops: 9)
+            let directSeedTexts = extractCleanLabels(from: seed, maxNodes: 6, maxDepth: 2)
+            var rowTexts: [String] = []
+            var rowContainer: AXUIElement?
+            for ancestor in chain {
+                let (role, _) = axRoleAndSubrole(of: ancestor)
+                if (role == "AXRow" || role == "AXCell" || role == "AXGroup"),
+                   isRowOrControlSized(ancestor)
+                {
+                    if rowContainer == nil {
+                        rowContainer = ancestor
+                    }
+                    let texts = extractCleanLabels(from: ancestor, maxNodes: 14, maxDepth: 3)
+                    for t in texts where !rowTexts.contains(t) {
+                        rowTexts.append(t)
+                    }
+                    if !rowTexts.isEmpty {
+                        break
+                    }
+                }
+            }
+
+            // 1. Check if the hovered element or its row-sized container has a toggle switch
+            let switchElem = chain.first(where: {
+                let (role, subrole) = axRoleAndSubrole(of: $0)
+                return role == "AXCheckBox" || subrole == "AXSwitch"
+            }) ?? rowContainer.flatMap { findSwitchInSubtree(of: $0) }
+
+            if let switchElem {
+                let isOn = isAXToggleOn(switchElem)
+                let combinedLabels = collectControlAndRowLabels(for: switchElem)
+                    + directSeedTexts
+                    + rowTexts
+                if let label = combinedLabels.first {
+                    addCandidate(
+                        name: label,
+                        roleDescription: isOn ? "Switch (Currently ON)" : "Switch (Currently OFF)",
+                        isSwitch: true,
+                        isSwitchOn: isOn,
+                        suggestedMode: isOn ? .lockOn : .lockOff
+                    )
+                }
+            }
+
+            // 2. Check for pop-up menu, radio button, button, tab, menu item, or link
+            if let btnElem = chain.first(where: {
+                let role = axRoleAndSubrole(of: $0).role
+                return role == "AXPopUpButton"
+                    || role == "AXMenuButton"
+                    || role == "AXRadioButton"
+                    || role == "AXButton"
+                    || role == "AXTab"
+                    || role == "AXMenuItem"
+                    || role == "AXLink"
+                    || role == "AXDisclosureTriangle"
+            }) {
+                let role = axRoleAndSubrole(of: btnElem).role
+                if role == "AXPopUpButton" || role == "AXMenuButton" {
+                    let currentVal = readAXControlValue(of: btnElem)
+                    let rowLabels = (collectControlAndRowLabels(for: btnElem) + rowTexts).filter {
+                        guard let currentVal else { return true }
+                        return $0.lowercased() != currentVal.lowercased()
+                    }
+                    if let settingName = rowLabels.first ?? directSeedTexts.first {
+                        addCandidate(
+                            name: settingName,
+                            roleDescription: currentVal.map { "Option Picker (Value: \($0))" } ?? "Option Picker",
+                            isSwitch: false,
+                            isSwitchOn: nil,
+                            suggestedMode: currentVal != nil ? .lockValue : .block,
+                            currentValue: currentVal
+                        )
+                    }
+                } else if role == "AXRadioButton" {
+                    let optionLabel = directAXStrings(from: btnElem).first
+                    let settingLabels = (collectControlAndRowLabels(for: btnElem) + rowTexts).filter {
+                        guard let optionLabel else { return true }
+                        return $0.lowercased() != optionLabel.lowercased()
+                    }
+                    if let optionLabel, let settingName = settingLabels.first {
+                        addCandidate(
+                            name: settingName,
+                            roleDescription: "Radio Option (Value: \(optionLabel))",
+                            isSwitch: false,
+                            isSwitchOn: nil,
+                            suggestedMode: .lockValue,
+                            currentValue: optionLabel
+                        )
+                    }
+                }
+
+                let btnLabels = (extractCleanLabels(from: btnElem, maxNodes: 8, maxDepth: 2) + directSeedTexts + rowTexts)
+                if let label = btnLabels.first {
+                    addCandidate(
+                        name: label,
+                        roleDescription: "Button / Control",
+                        isSwitch: false,
+                        isSwitchOn: nil,
+                        suggestedMode: .block
+                    )
+                }
+            }
+
+            // 3. Direct hovered text or navigation row
+            if let primaryLabel = (directSeedTexts + rowTexts).first {
+                addCandidate(
+                    name: primaryLabel,
+                    roleDescription: "Row / Sub-Pane Item",
+                    isSwitch: false,
+                    isSwitchOn: nil,
+                    suggestedMode: .block
+                )
+            }
+        }
+
+        // 4. Also collect active sub-pane headings & parent pane headers from System Settings (including .appex sub-panes)
+        if let settingsApp = runningSystemSettingsApp() {
+            let axSettings = AXUIElementCreateApplication(settingsApp.processIdentifier)
+            var collectedHeaders: [String] = []
+            if let firstWin = allSettingsWindows(for: axSettings).first {
+                collectedHeaders.append(contentsOf: collectSettingsWindowHeaderCandidates(from: firstWin))
+            }
+            for appex in runningSettingsExtensionAXApps() {
+                for appexWin in allSettingsWindows(for: appex.element) {
+                    for h in collectSettingsWindowHeaderCandidates(from: appexWin) where !collectedHeaders.contains(h) {
+                        collectedHeaders.append(h)
+                    }
+                }
+            }
+            let headers = collectedHeaders.filter {
+                let lower = $0.lowercased()
+                return lower != "system settings" && lower != "system preferences"
+            }
+            for (idx, header) in headers.enumerated() {
+                addCandidate(
+                    name: header,
+                    roleDescription: (idx == 0 && headers.count > 1) ? "Active Sub-Pane / Page" : "Settings Pane",
+                    isSwitch: false,
+                    isSwitchOn: nil,
+                    suggestedMode: .block
+                )
+            }
+        }
+
+        guard let primary = candidates.first else {
+            return nil
+        }
+        return DetectedSettingsElement(
+            name: primary.name,
+            roleDescription: primary.roleDescription,
+            isSwitch: primary.isSwitch,
+            isSwitchOn: primary.isSwitchOn,
+            suggestedMode: primary.suggestedMode,
+            currentValue: primary.currentValue,
+            appName: resolvedAppName,
+            alternativeCandidates: candidates
+        )
+    }
+
+    @MainActor
+    public static func cancelTamperSecurityAgentPopupIfNeeded(
+        allowAuthPopups: Bool,
+        allowProfilesPane: Bool = true,
+        blockedSettingsItems: Set<String> = ShieldProtectionPolicy.defaultBlockedSettingsItems
+    ) -> String? {
+        guard !allowAuthPopups, isAccessibilityGranted() else {
+            return nil
+        }
+        guard let agentApp = NSWorkspace.shared.runningApplications.first(where: {
+            $0.bundleIdentifier?.lowercased() == "com.apple.securityagent"
+                || $0.localizedName?.lowercased() == "securityagent"
+        }),
+            agentApp.processIdentifier > 1
+        else {
+            return nil
+        }
+
+        let settingsApp = runningSystemSettingsApp()
+        let axSettings = settingsApp.map { AXUIElementCreateApplication($0.processIdentifier) }
+        var settingsHeaders: [String] = []
+        if let axSettings, let firstWin = allSettingsWindows(for: axSettings).first {
+            settingsHeaders = collectSettingsWindowHeaderCandidates(from: firstWin)
+        }
+        let normalizedBlocked = Set(blockedSettingsItems.map(ShieldProtectionPolicy.normalizeSettingsItem).filter { !$0.isEmpty })
+
+        guard isTamperAuthPopupTriggered(
+            axSettingsApp: axSettings,
+            headerCandidates: settingsHeaders,
+            blockedItems: normalizedBlocked,
+            allowProfilesPane: allowProfilesPane
+        ) else {
+            return nil
+        }
+
+        let axAgent = AXUIElementCreateApplication(agentApp.processIdentifier)
+        for window in allSettingsWindows(for: axAgent) {
+            if pressCancelButton(in: window) {
+                lastTamperControlTrigger = nil
+                return "SecurityAgent Admin Popup"
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    private static func runningSystemSettingsApp() -> NSRunningApplication? {
+        NSWorkspace.shared.runningApplications.first {
+            $0.bundleIdentifier?.lowercased() == "com.apple.systempreferences"
+                && $0.bundleURL?.path.hasPrefix("/System/") == true
+                && $0.processIdentifier > 1
+        }
+    }
+
+    private static func allSettingsWindows(for axApp: AXUIElement) -> [AXUIElement] {
+        var result: [AXUIElement] = []
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+           let focused = focusedRef
+        {
+            result.append(focused as! AXUIElement)
+        }
+        var mainRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &mainRef) == .success,
+           let main = mainRef
+        {
+            let mainAX = main as! AXUIElement
+            if !result.contains(where: { CFEqual($0, mainAX) }) {
+                result.append(mainAX)
+            }
+        }
+        var windowsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+           let windows = windowsRef as? [AXUIElement]
+        {
+            for win in windows.prefix(8) {
+                if !result.contains(where: { CFEqual($0, win) }) {
+                    result.append(win)
+                }
+            }
+        }
+        return result
+    }
+
+    @MainActor
+    private static func hoveredSystemWideAXElement() -> (element: AXUIElement, pid: pid_t)? {
+        let cgMainHeight = CGDisplayBounds(CGMainDisplayID()).height
+        let primaryHeight = cgMainHeight > 0 ? cgMainHeight : (NSScreen.screens.first?.frame.height ?? 0)
+        guard primaryHeight > 0 else {
+            return nil
+        }
+        let mouse = NSEvent.mouseLocation
+        let systemWide = AXUIElementCreateSystemWide()
+        var elementRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(
+            systemWide,
+            Float(mouse.x),
+            Float(primaryHeight - mouse.y),
+            &elementRef
+        ) == .success,
+            let element = elementRef
+        else {
+            return nil
+        }
+        var elementPID: pid_t = 0
+        guard AXUIElementGetPid(element, &elementPID) == .success,
+              elementPID > 1,
+              elementPID != ProcessInfo.processInfo.processIdentifier
+        else {
+            return nil
+        }
+        return (element, elementPID)
+    }
+
+    @MainActor
+    private static func appDisplayName(forPID pid: pid_t) -> String {
+        if let app = NSRunningApplication(processIdentifier: pid),
+           let name = app.localizedName,
+           !name.isEmpty
+        {
+            if app.bundleURL?.pathExtension.lowercased() == "appex",
+               NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() == "com.apple.systempreferences"
+            {
+                return "System Settings"
+            }
+            return name
+        }
+        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() == "com.apple.systempreferences" {
+            return "System Settings"
+        }
+        return NSWorkspace.shared.frontmostApplication?.localizedName ?? "System Settings"
+    }
+
+    private static func elementPosition(of element: AXUIElement) -> CGPoint? {
+        var posRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+              let val = posRef,
+              CFGetTypeID(val) == AXValueGetTypeID()
+        else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        guard AXValueGetValue(val as! AXValue, .cgPoint, &pt) else {
+            return nil
+        }
+        return pt
+    }
+
+    private static func elementSize(of element: AXUIElement) -> CGSize? {
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let val = sizeRef,
+              CFGetTypeID(val) == AXValueGetTypeID()
+        else {
+            return nil
+        }
+        var sz = CGSize.zero
+        guard AXValueGetValue(val as! AXValue, .cgSize, &sz) else {
+            return nil
+        }
+        return sz
+    }
+
+    private static func isRowOrControlSized(_ element: AXUIElement) -> Bool {
+        let role = axRoleAndSubrole(of: element).role
+        if role == "AXWindow"
+            || role == "AXSheet"
+            || role == "AXScrollArea"
+            || role == "AXSplitGroup"
+            || role == "AXOutline"
+            || role == "AXTable"
+            || role == "AXApplication"
+        {
+            return false
+        }
+        guard let sz = elementSize(of: element) else {
+            return role == "AXRow"
+        }
+        return sz.height > 2 && sz.height <= 130 && sz.width <= 980
+    }
+
+    private static func matchesNormalizedTerms(
+        _ rawCandidates: [String],
+        terms normalizedTerms: [String]
+    ) -> Bool {
+        let candidates = rawCandidates
+            .map(ShieldProtectionPolicy.normalizeMatchText)
+            .filter { !$0.isEmpty }
+        guard !candidates.isEmpty else { return false }
+        return normalizedTerms.contains { term in
+            guard term.count >= 3 else { return false }
+            return candidates.contains { candidate in
+                candidate == term || candidate.contains(term)
+            }
+        }
+    }
+
+    private static func readAXControlValue(of element: AXUIElement) -> String? {
+        for attr in [kAXValueAttribute, kAXTitleAttribute] {
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
+               let raw = (ref as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty
+            {
+                return raw
+            }
+        }
+        return nil
+    }
+
+    private static func windowFrame(of window: AXUIElement) -> CGRect? {
+        guard let origin = elementPosition(of: window),
+              let size = elementSize(of: window),
+              size.width > 10,
+              size.height > 10
+        else {
+            return nil
+        }
+        return CGRect(origin: origin, size: size)
+    }
+
+    private static func isAXElementEnabled(_ element: AXUIElement) -> Bool {
+        var enabledRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXEnabledAttribute as CFString, &enabledRef) == .success,
+              let num = enabledRef as? NSNumber
+        else {
+            return true
+        }
+        return num.boolValue
+    }
+
+    private static func isAXElementVisible(_ element: AXUIElement, within frame: CGRect?) -> Bool {
+        guard let pos = elementPosition(of: element),
+              let sz = elementSize(of: element),
+              sz.width > 1,
+              sz.height > 1
+        else {
+            return false
+        }
+        guard let frame else {
+            return true
+        }
+        let elemRect = CGRect(origin: pos, size: sz)
+        return elemRect.intersects(frame.insetBy(dx: 0, dy: 4))
+    }
+
+    private static func axVisibleOrDirectChildren(of element: AXUIElement, maxCount: Int) -> [AXUIElement] {
+        let role = axRoleAndSubrole(of: element).role
+        if role == "AXOutline" || role == "AXTable" {
+            var rowsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXVisibleRowsAttribute as CFString, &rowsRef) == .success,
+               let rows = rowsRef as? [AXUIElement],
+               !rows.isEmpty
+            {
+                return Array(rows.prefix(maxCount))
+            }
+        } else if role == "AXScrollArea" || role == "AXList" {
+            var visRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, "AXVisibleChildren" as CFString, &visRef) == .success,
+               let visible = visRef as? [AXUIElement],
+               !visible.isEmpty
+            {
+                return Array(visible.prefix(maxCount))
+            }
+        }
+        var childrenRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let children = childrenRef as? [AXUIElement]
+        {
+            return Array(children.prefix(maxCount))
+        }
+        return []
+    }
+
+    private static func countInteractivePeerControls(
+        in container: AXUIElement,
+        maxNodes: Int = 20,
+        maxDepth: Int = 3
+    ) -> Int {
+        var queue: [(element: AXUIElement, depth: Int)] = [(container, 0)]
+        var visited = 0
+        var count = 0
+        while !queue.isEmpty && visited < maxNodes {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+            let (role, subrole) = axRoleAndSubrole(of: elem)
+            if role == "AXCheckBox"
+                || subrole == "AXSwitch"
+                || role == "AXPopUpButton"
+                || role == "AXMenuButton"
+            {
+                count += 1
+                if count >= 2 {
+                    return count
+                }
+            }
+            guard depth < maxDepth else { continue }
+            for child in axVisibleOrDirectChildren(of: elem, maxCount: 12) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return count
+    }
+
+    private static func collectControlAndRowLabels(
+        for element: AXUIElement,
+        maxHops: Int = 4
+    ) -> [String] {
+        var labels = directAXStrings(from: element)
+        var seen = Set(labels.map { $0.lowercased() })
+        func appendUnique(_ texts: [String]) {
+            for text in texts {
+                let key = text.lowercased()
+                if seen.insert(key).inserted {
+                    labels.append(text)
+                }
+            }
+        }
+
+        var current = element
+        for hop in 0 ..< maxHops {
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let parentObj = parentRef
+            else {
+                break
+            }
+            let parentAX = parentObj as! AXUIElement
+            if CFEqual(parentAX, current) {
+                break
+            }
+            let role = axRoleAndSubrole(of: parentAX).role
+            if role == "AXWindow" || role == "AXScrollArea" || role == "AXApplication" {
+                break
+            }
+            if countInteractivePeerControls(in: parentAX) >= 2 {
+                break
+            }
+            if isRowOrControlSized(parentAX) {
+                appendUnique(extractCleanLabels(from: parentAX, maxNodes: 14, maxDepth: 3))
+            } else if hop == 0 {
+                // Capture adjacent static text labels in SwiftUI horizontal/vertical toggle stacks.
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(parentAX, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let siblings = childrenRef as? [AXUIElement]
+                {
+                    for sibling in siblings.prefix(8) where axRoleAndSubrole(of: sibling).role == "AXStaticText" {
+                        appendUnique(directAXStrings(from: sibling))
+                    }
+                }
+            }
+            current = parentAX
+        }
+        return labels
+    }
+
+    @MainActor
+    private static func shouldPerformDebouncedControlAction(
+        key: String,
+        cooldown: TimeInterval
+    ) -> Bool {
+        let now = Date()
+        if lastControlEnforcePressAt.count > 64 {
+            lastControlEnforcePressAt = lastControlEnforcePressAt.filter { now.timeIntervalSince($0.value) <= 30 }
+        }
+        if let last = lastControlEnforcePressAt[key], now.timeIntervalSince(last) < cooldown {
+            return false
+        }
+        lastControlEnforcePressAt[key] = now
+        return true
+    }
+
+    private static func isMeaningfulControlLabel(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.count >= 2 && s.count <= 90 else { return false }
+        if s == "0" || s == "1" || s == "true" || s == "false" {
+            return false
+        }
+        let lower = s.lowercased()
+        if lower.hasPrefix("_ns:")
+            || lower.hasPrefix("com.apple.")
+            || lower.hasPrefix("ax")
+            || lower == "system settings"
+            || lower == "system preferences"
+            || lower == "window"
+            || lower == "group"
+            || lower == "scroll area"
+        {
+            return false
+        }
+        return true
+    }
+
+    private static func extractCleanLabels(
+        from root: AXUIElement,
+        maxNodes: Int = 10,
+        maxDepth: Int = 2
+    ) -> [String] {
+        var labels: [String] = []
+        var seen = Set<String>()
+        var queue: [(element: AXUIElement, depth: Int)] = [(root, 0)]
+        var visited = 0
+
+        while !queue.isEmpty && visited < maxNodes {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+
+            for attr in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute, kAXHelpAttribute] {
+                var ref: CFTypeRef?
+                if AXUIElementCopyAttributeValue(elem, attr as CFString, &ref) == .success,
+                   let raw = (ref as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   isMeaningfulControlLabel(raw)
+                {
+                    let key = raw.lowercased()
+                    if seen.insert(key).inserted {
+                        labels.append(raw)
+                    }
+                }
+            }
+
+            guard depth < maxDepth else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children.prefix(10) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return labels
+    }
+
+    private static func findSwitchInSubtree(
+        of container: AXUIElement,
+        maxNodes: Int = 24,
+        maxDepth: Int = 4
+    ) -> AXUIElement? {
+        var queue: [(element: AXUIElement, depth: Int)] = [(container, 0)]
+        var visited = 0
+        while !queue.isEmpty && visited < maxNodes {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+            let (role, subrole) = axRoleAndSubrole(of: elem)
+            if role == "AXCheckBox" || subrole == "AXSwitch" {
+                return elem
+            }
+            guard depth < maxDepth else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children.prefix(10) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Probes the right-hand detail area of a System Settings window via `AXUIElementCopyElementAtPosition`
+    /// so out-of-process ExtensionKit `.appex` sub-panes (e.g. `ScreenTimePreferencesExtension.appex` showing
+    /// "Communication Limits") are reachable even when not directly bridged via `kAXChildrenAttribute`.
+    private static func detailPaneSampleRoots(forWindow window: AXUIElement) -> [AXUIElement] {
+        guard let pos = elementPosition(of: window),
+              let sz = elementSize(of: window),
+              sz.width > 320,
+              sz.height > 200
+        else {
+            return []
+        }
+
+        let systemWide = AXUIElementCreateSystemWide()
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let probeOffsets: [CGFloat] = [56, 130, 220, 320, 440].filter { $0 < sz.height - 20 }
+        let probePoints: [CGPoint] = probeOffsets.map { yOff in
+            CGPoint(x: pos.x + sz.width * 0.65, y: pos.y + yOff)
+        }
+
+        var roots: [AXUIElement] = []
+        for pt in probePoints {
+            var hitRef: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(
+                systemWide,
+                Float(pt.x),
+                Float(pt.y),
+                &hitRef
+            ) == .success,
+                let hit = hitRef
+            else {
+                continue
+            }
+            var hitPID: pid_t = 0
+            guard AXUIElementGetPid(hit, &hitPID) == .success,
+                  hitPID > 1,
+                  hitPID != selfPID
+            else {
+                continue
+            }
+            let chain = ancestorChain(from: hit, maxHops: 14)
+            let nonAppChain = chain.filter {
+                var p: pid_t = 0
+                let samePID = AXUIElementGetPid($0, &p) == .success && p == hitPID
+                return samePID && axRoleAndSubrole(of: $0).role != "AXApplication"
+            }
+            if let topContainer = nonAppChain.last ?? chain.last,
+               !roots.contains(where: { CFEqual($0, topContainer) })
+            {
+                roots.append(topContainer)
+            }
+            if let sheetContainer = chain.first(where: { axRoleAndSubrole(of: $0).role == "AXSheet" }),
+               !roots.contains(where: { CFEqual($0, sheetContainer) })
+            {
+                roots.insert(sheetContainer, at: 0)
+            }
+        }
+        return roots
+    }
+
+    private static func pressBackOrDismissButton(inWindow window: AXUIElement) -> Bool {
+        let searchRoots = detailPaneSampleRoots(forWindow: window) + [window]
+        let dismissTitles: Set<String> = ["done", "cancel", "back", "close"]
+        for root in searchRoots {
+            var queue: [(element: AXUIElement, depth: Int)] = [(root, 0)]
+            var visited = 0
+            while !queue.isEmpty && visited < 45 {
+                let (elem, depth) = queue.removeFirst()
+                visited += 1
+                if axRoleAndSubrole(of: elem).role == "AXButton" {
+                    let strings = directAXStrings(from: elem).map {
+                        $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    }
+                    if strings.contains(where: { dismissTitles.contains($0) || $0 == "back" }) {
+                        if AXUIElementPerformAction(elem, kAXPressAction as CFString) == .success {
+                            return true
+                        }
+                    }
+                }
+                guard depth < 5 else { continue }
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let children = childrenRef as? [AXUIElement]
+                {
+                    for child in children.prefix(16) {
+                        queue.append((child, depth + 1))
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func directAXStrings(from element: AXUIElement) -> [String] {
+        var strings: [String] = []
+        for attr in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXIdentifierAttribute] {
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
+               let raw = (ref as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty
+            {
+                strings.append(raw)
+            }
+        }
+        var titleUIRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXTitleUIElementAttribute as CFString, &titleUIRef) == .success,
+           let titleUI = titleUIRef,
+           CFGetTypeID(titleUI) == AXUIElementGetTypeID()
+        {
+            let titleAX = (titleUI as! AXUIElement)
+            for attr in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
+                var ref: CFTypeRef?
+                if AXUIElementCopyAttributeValue(titleAX, attr as CFString, &ref) == .success,
+                   let raw = (ref as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !raw.isEmpty,
+                   !strings.contains(raw)
+                {
+                    strings.append(raw)
+                }
+            }
+        }
+        return strings
+    }
+
+    private static func axRoleAndSubrole(of element: AXUIElement) -> (role: String, subrole: String) {
+        var roleRef: CFTypeRef?
+        var subRef: CFTypeRef?
+        let role = (AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success)
+            ? (roleRef as? String ?? "")
+            : ""
+        let subrole = (AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subRef) == .success)
+            ? (subRef as? String ?? "")
+            : ""
+        return (role, subrole)
+    }
+
+    private static func isAXToggleOn(_ element: AXUIElement) -> Bool {
+        var valRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valRef) == .success,
+              let val = valRef
+        else {
+            return false
+        }
+        if let num = val as? NSNumber {
+            return num.intValue != 0
+        }
+        if let str = val as? String {
+            let lower = str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lower == "1" || lower == "true" || lower == "on" || lower == "yes"
+        }
+        return false
+    }
+
+    private static func isCoreGuardMentioned(in strings: [String]) -> Bool {
+        strings.contains { raw in
+            let lower = raw.lowercased()
+            return lower.contains("coreguard")
+                || lower.contains("com.blockerlab.coreguard")
+                || lower.contains("blockerlab")
+        }
+    }
+
+    private static func collectRowAncestorInfo(
+        from chain: [AXUIElement],
+        directSeedTexts: [String] = []
+    ) -> (rowContainer: AXUIElement?, texts: [String]) {
+        var texts = directSeedTexts
+        var rowContainer: AXUIElement?
+        for ancestor in chain {
+            let role = axRoleAndSubrole(of: ancestor).role
+            if (role == "AXRow" || role == "AXCell" || role == "AXGroup"),
+               isRowOrControlSized(ancestor)
+            {
+                if rowContainer == nil || role == "AXRow" {
+                    rowContainer = ancestor
+                }
+                let extracted = extractCleanLabels(from: ancestor, maxNodes: 20, maxDepth: 4)
+                for t in extracted where !texts.contains(t) {
+                    texts.append(t)
+                }
+                if isCoreGuardMentioned(in: texts) || role == "AXRow" {
+                    break
+                }
+            }
+        }
+        return (rowContainer, texts)
+    }
+
+    private static func ancestorChain(from element: AXUIElement, maxHops: Int = 6) -> [AXUIElement] {
+        var chain: [AXUIElement] = [element]
+        var current = element
+        for _ in 0 ..< maxHops {
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let parent = parentRef
+            else {
+                break
+            }
+            let parentAX = (parent as! AXUIElement)
+            if CFEqual(parentAX, current) {
+                break
+            }
+            chain.append(parentAX)
+            current = parentAX
+        }
+        return chain
+    }
+
+    private static func hasSelectedCoreGuardRow(in roots: [AXUIElement]) -> Bool {
+        var queue: [(element: AXUIElement, depth: Int)] = roots.map { ($0, 0) }
+        var visited = 0
+        while !queue.isEmpty && visited < 160 {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+            let (role, _) = axRoleAndSubrole(of: elem)
+            if role == "AXOutline" || role == "AXTable" {
+                var selectedRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(elem, kAXSelectedRowsAttribute as CFString, &selectedRef) == .success,
+                   let rows = selectedRef as? [AXUIElement]
+                {
+                    for row in rows.prefix(6) {
+                        var texts: [String] = []
+                        collectTexts(from: row, into: &texts, maxNodes: 20, maxDepth: 4)
+                        if isCoreGuardMentioned(in: texts) {
+                            return true
+                        }
+                    }
+                }
+                continue
+            }
+            if role == "AXRow" {
+                var selRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(elem, kAXSelectedAttribute as CFString, &selRef) == .success,
+                   let selected = (selRef as? NSNumber)?.boolValue,
+                   selected
+                {
+                    var texts: [String] = []
+                    collectTexts(from: elem, into: &texts, maxNodes: 20, maxDepth: 4)
+                    if isCoreGuardMentioned(in: texts) {
+                        return true
+                    }
+                }
+            }
+            guard depth < 12 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children.prefix(24) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return false
+    }
+
+    private static let monitoredSettingsExtensionNames: [String] = [
+        "ScreenTimePreferencesExtension.appex",
+        "SecurityPrivacyExtension.appex",
+        "AccessibilitySettingsExtension.appex",
+        "GeneralSettings.appex",
+        "LoginItems.appex",
+        "DateAndTime Extension.appex",
+        "Sharing.appex",
+        "UsersGroups.appex",
+        "ProfilesSettingsExt.appex",
+    ]
+
+    @MainActor
+    private static func runningSettingsExtensionAXApps() -> [(pid: pid_t, element: AXUIElement)] {
+        let now = Date()
+        if let cached = cachedSettingsAppexPIDs, now.timeIntervalSince(cached.timestamp) <= 1.5 {
+            return cached.pids.map { ($0, AXUIElementCreateApplication($0)) }
+        }
+
+        let estimatedBytes = proc_listallpids(nil, 0)
+        let capacity = max(256, Int(estimatedBytes) / MemoryLayout<pid_t>.stride + 64)
+        var buffer = [pid_t](repeating: 0, count: capacity)
+        let byteCount = proc_listallpids(&buffer, Int32(capacity * MemoryLayout<pid_t>.stride))
+        let count = max(0, min(capacity, Int(byteCount) / MemoryLayout<pid_t>.stride))
+
+        var foundPIDs: [pid_t] = []
+        var pathBuffer = [CChar](repeating: 0, count: 4096)
+        for idx in 0 ..< count {
+            let pid = buffer[idx]
+            guard pid > 1 else { continue }
+            let len = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+            guard len > 0 else { continue }
+            let path = String(decoding: pathBuffer.prefix(Int(len)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            guard path.contains(".appex/Contents/MacOS/"),
+                  monitoredSettingsExtensionNames.contains(where: { path.contains("/\($0)/") })
+            else {
+                continue
+            }
+            foundPIDs.append(pid)
+        }
+
+        cachedSettingsAppexPIDs = (now, foundPIDs)
+        return foundPIDs.map { ($0, AXUIElementCreateApplication($0)) }
+    }
+
+    private static func collectAXSheets(from root: AXUIElement) -> [AXUIElement] {
+        var sheets: [AXUIElement] = []
+        var sheetsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(root, "AXSheets" as CFString, &sheetsRef) == .success,
+           let found = sheetsRef as? [AXUIElement]
+        {
+            for sheet in found where !sheets.contains(where: { CFEqual($0, sheet) }) {
+                sheets.append(sheet)
+            }
+        }
+        var childrenRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(root, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let children = childrenRef as? [AXUIElement]
+        {
+            for child in children.prefix(12) where axRoleAndSubrole(of: child).role == "AXSheet" {
+                if !sheets.contains(where: { CFEqual($0, child) }) {
+                    sheets.append(child)
+                }
+            }
+        }
+        return sheets
+    }
+
+    @MainActor
+    private static func collectExtensionAndDetailRoots(for window: AXUIElement) -> (
+        detailSampleRoots: [AXUIElement],
+        appexRoots: [AXUIElement]
+    ) {
+        let appexEntries = runningSettingsExtensionAXApps()
+        var appexRoots: [AXUIElement] = appexEntries.flatMap { allSettingsWindows(for: $0.element) }
+        for entry in appexEntries {
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(entry.element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children.prefix(8) where !appexRoots.contains(where: { CFEqual($0, child) }) {
+                    appexRoots.append(child)
+                }
+            }
+        }
+        let detailSampleRoots = detailPaneSampleRoots(forWindow: window)
+        return (detailSampleRoots, appexRoots)
+    }
+
+    @MainActor
+    private static func enforceVisibleLockedSwitches(
+        roots: [AXUIElement],
+        windowFrame: CGRect? = nil,
+        parsedRules: [ShieldProtectionPolicy.ParsedSettingsRule],
+        forceImmediate: Bool = false
+    ) {
+        let switchRules = parsedRules.filter { $0.mode == .lockOn || $0.mode == .lockOff }
+        guard !switchRules.isEmpty else { return }
+
+        var queue: [(element: AXUIElement, depth: Int)] = roots.map { ($0, 0) }
+        var visitedElements: [AXUIElement] = []
+        var visitedCount = 0
+
+        while !queue.isEmpty && visitedCount < 450 {
+            let (elem, depth) = queue.removeFirst()
+            if visitedElements.contains(where: { CFEqual($0, elem) }) {
+                continue
+            }
+            visitedElements.append(elem)
+            visitedCount += 1
+
+            let (role, subrole) = axRoleAndSubrole(of: elem)
+            if role == "AXCheckBox" || subrole == "AXSwitch" {
+                let labels = collectControlAndRowLabels(for: elem, maxHops: 4)
+                if let matchedRule = switchRules.first(where: { rule in
+                    matchesNormalizedTerms(
+                        labels,
+                        terms: ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: rule.target)
+                    )
+                }),
+                   isAXElementEnabled(elem),
+                   isAXElementVisible(elem, within: windowFrame)
+                {
+                    let switchOn = isAXToggleOn(elem)
+                    switch matchedRule.mode {
+                    case .lockOn:
+                        if !switchOn,
+                           forceImmediate || shouldPerformDebouncedControlAction(key: "switch:\(matchedRule.rawEntry)", cooldown: 4.0)
+                        {
+                            _ = AXUIElementPerformAction(elem, kAXPressAction as CFString)
+                        }
+                    case .lockOff:
+                        if switchOn,
+                           forceImmediate || shouldPerformDebouncedControlAction(key: "switch:\(matchedRule.rawEntry)", cooldown: 4.0)
+                        {
+                            _ = AXUIElementPerformAction(elem, kAXPressAction as CFString)
+                        }
+                    case .block, .lockValue, .trapClose:
+                        break
+                    }
+                }
+            }
+
+            guard depth < 18 else { continue }
+            for child in axVisibleOrDirectChildren(of: elem, maxCount: 40) {
+                queue.append((child, depth + 1))
+            }
+        }
+    }
+
+    @MainActor
+    private static func enforceVisibleLockedValues(
+        roots: [AXUIElement],
+        windowFrame: CGRect? = nil,
+        parsedRules: [ShieldProtectionPolicy.ParsedSettingsRule],
+        forceImmediate: Bool = false
+    ) {
+        _ = inspectVisibleValueControls(
+            roots: roots,
+            windowFrame: windowFrame,
+            parsedRules: parsedRules,
+            applyFix: true,
+            forceImmediate: forceImmediate
+        )
+    }
+
+    @MainActor
+    private static func hasViolatedLockedValue(
+        in roots: [AXUIElement],
+        windowFrame: CGRect? = nil,
+        parsedRules: [ShieldProtectionPolicy.ParsedSettingsRule]
+    ) -> Bool {
+        inspectVisibleValueControls(
+            roots: roots,
+            windowFrame: windowFrame,
+            parsedRules: parsedRules,
+            applyFix: false,
+            forceImmediate: false
+        )
+    }
+
+    @MainActor
+    private static func inspectVisibleValueControls(
+        roots: [AXUIElement],
+        windowFrame: CGRect? = nil,
+        parsedRules: [ShieldProtectionPolicy.ParsedSettingsRule],
+        applyFix: Bool,
+        forceImmediate: Bool = false
+    ) -> Bool {
+        let valueRules = parsedRules.filter { rule in
+            rule.mode == .lockValue && !(rule.lockedValue?.isEmpty ?? true)
+        }
+        guard !valueRules.isEmpty else { return false }
+
+        let aliases = ScreenTimeLocalizationCatalog.valueAliasesDictionary()
+        let unrestrictedTerms = ScreenTimeLocalizationCatalog.normalizedValueTerms(forValue: "unrestricted")
+
+        var foundViolation = false
+        var queue: [(element: AXUIElement, depth: Int)] = roots.map { ($0, 0) }
+        var visitedElements: [AXUIElement] = []
+        var visitedCount = 0
+
+        while !queue.isEmpty && visitedCount < 450 {
+            let (elem, depth) = queue.removeFirst()
+            if visitedElements.contains(where: { CFEqual($0, elem) }) {
+                continue
+            }
+            visitedElements.append(elem)
+            visitedCount += 1
+
+            let role = axRoleAndSubrole(of: elem).role
+
+            if role == "AXPopUpButton" || role == "AXMenuButton" {
+                let labels = collectControlAndRowLabels(for: elem, maxHops: 4)
+                if let matchedRule = valueRules.first(where: { rule in
+                    matchesNormalizedTerms(
+                        labels,
+                        terms: ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: rule.target)
+                    )
+                }),
+                    let lockedValue = matchedRule.lockedValue,
+                    let currentValue = readAXControlValue(of: elem),
+                    !ShieldProtectionPolicy.isLockedValueSatisfied(
+                        currentValue: currentValue,
+                        lockedValue: lockedValue,
+                        additionalAliases: aliases
+                    )
+                {
+                    foundViolation = true
+                    if !applyFix {
+                        return true
+                    }
+                    if isAXElementEnabled(elem),
+                       isAXElementVisible(elem, within: windowFrame),
+                       forceImmediate || shouldPerformDebouncedControlAction(key: "value:\(matchedRule.rawEntry)", cooldown: 4.0)
+                    {
+                        selectLockedMenuItem(onPopUpButton: elem, lockedValue: lockedValue, aliases: aliases)
+                    }
+                }
+            } else if role == "AXRadioGroup" || role == "AXGroup" {
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let directChildren = childrenRef as? [AXUIElement]
+                {
+                    let radios = directChildren.filter { axRoleAndSubrole(of: $0).role == "AXRadioButton" }
+                    if radios.count >= 2 {
+                        let contextLabels = collectControlAndRowLabels(for: elem, maxHops: 4)
+                        let radioLabelsList = radios.map { directAXStrings(from: $0) }
+                        let allRadioLabels = radioLabelsList.flatMap { $0 }
+
+                        if let matchedRule = valueRules.first(where: { rule in
+                            guard let lockedValue = rule.lockedValue else { return false }
+                            let targetMatches = matchesNormalizedTerms(
+                                contextLabels,
+                                terms: ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: rule.target)
+                            )
+                            let hasLockedOption = radioLabelsList.contains {
+                                $0.contains {
+                                    ShieldProtectionPolicy.isLockedValueSatisfied(
+                                        currentValue: $0,
+                                        lockedValue: lockedValue,
+                                        additionalAliases: aliases
+                                    )
+                                }
+                            }
+                            let hasUnrestrictedOption = matchesNormalizedTerms(allRadioLabels, terms: unrestrictedTerms)
+                            return targetMatches || (hasLockedOption && hasUnrestrictedOption)
+                        }),
+                            let lockedValue = matchedRule.lockedValue
+                        {
+                            let currentlySelectedSatisfied = radios.contains { radio in
+                                guard isAXToggleOn(radio) else { return false }
+                                return directAXStrings(from: radio).contains {
+                                    ShieldProtectionPolicy.isLockedValueSatisfied(
+                                        currentValue: $0,
+                                        lockedValue: lockedValue,
+                                        additionalAliases: aliases
+                                    )
+                                }
+                            }
+                            if !currentlySelectedSatisfied {
+                                foundViolation = true
+                                if !applyFix {
+                                    return true
+                                }
+                                if let targetRadio = preferredMatchingOption(
+                                    in: radios,
+                                    lockedValue: lockedValue,
+                                    aliases: aliases
+                                ),
+                                   isAXElementEnabled(targetRadio),
+                                   isAXElementVisible(targetRadio, within: windowFrame),
+                                   forceImmediate || shouldPerformDebouncedControlAction(key: "value:\(matchedRule.rawEntry)", cooldown: 4.0)
+                                {
+                                    _ = AXUIElementPerformAction(targetRadio, kAXPressAction as CFString)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            guard depth < 18 else { continue }
+            for child in axVisibleOrDirectChildren(of: elem, maxCount: 40) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return foundViolation
+    }
+
+    private static func selectLockedMenuItem(
+        onPopUpButton popUp: AXUIElement,
+        lockedValue: String,
+        aliases: [String: [String]]
+    ) {
+        guard AXUIElementPerformAction(popUp, kAXPressAction as CFString) == .success else {
+            return
+        }
+        var menuItems: [AXUIElement] = []
+        var menuElements: [AXUIElement] = []
+        var q: [(element: AXUIElement, depth: Int)] = [(popUp, 0)]
+        var visited = 0
+        while !q.isEmpty && visited < 48 {
+            let (el, d) = q.removeFirst()
+            visited += 1
+            let r = axRoleAndSubrole(of: el).role
+            if r == "AXMenu" {
+                menuElements.append(el)
+            } else if r == "AXMenuItem" {
+                menuItems.append(el)
+            }
+            guard d < 3 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children.prefix(24) {
+                    q.append((child, d + 1))
+                }
+            }
+        }
+
+        if let targetItem = preferredMatchingOption(in: menuItems, lockedValue: lockedValue, aliases: aliases) {
+            _ = AXUIElementPerformAction(targetItem, kAXPressAction as CFString)
+        } else {
+            for menu in menuElements {
+                _ = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
+            }
+            _ = AXUIElementPerformAction(popUp, kAXCancelAction as CFString)
+        }
+    }
+
+    private static func preferredMatchingOption(
+        in elements: [AXUIElement],
+        lockedValue: String,
+        aliases: [String: [String]]
+    ) -> AXUIElement? {
+        let exactTerms = ScreenTimeLocalizationCatalog.normalizedValueTerms(forValue: lockedValue)
+        if let exact = elements.first(where: { el in
+            matchesNormalizedTerms(directAXStrings(from: el), terms: exactTerms)
+        }) {
+            return exact
+        }
+        return elements.first { el in
+            directAXStrings(from: el).contains {
+                ShieldProtectionPolicy.isLockedValueSatisfied(
+                    currentValue: $0,
+                    lockedValue: lockedValue,
+                    additionalAliases: aliases
+                )
+            }
+        }
+    }
+
+    public static func matchedBlockedScreenTimeSubPane(
+        headingTexts: [String],
+        visibleTexts: [String],
+        hasOpenSheet: Bool,
+        blockedRules: [ShieldProtectionPolicy.ParsedSettingsRule]
+    ) -> String? {
+        let relevantRules = blockedRules.filter { $0.mode == .block && $0.target != "apple account sign out" }
+        guard !relevantRules.isEmpty else { return nil }
+
+        let headingNormalized = headingTexts
+            .map(ShieldProtectionPolicy.normalizeMatchText)
+            .filter { !$0.isEmpty }
+        let visibleNormalized = visibleTexts
+            .map(ShieldProtectionPolicy.normalizeMatchText)
+            .filter { !$0.isEmpty }
+
+        let overviewMarkers = [
+            "downtime",
+            "app limits",
+            "always allowed",
+            "screen distance",
+            "communication limits",
+            "communication safety",
+        ]
+        let overviewCount = overviewMarkers.filter { marker in
+            visibleNormalized.contains { $0 == marker || $0.contains(marker) }
+        }.count
+
+        // When browsing the main Screen Time overview (and no sheet is open), never trigger a sub-pane lock.
+        guard overviewCount < 3 || hasOpenSheet else {
+            return nil
+        }
+
+        // When browsing the Content & Privacy hub (listing child rows/sections without entering a leaf pane), never trigger a sub-pane lock.
+        let contentPrivacyHubMarkers = [
+            "store web siri and game center content",
+            "app store media web and games",
+            "app and feature restrictions",
+            "preference restrictions",
+            "intelligence and siri",
+            "content restrictions",
+            "store restrictions",
+        ]
+        let contentPrivacyHubCount = contentPrivacyHubMarkers.filter { marker in
+            visibleNormalized.contains { $0 == marker || $0.contains(marker) }
+        }.count
+        guard contentPrivacyHubCount < 2 || hasOpenSheet else {
+            return nil
+        }
+
+        let subPaneUniqueMarkers: [String: [String]] = [
+            "downtime": ["block at downtime", "every day", "scheduled downtime"],
+            "app limits": ["add limit", "block at end of limit"],
+            "always allowed": ["choose apps to allow at all times", "allowed apps"],
+            "communication limits": ["during screen time", "during allowed screen time", "manage contacts"],
+            "store, web, siri & game center content": [
+                "allow app installations",
+                "limit adult websites",
+                "allowed websites",
+                "music podcasts news",
+            ],
+            "preference restrictions": [
+                "allow passcode changes",
+                "allow account changes",
+                "passcode and face id",
+                "allow background activity",
+            ],
+        ]
+
+        for rule in relevantRules {
+            let terms = ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: rule.target)
+            let matchesHeading = matchesNormalizedTerms(headingNormalized, terms: terms)
+            let uniqueMarkers = subPaneUniqueMarkers[rule.target] ?? []
+            let matchesUniqueBody = !uniqueMarkers.isEmpty && matchesNormalizedTerms(visibleNormalized, terms: uniqueMarkers)
+            if matchesHeading || matchesUniqueBody {
+                return rule.target
+            }
+        }
+
+        return nil
+    }
+
+    @MainActor
+    private static func detectOpenBlockedScreenTimeSubPane(
+        roots: [AXUIElement],
+        headerCandidates: [String],
+        mainWindow: AXUIElement,
+        appexWindows: [AXUIElement],
+        blockedRules: [ShieldProtectionPolicy.ParsedSettingsRule]
+    ) -> String? {
+        let relevantRules = blockedRules.filter { $0.mode == .block && $0.target != "apple account sign out" }
+        guard !relevantRules.isEmpty else { return nil }
+
+        let winFrame = windowFrame(of: mainWindow)
+        var visibleTexts: [String] = []
+        var headingTexts: [String] = headerCandidates
+        var seenText = Set<String>()
+        var queue: [(element: AXUIElement, depth: Int)] = roots.map { ($0, 0) }
+        var visitedElements: [AXUIElement] = []
+        var visitedCount = 0
+
+        while !queue.isEmpty && visitedCount < 350 {
+            let (elem, depth) = queue.removeFirst()
+            if visitedElements.contains(where: { CFEqual($0, elem) }) {
+                continue
+            }
+            visitedElements.append(elem)
+            visitedCount += 1
+
+            let role = axRoleAndSubrole(of: elem).role
+            let isInTopHeaderBand: Bool = if role == "AXSheet" {
+                true
+            } else if role == "AXHeading" {
+                winFrame.map { frame in
+                    (elementPosition(of: elem)?.y ?? .greatestFiniteMagnitude) <= frame.minY + 115
+                } ?? true
+            } else {
+                false
+            }
+
+            for str in directAXStrings(from: elem) {
+                let norm = ShieldProtectionPolicy.normalizeMatchText(str)
+                guard !norm.isEmpty else { continue }
+                if seenText.insert(norm).inserted {
+                    visibleTexts.append(str)
+                }
+                if isInTopHeaderBand && !headingTexts.contains(where: { $0.caseInsensitiveCompare(str) == .orderedSame }) {
+                    headingTexts.append(str)
+                }
+            }
+
+            guard depth < 16 else { continue }
+            for child in axVisibleOrDirectChildren(of: elem, maxCount: 32) {
+                queue.append((child, depth + 1))
+            }
+        }
+
+        let hasOpenSheet = !collectAXSheets(from: mainWindow).isEmpty
+            || appexWindows.contains { !collectAXSheets(from: $0).isEmpty }
+
+        guard let matchedTarget = matchedBlockedScreenTimeSubPane(
+            headingTexts: headingTexts,
+            visibleTexts: visibleTexts,
+            hasOpenSheet: hasOpenSheet,
+            blockedRules: relevantRules
+        ) else {
+            return nil
+        }
+
+        var dismissed = pressBackOrDismissButton(inWindow: mainWindow)
+        for appexWin in appexWindows {
+            if pressBackOrDismissButton(inWindow: appexWin) {
+                dismissed = true
+            }
+        }
+        return dismissed ? nil : matchedTarget
+    }
+
+    @MainActor
+    private static func unfocusElement(_ element: AXUIElement) {
+        _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanFalse)
+    }
+
+    private static func ruleMatchesControl(
+        _ rule: ShieldProtectionPolicy.ParsedSettingsRule,
+        controlStrings: [String],
+        headerCandidates: [String]
+    ) -> Bool {
+        if rule.target == "apple account sign out" {
+            let inAppleAccountPane = headerCandidates.contains { raw in
+                let h = raw.lowercased()
+                return h.contains("apple account") || h.contains("apple id")
+            }
+            guard inAppleAccountPane else { return false }
+            return controlStrings.contains { $0 == "sign out" || $0.hasPrefix("sign out") }
+        }
+        let terms = ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: rule.target)
+        return matchesNormalizedTerms(controlStrings, terms: terms)
+    }
+
+    @MainActor
+    private static func enforceSurgicalValueSelectionBlockIfNeeded(
+        chain: [AXUIElement],
+        isActivelyInteracting: Bool,
+        parsedRules: [ShieldProtectionPolicy.ParsedSettingsRule]
+    ) -> Bool {
+        guard isActivelyInteracting else { return false }
+        let valueRules = parsedRules.filter { $0.mode == .lockValue && !($0.lockedValue?.isEmpty ?? true) }
+        guard !valueRules.isEmpty else { return false }
+
+        let aliases = ScreenTimeLocalizationCatalog.valueAliasesDictionary()
+
+        if let menuItem = chain.first(where: { axRoleAndSubrole(of: $0).role == "AXMenuItem" }) {
+            let itemLabels = directAXStrings(from: menuItem)
+            guard !itemLabels.isEmpty else { return false }
+
+            var menuElem: AXUIElement?
+            var siblingItemLabels: [String] = []
+            if let menu = chain.first(where: { axRoleAndSubrole(of: $0).role == "AXMenu" }) {
+                menuElem = menu
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(menu, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let children = childrenRef as? [AXUIElement]
+                {
+                    for child in children.prefix(24) where axRoleAndSubrole(of: child).role == "AXMenuItem" {
+                        siblingItemLabels.append(contentsOf: directAXStrings(from: child))
+                    }
+                }
+            }
+            let parentControlLabels: [String] = chain
+                .first(where: {
+                    let role = axRoleAndSubrole(of: $0).role
+                    return role == "AXPopUpButton" || role == "AXMenuButton"
+                })
+                .map { collectControlAndRowLabels(for: $0, maxHops: 4) } ?? []
+
+            for rule in valueRules {
+                guard let lockedValue = rule.lockedValue else { continue }
+                let targetMatches = matchesNormalizedTerms(
+                    parentControlLabels,
+                    terms: ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: rule.target)
+                )
+                let menuHasLockedOption = siblingItemLabels.contains {
+                    ShieldProtectionPolicy.isLockedValueSatisfied(
+                        currentValue: $0,
+                        lockedValue: lockedValue,
+                        additionalAliases: aliases
+                    )
+                }
+                guard targetMatches || menuHasLockedOption else { continue }
+                let itemSatisfied = itemLabels.contains {
+                    ShieldProtectionPolicy.isLockedValueSatisfied(
+                        currentValue: $0,
+                        lockedValue: lockedValue,
+                        additionalAliases: aliases
+                    )
+                }
+                if !itemSatisfied {
+                    unfocusElement(menuItem)
+                    if let menuElem {
+                        _ = AXUIElementPerformAction(menuElem, kAXCancelAction as CFString)
+                    }
+                    lastTamperControlTrigger = (Date(), "Locked Option Value (\(rule.target))")
+                    return true
+                }
+            }
+        }
+
+        if let radioElem = chain.first(where: { axRoleAndSubrole(of: $0).role == "AXRadioButton" }) {
+            let radioLabels = directAXStrings(from: radioElem)
+            guard !radioLabels.isEmpty else { return false }
+            let rowLabels = collectControlAndRowLabels(for: radioElem, maxHops: 4)
+            var siblingRadioLabels: [String] = []
+            if let group = chain.first(where: {
+                let role = axRoleAndSubrole(of: $0).role
+                return role == "AXRadioGroup" || role == "AXGroup"
+            }) {
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(group, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let children = childrenRef as? [AXUIElement]
+                {
+                    for child in children.prefix(16) where axRoleAndSubrole(of: child).role == "AXRadioButton" {
+                        siblingRadioLabels.append(contentsOf: directAXStrings(from: child))
+                    }
+                }
+            }
+
+            for rule in valueRules {
+                guard let lockedValue = rule.lockedValue else { continue }
+                let targetMatches = matchesNormalizedTerms(
+                    rowLabels,
+                    terms: ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: rule.target)
+                )
+                let groupHasLockedOption = siblingRadioLabels.contains {
+                    ShieldProtectionPolicy.isLockedValueSatisfied(
+                        currentValue: $0,
+                        lockedValue: lockedValue,
+                        additionalAliases: aliases
+                    )
+                }
+                guard targetMatches || groupHasLockedOption else { continue }
+                let optionSatisfied = radioLabels.contains {
+                    ShieldProtectionPolicy.isLockedValueSatisfied(
+                        currentValue: $0,
+                        lockedValue: lockedValue,
+                        additionalAliases: aliases
+                    )
+                }
+                if !optionSatisfied {
+                    unfocusElement(radioElem)
+                    lastTamperControlTrigger = (Date(), "Locked Option Value (\(rule.target))")
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    @MainActor
+    private static func detectSurgicalControlTamper(
+        in window: AXUIElement?,
+        axApp: AXUIElement,
+        pid: pid_t,
+        blockedItems: Set<String>,
+        headerCandidates: [String] = [],
+        isSystemSettings: Bool = true
+    ) -> String? {
+        var inspectSeeds: [(element: AXUIElement, isFocused: Bool)] = []
+        if let hovered = hoveredSystemWideAXElement() {
+            inspectSeeds.append((hovered.element, false))
+        }
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+           let focused = focusedRef
+        {
+            let focusedAX = (focused as! AXUIElement)
+            if !inspectSeeds.contains(where: { CFEqual($0.element, focusedAX) }) {
+                inspectSeeds.append((focusedAX, true))
+            } else {
+                inspectSeeds = inspectSeeds.map { CFEqual($0.element, focusedAX) ? ($0.element, true) : $0 }
+            }
+        }
+        if isSystemSettings {
+            let systemWide = AXUIElementCreateSystemWide()
+            var sysFocusedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &sysFocusedRef) == .success,
+               let sysFocused = sysFocusedRef
+            {
+                let focusedAX = (sysFocused as! AXUIElement)
+                var focusedPID: pid_t = 0
+                if AXUIElementGetPid(focusedAX, &focusedPID) == .success,
+                   focusedPID != ProcessInfo.processInfo.processIdentifier
+                {
+                    if !inspectSeeds.contains(where: { CFEqual($0.element, focusedAX) }) {
+                        inspectSeeds.append((focusedAX, true))
+                    } else {
+                        inspectSeeds = inspectSeeds.map { CFEqual($0.element, focusedAX) ? ($0.element, true) : $0 }
+                    }
+                }
+            }
+        }
+
+        let mousePressed = NSEvent.pressedMouseButtons != 0
+
+        let wholePaneOnlyKeys: Set<String> = [
+            "privacy & security",
+            "accessibility",
+            "full disk access",
+            "app management",
+            "login items & extensions",
+            "login items",
+            "date & time",
+            "users & groups",
+            "startup disk",
+            "sharing",
+            "device management / profiles",
+            "profiles",
+            "device management",
+        ]
+        let parsedRules = blockedItems.compactMap(ShieldProtectionPolicy.parseSettingsRule).filter { rule in
+            guard rule.target.count >= 3 else { return false }
+            if rule.mode == .block && wholePaneOnlyKeys.contains(rule.target) {
+                return false
+            }
+            if !isSystemSettings && ShieldProtectionPolicy.systemSettingsOnlyTargets.contains(rule.target) {
+                return false
+            }
+            return true
+        }
+
+        let now = Date()
+
+        for (seed, isFocused) in inspectSeeds {
+            let isActivelyInteracting = isFocused || mousePressed
+            let chain = ancestorChain(from: seed, maxHops: 10)
+            let directSeedTexts = extractCleanLabels(from: seed, maxNodes: 6, maxDepth: 2)
+            let (rowContainer, containerTexts) = collectRowAncestorInfo(
+                from: chain,
+                directSeedTexts: directSeedTexts
+            )
+
+            let switchElem = chain.first(where: {
+                let (role, subrole) = axRoleAndSubrole(of: $0)
+                return role == "AXCheckBox" || subrole == "AXSwitch"
+            }) ?? rowContainer.flatMap { findSwitchInSubtree(of: $0) }
+
+            if enforceSurgicalValueSelectionBlockIfNeeded(
+                chain: chain,
+                isActivelyInteracting: isActivelyInteracting,
+                parsedRules: parsedRules
+            ) {
+                continue
+            }
+
+            if let switchElem {
+                let switchOn = isAXToggleOn(switchElem)
+                let switchStrings = directAXStrings(from: switchElem)
+                if isCoreGuardMentioned(in: switchStrings) || isCoreGuardMentioned(in: containerTexts) {
+                    if switchOn {
+                        lastTamperControlTrigger = (now, "CoreGuard Permission Switch (Locked ON)")
+                        if isActivelyInteracting {
+                            unfocusElement(switchElem)
+                            return "CoreGuard Permission Switch"
+                        }
+                    } else {
+                        // Switch is currently OFF: user is enabling CoreGuard permission -> allow and permit password popup.
+                        lastLegitimatePermissionInteractionAt = now
+                        return nil
+                    }
+                }
+
+                let controlStrings = switchStrings + containerTexts
+                if let matchedRule = parsedRules.first(where: { rule in
+                    ruleMatchesControl(rule, controlStrings: controlStrings, headerCandidates: headerCandidates)
+                }) {
+                    switch matchedRule.mode {
+                    case .block:
+                        lastTamperControlTrigger = (now, "Blocked Switch (\(matchedRule.target))")
+                        if isActivelyInteracting {
+                            unfocusElement(switchElem)
+                            return "Blocked Settings Switch (\(matchedRule.target))"
+                        }
+                    case .lockOn:
+                        if switchOn {
+                            lastTamperControlTrigger = (now, "Locked-ON Switch (\(matchedRule.target))")
+                            // Flip-back is handled seamlessly by enforceVisibleLockedSwitches without closing System Settings.
+                            return nil
+                        } else {
+                            lastLegitimatePermissionInteractionAt = now
+                            return nil
+                        }
+                    case .lockOff:
+                        if !switchOn {
+                            lastTamperControlTrigger = (now, "Locked-OFF Switch (\(matchedRule.target))")
+                            return nil
+                        } else {
+                            lastLegitimatePermissionInteractionAt = now
+                            return nil
+                        }
+                    case .trapClose:
+                        lastTamperControlTrigger = (now, "Trap Mode Control Clicked (\(matchedRule.target))")
+                        if isActivelyInteracting {
+                            unfocusElement(switchElem)
+                            NSRunningApplication(processIdentifier: pid)?.terminate()
+                            return "Trap Mode Control Clicked (\(matchedRule.target))"
+                        }
+                    case .lockValue:
+                        return nil
+                    }
+                }
+
+                // Another app's switch (not CoreGuard and not locked): record legitimate interaction so its auth popup works.
+                lastLegitimatePermissionInteractionAt = now
+            }
+
+            if let btnElem = chain.first(where: { axRoleAndSubrole(of: $0).role == "AXButton" }) {
+                let btnStrings = directAXStrings(from: btnElem)
+                let looksLikeRemoveButton = btnStrings.contains { s in
+                    let lower = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return lower == "-" || lower.contains("remove") || lower.contains("delete")
+                }
+                if looksLikeRemoveButton {
+                    let removeCheckRoots: [AXUIElement] = if let window {
+                        [window] + detailPaneSampleRoots(forWindow: window)
+                    } else {
+                        chain.last.map { [$0] } ?? []
+                    }
+                    if hasSelectedCoreGuardRow(in: removeCheckRoots) {
+                        lastTamperControlTrigger = (now, "CoreGuard Permission Removal")
+                        if isActivelyInteracting {
+                            unfocusElement(btnElem)
+                            return "CoreGuard Permission Removal"
+                        }
+                    } else {
+                        lastLegitimatePermissionInteractionAt = now
+                    }
+                }
+            }
+
+            // Block any matching button, pop-up, menu item, tab, link, or row-sized navigation item when clicked/focused
+            if !parsedRules.isEmpty {
+                let targetElem = chain.first(where: {
+                    let role = axRoleAndSubrole(of: $0).role
+                    return role == "AXButton"
+                        || role == "AXPopUpButton"
+                        || role == "AXMenuItem"
+                        || role == "AXTab"
+                        || role == "AXRadioButton"
+                        || role == "AXLink"
+                }) ?? rowContainer ?? (isRowOrControlSized(seed) ? seed : nil)
+
+                if let targetElem {
+                    let controlStrings = directAXStrings(from: targetElem) + containerTexts
+                    if let matchedRule = parsedRules.first(where: { rule in
+                        (rule.mode == .block || rule.mode == .trapClose)
+                            && ruleMatchesControl(rule, controlStrings: controlStrings, headerCandidates: headerCandidates)
+                    }) {
+                        if matchedRule.mode == .trapClose {
+                            lastTamperControlTrigger = (now, "Trap Mode Control Clicked (\(matchedRule.target))")
+                            if isActivelyInteracting {
+                                unfocusElement(targetElem)
+                                NSRunningApplication(processIdentifier: pid)?.terminate()
+                                return "Trap Mode Control Clicked (\(matchedRule.target))"
+                            }
+                        } else {
+                            lastTamperControlTrigger = (now, "Blocked Control (\(matchedRule.target))")
+                            if isActivelyInteracting {
+                                unfocusElement(targetElem)
+                                return "Blocked Settings Control (\(matchedRule.target))"
+                            }
+                        }
+                    }
+
+                    if isSystemSettings,
+                       axRoleAndSubrole(of: targetElem).role == "AXButton",
+                       parsedRules.contains(where: { $0.mode == .lockOn && $0.target == "app & website activity" }),
+                       matchesNormalizedTerms(
+                           controlStrings,
+                           terms: ["turn off app and website activity", "turn off screen time"]
+                       )
+                    {
+                        lastTamperControlTrigger = (now, "Blocked Control (turn off app & website activity)")
+                        if isActivelyInteracting {
+                            unfocusElement(targetElem)
+                            return "Blocked Settings Control (turn off app & website activity)"
+                        }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    public static func isInterceptedKeyCode(_ keyCode: Int64) -> Bool {
+        switch keyCode {
+        case 36, 49, 51, 76, 117, 123, 124, 125, 126:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Synchronously evaluates whether a discrete mouse click (at Quartz coordinates) or activation/arrow key
+    /// should be swallowed by `CGEventTap` before the target window receives it.
+    @MainActor
+    public static func evaluateInputEventBlock(
+        atQuartzLocation location: CGPoint?,
+        keyCode: Int64?,
+        isSystemSettings: Bool,
+        blockedSettingsItems: Set<String>
+    ) -> InputInterceptionDecision {
+        guard isAccessibilityGranted() else {
+            return InputInterceptionDecision(shouldBlock: false)
+        }
+        if let keyCode, !isInterceptedKeyCode(keyCode) {
+            return InputInterceptionDecision(shouldBlock: false)
+        }
+
+        let isArrowKey = keyCode.map { $0 >= 123 && $0 <= 126 } ?? false
+        let isDeleteKey = keyCode.map { $0 == 51 || $0 == 117 } ?? false
+        let isActivationKey = keyCode.map { $0 == 49 || $0 == 36 || $0 == 76 } ?? false
+        let isClick = (location != nil)
+
+        let systemWide = AXUIElementCreateSystemWide()
+        _ = AXUIElementSetMessagingTimeout(systemWide, 0.04)
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+
+        var seedElement: AXUIElement?
+        var seedPID: pid_t = 0
+
+        if let location {
+            var hitRef: AXUIElement?
+            if AXUIElementCopyElementAtPosition(systemWide, Float(location.x), Float(location.y), &hitRef) == .success,
+               let hit = hitRef,
+               AXUIElementGetPid(hit, &seedPID) == .success,
+               seedPID > 1,
+               seedPID != selfPID
+            {
+                seedElement = hit
+            }
+        } else {
+            var focusedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+               let focused = focusedRef
+            {
+                let focusedAX = (focused as! AXUIElement)
+                if AXUIElementGetPid(focusedAX, &seedPID) == .success,
+                   seedPID > 1,
+                   seedPID != selfPID
+                {
+                    seedElement = focusedAX
+                }
+            }
+            if seedElement == nil, let frontApp = NSWorkspace.shared.frontmostApplication,
+               frontApp.processIdentifier > 1,
+               frontApp.processIdentifier != selfPID
+            {
+                let axFront = AXUIElementCreateApplication(frontApp.processIdentifier)
+                _ = AXUIElementSetMessagingTimeout(axFront, 0.04)
+                var appFocusedRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(axFront, kAXFocusedUIElementAttribute as CFString, &appFocusedRef) == .success,
+                   let appFocused = appFocusedRef
+                {
+                    seedElement = (appFocused as! AXUIElement)
+                    seedPID = frontApp.processIdentifier
+                }
+            }
+        }
+
+        guard let seed = seedElement else {
+            return InputInterceptionDecision(shouldBlock: false)
+        }
+
+        let wholePaneOnlyKeys: Set<String> = [
+            "privacy & security",
+            "accessibility",
+            "full disk access",
+            "app management",
+            "login items & extensions",
+            "login items",
+            "date & time",
+            "users & groups",
+            "startup disk",
+            "sharing",
+            "device management / profiles",
+            "profiles",
+            "device management",
+        ]
+        let parsedRules = blockedSettingsItems.compactMap(ShieldProtectionPolicy.parseSettingsRule).filter { rule in
+            guard rule.target.count >= 3 else { return false }
+            if rule.mode == .block && wholePaneOnlyKeys.contains(rule.target) {
+                return false
+            }
+            if !isSystemSettings && ShieldProtectionPolicy.systemSettingsOnlyTargets.contains(rule.target) {
+                return false
+            }
+            return true
+        }
+
+        let chain = ancestorChain(from: seed, maxHops: 14)
+        let directSeedTexts = extractCleanLabels(from: seed, maxNodes: 6, maxDepth: 2)
+        let (rowContainer, containerTexts) = collectRowAncestorInfo(
+            from: chain,
+            directSeedTexts: directSeedTexts
+        )
+
+        let samePIDChain = chain.filter {
+            var p: pid_t = 0
+            return AXUIElementGetPid($0, &p) == .success && p == seedPID && axRoleAndSubrole(of: $0).role != "AXApplication"
+        }
+        let scopeRoot = samePIDChain.first(where: {
+            let r = axRoleAndSubrole(of: $0).role
+            return r == "AXSheet" || r == "AXWindow"
+        }) ?? samePIDChain.last
+
+        var scopeRoots: [AXUIElement] = scopeRoot.map { [$0] } ?? []
+        if isSystemSettings, let settingsApp = runningSystemSettingsApp(),
+           let firstWin = allSettingsWindows(for: AXUIElementCreateApplication(settingsApp.processIdentifier)).first
+        {
+            if !scopeRoots.contains(where: { CFEqual($0, firstWin) }) {
+                scopeRoots.append(firstWin)
+            }
+        }
+
+        let switchElem = chain.first(where: {
+            let (role, subrole) = axRoleAndSubrole(of: $0)
+            return role == "AXCheckBox" || subrole == "AXSwitch"
+        }) ?? rowContainer.flatMap { findSwitchInSubtree(of: $0) }
+
+        let now = Date()
+
+        // 1. CoreGuard self-protection in System Settings (Accessibility, FDA, App Management, Login Items)
+        if isSystemSettings {
+            if let switchElem {
+                let switchOn = isAXToggleOn(switchElem)
+                let switchStrings = directAXStrings(from: switchElem)
+                if isCoreGuardMentioned(in: switchStrings) || isCoreGuardMentioned(in: containerTexts) {
+                    if switchOn {
+                        if isClick || isActivationKey || isDeleteKey {
+                            lastTamperControlTrigger = (now, "CoreGuard Permission Switch (Locked ON)")
+                            return InputInterceptionDecision(shouldBlock: true, reason: "CoreGuard Permission Switch")
+                        }
+                        return InputInterceptionDecision(shouldBlock: false)
+                    } else {
+                        lastLegitimatePermissionInteractionAt = now
+                        return InputInterceptionDecision(shouldBlock: false)
+                    }
+                }
+            }
+
+            if isDeleteKey && hasSelectedCoreGuardRow(in: scopeRoots) {
+                lastTamperControlTrigger = (now, "CoreGuard Permission Removal")
+                return InputInterceptionDecision(shouldBlock: true, reason: "CoreGuard Permission Removal")
+            }
+
+            if (isClick || isActivationKey),
+               let btnElem = chain.first(where: { axRoleAndSubrole(of: $0).role == "AXButton" })
+            {
+                let btnStrings = directAXStrings(from: btnElem)
+                let looksLikeRemoveButton = btnStrings.contains { s in
+                    let lower = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return lower == "-" || lower.contains("remove") || lower.contains("delete")
+                }
+                if looksLikeRemoveButton {
+                    if hasSelectedCoreGuardRow(in: scopeRoots) {
+                        lastTamperControlTrigger = (now, "CoreGuard Permission Removal")
+                        return InputInterceptionDecision(shouldBlock: true, reason: "CoreGuard Permission Removal")
+                    } else {
+                        lastLegitimatePermissionInteractionAt = now
+                    }
+                }
+            }
+        }
+
+        // 2. Locked-Value rules (.lockValue, e.g. Web Content -> Limit Adult Websites)
+        if enforceSurgicalValueSelectionBlockIfNeeded(
+            chain: chain,
+            isActivelyInteracting: isClick || isActivationKey || isArrowKey,
+            parsedRules: parsedRules
+        ) {
+            return InputInterceptionDecision(shouldBlock: true, reason: "Locked Option Value")
+        }
+
+        let valueRules = parsedRules.filter { $0.mode == .lockValue && !($0.lockedValue?.isEmpty ?? true) }
+        if !valueRules.isEmpty {
+            // Block Web Content "Customize..." button (Always Allow / Never Allow site whitelisting) at 0ms.
+            if isSystemSettings, (isClick || isActivationKey),
+               let btnElem = chain.first(where: {
+                   let r = axRoleAndSubrole(of: $0).role
+                   return r == "AXButton" || r == "AXLink"
+               })
+            {
+                let btnLabels = directAXStrings(from: btnElem)
+                var contextTexts = containerTexts
+                if let scopeRoot {
+                    collectTexts(from: scopeRoot, into: &contextTexts, maxNodes: 60, maxDepth: 6)
+                }
+                if shouldBlockWebContentCustomizeAction(
+                    buttonLabels: btnLabels,
+                    contextTexts: contextTexts,
+                    parsedRules: valueRules
+                ) {
+                    lastTamperControlTrigger = (now, "Web Content Customize Locked")
+                    return InputInterceptionDecision(shouldBlock: true, reason: "Web Content Customize Locked")
+                }
+            }
+
+            if (isArrowKey || isActivationKey),
+               let popUp = chain.first(where: {
+                   let r = axRoleAndSubrole(of: $0).role
+                   return r == "AXPopUpButton" || r == "AXMenuButton"
+               })
+            {
+                let labels = collectControlAndRowLabels(for: popUp, maxHops: 4)
+                if let matched = valueRules.first(where: { rule in
+                    matchesNormalizedTerms(labels, terms: ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: rule.target))
+                }),
+                   let lockedValue = matched.lockedValue,
+                   let currentValue = readAXControlValue(of: popUp),
+                   ShieldProtectionPolicy.isLockedValueSatisfied(
+                       currentValue: currentValue,
+                       lockedValue: lockedValue,
+                       additionalAliases: ScreenTimeLocalizationCatalog.valueAliasesDictionary()
+                   )
+                {
+                    return InputInterceptionDecision(shouldBlock: true, reason: "Locked Option Value (\(matched.target))")
+                }
+            }
+
+            // Prevent clicking Done/OK (or pressing Return/Enter) while a locked value control is in an unsatisfied state
+            if isSystemSettings, let scopeRoot {
+                let isDoneOrOKClick: Bool = if isClick || isActivationKey,
+                   let btnElem = chain.first(where: { axRoleAndSubrole(of: $0).role == "AXButton" })
+                {
+                    directAXStrings(from: btnElem).contains {
+                        let lower = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        return lower == "done" || lower == "ok"
+                    }
+                } else {
+                    false
+                }
+                let isConfirmKeyInSheet = (keyCode == 36 || keyCode == 76)
+                    && axRoleAndSubrole(of: scopeRoot).role == "AXSheet"
+                if (isDoneOrOKClick || isConfirmKeyInSheet),
+                   hasViolatedLockedValue(in: [scopeRoot], windowFrame: windowFrame(of: scopeRoot), parsedRules: valueRules)
+                {
+                    enforceVisibleLockedValues(roots: [scopeRoot], windowFrame: windowFrame(of: scopeRoot), parsedRules: valueRules)
+                    return InputInterceptionDecision(shouldBlock: true, reason: "Locked Option Value Verification")
+                }
+            }
+        }
+
+        // 3. Locked Switches (.lockOn / .lockOff)
+        if let switchElem, !parsedRules.isEmpty {
+            let switchOn = isAXToggleOn(switchElem)
+            let switchStrings = directAXStrings(from: switchElem)
+            let controlStrings = switchStrings + containerTexts
+            if let matchedRule = parsedRules.first(where: { rule in
+                ruleMatchesControl(rule, controlStrings: controlStrings, headerCandidates: [])
+            }) {
+                switch matchedRule.mode {
+                case .block:
+                    if isClick || isActivationKey {
+                        lastTamperControlTrigger = (now, "Blocked Switch (\(matchedRule.target))")
+                        return InputInterceptionDecision(shouldBlock: true, reason: "Blocked Switch (\(matchedRule.target))")
+                    }
+                case .lockOn:
+                    if switchOn {
+                        if isClick || isActivationKey {
+                            lastTamperControlTrigger = (now, "Locked-ON Switch (\(matchedRule.target))")
+                            return InputInterceptionDecision(shouldBlock: true, reason: "Locked-ON Switch (\(matchedRule.target))")
+                        }
+                    } else {
+                        lastLegitimatePermissionInteractionAt = now
+                        return InputInterceptionDecision(shouldBlock: false)
+                    }
+                case .lockOff:
+                    if !switchOn {
+                        if isClick || isActivationKey {
+                            lastTamperControlTrigger = (now, "Locked-OFF Switch (\(matchedRule.target))")
+                            return InputInterceptionDecision(shouldBlock: true, reason: "Locked-OFF Switch (\(matchedRule.target))")
+                        }
+                    } else {
+                        lastLegitimatePermissionInteractionAt = now
+                        return InputInterceptionDecision(shouldBlock: false)
+                    }
+                case .trapClose:
+                    if isClick || isActivationKey {
+                        lastTamperControlTrigger = (now, "Trap Mode Control Clicked (\(matchedRule.target))")
+                        NSRunningApplication(processIdentifier: seedPID)?.terminate()
+                        return InputInterceptionDecision(
+                            shouldBlock: true,
+                            reason: "Trap Mode Control Clicked (\(matchedRule.target))"
+                        )
+                    }
+                case .lockValue:
+                    break
+                }
+            } else if isSystemSettings {
+                lastLegitimatePermissionInteractionAt = now
+            }
+        }
+
+        // 4. Screen Time turn-off button & explicit .block controls / rows
+        if isClick || isActivationKey, !parsedRules.isEmpty {
+            let targetElem = chain.first(where: {
+                let role = axRoleAndSubrole(of: $0).role
+                return role == "AXButton"
+                    || role == "AXPopUpButton"
+                    || role == "AXMenuButton"
+                    || role == "AXMenuItem"
+                    || role == "AXTab"
+                    || role == "AXRadioButton"
+                    || role == "AXLink"
+            }) ?? rowContainer ?? (isRowOrControlSized(seed) ? seed : nil)
+
+            if let targetElem {
+                let controlStrings = directAXStrings(from: targetElem) + containerTexts
+                if isSystemSettings,
+                   axRoleAndSubrole(of: targetElem).role == "AXButton",
+                   parsedRules.contains(where: { $0.mode == .lockOn && $0.target == "app & website activity" }),
+                   matchesNormalizedTerms(
+                       controlStrings,
+                       terms: ["turn off app and website activity", "turn off screen time"]
+                   )
+                {
+                    lastTamperControlTrigger = (now, "Blocked Control (turn off app & website activity)")
+                    return InputInterceptionDecision(shouldBlock: true, reason: "Turn Off App & Website Activity")
+                }
+
+                var headerCandidates: [String] = []
+                if isSystemSettings,
+                   let scopeRoot,
+                   parsedRules.contains(where: { $0.mode == .block && $0.target == "apple account sign out" })
+                {
+                    headerCandidates = collectSettingsWindowHeaderCandidates(from: scopeRoot, maxNodes: 30, maxDepth: 5)
+                }
+
+                if let matchedRule = parsedRules.first(where: { rule in
+                    (rule.mode == .block || rule.mode == .trapClose)
+                        && ruleMatchesControl(rule, controlStrings: controlStrings, headerCandidates: headerCandidates)
+                }) {
+                    if matchedRule.mode == .trapClose {
+                        lastTamperControlTrigger = (now, "Trap Mode Control Clicked (\(matchedRule.target))")
+                        NSRunningApplication(processIdentifier: seedPID)?.terminate()
+                        return InputInterceptionDecision(
+                            shouldBlock: true,
+                            reason: "Trap Mode Control Clicked (\(matchedRule.target))"
+                        )
+                    }
+                    lastTamperControlTrigger = (now, "Blocked Control (\(matchedRule.target))")
+                    return InputInterceptionDecision(shouldBlock: true, reason: "Blocked Control (\(matchedRule.target))")
+                }
+            }
+        }
+
+        return InputInterceptionDecision(shouldBlock: false)
+    }
+
+    public static func shouldBlockWebContentCustomizeAction(
+        buttonLabels: [String],
+        contextTexts: [String],
+        parsedRules: [ShieldProtectionPolicy.ParsedSettingsRule]
+    ) -> Bool {
+        guard parsedRules.contains(where: { $0.mode == .lockValue && $0.target == "web content" }) else {
+            return false
+        }
+        let normalizedButtons = buttonLabels
+            .map(ShieldProtectionPolicy.normalizeMatchText)
+            .filter { !$0.isEmpty }
+        let isCustomizeButton = normalizedButtons.contains { label in
+            label == "customize"
+                || label == "customize websites"
+                || label == "customize web content"
+                || label.hasPrefix("customize ")
+        }
+        guard isCustomizeButton else { return false }
+
+        var webContextTerms = ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: "web content")
+        for valueKey in ["limit adult websites", "allowed websites", "unrestricted"] {
+            webContextTerms.append(contentsOf: ScreenTimeLocalizationCatalog.normalizedValueTerms(forValue: valueKey))
+        }
+        return matchesNormalizedTerms(contextTexts, terms: webContextTerms)
+    }
+
+    @MainActor
+    public static func applyLockedScreenTimeSettingsInSystemSettings(
+        blockedSettingsItems: Set<String>,
+        openScreenTimeURL: @MainActor () -> Void
+    ) async -> ScreenTimeApplyResult {
+        guard isAccessibilityGranted() else {
+            return ScreenTimeApplyResult(
+                appliedItems: [],
+                summary: "Accessibility permission is required to apply Screen Time locks automatically."
+            )
+        }
+        let parsedRules = blockedSettingsItems.compactMap(ShieldProtectionPolicy.parseSettingsRule)
+        let activeRules = parsedRules.filter {
+            ($0.mode == .lockOn || $0.mode == .lockOff || $0.mode == .lockValue)
+                && ShieldProtectionPolicy.screenTimePresetTargets.contains($0.target)
+        }
+        guard !activeRules.isEmpty else {
+            return ScreenTimeApplyResult(
+                appliedItems: [],
+                summary: "Lock at least one Screen Time switch or option before applying."
+            )
+        }
+
+        let valueRules = activeRules.filter { $0.mode == .lockValue && $0.target == "web content" }
+        var appliedItems: [String] = []
+
+        @MainActor
+        func currentSettingsSnapshot(invalidateAppexCache: Bool) -> (
+            window: AXUIElement,
+            roots: [AXUIElement],
+            frame: CGRect?
+        )? {
+            if invalidateAppexCache {
+                cachedSettingsAppexPIDs = nil
+            }
+            guard let settingsApp = runningSystemSettingsApp(),
+                  let win = allSettingsWindows(for: AXUIElementCreateApplication(settingsApp.processIdentifier)).first
+            else {
+                return nil
+            }
+            let (detailRoots, appexRoots) = collectExtensionAndDetailRoots(for: win)
+            let roots = [win] + detailRoots + appexRoots
+            return (win, roots, windowFrame(of: win))
+        }
+
+        cachedSettingsAppexPIDs = nil
+        openScreenTimeURL()
+
+        var snapshot: (window: AXUIElement, roots: [AXUIElement], frame: CGRect?)?
+        for _ in 0 ..< 10 {
+            try? await Task.sleep(for: .milliseconds(250))
+            if let s = currentSettingsSnapshot(invalidateAppexCache: true), s.roots.count > 1 {
+                snapshot = s
+                break
+            }
+        }
+        if snapshot == nil {
+            snapshot = currentSettingsSnapshot(invalidateAppexCache: true)
+        }
+        guard let initial = snapshot else {
+            return ScreenTimeApplyResult(
+                appliedItems: [],
+                summary: "Opened Screen Time settings; wait for the window to finish loading, then retry."
+            )
+        }
+
+        // Pass 1: Enforce visible overview switches (App & Website Activity, Screen Distance, Communication Safety)
+        enforceVisibleLockedSwitches(
+            roots: initial.roots,
+            windowFrame: nil,
+            parsedRules: activeRules,
+            forceImmediate: true
+        )
+        appliedItems.append("Visible Screen Time switches")
+        try? await Task.sleep(for: .milliseconds(300))
+
+        let needsContentPrivacyOrWeb = activeRules.contains {
+            $0.target == "content & privacy" || $0.target == "web content"
+        }
+        if needsContentPrivacyOrWeb, var snap = currentSettingsSnapshot(invalidateAppexCache: true) {
+            let cpTerms = ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: "content & privacy")
+            if !hasMatchingSwitch(in: snap.roots, terms: cpTerms),
+               pressMatchingNavigationControl(in: snap.roots, terms: cpTerms)
+            {
+                try? await Task.sleep(for: .milliseconds(650))
+                if let refreshed = currentSettingsSnapshot(invalidateAppexCache: true) {
+                    snap = refreshed
+                }
+            }
+            enforceVisibleLockedSwitches(
+                roots: snap.roots,
+                windowFrame: nil,
+                parsedRules: activeRules,
+                forceImmediate: true
+            )
+            if hasMatchingSwitch(in: snap.roots, terms: cpTerms) {
+                appliedItems.append("Content & Privacy")
+            }
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+
+        var webContentVerified = valueRules.isEmpty
+        if !valueRules.isEmpty, var snap = currentSettingsSnapshot(invalidateAppexCache: true) {
+            let contentSubPaneTerms = ScreenTimeLocalizationCatalog.normalizedTerms(
+                forTarget: "store, web, siri & game center content"
+            )
+            let webContentTerms = ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: "web content")
+
+            if !hasMatchingValueControl(in: snap.roots, rules: valueRules),
+               pressMatchingNavigationControl(in: snap.roots, terms: contentSubPaneTerms)
+            {
+                try? await Task.sleep(for: .milliseconds(750))
+                if let refreshed = currentSettingsSnapshot(invalidateAppexCache: true) {
+                    snap = refreshed
+                }
+            }
+
+            if !hasMatchingValueControl(in: snap.roots, rules: valueRules),
+               pressMatchingNavigationControl(in: snap.roots, terms: webContentTerms)
+            {
+                try? await Task.sleep(for: .milliseconds(550))
+                if let refreshed = currentSettingsSnapshot(invalidateAppexCache: true) {
+                    snap = refreshed
+                }
+            }
+
+            if hasMatchingValueControl(in: snap.roots, rules: valueRules) {
+                if hasViolatedLockedValue(in: snap.roots, windowFrame: nil, parsedRules: valueRules) {
+                    enforceVisibleLockedValues(
+                        roots: snap.roots,
+                        windowFrame: nil,
+                        parsedRules: valueRules,
+                        forceImmediate: true
+                    )
+                    try? await Task.sleep(for: .milliseconds(300))
+                    if let refreshed = currentSettingsSnapshot(invalidateAppexCache: true) {
+                        snap = refreshed
+                    }
+                }
+
+                webContentVerified = !hasViolatedLockedValue(
+                    in: snap.roots,
+                    windowFrame: nil,
+                    parsedRules: valueRules
+                )
+                if webContentVerified {
+                    appliedItems.append("Web Content (Limit Adult Websites)")
+                    for sheet in ([snap.window] + snap.roots).flatMap(collectAXSheets(from:)) {
+                        _ = pressButton(matchingTitles: ["done", "ok"], in: sheet)
+                    }
+                }
+            }
+        }
+
+        if webContentVerified && !valueRules.isEmpty {
+            return ScreenTimeApplyResult(
+                appliedItems: appliedItems,
+                summary: "Applied and verified Screen Time switches and Web Content (Limit Adult Websites) in System Settings."
+            )
+        } else if !valueRules.isEmpty {
+            return ScreenTimeApplyResult(
+                appliedItems: appliedItems,
+                summary: "Enforced visible switches. Open Store, Web, Siri & Game Center Content -> Web Content once so Limit Adult Websites can be selected cleanly."
+            )
+        }
+        return ScreenTimeApplyResult(
+            appliedItems: appliedItems,
+            summary: "Applied and verified active Screen Time switch locks in System Settings."
+        )
+    }
+
+    private static func hasMatchingSwitch(in roots: [AXUIElement], terms: [String]) -> Bool {
+        var queue: [(element: AXUIElement, depth: Int)] = roots.map { ($0, 0) }
+        var visited = 0
+        while !queue.isEmpty && visited < 350 {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+            let (role, subrole) = axRoleAndSubrole(of: elem)
+            if role == "AXCheckBox" || subrole == "AXSwitch" {
+                if matchesNormalizedTerms(collectControlAndRowLabels(for: elem, maxHops: 4), terms: terms) {
+                    return true
+                }
+            }
+            guard depth < 16 else { continue }
+            for child in axVisibleOrDirectChildren(of: elem, maxCount: 32) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return false
+    }
+
+    @MainActor
+    private static func hasMatchingValueControl(
+        in roots: [AXUIElement],
+        rules: [ShieldProtectionPolicy.ParsedSettingsRule]
+    ) -> Bool {
+        let aliases = ScreenTimeLocalizationCatalog.valueAliasesDictionary()
+        let unrestrictedTerms = ScreenTimeLocalizationCatalog.normalizedValueTerms(forValue: "unrestricted")
+        var queue: [(element: AXUIElement, depth: Int)] = roots.map { ($0, 0) }
+        var visited = 0
+        while !queue.isEmpty && visited < 350 {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+            let role = axRoleAndSubrole(of: elem).role
+            if role == "AXPopUpButton" || role == "AXMenuButton" {
+                let labels = collectControlAndRowLabels(for: elem, maxHops: 4)
+                if rules.contains(where: {
+                    matchesNormalizedTerms(labels, terms: ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: $0.target))
+                }) {
+                    return true
+                }
+            } else if role == "AXRadioGroup" || role == "AXGroup" {
+                let children = axVisibleOrDirectChildren(of: elem, maxCount: 24)
+                let radios = children.filter { axRoleAndSubrole(of: $0).role == "AXRadioButton" }
+                if radios.count >= 2 {
+                    let allLabels = radios.flatMap { directAXStrings(from: $0) }
+                    let contextLabels = collectControlAndRowLabels(for: elem, maxHops: 4)
+                    let matches = rules.contains { rule in
+                        guard let lockedValue = rule.lockedValue else { return false }
+                        let targetOk = matchesNormalizedTerms(
+                            contextLabels,
+                            terms: ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: rule.target)
+                        )
+                        let hasLocked = allLabels.contains {
+                            ShieldProtectionPolicy.isLockedValueSatisfied(
+                                currentValue: $0,
+                                lockedValue: lockedValue,
+                                additionalAliases: aliases
+                            )
+                        }
+                        let hasUnrestricted = matchesNormalizedTerms(allLabels, terms: unrestrictedTerms)
+                        return targetOk || (hasLocked && hasUnrestricted)
+                    }
+                    if matches {
+                        return true
+                    }
+                }
+            }
+            guard depth < 16 else { continue }
+            for child in axVisibleOrDirectChildren(of: elem, maxCount: 32) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return false
+    }
+
+    private static func pressMatchingNavigationControl(
+        in roots: [AXUIElement],
+        terms: [String]
+    ) -> Bool {
+        var queue: [(element: AXUIElement, depth: Int)] = roots.map { ($0, 0) }
+        var visited = 0
+        var fallbackRow: AXUIElement?
+        while !queue.isEmpty && visited < 400 {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+            let (role, subrole) = axRoleAndSubrole(of: elem)
+            if role != "AXCheckBox", subrole != "AXSwitch" {
+                if role == "AXButton" || role == "AXLink" || role == "AXDisclosureTriangle" {
+                    let labels = directAXStrings(from: elem)
+                    if matchesNormalizedTerms(labels, terms: terms),
+                       AXUIElementPerformAction(elem, kAXPressAction as CFString) == .success
+                    {
+                        return true
+                    }
+                } else if (role == "AXRow" || role == "AXCell" || role == "AXGroup"),
+                          isRowOrControlSized(elem),
+                          countInteractivePeerControls(in: elem) < 2
+                {
+                    let labels = extractCleanLabels(from: elem, maxNodes: 8, maxDepth: 2)
+                    if matchesNormalizedTerms(labels, terms: terms), fallbackRow == nil {
+                        fallbackRow = elem
+                    }
+                }
+            }
+            guard depth < 16 else { continue }
+            for child in axVisibleOrDirectChildren(of: elem, maxCount: 32) {
+                queue.append((child, depth + 1))
+            }
+        }
+        if let fallbackRow {
+            return AXUIElementPerformAction(fallbackRow, kAXPressAction as CFString) == .success
+        }
+        return false
+    }
+
+    private static func pressCancelButton(in container: AXUIElement) -> Bool {
+        var cancelRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(container, kAXCancelButtonAttribute as CFString, &cancelRef) == .success,
+           let cancelBtn = cancelRef
+        {
+            if AXUIElementPerformAction(cancelBtn as! AXUIElement, kAXPressAction as CFString) == .success {
+                return true
+            }
+        }
+        return pressButton(matchingTitles: ["cancel"], in: container)
+    }
+
+    private static func pressButton(matchingTitles titles: Set<String>, in container: AXUIElement) -> Bool {
+        var queue: [(element: AXUIElement, depth: Int)] = [(container, 0)]
+        var visited = 0
+        while !queue.isEmpty && visited < 40 {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+            if axRoleAndSubrole(of: elem).role == "AXButton" {
+                let strings = directAXStrings(from: elem).map {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                }
+                if strings.contains(where: { titles.contains($0) }) {
+                    if AXUIElementPerformAction(elem, kAXPressAction as CFString) == .success {
+                        return true
+                    }
+                }
+            }
+            guard depth < 5 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children.prefix(16) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return false
+    }
+
+    @MainActor
+    private static func isTamperAuthPopupTriggered(
+        axSettingsApp: AXUIElement?,
+        headerCandidates: [String],
+        blockedItems: Set<String>,
+        allowProfilesPane: Bool
+    ) -> Bool {
+        let now = Date()
+        let lowerHeaders = headerCandidates.map { $0.lowercased() }
+        if !allowProfilesPane,
+           lowerHeaders.contains(where: { $0.contains("profiles") || $0.contains("device management") })
+        {
+            return true
+        }
+
+        if let trigger = lastTamperControlTrigger,
+           now.timeIntervalSince(trigger.timestamp) <= 5.0
+        {
+            if let legit = lastLegitimatePermissionInteractionAt, legit > trigger.timestamp {
+                return false
+            }
+            return true
+        }
+
+        if let legit = lastLegitimatePermissionInteractionAt,
+           now.timeIntervalSince(legit) <= 12.0
+        {
+            return false
+        }
+
+        guard let axSettingsApp else {
+            return false
+        }
+
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axSettingsApp, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focused = focusedRef
+        else {
+            return false
+        }
+
+        let chain = ancestorChain(from: focused as! AXUIElement, maxHops: 10)
+        let (_, containerTexts) = collectRowAncestorInfo(from: chain)
+
+        if let switchElem = chain.first(where: {
+            let (role, subrole) = axRoleAndSubrole(of: $0)
+            return role == "AXCheckBox" || subrole == "AXSwitch"
+        }) {
+            let switchOn = isAXToggleOn(switchElem)
+            let switchStrings = directAXStrings(from: switchElem)
+            if (isCoreGuardMentioned(in: switchStrings) || isCoreGuardMentioned(in: containerTexts)) && switchOn {
+                return true
+            }
+            let parsedRules = blockedItems.compactMap(ShieldProtectionPolicy.parseSettingsRule)
+            let controlStrings = switchStrings + containerTexts
+            if let matchedRule = parsedRules.first(where: { rule in
+                matchesNormalizedTerms(
+                    controlStrings,
+                    terms: ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: rule.target)
+                )
+            }) {
+                switch matchedRule.mode {
+                case .block, .trapClose: return true
+                case .lockOn: return switchOn
+                case .lockOff: return !switchOn
+                case .lockValue: return false
+                }
+            }
+        }
+
+        return false
+    }
+
+    @MainActor
+    private static func detectSettingsAdminSheetTamper(
+        in window: AXUIElement,
+        axApp: AXUIElement,
+        additionalRoots: [AXUIElement] = [],
+        headerCandidates: [String],
+        blockedItems: Set<String>,
+        allowProfilesPane: Bool,
+        allowAuthPopups: Bool
+    ) -> String? {
+        var sheets = collectAXSheets(from: window)
+        for root in additionalRoots {
+            for sheet in collectAXSheets(from: root) where !sheets.contains(where: { CFEqual($0, sheet) }) {
+                sheets.append(sheet)
+            }
+        }
+        guard !sheets.isEmpty else {
+            return nil
+        }
+
+        let parsedRules = blockedItems.compactMap(ShieldProtectionPolicy.parseSettingsRule)
+        var cancelledProtectedSheet = false
+
+        let hasWebContentValueRule = parsedRules.contains { $0.mode == .lockValue && $0.target == "web content" }
+        let limitAdultTerms = ScreenTimeLocalizationCatalog.normalizedValueTerms(forValue: "limit adult websites")
+
+        // First cancel any confirmation sheet belonging to an active locked rule (e.g. "Turn Off App & Website Activity...")
+        // or the Web Content "Customize Websites" (Always Allow / Never Allow) sub-sheet.
+        for sheet in sheets {
+            var sheetTexts: [String] = []
+            collectTexts(from: sheet, into: &sheetTexts, maxNodes: 30, maxDepth: 4)
+            let matchesRule = parsedRules.contains { rule in
+                matchesNormalizedTerms(
+                    sheetTexts,
+                    terms: ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: rule.target)
+                )
+            }
+            let isCustomizeWebsiteSheet = hasWebContentValueRule
+                && matchesNormalizedTerms(sheetTexts, terms: ["add website", "always allow", "never allow"])
+                && !matchesNormalizedTerms(sheetTexts, terms: limitAdultTerms)
+            if (matchesRule || isCustomizeWebsiteSheet), pressCancelButton(in: sheet) {
+                lastTamperControlTrigger = nil
+                cancelledProtectedSheet = true
+            }
+        }
+        if cancelledProtectedSheet {
+            return "System Settings Protected Confirmation Sheet"
+        }
+
+        guard !allowAuthPopups else {
+            return nil
+        }
+
+        guard isTamperAuthPopupTriggered(
+            axSettingsApp: axApp,
+            headerCandidates: headerCandidates,
+            blockedItems: blockedItems,
+            allowProfilesPane: allowProfilesPane
+        ) else {
+            return nil
+        }
+
+        for sheet in sheets {
+            if pressCancelButton(in: sheet) {
+                lastTamperControlTrigger = nil
+                return "System Settings Admin Unlock Popup"
+            }
+        }
+        return nil
+    }
+
+    private static func collectSettingsWindowHeaderCandidates(
+        from window: AXUIElement,
+        maxNodes: Int = 75,
+        maxDepth: Int = 7
+    ) -> [String] {
+        var detailCandidates: [String] = []
+        var sidebarCandidates: [String] = []
+        var seen = Set<String>()
+
+        func appendText(from element: AXUIElement, toSidebar: Bool) {
+            for attr in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
+                var ref: CFTypeRef?
+                if AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success,
+                   let raw = (ref as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   isMeaningfulControlLabel(raw),
+                   seen.insert(raw.lowercased()).inserted
+                {
+                    if toSidebar {
+                        sidebarCandidates.append(raw)
+                    } else {
+                        detailCandidates.append(raw)
+                    }
+                }
+            }
+        }
+
+        func collectSelectedRowTexts(from row: AXUIElement) {
+            var q: [(element: AXUIElement, depth: Int)] = [(row, 0)]
+            var rowVisited = 0
+            while !q.isEmpty && rowVisited < 12 {
+                let (el, d) = q.removeFirst()
+                rowVisited += 1
+                var roleRef: CFTypeRef?
+                let r = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success)
+                    ? (roleRef as? String ?? "")
+                    : ""
+                if r == "AXStaticText" || r == "AXHeading" || r == "AXRow" {
+                    appendText(from: el, toSidebar: true)
+                }
+                guard d < 3 else { continue }
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let children = childrenRef as? [AXUIElement]
+                {
+                    for child in children.prefix(8) {
+                        q.append((child, d + 1))
+                    }
+                }
+            }
+        }
+
+        // 1. Inspect right-hand ExtensionKit .appex detail pane roots & open sheets first so sub-panes
+        // like "Communication Limits" (under "Screen Time") appear before the left-sidebar parent category.
+        // Only treat headings in the top navigation band as page headers so mid-page section/row labels don't masquerade as active sub-panes.
+        let winFrame = windowFrame(of: window)
+        for detailRoot in detailPaneSampleRoots(forWindow: window) {
+            var dq: [(element: AXUIElement, depth: Int)] = [(detailRoot, 0)]
+            var dVisited = 0
+            while !dq.isEmpty && dVisited < 120 {
+                let (el, d) = dq.removeFirst()
+                dVisited += 1
+                let (role, _) = axRoleAndSubrole(of: el)
+                if role == "AXSheet" {
+                    appendText(from: el, toSidebar: false)
+                } else if role == "AXHeading" {
+                    let inTopBand = winFrame.map { frame in
+                        (elementPosition(of: el)?.y ?? .greatestFiniteMagnitude) <= frame.minY + 115
+                    } ?? true
+                    if inTopBand {
+                        appendText(from: el, toSidebar: false)
+                    }
+                }
+                guard d < 10 else { continue }
+                for child in axVisibleOrDirectChildren(of: el, maxCount: 20) {
+                    dq.append((child, d + 1))
+                }
+            }
+        }
+
+        // 2. Walk the window tree, putting toolbar/heading sub-pane titles into detailCandidates
+        // and left-sidebar AXOutline selections into sidebarCandidates.
+        var queue: [(element: AXUIElement, depth: Int, insideToolbar: Bool)] = [(window, 0, false)]
+        var visited = 0
+        while !queue.isEmpty && visited < maxNodes {
+            let (element, depth, insideToolbar) = queue.removeFirst()
+            visited += 1
+
+            var roleRef: CFTypeRef?
+            let role = (AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success)
+                ? (roleRef as? String ?? "")
+                : ""
+
+            if role == "AXOutline" {
+                var selectedRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(element, kAXSelectedRowsAttribute as CFString, &selectedRef) == .success,
+                   let selectedRows = selectedRef as? [AXUIElement]
+                {
+                    for row in selectedRows.prefix(4) {
+                        collectSelectedRowTexts(from: row)
+                    }
+                }
+                continue
+            }
+
+            let isHeaderRole = role == "AXHeading"
+                || (insideToolbar && (role == "AXStaticText" || role == "AXHeading"))
+            if isHeaderRole {
+                appendText(from: element, toSidebar: false)
+            }
+
+            guard depth < maxDepth else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                let childInsideToolbar = insideToolbar || role == "AXToolbar"
+                for child in children.prefix(20) {
+                    queue.append((child, depth + 1, childInsideToolbar))
+                }
+            }
+        }
+        return detailCandidates + sidebarCandidates
+    }
+
+    private static let managedBrowserBundleIDsLower: Set<String> = Set(
+        BrowserHardeningPolicy.managedBrowserBundleIdentifiers.map { $0.lowercased() }
+    ).union(["com.apple.safari"])
+
+    private static let chromiumBrowserBundleIDsLower: Set<String> = [
+        "com.microsoft.edgemac",
+        "com.google.chrome",
+        "com.brave.browser",
+    ]
+
+    private static let nonWebAreaChromeContainerRoles: Set<String> = [
+        "AXToolbar",
+        "AXTabGroup",
+        "AXMenuBar",
+        "AXMenu",
+        "AXButton",
+        "AXPopUpButton",
+        "AXTextField",
+        "AXComboBox",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXImage",
+        "AXStaticText",
+        "AXLink",
+        "AXHeading",
+        "AXScrollBar",
+        "AXList",
+        "AXTable",
+        "AXOutline",
+    ]
+
+    @MainActor
+    private static var manualAXEnabledPIDs: Set<pid_t> = []
+
+    public static func isManagedBrowserBundleID(_ bundleIdentifier: String?) -> Bool {
+        guard let raw = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty
+        else {
+            return false
+        }
+        return managedBrowserBundleIDsLower.contains(raw)
+    }
+
+    private static func isChromiumBrowserBundleID(_ bundleIdentifier: String?) -> Bool {
+        guard let raw = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty
+        else {
+            return false
+        }
+        return chromiumBrowserBundleIDsLower.contains(raw)
+    }
+
+    private static let appleSignatureCache = OSAllocatedUnfairLock(initialState: [String: Bool]())
+
+    public static func isVerifiedAppleSignedBundle(
+        at bundleURL: URL?,
+        expectedBundleIdentifier: String
+    ) -> Bool {
+        guard let bundleURL else { return false }
+        let normalizedExpected = expectedBundleIdentifier
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !normalizedExpected.isEmpty else { return false }
+
+        let cacheKey = "\(bundleURL.path)|\(normalizedExpected)"
+        if let cached = appleSignatureCache.withLock({ $0[cacheKey] }) {
+            return cached
+        }
+
+        var result = false
+        var staticCode: SecStaticCode?
+        if SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &staticCode) == errSecSuccess,
+           let code = staticCode
+        {
+            var appleReq: SecRequirement?
+            let passesAnchorApple: Bool
+            if SecRequirementCreateWithString("anchor apple" as CFString, [], &appleReq) == errSecSuccess,
+               let req = appleReq
+            {
+                passesAnchorApple = (SecStaticCodeCheckValidity(code, [], req) == errSecSuccess)
+            } else {
+                passesAnchorApple = false
+            }
+
+            var passesAppleStore = false
+            if !passesAnchorApple,
+               normalizedExpected.hasPrefix("com.apple."),
+               WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers.contains(normalizedExpected)
+            {
+                var storeReq: SecRequirement?
+                if SecRequirementCreateWithString(
+                    "anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.9]" as CFString,
+                    [],
+                    &storeReq
+                ) == errSecSuccess,
+                   let req = storeReq,
+                   SecStaticCodeCheckValidity(code, [], req) == errSecSuccess
+                {
+                    passesAppleStore = true
+                }
+            }
+
+            if passesAnchorApple || passesAppleStore {
+                var infoCF: CFDictionary?
+                if SecCodeCopySigningInformation(code, [], &infoCF) == errSecSuccess,
+                   let info = infoCF as? [String: Any],
+                   let signingID = (info[kSecCodeInfoIdentifier as String] as? String)?.lowercased()
+                {
+                    result = (signingID == normalizedExpected)
+                }
+            }
+        }
+
+        let verifiedResult = result
+        appleSignatureCache.withLock { $0[cacheKey] = verifiedResult }
+        return verifiedResult
+    }
+
+    public static func isSafeAppleAppExempt(
+        bundleIdentifier: String,
+        isVerifiedAppleSigned: Bool,
+        autoTrustSafeAppleApps: Bool
+    ) -> Bool {
+        guard autoTrustSafeAppleApps, isVerifiedAppleSigned else { return false }
+        return WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers.contains(
+            bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
+    }
+
+    @MainActor
+    public static func scanActiveApplications(
+        keywords: Set<String>,
+        ignoredKeywords: Set<String> = [],
+        allowedWebPatterns: Set<String> = [],
+        allowlistExemptsKeywords: Bool = true,
+        trustedBundleIdentifiers: Set<String> = [],
+        autoTrustSafeAppleApps: Bool = true,
+        selfPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        onlyFrontmostAndManagedBrowsers: Bool = false,
+        maxNodesPerWindow: Int = 60,
+        maxDepthPerWindow: Int = 4,
+        scanActiveBrowserWebContent: Bool = false
+    ) -> [KeywordWindowMatch] {
+        guard !keywords.isEmpty else { return [] }
+        let matcher = CompiledKeywordMatcher(
+            blockedKeywords: keywords,
+            ignoredKeywords: ignoredKeywords,
+            allowedWebPatterns: allowedWebPatterns,
+            allowlistExemptsKeywords: allowlistExemptsKeywords
+        )
+        return scanActiveApplications(
+            matcher: matcher,
+            trustedBundleIdentifiers: trustedBundleIdentifiers,
+            autoTrustSafeAppleApps: autoTrustSafeAppleApps,
+            selfPID: selfPID,
+            onlyFrontmostAndManagedBrowsers: onlyFrontmostAndManagedBrowsers,
+            maxNodesPerWindow: maxNodesPerWindow,
+            maxDepthPerWindow: maxDepthPerWindow,
+            scanActiveBrowserWebContent: scanActiveBrowserWebContent
+        )
+    }
+
+    @MainActor
+    public static func scanActiveApplications(
+        matcher: CompiledKeywordMatcher,
+        trustedBundleIdentifiers: Set<String> = [],
+        autoTrustSafeAppleApps: Bool = true,
+        selfPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        onlyFrontmostAndManagedBrowsers: Bool = false,
+        maxNodesPerWindow: Int = 60,
+        maxDepthPerWindow: Int = 4,
+        scanActiveBrowserWebContent: Bool = false
+    ) -> [KeywordWindowMatch] {
+        guard isAccessibilityGranted(), !matcher.isEmpty else {
+            return []
+        }
+
+        let runningApps = NSWorkspace.shared.runningApplications
+        let runningPIDs = Set(runningApps.map(\.processIdentifier))
+        manualAXEnabledPIDs.formIntersection(runningPIDs)
+
+        let normalizedTrusted = Set(trustedBundleIdentifiers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        var matches: [KeywordWindowMatch] = []
+        for app in runningApps {
+            guard app.activationPolicy == .regular,
+                  app.processIdentifier > 1,
+                  app.processIdentifier != selfPID
+            else {
+                continue
+            }
+            if onlyFrontmostAndManagedBrowsers && !app.isActive && !isManagedBrowserBundleID(app.bundleIdentifier) {
+                continue
+            }
+            if let bid = app.bundleIdentifier?.lowercased() {
+                if normalizedTrusted.contains(bid) {
+                    continue
+                }
+                if exemptBundleIDs.contains(bid) {
+                    // Only exempt Finder/System Preferences from /System/ and CoreGuard from its verified bundle path.
+                    let isSystem = app.bundleURL?.path.hasPrefix("/System/") == true
+                    let isSelfBundle = app.bundleURL == Bundle.main.bundleURL
+                    if isSystem || isSelfBundle {
+                        continue
+                    }
+                }
+                if isSafeAppleAppExempt(
+                    bundleIdentifier: bid,
+                    isVerifiedAppleSigned: isVerifiedAppleSignedBundle(at: app.bundleURL, expectedBundleIdentifier: bid),
+                    autoTrustSafeAppleApps: autoTrustSafeAppleApps
+                ) {
+                    continue
+                }
+            }
+
+            let pid = app.processIdentifier
+            let appName = app.localizedName ?? "PID \(pid)"
+            let isManagedBrowser = isManagedBrowserBundleID(app.bundleIdentifier)
+            let axApp = AXUIElementCreateApplication(pid)
+
+            var windowsToScan: [AXUIElement] = []
+            var focusedWindowRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedWindowRef) == .success,
+               let focusedWin = focusedWindowRef
+            {
+                windowsToScan.append(focusedWin as! AXUIElement)
+            }
+            var mainWindowRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &mainWindowRef) == .success,
+               let mainWin = mainWindowRef
+            {
+                let mainAX = mainWin as! AXUIElement
+                if !windowsToScan.contains(where: { CFEqual($0, mainAX) }) {
+                    windowsToScan.append(mainAX)
+                }
+            }
+            if !isManagedBrowser || app.isActive {
+                var windowsRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+                   let windows = windowsRef as? [AXUIElement]
+                {
+                    for window in windows.prefix(isManagedBrowser ? 4 : 8) {
+                        if !windowsToScan.contains(where: { CFEqual($0, window) }) {
+                            windowsToScan.append(window)
+                        }
+                    }
+                }
+            } else if windowsToScan.count > 1 {
+                windowsToScan = Array(windowsToScan.prefix(1))
+            }
+
+            let activeWebArea: AXUIElement? = (isManagedBrowser && app.isActive)
+                ? windowsToScan.first.flatMap { findWebArea(in: $0, axApp: axApp) }
+                : nil
+            let activeTabURL: String? = isManagedBrowser
+                ? windowsToScan.first.flatMap { extractActiveBrowserTabURL(from: $0, webArea: activeWebArea) }
+                : nil
+
+            if !isManagedBrowser || app.isActive {
+                var focusedTexts: [String] = []
+                if let activeTabURL {
+                    focusedTexts.append(activeTabURL)
+                }
+                if !isManagedBrowser, let name = app.localizedName {
+                    focusedTexts.append(name)
+                }
+                var focusedElemRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedElemRef) == .success,
+                   let focusedElem = focusedElemRef
+                {
+                    collectElementStrings(from: focusedElem as! AXUIElement, into: &focusedTexts)
+                }
+                if let matchedKeyword = matcher.findMatch(in: focusedTexts) {
+                    matches.append(
+                        KeywordWindowMatch(
+                            pid: pid,
+                            processName: appName,
+                            keyword: matchedKeyword,
+                            bundleIdentifier: app.bundleIdentifier,
+                            isFrontmost: app.isActive
+                        )
+                    )
+                    continue
+                }
+            }
+
+            var matchedWindow = false
+            for (idx, window) in windowsToScan.enumerated() {
+                var windowTexts: [String] = []
+                if isManagedBrowser {
+                    let windowTabURL = (idx == 0)
+                        ? activeTabURL
+                        : extractActiveBrowserTabURL(from: window, webArea: nil)
+                    collectManagedBrowserWindowTexts(from: window, activeTabURL: windowTabURL, into: &windowTexts)
+                } else {
+                    collectTexts(from: window, into: &windowTexts, maxNodes: maxNodesPerWindow, maxDepth: maxDepthPerWindow)
+                }
+                if let matchedKeyword = matcher.findMatch(in: windowTexts) {
+                    matches.append(
+                        KeywordWindowMatch(
+                            pid: pid,
+                            processName: appName,
+                            keyword: matchedKeyword,
+                            bundleIdentifier: app.bundleIdentifier,
+                            isFrontmost: app.isActive
+                        )
+                    )
+                    matchedWindow = true
+                    break
+                }
+            }
+            guard !matchedWindow else { continue }
+
+            if scanActiveBrowserWebContent,
+               app.isActive,
+               isManagedBrowser,
+               windowsToScan.first != nil
+            {
+                if isChromiumBrowserBundleID(app.bundleIdentifier) && !manualAXEnabledPIDs.contains(pid) {
+                    _ = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                }
+                if let webArea = activeWebArea ?? windowsToScan.first.flatMap({ findWebArea(in: $0, axApp: axApp) }) {
+                    if isChromiumBrowserBundleID(app.bundleIdentifier) {
+                        manualAXEnabledPIDs.insert(pid)
+                    }
+                    var webAreaTexts: [String] = []
+                    if let resolvedURL = extractActiveBrowserTabURL(from: windowsToScan.first!, webArea: webArea) ?? activeTabURL {
+                        webAreaTexts.append(resolvedURL)
+                    }
+                    webAreaTexts.append(contentsOf: collectWebAreaTexts(from: webArea))
+                    if let matchedKeyword = matcher.findMatch(in: webAreaTexts) {
+                        matches.append(
+                            KeywordWindowMatch(
+                                pid: pid,
+                                processName: appName,
+                                keyword: matchedKeyword,
+                                bundleIdentifier: app.bundleIdentifier,
+                                isFrontmost: app.isActive
+                            )
+                        )
+                    }
+                } else {
+                    manualAXEnabledPIDs.remove(pid)
+                }
+            }
+        }
+
+        return matches
+    }
+
+    private static func findWebArea(in window: AXUIElement, axApp: AXUIElement? = nil) -> AXUIElement? {
+        if let axApp {
+            var focusedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+               let focused = focusedRef
+            {
+                var current = (focused as! AXUIElement)
+                for _ in 0 ..< 25 {
+                    var roleRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(current, kAXRoleAttribute as CFString, &roleRef) == .success,
+                       let role = roleRef as? String,
+                       role == "AXWebArea"
+                    {
+                        return current
+                    }
+                    var parentRef: CFTypeRef?
+                    guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
+                          let parent = parentRef
+                    else {
+                        break
+                    }
+                    let parentElem = (parent as! AXUIElement)
+                    if CFEqual(parentElem, current) {
+                        break
+                    }
+                    current = parentElem
+                }
+            }
+        }
+
+        var queue: [(element: AXUIElement, depth: Int)] = [(window, 0)]
+        var visited = 0
+        while !queue.isEmpty && visited < 300 {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+
+            var roleRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef)
+            if let role = roleRef as? String {
+                if role == "AXWebArea" {
+                    return elem
+                }
+                if nonWebAreaChromeContainerRoles.contains(role) {
+                    continue
+                }
+            }
+
+            guard depth < 16 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children.prefix(60) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func collectWebAreaTexts(from webArea: AXUIElement) -> [String] {
+        var texts: [String] = []
+        collectElementStrings(from: webArea, into: &texts, maxLength: 512)
+
+        var mainQueue: [(element: AXUIElement, depth: Int)] = []
+        var regularQueue: [(element: AXUIElement, depth: Int)] = [(webArea, 0)]
+        var visited = 0
+
+        while visited < 320 && (!mainQueue.isEmpty || !regularQueue.isEmpty) {
+            let fromMain = !mainQueue.isEmpty
+            let (elem, depth) = fromMain ? mainQueue.removeFirst() : regularQueue.removeFirst()
+            visited += 1
+
+            var roleRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef)
+            let role = roleRef as? String
+
+            if let role, role == "AXMenu" || role == "AXMenuBar" || role == "AXScrollBar" {
+                continue
+            }
+
+            var subroleRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(elem, kAXSubroleAttribute as CFString, &subroleRef)
+            let subrole = subroleRef as? String
+
+            if let subrole, subrole == "AXLandmarkNavigation" || subrole == "AXLandmarkContentInfo" {
+                continue
+            }
+
+            let isMainLandmark = fromMain || subrole == "AXLandmarkMain"
+
+            if visited > 1 {
+                collectElementStrings(from: elem, into: &texts, maxLength: 512)
+            }
+
+            guard depth < 18 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children.prefix(40) {
+                    if isMainLandmark {
+                        mainQueue.append((child, depth + 1))
+                    } else {
+                        regularQueue.append((child, depth + 1))
+                    }
+                }
+            }
+        }
+        return texts
+    }
+
+    private static func collectElementStrings(
+        from element: AXUIElement,
+        into output: inout [String],
+        maxLength: Int = 2_048
+    ) {
+        for attr in [kAXTitleAttribute, kAXDocumentAttribute, kAXValueAttribute, kAXDescriptionAttribute, kAXHelpAttribute] {
+            var valueRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, attr as CFString, &valueRef) == .success,
+               let str = valueRef as? String,
+               !str.isEmpty
+            {
+                output.append(str.count > maxLength ? String(str.prefix(maxLength)) : str)
+            }
+        }
+        var urlRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &urlRef) == .success,
+           let httpURL = normalizedHTTPURLString(from: urlRef)
+        {
+            output.append(httpURL.count > maxLength ? String(httpURL.prefix(maxLength)) : httpURL)
+        }
+    }
+
+    private static func collectTexts(
+        from root: AXUIElement,
+        into output: inout [String],
+        maxNodes: Int,
+        maxDepth: Int
+    ) {
+        var queue: [(element: AXUIElement, depth: Int)] = [(root, 0)]
+        var visited = 0
+
+        while !queue.isEmpty && visited < maxNodes {
+            let (element, depth) = queue.removeFirst()
+            visited += 1
+
+            collectElementStrings(from: element, into: &output)
+
+            guard depth < maxDepth else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children.prefix(20) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+    }
+
+    /// Extracts an HTTP/HTTPS URL candidate from a raw AX attribute value (`CFURL`, `URL`, or `String`).
+    public static func normalizedHTTPURLString(from rawValue: CFTypeRef?) -> String? {
+        let candidate: String?
+        if let url = rawValue as? URL {
+            candidate = url.absoluteString
+        } else if let str = rawValue as? String {
+            candidate = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            return nil
+        }
+
+        guard let cleaned = candidate, !cleaned.isEmpty else { return nil }
+        let lower = cleaned.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return cleaned
+        }
+        return nil
+    }
+
+    /// Inspects running Safari windows every 500ms via pure macOS Accessibility (`kAXURLAttribute`) and
+    /// redirects any blocked URL/SafeSearch-bypass tab cleanly to `about:blank` without AppleScript prompts.
+    @MainActor
+    public static func enforceSafariActiveURLs(
+        configuration: PolicyConfiguration,
+        remoteBundle: RemoteBlocklistBundle = .empty
+    ) -> [SafariURLViolationMatch] {
+        guard isAccessibilityGranted(),
+              configuration.hasActiveRestrictions,
+              configuration.browserHardening.allowSafari
+        else {
+            return []
+        }
+
+        var violations: [SafariURLViolationMatch] = []
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.bundleIdentifier == "com.apple.Safari",
+                  let path = app.bundleURL?.path,
+                  path.hasPrefix("/Applications/") || path.hasPrefix("/System/"),
+                  app.processIdentifier > 1
+            else {
+                continue
+            }
+
+            let pid = app.processIdentifier
+            let axApp = AXUIElementCreateApplication(pid)
+
+            var focusedElemRef: CFTypeRef?
+            var focusedWindowRef: CFTypeRef?
+            var windowsRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedElemRef)
+            _ = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedWindowRef)
+            _ = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef)
+
+            var windows: [AXUIElement] = []
+            if let focusedWin = focusedWindowRef {
+                windows.append(focusedWin as! AXUIElement)
+            }
+            if let list = windowsRef as? [AXUIElement] {
+                for w in list.prefix(3) where !windows.contains(where: { CFEqual($0, w) }) {
+                    windows.append(w)
+                }
+            }
+
+            var checkedURLs = Set<String>()
+            if let focusedElem = focusedElemRef,
+               let urlStr = readAXURL(from: focusedElem as! AXUIElement),
+               checkedURLs.insert(urlStr).inserted
+            {
+                let eval = RuleEvaluator.evaluateSafariURL(urlStr, configuration: configuration, remoteBundle: remoteBundle)
+                if eval.isBlocked {
+                    let redirected = redirectSafariWindow(windows.first)
+                    violations.append(
+                        SafariURLViolationMatch(
+                            pid: pid,
+                            urlString: urlStr,
+                            reason: eval.summary,
+                            redirectedViaAX: redirected
+                        )
+                    )
+                    continue
+                }
+            }
+
+            for window in windows {
+                let candidateURLs = collectSafariWindowURLs(from: window)
+                for urlStr in candidateURLs where checkedURLs.insert(urlStr).inserted {
+                    let eval = RuleEvaluator.evaluateSafariURL(urlStr, configuration: configuration, remoteBundle: remoteBundle)
+                    if eval.isBlocked {
+                        let redirected = redirectSafariWindow(window)
+                        violations.append(
+                            SafariURLViolationMatch(
+                                pid: pid,
+                                urlString: urlStr,
+                                reason: eval.summary,
+                                redirectedViaAX: redirected
+                            )
+                        )
+                        break
+                    }
+                }
+            }
+        }
+
+        return violations
+    }
+
+    private static func readAXURL(from element: AXUIElement) -> String? {
+        var urlRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &urlRef) == .success,
+           let parsed = normalizedHTTPURLString(from: urlRef)
+        {
+            return parsed
+        }
+        var docRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXDocumentAttribute as CFString, &docRef) == .success,
+           let parsed = normalizedHTTPURLString(from: docRef)
+        {
+            return parsed
+        }
+        return nil
+    }
+
+    private static func collectSafariWindowURLs(from window: AXUIElement) -> [String] {
+        var urls: [String] = []
+        if let direct = readAXURL(from: window) {
+            urls.append(direct)
+        }
+
+        var queue: [(element: AXUIElement, depth: Int)] = [(window, 0)]
+        var visited = 0
+        while !queue.isEmpty && visited < 40 {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+
+            var roleRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef)
+            let role = roleRef as? String
+
+            if role == "AXWebArea" || role == kAXTextFieldRole {
+                if let urlStr = readAXURL(from: elem) {
+                    urls.append(urlStr)
+                } else if role == kAXTextFieldRole {
+                    var valRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(elem, kAXValueAttribute as CFString, &valRef) == .success,
+                       let str = normalizedHTTPURLString(from: valRef)
+                    {
+                        urls.append(str)
+                    }
+                }
+            }
+
+            guard depth < 4 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children.prefix(15) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return urls
+    }
+
+    @discardableResult
+    private static func redirectSafariWindow(_ window: AXUIElement?) -> Bool {
+        guard let window else { return false }
+
+        if let addressField = findSafariAddressField(in: window) {
+            _ = AXUIElementSetAttributeValue(addressField, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            let setRes = AXUIElementSetAttributeValue(addressField, kAXValueAttribute as CFString, "about:blank" as CFString)
+            let confirmRes = AXUIElementPerformAction(addressField, kAXConfirmAction as CFString)
+            if setRes == .success && confirmRes == .success {
+                return true
+            }
+        }
+
+        var closeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(window, kAXCloseButtonAttribute as CFString, &closeRef) == .success,
+           let closeButton = closeRef
+        {
+            return AXUIElementPerformAction(closeButton as! AXUIElement, kAXPressAction as CFString) == .success
+        }
+        return false
+    }
+
+    private static func findSafariAddressField(in window: AXUIElement) -> AXUIElement? {
+        var queue: [(element: AXUIElement, depth: Int)] = [(window, 0)]
+        var visited = 0
+        while !queue.isEmpty && visited < 45 {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+
+            var roleRef: CFTypeRef?
+            var idRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef)
+            _ = AXUIElementCopyAttributeValue(elem, kAXIdentifierAttribute as CFString, &idRef)
+            let role = roleRef as? String
+            let axID = idRef as? String
+
+            if axID == "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD" {
+                return elem
+            }
+            if role == kAXTextFieldRole {
+                var subroleRef: CFTypeRef?
+                _ = AXUIElementCopyAttributeValue(elem, kAXSubroleAttribute as CFString, &subroleRef)
+                if (subroleRef as? String) == kAXSearchFieldSubrole as String || axID?.contains("ADDRESS") == true {
+                    return elem
+                }
+            }
+
+            guard depth < 4 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children.prefix(15) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return nil
+    }
+
+    // MARK: - In-Browser Graceful Tab Redirect / Close Helpers
+
+    /// Navigates the active tab of the browser owning `pid` to `about:blank` via its AX address bar
+    /// (Attempt A: direct address bar element; Attempt B: `Cmd+L` menu item + settle wait;
+    /// Attempt C: `Cmd+L` keyboard event when frontmost), avoiding browser-wide `SIGTERM` kills.
+    @MainActor
+    @discardableResult
+    public static func redirectBrowserToBlank(pid: pid_t) async -> Bool {
+        guard isAccessibilityGranted(), pid > 1 else {
+            return false
+        }
+        let isFrontmost = NSRunningApplication(processIdentifier: pid)?.isActive == true
+        let axApp = AXUIElementCreateApplication(pid)
+        let targetWindow = resolveTargetBrowserWindow(for: axApp)
+
+        if let targetWindow,
+           let addressField = findBrowserAddressField(in: targetWindow),
+           await submitURL("about:blank", in: addressField, pid: pid, isFrontmost: isFrontmost)
+        {
+            return true
+        }
+
+        raiseBrowserWindow(targetWindow)
+        if let openLocationItem = findMenuItem(in: axApp, cmdChar: "L", cmdModifiers: 0),
+           AXUIElementPerformAction(openLocationItem, kAXPressAction as CFString) == .success
+        {
+            try? await Task.sleep(for: .milliseconds(70))
+            if let focusedElem = copyFocusedTextInputElement(in: axApp),
+               await submitURL("about:blank", in: focusedElem, pid: pid, isFrontmost: isFrontmost)
+            {
+                return true
+            }
+        }
+
+        if isFrontmost {
+            postKeyCombo(virtualKey: 37, flags: .maskCommand)
+            try? await Task.sleep(for: .milliseconds(70))
+            if let focusedElem = copyFocusedTextInputElement(in: axApp),
+               await submitURL("about:blank", in: focusedElem, pid: pid, isFrontmost: true)
+            {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Closes only the active browser tab using the File -> Close Tab menu item, `Cmd+W` menu item,
+    /// or `Cmd+W` keystroke when frontmost.
+    @MainActor
+    @discardableResult
+    public static func closeBrowserActiveTab(pid: pid_t) async -> Bool {
+        guard isAccessibilityGranted(), pid > 1 else {
+            return false
+        }
+        let isFrontmost = NSRunningApplication(processIdentifier: pid)?.isActive == true
+        let axApp = AXUIElementCreateApplication(pid)
+        let targetWindow = resolveTargetBrowserWindow(for: axApp)
+        raiseBrowserWindow(targetWindow)
+
+        if let closeTabByTitle = findMenuItem(in: axApp, titled: "close tab"),
+           AXUIElementPerformAction(closeTabByTitle, kAXPressAction as CFString) == .success
+        {
+            return true
+        }
+
+        if let closeTabItem = findMenuItem(in: axApp, cmdChar: "W", cmdModifiers: 0),
+           AXUIElementPerformAction(closeTabItem, kAXPressAction as CFString) == .success
+        {
+            return true
+        }
+
+        if isFrontmost {
+            postKeyCombo(virtualKey: 13, flags: .maskCommand)
+            return true
+        }
+
+        return false
+    }
+
+    /// Closes only the frontmost browser window via its AX close button after dismissing blocking sheets if needed.
+    @MainActor
+    @discardableResult
+    public static func closeBrowserFrontWindow(pid: pid_t) async -> Bool {
+        guard isAccessibilityGranted(), pid > 1 else {
+            return false
+        }
+        let isFrontmost = NSRunningApplication(processIdentifier: pid)?.isActive == true
+        let axApp = AXUIElementCreateApplication(pid)
+        guard let targetWindow = resolveTargetBrowserWindow(for: axApp) else {
+            return false
+        }
+        raiseBrowserWindow(targetWindow)
+        if isFrontmost {
+            postKeyCombo(virtualKey: 53, flags: [])
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        var closeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(targetWindow, kAXCloseButtonAttribute as CFString, &closeRef) == .success,
+              let closeButton = closeRef
+        else {
+            return false
+        }
+        return AXUIElementPerformAction(closeButton as! AXUIElement, kAXPressAction as CFString) == .success
+    }
+
+    private static func copyFocusedTextInputElement(in axApp: AXUIElement) -> AXUIElement? {
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focused = focusedRef
+        else {
+            return nil
+        }
+        let focusedElem = focused as! AXUIElement
+        var roleRef: CFTypeRef?
+        _ = AXUIElementCopyAttributeValue(focusedElem, kAXRoleAttribute as CFString, &roleRef)
+        let role = roleRef as? String
+        if role == (kAXTextFieldRole as String)
+            || role == (kAXComboBoxRole as String)
+            || role == (kAXTextAreaRole as String)
+        {
+            return focusedElem
+        }
+        return nil
+    }
+
+    private static func postKeyCombo(virtualKey: CGKeyCode, flags: CGEventFlags) {
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: false)
+        else {
+            return
+        }
+        if !flags.isEmpty {
+            down.flags = flags
+            up.flags = flags
+        }
+        down.post(tap: .cgSessionEventTap)
+        up.post(tap: .cgSessionEventTap)
+    }
+
+    private static func collectManagedBrowserWindowTexts(
+        from window: AXUIElement,
+        activeTabURL: String?,
+        into output: inout [String]
+    ) {
+        if let activeTabURL, !activeTabURL.isEmpty {
+            output.append(activeTabURL)
+        }
+        var titleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRef) == .success,
+           let title = titleRef as? String,
+           !title.isEmpty
+        {
+            output.append(title)
+        }
+    }
+
+    private static func extractActiveBrowserTabURL(
+        from window: AXUIElement,
+        webArea: AXUIElement?
+    ) -> String? {
+        if let webArea, let webURL = readAXURL(from: webArea) {
+            return webURL
+        }
+        if let direct = readAXURL(from: window) {
+            return direct
+        }
+        if let addressField = findBrowserAddressField(in: window) {
+            var valRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(addressField, kAXValueAttribute as CFString, &valRef) == .success {
+                if let httpURL = normalizedHTTPURLString(from: valRef) {
+                    return httpURL
+                }
+                if let raw = (valRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !raw.isEmpty,
+                   !raw.contains(" "),
+                   raw.contains(".")
+                {
+                    return raw
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func resolveTargetBrowserWindow(for axApp: AXUIElement) -> AXUIElement? {
+        var focusedWinRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+           let focusedWin = focusedWinRef
+        {
+            return (focusedWin as! AXUIElement)
+        }
+        var mainWinRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &mainWinRef) == .success,
+           let mainWin = mainWinRef
+        {
+            return (mainWin as! AXUIElement)
+        }
+        var windowsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+           let windows = windowsRef as? [AXUIElement]
+        {
+            return windows.first
+        }
+        return nil
+    }
+
+    private static func raiseBrowserWindow(_ window: AXUIElement?) {
+        guard let window else { return }
+        _ = AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+    }
+
+    private static func submitURL(
+        _ urlString: String,
+        in field: AXUIElement,
+        pid: pid_t,
+        isFrontmost: Bool
+    ) async -> Bool {
+        _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        let setRes = AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, urlString as CFString)
+        guard setRes == .success else {
+            return false
+        }
+        try? await Task.sleep(for: .milliseconds(35))
+        let confirmRes = AXUIElementPerformAction(field, kAXConfirmAction as CFString)
+        if confirmRes != .success {
+            if isFrontmost {
+                postKeyCombo(virtualKey: 36, flags: [])
+            } else if let down = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true),
+                      let up = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: false)
+            {
+                down.postToPid(pid)
+                up.postToPid(pid)
+            }
+        }
+        return true
+    }
+
+    private static func findBrowserAddressField(in root: AXUIElement) -> AXUIElement? {
+        var queue: [(element: AXUIElement, depth: Int)] = [(root, 0)]
+        var visited = 0
+        while !queue.isEmpty && visited < 350 {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+
+            var roleRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef)
+            let role = roleRef as? String
+
+            if role == "AXWebArea"
+                || role == "AXTabGroup"
+                || role == (kAXScrollAreaRole as String)
+                || role == (kAXMenuBarRole as String)
+                || role == (kAXMenuRole as String)
+            {
+                continue
+            }
+
+            if role == (kAXTextFieldRole as String)
+                || role == (kAXComboBoxRole as String)
+                || role == (kAXTextAreaRole as String)
+            {
+                var idRef: CFTypeRef?
+                var subroleRef: CFTypeRef?
+                var titleRef: CFTypeRef?
+                var descRef: CFTypeRef?
+                var placeholderRef: CFTypeRef?
+                var helpRef: CFTypeRef?
+                var valueRef: CFTypeRef?
+                _ = AXUIElementCopyAttributeValue(elem, kAXIdentifierAttribute as CFString, &idRef)
+                _ = AXUIElementCopyAttributeValue(elem, kAXSubroleAttribute as CFString, &subroleRef)
+                _ = AXUIElementCopyAttributeValue(elem, kAXTitleAttribute as CFString, &titleRef)
+                _ = AXUIElementCopyAttributeValue(elem, kAXDescriptionAttribute as CFString, &descRef)
+                _ = AXUIElementCopyAttributeValue(elem, "AXPlaceholderValue" as CFString, &placeholderRef)
+                _ = AXUIElementCopyAttributeValue(elem, kAXHelpAttribute as CFString, &helpRef)
+                _ = AXUIElementCopyAttributeValue(elem, kAXValueAttribute as CFString, &valueRef)
+
+                let axID = idRef as? String ?? ""
+                let lowerID = axID.lowercased()
+                let subrole = subroleRef as? String
+                let lowerTitle = (titleRef as? String ?? "").lowercased()
+                let lowerDesc = (descRef as? String ?? "").lowercased()
+                let lowerPlaceholder = (placeholderRef as? String ?? "").lowercased()
+                let lowerHelp = (helpRef as? String ?? "").lowercased()
+                let lowerVal = (valueRef as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+                let matchesLabel = [lowerTitle, lowerDesc, lowerPlaceholder, lowerHelp].contains { text in
+                    text.contains("address")
+                        || text.contains("url")
+                        || text.contains("location")
+                        || text.contains("search or enter")
+                        || text.contains("search with")
+                }
+                let matchesValue = lowerVal.hasPrefix("http://") || lowerVal.hasPrefix("https://") || lowerVal.hasPrefix("www.")
+                let matchesID = axID == "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD"
+                    || lowerID.contains("address")
+                    || lowerID.contains("omnibox")
+                    || lowerID.contains("url")
+                    || lowerID.contains("location")
+
+                if matchesID || subrole == (kAXSearchFieldSubrole as String) || matchesLabel || matchesValue {
+                    return elem
+                }
+            }
+
+            guard depth < 12 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children.prefix(40) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func findMenuItem(
+        in axApp: AXUIElement,
+        titled targetTitleLower: String
+    ) -> AXUIElement? {
+        var menuBarRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+              let menuBar = menuBarRef
+        else {
+            return nil
+        }
+
+        let needle = targetTitleLower.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var queue: [(element: AXUIElement, depth: Int)] = [(menuBar as! AXUIElement, 0)]
+        var visited = 0
+        while !queue.isEmpty && visited < 400 {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+
+            var roleRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef)
+            if (roleRef as? String) == (kAXMenuItemRole as String) {
+                var titleRef: CFTypeRef?
+                _ = AXUIElementCopyAttributeValue(elem, kAXTitleAttribute as CFString, &titleRef)
+                if let title = (titleRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   title == needle
+                {
+                    var enabledRef: CFTypeRef?
+                    _ = AXUIElementCopyAttributeValue(elem, kAXEnabledAttribute as CFString, &enabledRef)
+                    let enabled = (enabledRef as? NSNumber)?.boolValue ?? true
+                    if enabled {
+                        return elem
+                    }
+                }
+            }
+
+            guard depth < 4 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func findMenuItem(
+        in axApp: AXUIElement,
+        cmdChar: String,
+        cmdModifiers: Int
+    ) -> AXUIElement? {
+        var menuBarRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+              let menuBar = menuBarRef
+        else {
+            return nil
+        }
+
+        let targetChar = cmdChar.uppercased()
+        var queue: [(element: AXUIElement, depth: Int)] = [(menuBar as! AXUIElement, 0)]
+        var visited = 0
+        while !queue.isEmpty && visited < 400 {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+
+            var roleRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef)
+            let role = roleRef as? String
+
+            if role == (kAXMenuItemRole as String) {
+                var charRef: CFTypeRef?
+                _ = AXUIElementCopyAttributeValue(elem, kAXMenuItemCmdCharAttribute as CFString, &charRef)
+                if let ch = (charRef as? String)?.uppercased(), ch == targetChar {
+                    var modRef: CFTypeRef?
+                    _ = AXUIElementCopyAttributeValue(elem, kAXMenuItemCmdModifiersAttribute as CFString, &modRef)
+                    let mods = (modRef as? NSNumber)?.intValue ?? 0
+                    var enabledRef: CFTypeRef?
+                    _ = AXUIElementCopyAttributeValue(elem, kAXEnabledAttribute as CFString, &enabledRef)
+                    let enabled = (enabledRef as? NSNumber)?.boolValue ?? true
+                    if mods == cmdModifiers && enabled {
+                        return elem
+                    }
+                }
+            }
+
+            guard depth < 4 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return nil
+    }
+}

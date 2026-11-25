@@ -1,0 +1,1936 @@
+import AppKit
+import CorePolicy
+import Darwin
+import Foundation
+import Observation
+import Security
+import UniformTypeIdentifiers
+import UserNotifications
+import os
+
+public enum SidebarTab: String, CaseIterable, Identifiable, Sendable {
+    case dashboard = "Dashboard"
+    case cooldownShield = "Cooldown & Anti-Tampering"
+    case screenTimeLocks = "Screen Time & Settings"
+    case elementPicker = "Element Picker"
+    case systemProfiles = "System Profiles"
+    case dnsPresets = "DNS & Firewall"
+    case webFilter = "Web & Keyword Filter"
+    case browserHardening = "Browser Hardening"
+    case appBlocker = "App Blocker"
+    case focusSchedules = "Focus & Schedules"
+    case protector = "App & Folder Protector"
+    case auditLog = "Audit Log"
+
+    public var id: SidebarTab { self }
+
+    public var systemImage: String {
+        switch self {
+        case .dashboard: return "shield.lefthalf.filled"
+        case .cooldownShield: return "hourglass.circle"
+        case .screenTimeLocks: return "switch.2"
+        case .elementPicker: return "scope"
+        case .systemProfiles: return "doc.badge.gearshape"
+        case .dnsPresets: return "network.badge.shield.half.filled"
+        case .webFilter: return "globe.badge.chevron.backward"
+        case .browserHardening: return "safari"
+        case .appBlocker: return "app.badge.checkmark"
+        case .focusSchedules: return "timer"
+        case .protector: return "lock.doc.fill"
+        case .auditLog: return "list.bullet.clipboard"
+        }
+    }
+}
+
+public struct InstalledApplicationInfo: Identifiable, Hashable, Sendable {
+    public let name: String
+    public let bundleIdentifier: String
+    public let bundlePath: String
+    public let hasEmbeddedWebEngine: Bool
+    public let categoryUTI: String?
+    public let declaresHTTPHandler: Bool
+
+    public var id: String { bundleIdentifier }
+
+    public init(
+        name: String,
+        bundleIdentifier: String,
+        bundlePath: String,
+        hasEmbeddedWebEngine: Bool = false,
+        categoryUTI: String? = nil,
+        declaresHTTPHandler: Bool = false
+    ) {
+        self.name = name
+        self.bundleIdentifier = bundleIdentifier
+        self.bundlePath = bundlePath
+        self.hasEmbeddedWebEngine = hasEmbeddedWebEngine
+        let trimmedCat = categoryUTI?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.categoryUTI = (trimmedCat?.isEmpty == false) ? trimmedCat : nil
+        self.declaresHTTPHandler = declaresHTTPHandler
+    }
+
+    public var isBrowserLike: Bool {
+        if declaresHTTPHandler || WebFilterPolicy.isManagedBrowserBundleIdentifier(bundleIdentifier) {
+            return true
+        }
+        let canon = PolicyConfiguration.canonicalAppToken(name)
+        return !canon.isEmpty && BrowserHardeningPolicy.defaultUnmanagedBrowsers.contains {
+            PolicyConfiguration.canonicalAppToken($0) == canon
+        }
+    }
+
+    public var isSuggestedSafeForKeywordExemption: Bool {
+        let lowerID = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowerID.isEmpty,
+              !isBrowserLike,
+              !hasEmbeddedWebEngine,
+              !PolicyConfiguration.coreProtectedSystemAndSelfTokens.contains(lowerID),
+              !WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers.contains(lowerID),
+              !WebFilterPolicy.keywordExemptionBlockedBrowserAndSocialTokens.contains(where: {
+                  lowerID.contains($0) || lowerName.contains($0)
+              }),
+              let cat = categoryUTI?.lowercased(),
+              WebFilterPolicy.safeKeywordExemptionCategoryUTIs.contains(cat)
+        else {
+            return false
+        }
+        return true
+    }
+}
+
+public enum ConnectionMode: Equatable, Sendable {
+    case connected(version: String, pid: Int32, isRoot: Bool)
+    case disconnected(reason: String)
+    case localSandbox
+}
+
+@Observable
+@MainActor
+public final class CoreGuardViewModel {
+    public var selectedTab: SidebarTab = .dashboard
+    public private(set) var connectionMode: ConnectionMode = .disconnected(reason: "Connecting...")
+    public private(set) var configuration: PolicyConfiguration = .default
+    public private(set) var cooldown: CooldownSettings = try! CooldownSettings()
+    public private(set) var hasPasscodeConfigured: Bool = false
+    public private(set) var pendingChanges: [PendingChange] = []
+    public private(set) var uninstallAuthorizedAt: Date?
+    public private(set) var profileRemovalAuthorizedUntil: Date?
+    public private(set) var installedProfileIdentifiers: Set<String> = []
+    public private(set) var dnsProfileRemovalPasscodeConfigured: Bool = false
+    public private(set) var browserProfileRemovalPasscodeConfigured: Bool = false
+    public private(set) var remoteListsStatus: RemoteBlocklistStatus = RemoteBlocklistStatus()
+    public private(set) var cachedRemoteBundle: RemoteBlocklistBundle = .empty
+    public private(set) var demotedAdminUsers: Set<String> = []
+    public private(set) var resourceProtectorErrors: [String: String] = [:]
+    public private(set) var daemonHasFullDiskAccess: Bool = false
+    public private(set) var captivePortalGraceActive: Bool = false
+    public private(set) var captivePortalGraceRemainingSeconds: TimeInterval? = nil
+    public private(set) var discoveredScreenTimeControls: [DiscoveredScreenTimeControl] = []
+    public private(set) var accessibilityGranted: Bool = ContentKeywordScanner.isAccessibilityGranted()
+    public private(set) var isInstantClickGuardActive: Bool = false
+    public private(set) var isApplyingScreenTimeSettings: Bool = false
+    public private(set) var stats: EnforcementStats = EnforcementStats()
+    public var revealedProfilePasscodes: RevealedProfilePasscodes?
+    public var showUninstallProfileHandoff: Bool = false
+    public private(set) var auditLog: [AuditEntry] = []
+    public private(set) var now: Date = Date()
+    public private(set) var isBusy: Bool = false
+
+    public private(set) var isOSProtectionInstalled: Bool
+    public private(set) var hasBypassedOnboarding: Bool = false
+    public var explicitOnboardingRequested: Bool = false
+    public var isCompletingOnboardingPermissions: Bool = false
+    public var showQuickSetupSheet: Bool = false
+    public var autoSyncICloudBackupEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(autoSyncICloudBackupEnabled, forKey: Self.autoSyncICloudDefaultsKey)
+            if autoSyncICloudBackupEnabled {
+                autoSyncICloudBackupIfEnabled()
+            }
+        }
+    }
+    public private(set) var lastICloudAutoBackupAt: Date?
+    public var iCloudBackupDirectoryOverride: URL?
+    public var latestTriggeredBlockNotification: BlockedEventRecord?
+    public private(set) var isInstallingOSProtection: Bool = false
+    public private(set) var isExecutingUninstall: Bool = false
+
+    public var statusBannerMessage: String?
+    public var errorBannerMessage: String?
+
+    private static let autoSyncICloudDefaultsKey = "CoreGuard.autoSyncICloudBackup"
+    private let client: any DaemonServicing
+    private let installer: any PrivilegedInstalling
+    private let urlOpener: @MainActor (URL) -> Bool
+    private var sandboxEngine = PolicyEngine()
+    private var sandboxLockbox: [MobileConfigProfileKind: String] = [:]
+    private var temporaryExportURLs: [MobileConfigProfileKind: URL] = [:]
+    private var cachedWindowMatcherSignature: String = ""
+    private var cachedWindowMatcher: CompiledKeywordMatcher?
+    private var isFetchingRemoteBundle = false
+    private var launchObserverToken: (any NSObjectProtocol)?
+    private var clockTask: Task<Void, Never>?
+    private var safariGuardTask: Task<Void, Never>?
+    private let fastKeywordGuardTaskBox = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    private var recentSafariViolationAt: [String: Date] = [:]
+    private var browserMitigationState: [String: (lastAttemptAt: Date, attempts: Int)] = [:]
+    private var pauseSettingsPaneGuardUntil: Date?
+    private var lastSettingsTamperReportAt: Date?
+    private var lastReportedAXGranted: Bool?
+    private var tickCounter: Int = 0
+    private let startBackgroundSyncEnabled: Bool
+    private let launchExecutableInode: ino_t?
+    private let inputInterceptor = SettingsInputInterceptor()
+    private var hasAutoTriggeredHelperUpdate = false
+    private var isRelaunchingUpdatedApp = false
+    private var lastSeenBlockedEventID: UUID?
+    private var hasInitializedBlockedEventBaseline = false
+    private var lastSystemBannerPostedAt: Date?
+    private var toastDismissTask: Task<Void, Never>?
+
+    public init(
+        client: any DaemonServicing = DaemonClient(),
+        installer: any PrivilegedInstalling = AppleScriptPrivilegeInstaller(),
+        startBackgroundSync: Bool = true,
+        urlOpener: (@MainActor (URL) -> Bool)? = nil
+    ) {
+        self.client = client
+        self.installer = installer
+        self.urlOpener = urlOpener ?? { NSWorkspace.shared.open($0) }
+        self.startBackgroundSyncEnabled = startBackgroundSync
+        if UserDefaults.standard.object(forKey: Self.autoSyncICloudDefaultsKey) != nil {
+            self.autoSyncICloudBackupEnabled = UserDefaults.standard.bool(forKey: Self.autoSyncICloudDefaultsKey)
+        } else {
+            self.autoSyncICloudBackupEnabled = true
+        }
+        if startBackgroundSync,
+           Bundle.main.bundleURL.pathExtension == "app",
+           let execURL = Bundle.main.executableURL
+        {
+            self.launchExecutableInode = Self.executableInode(at: execURL)
+        } else {
+            self.launchExecutableInode = nil
+        }
+        self.isOSProtectionInstalled = installer.isOSProtectionInstalled()
+        if startBackgroundSync {
+            startClock()
+            startFastKeywordGuardLoop()
+            startSafariURLGuardLoop()
+            registerLaunchNotificationWatchdog()
+            syncInputInterceptorState()
+        }
+    }
+
+    deinit {
+        fastKeywordGuardTaskBox.withLock { $0 }?.cancel()
+    }
+
+    public var socketPath: String {
+        client.socketPath
+    }
+
+    public var isConnectedToDaemon: Bool {
+        if case .connected = connectionMode { return true }
+        return false
+    }
+
+    public var isConnectedAsRootDaemon: Bool {
+        if case let .connected(_, _, isRoot) = connectionMode { return isRoot }
+        return false
+    }
+
+    public var shouldShowOnboarding: Bool {
+        if isCompletingOnboardingPermissions { return true }
+        if explicitOnboardingRequested { return true }
+        if isConnectedToDaemon { return false }
+        if case .localSandbox = connectionMode { return false }
+        return !isOSProtectionInstalled && !hasBypassedOnboarding
+    }
+
+    public var readyToConfirmCount: Int {
+        pendingChanges.filter {
+            if case .readyToConfirm = $0.status(at: now) { return true }
+            return false
+        }.count
+    }
+
+    public var coolingDownCount: Int {
+        pendingChanges.filter {
+            if case .coolingDown = $0.status(at: now) { return true }
+            return false
+        }.count
+    }
+
+    public var earliestPendingReadyDate: Date? {
+        pendingChanges
+            .filter {
+                if case .coolingDown = $0.status(at: now) { return true }
+                return false
+            }
+            .map(\.readyAt)
+            .min()
+    }
+
+    public var activeShieldStates: [Bool] {
+        [
+            configuration.dns.enforcementEnabled,
+            configuration.dns.pfPortBlockEnabled,
+            configuration.webFilter.safeSearchEnforced,
+            configuration.webFilter.hostsProtectionEnabled,
+            configuration.browserHardening.managedBrowsersEnabled,
+            configuration.browserHardening.disableIncognito,
+            configuration.browserHardening.forceBrowserDoH,
+            configuration.browserHardening.blockUnmanagedBrowsers || configuration.browserHardening.autoDetectHeuristicBrowsers,
+            configuration.shields.daemonProtectionEnabled,
+            configuration.shields.systemTimeAndAuthProtectionEnabled,
+            configuration.shields.lockEnforcementFilesImmutable,
+            configuration.shields.protectSensitiveSettingsPanesWhenLocked,
+        ]
+    }
+
+    public var activeShieldCount: Int {
+        activeShieldStates.filter { $0 }.count
+    }
+
+    public var totalShieldCount: Int {
+        activeShieldStates.count
+    }
+
+    public func refresh() async {
+        now = Date()
+        isOSProtectionInstalled = installer.isOSProtectionInstalled()
+
+        if case .localSandbox = connectionMode {
+            _ = sandboxEngine.pruneExpiredPendingChanges(at: now)
+            syncFromSandbox()
+            return
+        }
+
+        do {
+            let response = try await client.send(.getSnapshot)
+            if case let .error(message) = response {
+                if message.contains("on disk was updated while PID") {
+                    checkAndAutoRelaunchIfBinaryUpdatedOnDisk(force: true)
+                    if !isRelaunchingUpdatedApp && startBackgroundSyncEnabled && !isInstallingOSProtection {
+                        await updateHelperDaemon()
+                    }
+                    return
+                }
+                connectionMode = .disconnected(reason: message)
+                errorBannerMessage = message
+            } else {
+                applyResponse(response)
+                let axNow = ContentKeywordScanner.isAccessibilityGranted()
+                if isConnectedToDaemon, lastReportedAXGranted != axNow {
+                    lastReportedAXGranted = axNow
+                    _ = try? await client.send(.reportAXHeartbeat(accessibilityGranted: axNow))
+                }
+                if isConnectedToDaemon,
+                   isDaemonUpdateAvailable,
+                   startBackgroundSyncEnabled,
+                   !hasAutoTriggeredHelperUpdate,
+                   !isInstallingOSProtection,
+                   !isCompletingOnboardingPermissions,
+                   !isExecutingUninstall
+                {
+                    hasAutoTriggeredHelperUpdate = true
+                    Task { @MainActor [weak self] in
+                        await self?.updateHelperDaemon()
+                    }
+                }
+            }
+        } catch {
+            connectionMode = .disconnected(reason: error.localizedDescription)
+        }
+    }
+
+    public func skipOnboardingToLocalSandbox() {
+        hasBypassedOnboarding = true
+        explicitOnboardingRequested = false
+        enableLocalSandbox()
+    }
+
+    public func enableLocalSandbox() {
+        hasBypassedOnboarding = true
+        explicitOnboardingRequested = false
+        connectionMode = .localSandbox
+        errorBannerMessage = nil
+        statusBannerMessage = "Running in local policy sandbox (no root daemon enforcement)."
+        syncFromSandbox()
+    }
+
+    public func retryDaemonConnection() async {
+        connectionMode = .disconnected(reason: "Reconnecting...")
+        await refresh()
+    }
+
+    public func enableOSProtection(
+        standardDelay: TimeInterval,
+        criticalMinimumDelay: TimeInterval,
+        passcode: String?,
+        applyHardening: Bool,
+        enterPermissionsStepIfNeeded: Bool = false
+    ) async {
+        do {
+            guard try await performPrivilegedDaemonInstall() else { return }
+
+            // Apply delays and optional SHA-256 passcode BEFORE enabling shields while restrictions are off.
+            if abs(standardDelay - cooldown.standardDelay) >= 1 {
+                await submit(.setStandardDelay(standardDelay))
+            }
+            if abs(criticalMinimumDelay - cooldown.criticalMinimumDelay) >= 1 {
+                await submit(.setCriticalMinimumDelay(criticalMinimumDelay))
+            }
+            if let passcode, !passcode.isEmpty {
+                await submit(.setPasscode(newPasscode: passcode, currentPasscode: nil))
+            }
+            if applyHardening {
+                await applyRecommendedHardening()
+            }
+
+            isOSProtectionInstalled = installer.isOSProtectionInstalled()
+            hasBypassedOnboarding = false
+            explicitOnboardingRequested = false
+            accessibilityGranted = ContentKeywordScanner.isAccessibilityGranted()
+            if enterPermissionsStepIfNeeded && (!daemonHasFullDiskAccess || !accessibilityGranted) {
+                isCompletingOnboardingPermissions = true
+            } else {
+                isCompletingOnboardingPermissions = false
+            }
+            statusBannerMessage = "OS Protection enabled and background guard service is running."
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func finishOnboardingPermissionsStep() {
+        isCompletingOnboardingPermissions = false
+        explicitOnboardingRequested = false
+        hasBypassedOnboarding = false
+        syncInputInterceptorState()
+        if isConnectedToDaemon && daemonHasFullDiskAccess && !resourceProtectorErrors.isEmpty {
+            Task { [weak self] in
+                await self?.reapplyResourceProtector()
+            }
+        }
+    }
+
+    public var isDaemonUpdateAvailable: Bool {
+        if case let .connected(version, _, _) = connectionMode {
+            return version != CoreGuardPaths.daemonVersion
+        }
+        return false
+    }
+
+    /// Reinstalls the bundled background service while preserving existing policies and cooldown locks.
+    public func updateHelperDaemon() async {
+        do {
+            guard try await performPrivilegedDaemonInstall() else { return }
+            isOSProtectionInstalled = installer.isOSProtectionInstalled()
+            statusBannerMessage = "Updated CoreGuard background protection service to \(CoreGuardPaths.daemonVersion) while preserving existing policies."
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    private func performPrivilegedDaemonInstall() async throws -> Bool {
+        guard !isInstallingOSProtection else { return false }
+        errorBannerMessage = nil
+        isInstallingOSProtection = true
+        defer { isInstallingOSProtection = false }
+
+        guard let daemonURL = installer.locateBundledDaemon() else {
+            errorBannerMessage = InstallerError.bundledDaemonNotFound.localizedDescription
+            return false
+        }
+
+        try await installer.runPrivilegedInstall(daemonExecutableURL: daemonURL)
+
+        var connected = false
+        for _ in 0 ..< 40 {
+            if case .pong = try? await client.send(.ping) {
+                connected = true
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+
+        guard connected else {
+            errorBannerMessage = InstallerError.daemonDidNotStartInTime.localizedDescription
+            return false
+        }
+
+        connectionMode = .disconnected(reason: "Syncing...")
+        await refresh()
+        return true
+    }
+
+    public func applyRecommendedHardening() async {
+        let actions: [PolicyAction] = [
+            .setDNSEnforcement(true),
+            .setPFPortBlock(true),
+            .setBlockQUICAndDoHBypassIPs(true),
+            .setFirewallMode(.strictAntiBypass),
+            .setSafeSearchEnforced(true),
+            .setHostsProtectionEnabled(true),
+            .setManagedBrowsersEnabled(true),
+            .setDisableIncognito(true),
+            .setDisableHistoryDeletion(true),
+            .setDisableGuestAndProfileCreation(true),
+            .setDisableDeveloperTools(true),
+            .addForcedExtensions(["uBlock Origin", "uBlock Origin Lite"]),
+            .setForceBrowserDoH(true),
+            .setBlockUnmanagedBrowsers(true),
+            .setAutoDetectHeuristicBrowsers(true),
+            .setDaemonProtectionEnabled(true),
+            .setSystemTimeAndAuthProtectionEnabled(true),
+            .setLockEnforcementFilesImmutable(true),
+            .setProtectSensitiveSettingsPanes(true),
+        ]
+        isBusy = true
+        defer { isBusy = false }
+        for action in actions {
+            await submit(action)
+        }
+        statusBannerMessage = "Recommended hardening applied immediately."
+    }
+
+    public func applyGuidedQuickSetup(
+        standardDelayMinutes: Int = 15,
+        criticalDelayMinutes: Int = 240,
+        enableBalancedCLI: Bool = true,
+        cliLevel: CLISelfProtectionLevel? = nil,
+        enableStandardUserLock: Bool = false,
+        enableDNSEnforcement: Bool = true,
+        blockVPNApps: Bool = false,
+        preferredSingleBrowser: ManagedBrowserKind? = nil,
+        forcedExtensions: [String] = ["uBlock Origin", "uBlock Origin Lite"],
+        youtubeMode: YouTubeRestrictionMode = .moderate,
+        lockAutomaticDateTimeAndRecommendedScreenTime: Bool = true
+    ) async {
+        isBusy = true
+        defer { isBusy = false }
+
+        let targetCLILevel = cliLevel ?? (enableBalancedCLI ? .balanced : .strict)
+        var actions: [PolicyAction] = [
+            .setStandardDelay(TimeInterval(standardDelayMinutes * 60)),
+            .setCriticalMinimumDelay(TimeInterval(criticalDelayMinutes * 60)),
+            .setDaemonProtectionEnabled(true),
+            .setSystemTimeAndAuthProtectionEnabled(true),
+            .setCLISelfProtectionLevel(targetCLILevel),
+            .setLockEnforcementFilesImmutable(true),
+            .setProtectSensitiveSettingsPanes(true),
+        ]
+        if enableStandardUserLock {
+            actions.append(.setDemoteAdminWhileLocked(true))
+        }
+        if enableDNSEnforcement {
+            actions.append(.setDNSEnforcement(true))
+            actions.append(.setPFPortBlock(true))
+            actions.append(.setCaptivePortalBypassAllowed(true))
+            actions.append(.setBlockQUICAndDoHBypassIPs(true))
+            actions.append(.setFirewallMode(.strictAntiBypass))
+        }
+        if blockVPNApps {
+            actions.append(.setBlockVPNAndProxyApps(true))
+        }
+        if let preferredSingleBrowser {
+            actions.append(.setAllowedManagedBrowsers([preferredSingleBrowser]))
+            actions.append(.setAllowSafari(false))
+        }
+        actions.append(contentsOf: [
+            .setBlockUnmanagedBrowsers(true),
+            .setAutoDetectHeuristicBrowsers(true),
+            .setDisableIncognito(true),
+            .setDisableHistoryDeletion(true),
+            .setDisableGuestAndProfileCreation(true),
+            .setDisableDeveloperTools(true),
+            .setForceBrowserDoH(true),
+            .setSafeSearchEnforced(true),
+            .setHostsProtectionEnabled(true),
+            .setYouTubeMode(youtubeMode),
+        ])
+        if !forcedExtensions.isEmpty {
+            actions.append(.addForcedExtensions(forcedExtensions))
+        }
+        if lockAutomaticDateTimeAndRecommendedScreenTime {
+            let recommendedScreenTime = ShieldProtectionPolicy.screenTimePresetItems
+                .filter { $0.id != "apple account sign out" && $0.id != "store, web, siri & game center content" }
+                .map(\.encodedRule)
+            actions.append(.addBlockedSettingsItems(["lock_on:set time and date automatically"] + recommendedScreenTime))
+        }
+        for action in actions {
+            await submit(action)
+        }
+        statusBannerMessage = "Recommended Quick Setup applied."
+    }
+
+    public func submit(_ action: PolicyAction) async {
+        errorBannerMessage = nil
+        now = Date()
+
+        if case .localSandbox = connectionMode {
+            do {
+                let outcome = try sandboxEngine.submit(action, at: now)
+                syncFromSandbox()
+                switch outcome {
+                case let .appliedImmediately(entry):
+                    statusBannerMessage = entry.summary
+                    autoSyncICloudBackupIfEnabled()
+                case let .queuedPending(change):
+                    statusBannerMessage = "Queued (\(change.tier.displayName)): \(change.mutation.summary)"
+                    autoSyncICloudBackupIfEnabled()
+                case .noOp:
+                    statusBannerMessage = "No policy changes required."
+                }
+            } catch {
+                syncFromSandbox()
+                errorBannerMessage = error.localizedDescription
+            }
+            return
+        }
+
+        do {
+            let response = try await client.send(.submitAction(PolicyActionDTO(action)))
+            if case let .error(message) = response,
+               message.lowercased().contains("correct format") || message.lowercased().contains("invalid request")
+            {
+                statusBannerMessage = "Updating CoreGuard protection service to \(CoreGuardPaths.daemonVersion)..."
+                if (try? await performPrivilegedDaemonInstall()) == true {
+                    let retried = try await client.send(.submitAction(PolicyActionDTO(action)))
+                    applyResponse(retried)
+                    return
+                }
+            }
+            applyResponse(response)
+        } catch {
+            if error.localizedDescription.lowercased().contains("correct format"),
+               (try? await performPrivilegedDaemonInstall()) == true,
+               let retried = try? await client.send(.submitAction(PolicyActionDTO(action)))
+            {
+                applyResponse(retried)
+                return
+            }
+            connectionMode = .disconnected(reason: error.localizedDescription)
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func confirmPendingChange(_ id: UUID) async {
+        errorBannerMessage = nil
+        now = Date()
+
+        if case .localSandbox = connectionMode {
+            do {
+                let wasProfileUnlock = sandboxEngine.pendingChanges.first(where: { $0.id == id })?.mutation == .authorizeProfileRemoval
+                let entry = try sandboxEngine.confirmPendingChange(id: id, at: now)
+                syncFromSandbox()
+                statusBannerMessage = entry.summary
+                autoSyncICloudBackupIfEnabled()
+                if wasProfileUnlock {
+                    await revealProfileRemovalPasscodes()
+                }
+            } catch {
+                syncFromSandbox()
+                errorBannerMessage = error.localizedDescription
+            }
+            return
+        }
+
+        do {
+            let response = try await client.send(.confirmPendingChange(id: id))
+            let wasProfileUnlock = pendingChanges.first(where: { $0.id == id })?.mutation == .authorizeProfileRemoval
+            applyResponse(response)
+            if wasProfileUnlock {
+                await revealProfileRemovalPasscodes()
+            } else if uninstallAuthorizedAt != nil, isConnectedToDaemon {
+                await completeAuthorizedUninstall()
+            }
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func overridePendingChange(_ id: UUID, passcode: String) async {
+        errorBannerMessage = nil
+        now = Date()
+
+        if case .localSandbox = connectionMode {
+            do {
+                let wasProfileUnlock = sandboxEngine.pendingChanges.first(where: { $0.id == id })?.mutation == .authorizeProfileRemoval
+                let entry = try sandboxEngine.overridePendingChange(id: id, passcode: passcode, at: now)
+                syncFromSandbox()
+                statusBannerMessage = entry.summary
+                autoSyncICloudBackupIfEnabled()
+                if wasProfileUnlock {
+                    await revealProfileRemovalPasscodes()
+                }
+            } catch {
+                syncFromSandbox()
+                errorBannerMessage = error.localizedDescription
+            }
+            return
+        }
+
+        do {
+            let wasProfileUnlock = pendingChanges.first(where: { $0.id == id })?.mutation == .authorizeProfileRemoval
+            let response = try await client.send(.overridePendingChange(id: id, passcode: passcode))
+            applyResponse(response)
+            if wasProfileUnlock {
+                await revealProfileRemovalPasscodes()
+            } else if uninstallAuthorizedAt != nil, isConnectedToDaemon {
+                await completeAuthorizedUninstall()
+            }
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func cancelPendingChange(_ id: UUID) async {
+        errorBannerMessage = nil
+        now = Date()
+
+        if case .localSandbox = connectionMode {
+            do {
+                let entry = try sandboxEngine.cancelPendingChange(id: id, at: now)
+                syncFromSandbox()
+                statusBannerMessage = entry.summary
+            } catch {
+                syncFromSandbox()
+                errorBannerMessage = error.localizedDescription
+            }
+            return
+        }
+
+        do {
+            let response = try await client.send(.cancelPendingChange(id: id))
+            applyResponse(response)
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public var isProfileRemovalAuthorizedNow: Bool {
+        if uninstallAuthorizedAt != nil || !configuration.hasActiveRestrictions {
+            return true
+        }
+        guard let profileRemovalAuthorizedUntil else {
+            return false
+        }
+        return now <= profileRemovalAuthorizedUntil
+    }
+
+    public var hasInstalledCoreGuardProfiles: Bool {
+        MobileConfigProfileKind.allCases.contains { installedProfileIdentifiers.contains($0.profileIdentifier) }
+    }
+
+    public func isProfileInstalled(_ kind: MobileConfigProfileKind) -> Bool {
+        installedProfileIdentifiers.contains(kind.profileIdentifier)
+    }
+
+    public func hasRemovalPasscodeConfigured(for kind: MobileConfigProfileKind) -> Bool {
+        switch kind {
+        case .dns: return dnsProfileRemovalPasscodeConfigured
+        case .browsers: return browserProfileRemovalPasscodeConfigured
+        }
+    }
+
+    public func installMobileConfig(_ kind: MobileConfigProfileKind) async {
+        errorBannerMessage = nil
+        now = Date()
+
+        if case .localSandbox = connectionMode {
+            errorBannerMessage = "Enable Protection first so CoreGuard can securely lock your profile removal password."
+            return
+        }
+
+        do {
+            let response = try await client.send(.exportMobileConfig(kind: kind))
+            applyResponse(response)
+            if case let .mobileConfigExported(payload, _) = response {
+                let tempURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("coreguard-\(UUID().uuidString.prefix(8))-\(payload.fileName)", isDirectory: false)
+                try payload.profileData.write(to: tempURL, options: [.atomic])
+                _ = Darwin.chmod(tempURL.path, 0o600)
+                if let previous = temporaryExportURLs[kind] {
+                    try? FileManager.default.removeItem(at: previous)
+                }
+                temporaryExportURLs[kind] = tempURL
+                _ = urlOpener(tempURL)
+                openProfilesSettings()
+                statusBannerMessage = "Opened \(payload.fileName) — review & click Install in System Settings -> Device Management / Profiles."
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(90))
+                    await MainActor.run {
+                        guard let self, self.temporaryExportURLs[kind] == tempURL else { return }
+                        try? FileManager.default.removeItem(at: tempURL)
+                        self.temporaryExportURLs.removeValue(forKey: kind)
+                    }
+                }
+            }
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func revealProfileRemovalPasscodes(overridePasscode: String? = nil) async {
+        errorBannerMessage = nil
+        now = Date()
+
+        if case .localSandbox = connectionMode {
+            do {
+                let until = try sandboxEngine.authorizeProfileRemovalAccess(overridePasscode: overridePasscode, at: now)
+                syncFromSandbox()
+                revealedProfilePasscodes = RevealedProfilePasscodes(
+                    dnsRemovalPasscode: sandboxLockbox[.dns],
+                    browserRemovalPasscode: sandboxLockbox[.browsers],
+                    authorizedUntil: until
+                )
+            } catch {
+                syncFromSandbox()
+                errorBannerMessage = error.localizedDescription
+            }
+            return
+        }
+
+        do {
+            let response = try await client.send(.revealProfileRemovalPasscodes(overridePasscode: overridePasscode))
+            applyResponse(response)
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func removeMobileConfig(_ kind: MobileConfigProfileKind, overridePasscode: String? = nil) async {
+        await revealProfileRemovalPasscodes(overridePasscode: overridePasscode)
+        guard let passcodes = revealedProfilePasscodes else { return }
+        let code: String? = switch kind {
+        case .dns: passcodes.dnsRemovalPasscode
+        case .browsers: passcodes.browserRemovalPasscode
+        }
+        if let code, !code.isEmpty {
+            copyToPasteboard(code)
+            statusBannerMessage = "Copied \(kind.displayName) removal password to clipboard and opened System Settings -> Profiles. Select the profile, click '−', and press Cmd+V."
+        } else {
+            statusBannerMessage = "Opened System Settings -> Profiles to remove \(kind.displayName)."
+        }
+        openProfilesSettings()
+    }
+
+    public func copyToPasteboard(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+    }
+
+    public func exportBackupData() throws -> Data {
+        let payload = CoreGuardBackupPayload(
+            exportedAt: now,
+            configuration: configuration,
+            cooldown: cooldown
+        )
+        return try CoreGuardCodec.makePrettyEncoder().encode(payload)
+    }
+
+    public func importBackupData(_ data: Data) async {
+        errorBannerMessage = nil
+        now = Date()
+        do {
+            let backup = try CoreGuardCodec.makeDecoder().decode(CoreGuardBackupPayload.self, from: data)
+            if case .localSandbox = connectionMode {
+                let (applied, queued) = sandboxEngine.importBackup(backup, at: now)
+                syncFromSandbox()
+                statusBannerMessage = "Backup imported: \(applied) rule(s) applied immediately, \(queued) loosening change(s) queued under Cooldown."
+                autoSyncICloudBackupIfEnabled()
+                return
+            }
+            let response = try await client.send(.importBackup(backup))
+            applyResponse(response)
+        } catch {
+            errorBannerMessage = "Failed to import backup JSON: \(error.localizedDescription)"
+        }
+    }
+
+    public static var iCloudDriveRootURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
+    }
+
+    public var isICloudDriveAvailable: Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: Self.iCloudDriveRootURL.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    public func autoSyncICloudBackupIfEnabled() {
+        guard autoSyncICloudBackupEnabled else { return }
+        let targetDir: URL
+        if let override = iCloudBackupDirectoryOverride {
+            targetDir = override
+        } else if Bundle.main.bundleURL.pathExtension == "app", isICloudDriveAvailable {
+            targetDir = Self.iCloudDriveRootURL.appendingPathComponent("CoreGuard", isDirectory: true)
+        } else {
+            return
+        }
+        guard let data = try? exportBackupData() else { return }
+        try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        let targetFile = targetDir.appendingPathComponent("CoreGuard-AutoBackup.json")
+        do {
+            try data.write(to: targetFile, options: [.atomic])
+            lastICloudAutoBackupAt = Date()
+        } catch {
+            // Best-effort silent background sync; explicit manual export surfaces errors directly.
+        }
+    }
+
+    public func dismissTriggeredBlockNotification() {
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        latestTriggeredBlockNotification = nil
+    }
+
+    private func handleBlockedEventNotifications(events: [BlockedEventRecord]) {
+        let latest = events.last
+        guard hasInitializedBlockedEventBaseline else {
+            hasInitializedBlockedEventBaseline = true
+            lastSeenBlockedEventID = latest?.id
+            return
+        }
+        guard let latest, latest.id != lastSeenBlockedEventID else { return }
+        lastSeenBlockedEventID = latest.id
+        latestTriggeredBlockNotification = latest
+
+        toastDismissTask?.cancel()
+        toastDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled else { return }
+            self?.latestTriggeredBlockNotification = nil
+        }
+
+        guard Bundle.main.bundleURL.pathExtension == "app",
+              Bundle.main.bundleIdentifier != nil
+        else {
+            return
+        }
+        let currentNow = Date()
+        if let lastPosted = lastSystemBannerPostedAt, currentNow.timeIntervalSince(lastPosted) < 5.0 {
+            return
+        }
+        lastSystemBannerPostedAt = currentNow
+        Task { @MainActor in
+            let center = UNUserNotificationCenter.current()
+            _ = try? await center.requestAuthorization(options: [.alert])
+            let content = UNMutableNotificationContent()
+            content.title = "CoreGuard Blocked Content"
+            content.body = "\(latest.target) — \(latest.reason)"
+            content.sound = nil
+            let request = UNNotificationRequest(
+                identifier: "coreguard.block.\(latest.id.uuidString)",
+                content: content,
+                trigger: nil
+            )
+            try? await center.add(request)
+        }
+    }
+
+    public func presentBackupExportPanel(preferredDirectory: URL? = nil) {
+        guard let data = try? exportBackupData() else {
+            errorBannerMessage = "Unable to encode configuration backup."
+            return
+        }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "coreguard-backup.json"
+        panel.title = "Export CoreGuard Configuration Backup"
+        if let preferredDirectory {
+            panel.directoryURL = preferredDirectory
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try data.write(to: url, options: [.atomic])
+                statusBannerMessage = "Exported backup to \(url.lastPathComponent)."
+            } catch {
+                errorBannerMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func presentBackupImportPanel(preferredDirectory: URL? = nil) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.title = "Import CoreGuard Configuration Backup"
+        if let preferredDirectory {
+            panel.directoryURL = preferredDirectory
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            Task {
+                if let data = try? Data(contentsOf: url) {
+                    await importBackupData(data)
+                } else {
+                    errorBannerMessage = "Could not read selected backup file."
+                }
+            }
+        }
+    }
+
+    public func presentICloudBackupSavePanel() {
+        guard isICloudDriveAvailable else {
+            errorBannerMessage = "iCloud Drive is not set up on this Mac."
+            return
+        }
+        let coreGuardFolder = Self.iCloudDriveRootURL.appendingPathComponent("CoreGuard", isDirectory: true)
+        try? FileManager.default.createDirectory(at: coreGuardFolder, withIntermediateDirectories: true)
+        var isDir: ObjCBool = false
+        let targetDir = (FileManager.default.fileExists(atPath: coreGuardFolder.path, isDirectory: &isDir) && isDir.boolValue)
+            ? coreGuardFolder
+            : Self.iCloudDriveRootURL
+        presentBackupExportPanel(preferredDirectory: targetDir)
+    }
+
+    public func presentICloudBackupRestorePanel() {
+        guard isICloudDriveAvailable else {
+            errorBannerMessage = "iCloud Drive is not set up on this Mac."
+            return
+        }
+        let coreGuardFolder = Self.iCloudDriveRootURL.appendingPathComponent("CoreGuard", isDirectory: true)
+        var isDir: ObjCBool = false
+        let targetDir = (FileManager.default.fileExists(atPath: coreGuardFolder.path, isDirectory: &isDir) && isDir.boolValue)
+            ? coreGuardFolder
+            : Self.iCloudDriveRootURL
+        presentBackupImportPanel(preferredDirectory: targetDir)
+    }
+
+    public func presentExportRecoveryCardPanel(
+        passcodes: RevealedProfilePasscodes,
+        passphrase: String
+    ) {
+        errorBannerMessage = nil
+        do {
+            let payload = ProfileRecoveryCardPayload(
+                createdAt: now,
+                dnsRemovalPasscode: passcodes.dnsRemovalPasscode,
+                browserRemovalPasscode: passcodes.browserRemovalPasscode
+            )
+            let sealed = try ProfileRecoveryCardCrypto.seal(payload: payload, passphrase: passphrase)
+            let data = try CoreGuardCodec.makePrettyEncoder().encode(sealed)
+
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.json]
+            panel.nameFieldStringValue = "coreguard-profile-recovery.json"
+            panel.title = "Save Encrypted Profile Recovery Card"
+            if isICloudDriveAvailable {
+                let folder = Self.iCloudDriveRootURL.appendingPathComponent("CoreGuard", isDirectory: true)
+                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                panel.directoryURL = folder
+            }
+            if panel.runModal() == .OK, let url = panel.url {
+                try data.write(to: url, options: [.atomic])
+                statusBannerMessage = "Saved encrypted recovery card to \(url.lastPathComponent)."
+            }
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func decryptRecoveryCard(from data: Data, passphrase: String) throws -> ProfileRecoveryCardPayload {
+        let card = try CoreGuardCodec.makeDecoder().decode(EncryptedProfileRecoveryCard.self, from: data)
+        return try ProfileRecoveryCardCrypto.open(card, passphrase: passphrase)
+    }
+
+    public func scanOpenScreenTimeTree() {
+        let found = ContentKeywordScanner.scanOpenScreenTimeControls()
+        discoveredScreenTimeControls = found
+        if found.isEmpty {
+            statusBannerMessage = "Open System Settings -> Screen Time (with Accessibility permission granted), then click Scan Live Tree."
+        } else {
+            statusBannerMessage = "Discovered \(found.count) live control(s) from open System Settings."
+        }
+    }
+
+    public func clearDiscoveredScreenTimeControls() {
+        discoveredScreenTimeControls = []
+    }
+
+    public func remainingDailyAllowanceSeconds(at date: Date = Date()) -> Int {
+        let budget = configuration.appBlocker.dailyAllowance.dailyBudgetMinutes * 60
+        guard configuration.appBlocker.dailyAllowance.enabled, budget > 0 else { return 0 }
+        let today = TemporaryAllowanceLease.dayKey(for: date)
+        let used = configuration.appBlocker.activeAllowanceLease.dayKey == today
+            ? configuration.appBlocker.activeAllowanceLease.secondsUsedToday
+            : 0
+        return max(0, budget - used)
+    }
+
+    public func openProfilesSettings() {
+        if isProfileRemovalAuthorizedNow || !hasInstalledCoreGuardProfiles || !configuration.hasActiveRestrictions {
+            pauseSettingsPaneGuardUntil = Date().addingTimeInterval(30)
+        }
+        syncInputInterceptorState()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Profiles-Settings.extension") {
+            _ = urlOpener(url)
+        }
+    }
+
+    public func resourceProtectorError(forPath rawPath: String) -> String? {
+        let clean = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        return resourceProtectorErrors[clean] ?? resourceProtectorErrors[rawPath]
+    }
+
+    public func openAccessibilitySettings() {
+        if !accessibilityGranted || isCompletingOnboardingPermissions || !configuration.hasActiveRestrictions {
+            pauseSettingsPaneGuardUntil = Date().addingTimeInterval(20)
+        }
+        syncInputInterceptorState()
+        ContentKeywordScanner.promptAccessibilityRegistration()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            _ = urlOpener(url)
+        }
+    }
+
+    public func openFullDiskAccessSettings() {
+        if !daemonHasFullDiskAccess || !resourceProtectorErrors.isEmpty || isCompletingOnboardingPermissions || !configuration.hasActiveRestrictions {
+            pauseSettingsPaneGuardUntil = Date().addingTimeInterval(20)
+        }
+        syncInputInterceptorState()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            _ = urlOpener(url)
+        }
+    }
+
+    public func openAppManagementSettings() {
+        if !daemonHasFullDiskAccess || !resourceProtectorErrors.isEmpty || isCompletingOnboardingPermissions || !configuration.hasActiveRestrictions {
+            pauseSettingsPaneGuardUntil = Date().addingTimeInterval(20)
+        }
+        syncInputInterceptorState()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles") {
+            _ = urlOpener(url)
+        }
+    }
+
+    public func openScreenTimeSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Screen-Time-Settings.extension") {
+            _ = urlOpener(url)
+        }
+    }
+
+    public func applyLockedScreenTimeSettingsNow() async {
+        guard !isApplyingScreenTimeSettings else { return }
+        accessibilityGranted = ContentKeywordScanner.isAccessibilityGranted()
+        guard accessibilityGranted else {
+            statusBannerMessage = "Grant Accessibility permission so CoreGuard can apply and verify your Screen Time locks."
+            openAccessibilitySettings()
+            return
+        }
+        isApplyingScreenTimeSettings = true
+        defer { isApplyingScreenTimeSettings = false }
+
+        let result = await ContentKeywordScanner.applyLockedScreenTimeSettingsInSystemSettings(
+            blockedSettingsItems: configuration.shields.blockedSettingsItems,
+            openScreenTimeURL: { self.openScreenTimeSettings() }
+        )
+        statusBannerMessage = result.summary
+    }
+
+    public func revealDaemonBinaryInFinder() {
+        let daemonURL = URL(fileURLWithPath: CoreGuardPaths.daemonBinaryPath)
+        if FileManager.default.fileExists(atPath: daemonURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([daemonURL])
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([daemonURL.deletingLastPathComponent()])
+        }
+    }
+
+    public func detectOpenSettingsItemName() -> String? {
+        ContentKeywordScanner.detectCurrentSettingsItemName()
+    }
+
+    public func detectHoveredOrFocusedSettingsElement() -> DetectedSettingsElement? {
+        ContentKeywordScanner.detectHoveredOrFocusedSettingsElement()
+    }
+
+    public func reapplyResourceProtector() async {
+        errorBannerMessage = nil
+        if case .localSandbox = connectionMode {
+            errorBannerMessage = "Enable Protection first before locking apps or folders."
+            return
+        }
+        guard isConnectedToDaemon else {
+            errorBannerMessage = "Background protection service is not connected."
+            return
+        }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await client.send(.reapplyResourceProtector)
+            applyResponse(response)
+            if !resourceProtectorErrors.isEmpty {
+                errorBannerMessage = resourceProtectorErrors.values.first
+            }
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func syncRemoteBlocklistsNow() async {
+        errorBannerMessage = nil
+        if case .localSandbox = connectionMode {
+            errorBannerMessage = "Enable Protection first to sync remote filter lists."
+            return
+        }
+        guard isConnectedToDaemon else {
+            errorBannerMessage = "Background protection service is not connected."
+            return
+        }
+        do {
+            let response = try await client.send(.syncRemoteBlocklistsNow)
+            applyResponse(response)
+            // Poll briefly after triggering remote download so updated counts appear automatically.
+            Task { [weak self] in
+                for delayMs in [800, 1500, 2500] {
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    guard let self, self.isConnectedToDaemon else { return }
+                    await self.refresh()
+                    if !self.remoteListsStatus.isSyncing && self.remoteListsStatus.revisionID == self.cachedRemoteBundle.revisionID {
+                        return
+                    }
+                }
+            }
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func fetchRemoteBlocklistBundleIfNeeded() async {
+        guard isConnectedToDaemon, !isFetchingRemoteBundle else { return }
+        guard configuration.remoteLists.enabled else {
+            cachedRemoteBundle = .empty
+            return
+        }
+        if remoteListsStatus.revisionID == cachedRemoteBundle.revisionID {
+            return
+        }
+        isFetchingRemoteBundle = true
+        defer { isFetchingRemoteBundle = false }
+        if let response = try? await client.send(.getRemoteBlocklistBundle) {
+            applyResponse(response)
+        }
+    }
+
+    public func completeAuthorizedUninstall() async {
+        guard isConnectedToDaemon else { return }
+        if hasInstalledCoreGuardProfiles {
+            showUninstallProfileHandoff = true
+            await revealProfileRemovalPasscodes()
+            return
+        }
+        await forceExecuteUninstall()
+    }
+
+    public func forceExecuteUninstall() async {
+        guard isConnectedToDaemon else { return }
+        errorBannerMessage = nil
+        isExecutingUninstall = true
+        defer { isExecutingUninstall = false }
+
+        do {
+            let response = try await client.send(.executeUninstall)
+            switch response {
+            case let .actionApplied(message, _):
+                showUninstallProfileHandoff = false
+                revealedProfilePasscodes = nil
+                configuration = .default
+                pendingChanges = []
+                uninstallAuthorizedAt = nil
+                profileRemovalAuthorizedUntil = nil
+                installedProfileIdentifiers = []
+                dnsProfileRemovalPasscodeConfigured = false
+                browserProfileRemovalPasscodeConfigured = false
+                hasPasscodeConfigured = false
+                demotedAdminUsers = []
+                isOSProtectionInstalled = false
+                hasBypassedOnboarding = false
+                cleanupAllTemporaryExports()
+                connectionMode = .disconnected(reason: "CoreGuard uninstalled.")
+                statusBannerMessage = message
+            case let .error(message):
+                errorBannerMessage = message
+            default:
+                applyResponse(response)
+            }
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    private func cleanupAllTemporaryExports() {
+        for (_, url) in temporaryExportURLs {
+            try? FileManager.default.removeItem(at: url)
+        }
+        temporaryExportURLs.removeAll()
+    }
+
+    private func applyResponse(_ response: DaemonResponse) {
+        switch response {
+        case let .pong(version):
+            statusBannerMessage = "Daemon \(version) reachable."
+        case let .snapshot(snapshot):
+            applySnapshot(snapshot)
+        case let .actionApplied(message, snapshot):
+            applySnapshot(snapshot)
+            statusBannerMessage = message
+            autoSyncICloudBackupIfEnabled()
+        case let .actionQueued(change, snapshot):
+            applySnapshot(snapshot)
+            statusBannerMessage = "Queued (\(change.tier.displayName)): \(change.mutation.summary)"
+            autoSyncICloudBackupIfEnabled()
+        case let .mobileConfigExported(payload, snapshot):
+            applySnapshot(snapshot)
+            statusBannerMessage = "Prepared \(payload.fileName): \(payload.note)"
+        case let .profilePasscodesRevealed(revealed, snapshot):
+            applySnapshot(snapshot)
+            revealedProfilePasscodes = revealed
+            statusBannerMessage = "Unlocked .mobileconfig removal passwords until \(revealed.authorizedUntil.formatted(date: .omitted, time: .shortened))."
+        case let .remoteBlocklistBundle(bundle, snapshot):
+            cachedRemoteBundle = bundle
+            applySnapshot(snapshot)
+        case let .noOp(snapshot):
+            applySnapshot(snapshot)
+            statusBannerMessage = "No policy changes required."
+        case let .error(message):
+            if message.contains("on disk was updated while PID") {
+                checkAndAutoRelaunchIfBinaryUpdatedOnDisk(force: true)
+                return
+            }
+            errorBannerMessage = message
+        }
+    }
+
+    private static func isBundleSignatureValidOnDisk(_ bundleURL: URL) -> Bool {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &staticCode) == errSecSuccess,
+              let staticCode
+        else {
+            return false
+        }
+        return SecStaticCodeCheckValidity(staticCode, [], nil) == errSecSuccess
+    }
+
+    private static func executableInode(at url: URL) -> ino_t? {
+        let resolvedPath = url.resolvingSymlinksInPath().path
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: resolvedPath),
+              let number = attributes[.systemFileNumber] as? NSNumber
+        else {
+            return nil
+        }
+        return ino_t(number.uint64Value)
+    }
+
+    private func checkAndAutoRelaunchIfBinaryUpdatedOnDisk(force: Bool = false) {
+        guard !isRelaunchingUpdatedApp,
+              !isInstallingOSProtection,
+              Bundle.main.bundleURL.pathExtension == "app",
+              let execURL = Bundle.main.executableURL
+        else {
+            return
+        }
+        if !force {
+            guard let expectedInode = launchExecutableInode,
+                  let currentInode = Self.executableInode(at: execURL),
+                  currentInode != expectedInode
+            else {
+                return
+            }
+        }
+        guard Self.isBundleSignatureValidOnDisk(Bundle.main.bundleURL) else {
+            return
+        }
+        isRelaunchingUpdatedApp = true
+        let launcher = Process()
+        launcher.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        launcher.arguments = ["-n", Bundle.main.bundleURL.path]
+        try? launcher.run()
+        NSApplication.shared.terminate(nil)
+    }
+
+    private func applySnapshot(_ snapshot: DaemonSnapshot) {
+        connectionMode = .connected(
+            version: snapshot.daemonVersion,
+            pid: snapshot.pid,
+            isRoot: snapshot.isRunningAsRoot
+        )
+        configuration = snapshot.configuration
+        cooldown = snapshot.cooldown
+        hasPasscodeConfigured = snapshot.hasPasscodeConfigured
+        pendingChanges = snapshot.pendingChanges
+        uninstallAuthorizedAt = snapshot.uninstallAuthorizedAt
+        profileRemovalAuthorizedUntil = snapshot.profileRemovalAuthorizedUntil
+        installedProfileIdentifiers = snapshot.installedProfileIdentifiers
+        dnsProfileRemovalPasscodeConfigured = snapshot.dnsProfileRemovalPasscodeConfigured
+        browserProfileRemovalPasscodeConfigured = snapshot.browserProfileRemovalPasscodeConfigured
+        remoteListsStatus = snapshot.remoteListsStatus
+        demotedAdminUsers = snapshot.demotedAdminUsers
+        resourceProtectorErrors = snapshot.resourceProtectorErrors
+        daemonHasFullDiskAccess = snapshot.daemonHasFullDiskAccess
+        captivePortalGraceActive = snapshot.captivePortalGraceActive
+        captivePortalGraceRemainingSeconds = snapshot.captivePortalGraceRemainingSeconds
+        accessibilityGranted = ContentKeywordScanner.isAccessibilityGranted()
+        stats = snapshot.stats
+        auditLog = snapshot.auditLog
+        handleBlockedEventNotifications(events: snapshot.stats.recentBlockedEvents)
+
+        if !configuration.remoteLists.enabled || remoteListsStatus.revisionID == "empty" {
+            cachedRemoteBundle = .empty
+        } else if remoteListsStatus.revisionID != cachedRemoteBundle.revisionID {
+            Task { [weak self] in
+                await self?.fetchRemoteBlocklistBundleIfNeeded()
+            }
+        }
+
+        for kind in MobileConfigProfileKind.allCases where installedProfileIdentifiers.contains(kind.profileIdentifier) {
+            if let tempURL = temporaryExportURLs.removeValue(forKey: kind) {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+        syncInputInterceptorState()
+    }
+
+    private func syncFromSandbox() {
+        configuration = sandboxEngine.configuration
+        cooldown = sandboxEngine.cooldown
+        hasPasscodeConfigured = sandboxEngine.passcodeDigest != nil
+        pendingChanges = sandboxEngine.pendingChanges
+        uninstallAuthorizedAt = sandboxEngine.uninstallAuthorizedAt
+        profileRemovalAuthorizedUntil = sandboxEngine.profileRemovalAuthorizedUntil
+        dnsProfileRemovalPasscodeConfigured = sandboxLockbox[.dns] != nil
+        browserProfileRemovalPasscodeConfigured = sandboxLockbox[.browsers] != nil
+        remoteListsStatus = RemoteBlocklistStatus()
+        cachedRemoteBundle = .empty
+        demotedAdminUsers = []
+        resourceProtectorErrors = [:]
+        daemonHasFullDiskAccess = false
+        accessibilityGranted = ContentKeywordScanner.isAccessibilityGranted()
+        stats = sandboxEngine.stats
+        auditLog = sandboxEngine.auditLog
+        handleBlockedEventNotifications(events: sandboxEngine.stats.recentBlockedEvents)
+        syncInputInterceptorState()
+    }
+
+    private func syncInputInterceptorState() {
+        guard startBackgroundSyncEnabled else { return }
+        let now = Date()
+        let paused = isCompletingOnboardingPermissions
+            || (pauseSettingsPaneGuardUntil.map { now < $0 } ?? false)
+        let shouldEnable = !paused
+            && accessibilityGranted
+            && configuration.hasActiveRestrictions
+            && configuration.shields.protectSensitiveSettingsPanesWhenLocked
+
+        let hasCustomNonSettingsRules = configuration.shields.parsedSettingsRules.contains { rule in
+            rule.target.count >= 3 && !ShieldProtectionPolicy.systemSettingsOnlyTargets.contains(rule.target)
+        }
+
+        inputInterceptor.updateState(
+            SettingsInputInterceptor.GuardState(
+                isEnabled: shouldEnable,
+                blockedSettingsItems: configuration.shields.blockedSettingsItems,
+                hasCustomNonSettingsRules: hasCustomNonSettingsRules
+            )
+        )
+        if shouldEnable {
+            inputInterceptor.startIfNeeded()
+        } else {
+            inputInterceptor.stop()
+        }
+        isInstantClickGuardActive = inputInterceptor.isTapActive
+    }
+
+    private func activeWindowKeywordMatcher() -> CompiledKeywordMatcher {
+        let localKey = configuration.webFilter.blockedKeywords.sorted().joined(separator: "\u{1F}")
+        let ignoredKey = configuration.webFilter.ignoredKeywords.sorted().joined(separator: "\u{1F}")
+        let allowedKey = configuration.webFilter.allowedWebPatterns.sorted().joined(separator: "\u{1F}")
+        let sig = "\(cachedRemoteBundle.revisionID)|\(configuration.webFilter.allowlistExemptsKeywords)|\(localKey)|\(ignoredKey)|\(allowedKey)"
+        if sig == cachedWindowMatcherSignature, let cachedWindowMatcher {
+            return cachedWindowMatcher
+        }
+        var combined = configuration.webFilter.blockedKeywords
+        combined.formUnion(cachedRemoteBundle.keywords)
+        let built = CompiledKeywordMatcher(
+            blockedKeywords: combined,
+            ignoredKeywords: configuration.webFilter.ignoredKeywords,
+            allowedWebPatterns: configuration.webFilter.allowedWebPatterns,
+            allowlistExemptsKeywords: configuration.webFilter.allowlistExemptsKeywords
+        )
+        cachedWindowMatcherSignature = sig
+        cachedWindowMatcher = built
+        return built
+    }
+
+    private func registerLaunchNotificationWatchdog() {
+        if let launchObserverToken {
+            NSWorkspace.shared.notificationCenter.removeObserver(launchObserverToken)
+            self.launchObserverToken = nil
+        }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        launchObserverToken = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let launchedPID = app?.processIdentifier ?? -1
+            guard launchedPID > 1, launchedPID != selfPID else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.isConnectedToDaemon else { return }
+                _ = try? await self.client.send(.reportProcessLaunchCheck(pid: launchedPID))
+            }
+        }
+    }
+
+    private func startClock() {
+        clockTask?.cancel()
+        clockTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self else { return }
+                let current = Date()
+                self.now = current
+                self.tickCounter += 1
+                self.accessibilityGranted = ContentKeywordScanner.isAccessibilityGranted()
+                self.syncInputInterceptorState()
+
+                let crossedBoundary = self.pendingChanges.contains { change in
+                    let justBecameReady = current >= change.readyAt && current.timeIntervalSince(change.readyAt) < 1.5
+                    let justExpired = current > change.expiresAt
+                    return justBecameReady || justExpired
+                }
+
+                if case .localSandbox = self.connectionMode {
+                    if crossedBoundary {
+                        _ = self.sandboxEngine.pruneExpiredPendingChanges(at: current)
+                        self.syncFromSandbox()
+                    }
+                } else if self.isCompletingOnboardingPermissions || self.remoteListsStatus.isSyncing || crossedBoundary || self.tickCounter % 5 == 0 {
+                    await self.refresh()
+                }
+
+                if self.tickCounter % 2 == 0 {
+                    self.checkAndAutoRelaunchIfBinaryUpdatedOnDisk()
+                }
+
+                if self.tickCounter % 2 == 0 && self.isConnectedToDaemon {
+                    let axGrantedNow = ContentKeywordScanner.isAccessibilityGranted()
+                    self.lastReportedAXGranted = axGrantedNow
+                    _ = try? await self.client.send(
+                        .reportAXHeartbeat(accessibilityGranted: axGrantedNow)
+                    )
+                }
+            }
+        }
+    }
+
+    private func startFastKeywordGuardLoop() {
+        let task = Task { [weak self] in
+            var fastTick = 0
+            while !Task.isCancelled {
+                guard let self else { return }
+                let preSleepFrontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() ?? ""
+                let sleepMs = (preSleepFrontID == "com.apple.systempreferences" || preSleepFrontID == "com.apple.securityagent") ? 250 : 500
+                try? await Task.sleep(for: .milliseconds(sleepMs))
+                fastTick &+= 1
+                guard self.accessibilityGranted else {
+                    continue
+                }
+
+                let current = Date()
+                let hasAnyKeywords = !self.configuration.webFilter.blockedKeywords.isEmpty
+                    || !self.cachedRemoteBundle.keywords.isEmpty
+                if self.isConnectedToDaemon,
+                   self.configuration.webFilter.keywordScope == .browsersAndWindowContent,
+                   hasAnyKeywords
+                {
+                    let matcher = self.activeWindowKeywordMatcher()
+                    let protectedAndTrusted = self.configuration.webFilter.trustedScannerAppBundleIdentifiers
+                        .union(self.configuration.resourceProtection.protectedApps.map(\.bundleIdentifier))
+                    let hits = ContentKeywordScanner.scanActiveApplications(
+                        matcher: matcher,
+                        trustedBundleIdentifiers: protectedAndTrusted,
+                        autoTrustSafeAppleApps: self.configuration.webFilter.autoTrustSafeAppleApps,
+                        onlyFrontmostAndManagedBrowsers: true,
+                        maxNodesPerWindow: 24,
+                        maxDepthPerWindow: 4,
+                        scanActiveBrowserWebContent: (fastTick % 2 == 0)
+                    )
+                    await self.handleKeywordMatches(hits)
+                }
+
+                let frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() ?? ""
+                let isSettingsOrAuthFrontmost = frontmostBundleID == "com.apple.systempreferences"
+                    || frontmostBundleID == "com.apple.securityagent"
+                let settingsGuardPaused = self.isCompletingOnboardingPermissions
+                    || self.isApplyingScreenTimeSettings
+                    || (self.pauseSettingsPaneGuardUntil.map { current < $0 } ?? false)
+                let debouncePassed = self.lastSettingsTamperReportAt.map {
+                    current.timeIntervalSince($0) >= 0.75
+                } ?? true
+                if !settingsGuardPaused,
+                   self.configuration.hasActiveRestrictions,
+                   self.configuration.shields.protectSensitiveSettingsPanesWhenLocked
+                {
+                    if isSettingsOrAuthFrontmost {
+                        let allowProfilesPane = self.isProfileRemovalAuthorizedNow || !self.hasInstalledCoreGuardProfiles
+                        let allowAuthPopups = self.isInstallingOSProtection
+                            || self.isExecutingUninstall
+                            || self.isCompletingOnboardingPermissions
+                            || allowProfilesPane
+
+                        _ = ContentKeywordScanner.cancelTamperSecurityAgentPopupIfNeeded(
+                            allowAuthPopups: allowAuthPopups,
+                            allowProfilesPane: allowProfilesPane,
+                            blockedSettingsItems: self.configuration.shields.blockedSettingsItems
+                        )
+                        let allowPrivacyPermissionsPanes = !self.daemonHasFullDiskAccess || !self.resourceProtectorErrors.isEmpty
+                        let allowAccessibilityPane = !self.accessibilityGranted
+                        if let hit = ContentKeywordScanner.scanSensitiveSettingsPanes(
+                            allowProfilesPane: allowProfilesPane,
+                            allowPrivacyPermissionsPanes: allowPrivacyPermissionsPanes,
+                            allowAccessibilityPane: allowAccessibilityPane,
+                            blockedSettingsItems: self.configuration.shields.blockedSettingsItems,
+                            allowAuthPopups: allowAuthPopups
+                        ), debouncePassed {
+                            self.lastSettingsTamperReportAt = current
+                            NSRunningApplication(processIdentifier: hit.pid)?.terminate()
+                            _ = Darwin.kill(hit.pid, SIGTERM)
+                            if self.isConnectedToDaemon {
+                                _ = try? await self.client.send(
+                                    .reportSettingsTamperViolation(pid: hit.pid, paneName: hit.paneName)
+                                )
+                            }
+                        }
+                    } else if !isSettingsOrAuthFrontmost {
+                        ContentKeywordScanner.scanFrontmostAppCustomElements(
+                            blockedSettingsItems: self.configuration.shields.blockedSettingsItems
+                        )
+                    }
+                }
+            }
+        }
+        let previous = fastKeywordGuardTaskBox.withLock { slot -> Task<Void, Never>? in
+            let prev = slot
+            slot = task
+            return prev
+        }
+        previous?.cancel()
+    }
+
+    public enum BrowserKeywordMitigationStep: Equatable, Sendable {
+        case redirectToBlankOnly
+        case redirectToBlankThenCloseTab
+        case closeTabThenCloseWindow
+        case closeWindowThenRedirect
+        case terminateProcessFallback
+    }
+
+    public nonisolated static func browserMitigationStep(
+        attempt: Int,
+        isFrontmost: Bool
+    ) -> BrowserKeywordMitigationStep {
+        guard isFrontmost else {
+            return .redirectToBlankOnly
+        }
+        switch attempt {
+        case ...1:
+            return .redirectToBlankThenCloseTab
+        case 2:
+            return .closeTabThenCloseWindow
+        case 3, 4:
+            return .closeWindowThenRedirect
+        default:
+            return .terminateProcessFallback
+        }
+    }
+
+    private func handleKeywordMatches(_ hits: [KeywordWindowMatch]) async {
+        guard !hits.isEmpty else { return }
+        let now = Date()
+        browserMitigationState = browserMitigationState.filter { now.timeIntervalSince($0.value.lastAttemptAt) <= 12.0 }
+
+        for hit in hits {
+            if ContentKeywordScanner.isManagedBrowserBundleID(hit.bundleIdentifier) {
+                let key = "\(hit.pid)|\(hit.keyword)"
+                if let existing = browserMitigationState[key],
+                   now.timeIntervalSince(existing.lastAttemptAt) < 1.5
+                {
+                    continue
+                }
+                let attempt = (browserMitigationState[key]?.attempts ?? 0) + 1
+                let step = Self.browserMitigationStep(attempt: attempt, isFrontmost: hit.isFrontmost)
+
+                switch step {
+                case .redirectToBlankOnly:
+                    // Never kill or close tabs in a background browser; only redirect silently to about:blank.
+                    browserMitigationState[key] = (now, 1)
+                    if await ContentKeywordScanner.redirectBrowserToBlank(pid: hit.pid) {
+                        _ = try? await client.send(
+                            .reportBrowserKeywordRedirected(
+                                pid: hit.pid,
+                                processName: hit.processName,
+                                keyword: hit.keyword,
+                                actionDescription: "Redirected tab to about:blank"
+                            )
+                        )
+                    }
+
+                case .redirectToBlankThenCloseTab:
+                    if await ContentKeywordScanner.redirectBrowserToBlank(pid: hit.pid) {
+                        browserMitigationState[key] = (now, 1)
+                        _ = try? await client.send(
+                            .reportBrowserKeywordRedirected(
+                                pid: hit.pid,
+                                processName: hit.processName,
+                                keyword: hit.keyword,
+                                actionDescription: "Redirected tab to about:blank"
+                            )
+                        )
+                    } else if await ContentKeywordScanner.closeBrowserActiveTab(pid: hit.pid) {
+                        browserMitigationState[key] = (now, 1)
+                        _ = try? await client.send(
+                            .reportBrowserKeywordRedirected(
+                                pid: hit.pid,
+                                processName: hit.processName,
+                                keyword: hit.keyword,
+                                actionDescription: "Closed blocked tab"
+                            )
+                        )
+                    } else {
+                        _ = await ContentKeywordScanner.closeBrowserFrontWindow(pid: hit.pid)
+                        browserMitigationState[key] = (now, 1)
+                    }
+
+                case .closeTabThenCloseWindow:
+                    if await ContentKeywordScanner.closeBrowserActiveTab(pid: hit.pid) {
+                        browserMitigationState[key] = (now, 2)
+                        _ = try? await client.send(
+                            .reportBrowserKeywordRedirected(
+                                pid: hit.pid,
+                                processName: hit.processName,
+                                keyword: hit.keyword,
+                                actionDescription: "Closed blocked tab"
+                            )
+                        )
+                    } else if await ContentKeywordScanner.closeBrowserFrontWindow(pid: hit.pid) {
+                        browserMitigationState[key] = (now, 2)
+                        _ = try? await client.send(
+                            .reportBrowserKeywordRedirected(
+                                pid: hit.pid,
+                                processName: hit.processName,
+                                keyword: hit.keyword,
+                                actionDescription: "Closed browser window"
+                            )
+                        )
+                    } else {
+                        browserMitigationState[key] = (now, 2)
+                    }
+
+                case .closeWindowThenRedirect:
+                    if await ContentKeywordScanner.closeBrowserFrontWindow(pid: hit.pid) {
+                        browserMitigationState[key] = (now, attempt)
+                        _ = try? await client.send(
+                            .reportBrowserKeywordRedirected(
+                                pid: hit.pid,
+                                processName: hit.processName,
+                                keyword: hit.keyword,
+                                actionDescription: "Closed browser window"
+                            )
+                        )
+                    } else if await ContentKeywordScanner.closeBrowserActiveTab(pid: hit.pid) {
+                        browserMitigationState[key] = (now, attempt)
+                        _ = try? await client.send(
+                            .reportBrowserKeywordRedirected(
+                                pid: hit.pid,
+                                processName: hit.processName,
+                                keyword: hit.keyword,
+                                actionDescription: "Closed blocked tab"
+                            )
+                        )
+                    } else if await ContentKeywordScanner.redirectBrowserToBlank(pid: hit.pid) {
+                        browserMitigationState[key] = (now, attempt)
+                        _ = try? await client.send(
+                            .reportBrowserKeywordRedirected(
+                                pid: hit.pid,
+                                processName: hit.processName,
+                                keyword: hit.keyword,
+                                actionDescription: "Redirected tab to about:blank"
+                            )
+                        )
+                    } else {
+                        browserMitigationState[key] = (now, attempt)
+                    }
+
+                case .terminateProcessFallback:
+                    browserMitigationState.removeValue(forKey: key)
+                    _ = try? await client.send(
+                        .reportKeywordViolation(pid: hit.pid, processName: hit.processName, keyword: hit.keyword)
+                    )
+                }
+            } else {
+                _ = try? await client.send(
+                    .reportKeywordViolation(pid: hit.pid, processName: hit.processName, keyword: hit.keyword)
+                )
+            }
+        }
+    }
+
+    private func startSafariURLGuardLoop() {
+        safariGuardTask?.cancel()
+        safariGuardTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self else { return }
+                guard self.isConnectedToDaemon,
+                      self.configuration.hasActiveRestrictions,
+                      self.configuration.browserHardening.allowSafari
+                else {
+                    continue
+                }
+                let hits = ContentKeywordScanner.enforceSafariActiveURLs(
+                    configuration: self.configuration,
+                    remoteBundle: self.cachedRemoteBundle
+                )
+                let current = Date()
+                for hit in hits {
+                    let dedupeKey = "\(hit.pid)|\(hit.urlString)"
+                    if let lastReport = self.recentSafariViolationAt[dedupeKey],
+                       current.timeIntervalSince(lastReport) < 1.5
+                    {
+                        continue
+                    }
+                    self.recentSafariViolationAt[dedupeKey] = current
+                    _ = try? await self.client.send(
+                        .reportSafariURLViolation(pid: hit.pid, urlString: hit.urlString, reason: hit.reason)
+                    )
+                }
+            }
+        }
+    }
+
+    public func protectAppBundle(at url: URL, protectBundleImmutable: Bool = true) async {
+        let cleanURL = url.standardizedFileURL
+        guard cleanURL.pathExtension.lowercased() == "app" else {
+            errorBannerMessage = "Please choose a valid macOS application (.app bundle)."
+            return
+        }
+        guard let bundle = Bundle(url: cleanURL),
+              let bundleID = bundle.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleID.isEmpty
+        else {
+            errorBannerMessage = "Could not read CFBundleIdentifier from \(cleanURL.lastPathComponent)."
+            return
+        }
+        let displayName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? cleanURL.deletingPathExtension().lastPathComponent
+        let entry = ProtectedAppEntry(
+            bundleIdentifier: bundleID,
+            displayName: displayName,
+            bundlePath: cleanURL.path,
+            protectBundleImmutable: protectBundleImmutable
+        )
+        await submit(.protectApp(entry))
+    }
+
+    public func protectFolder(at url: URL, mode: FolderProtectionMode) async {
+        let cleanURL = url.standardizedFileURL
+        let entry = ProtectedFolderEntry(
+            path: cleanURL.path,
+            displayName: cleanURL.lastPathComponent,
+            mode: mode
+        )
+        await submit(.protectFolder(entry))
+    }
+
+    public func setCLISelfProtectionLevel(_ level: CLISelfProtectionLevel) async {
+        await submit(.setCLISelfProtectionLevel(level))
+    }
+
+    public func requestProtectedAppUpdateWindow(id: String, durationMinutes: Int = 15) async {
+        await submit(.requestProtectedAppUpdateWindow(id: id, durationMinutes: durationMinutes))
+    }
+
+    public func endProtectedAppUpdateWindow(id: String) async {
+        await submit(.endProtectedAppUpdateWindow(id: id))
+    }
+
+    public nonisolated static func scanInstalledApplications(
+        includeSystemApplications: Bool = false
+    ) -> [InstalledApplicationInfo] {
+        var searchRoots = [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true),
+        ]
+        if includeSystemApplications {
+            searchRoots.append(URL(fileURLWithPath: "/System/Applications", isDirectory: true))
+            searchRoots.append(URL(fileURLWithPath: "/System/Applications/Utilities", isDirectory: true))
+        }
+        var seenIDs = Set<String>()
+        var results: [InstalledApplicationInfo] = []
+        let managedIDsLower = Set(BrowserHardeningPolicy.managedBrowserBundleIdentifiers.map { $0.lowercased() })
+        let fm = FileManager.default
+
+        for root in searchRoots {
+            guard let items = try? fm.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+
+            for item in items where item.pathExtension == "app" {
+                guard let bundle = Bundle(url: item),
+                      let bundleID = bundle.bundleIdentifier,
+                      seenIDs.insert(bundleID).inserted
+                else {
+                    continue
+                }
+                let displayName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                    ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                    ?? item.deletingPathExtension().lastPathComponent
+                let categoryUTI = bundle.object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String
+                let urlTypes = bundle.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]] ?? []
+                let declaresHTTP = urlTypes.contains { entry in
+                    let schemes = (entry["CFBundleURLSchemes"] as? [String] ?? []).map { $0.lowercased() }
+                    return schemes.contains("http") || schemes.contains("https")
+                }
+                let isOfficialManaged = managedIDsLower.contains(bundleID.lowercased())
+                var hasEmbeddedWebEngine = false
+                if !isOfficialManaged {
+                    let checkDirs = [
+                        item.appendingPathComponent("Contents/Frameworks", isDirectory: true),
+                        item.appendingPathComponent("Contents/MacOS", isDirectory: true),
+                    ]
+                    for dir in checkDirs {
+                        if let dirItems = try? fm.contentsOfDirectory(atPath: dir.path),
+                           dirItems.contains(where: { BrowserHardeningPolicy.embeddedWebEngineFrameworkNames.contains($0) })
+                        {
+                            hasEmbeddedWebEngine = true
+                            break
+                        }
+                    }
+                }
+                results.append(
+                    InstalledApplicationInfo(
+                        name: displayName,
+                        bundleIdentifier: bundleID,
+                        bundlePath: item.standardizedFileURL.path,
+                        hasEmbeddedWebEngine: hasEmbeddedWebEngine,
+                        categoryUTI: categoryUTI,
+                        declaresHTTPHandler: declaresHTTP
+                    )
+                )
+            }
+        }
+
+        return results.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+}

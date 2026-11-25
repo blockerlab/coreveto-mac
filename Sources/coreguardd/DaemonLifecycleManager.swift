@@ -1,0 +1,615 @@
+import CorePolicy
+import Darwin
+import Foundation
+
+public protocol FileFlagControlling: Sendable {
+    func setSystemImmutable(_ immutable: Bool, at url: URL) throws
+    func isSystemImmutable(at url: URL) -> Bool
+}
+
+/// Manages macOS `SF_IMMUTABLE` (`chflags schg` / `noschg`) using `lstat(2)` and `chflags(2)`.
+public struct DarwinFileFlagController: FileFlagControlling {
+    private let requiresRoot: Bool
+
+    public init(requiresRoot: Bool = true) {
+        self.requiresRoot = requiresRoot
+    }
+
+    public func isSystemImmutable(at url: URL) -> Bool {
+        var fileStat = stat()
+        guard lstat(url.path, &fileStat) == 0 else {
+            return false
+        }
+        return (fileStat.st_flags & UInt32(SF_IMMUTABLE)) != 0
+    }
+
+    public func setSystemImmutable(_ immutable: Bool, at url: URL) throws {
+        guard !requiresRoot || Darwin.geteuid() == 0 else {
+            return
+        }
+
+        var fileStat = stat()
+        guard lstat(url.path, &fileStat) == 0 else {
+            if errno == ENOENT {
+                return
+            }
+            throw SocketTransportError.syscallFailed("lstat(\(url.path))", errno: errno)
+        }
+        // Never mutate chflags through a symbolic link target.
+        if (fileStat.st_mode & S_IFMT) == S_IFLNK {
+            return
+        }
+
+        let currentFlags = fileStat.st_flags
+        let targetFlags: UInt32 = immutable
+            ? (currentFlags | UInt32(SF_IMMUTABLE))
+            : (currentFlags & ~UInt32(SF_IMMUTABLE))
+
+        if targetFlags == currentFlags {
+            return
+        }
+
+        guard Darwin.chflags(url.path, targetFlags) == 0 else {
+            throw SocketTransportError.syscallFailed("chflags(\(url.path))", errno: errno)
+        }
+    }
+}
+
+/// Active macOS GUI console user owning `/dev/console`.
+public struct ConsoleUserSession: Equatable, Sendable {
+    public let uid: uid_t
+    public let username: String
+
+    public init(uid: uid_t, username: String) {
+        self.uid = uid
+        self.username = username
+    }
+}
+
+/// Queries the currently logged-in GUI console user (`stat("/dev/console")`).
+public enum ConsoleSessionInspector {
+    public static func activeConsoleUser() -> ConsoleUserSession? {
+        var fileStat = stat()
+        guard stat("/dev/console", &fileStat) == 0, fileStat.st_uid > 0 else {
+            return nil
+        }
+        guard let pw = getpwuid(fileStat.st_uid), let namePtr = pw.pointee.pw_name else {
+            return nil
+        }
+        return ConsoleUserSession(uid: fileStat.st_uid, username: String(cString: namePtr))
+    }
+}
+
+/// Filesystem targets for installing and removing the `coreguardd` root LaunchDaemon and companion LaunchAgent.
+public struct InstallEnvironment: Sendable {
+    public let daemonLabel: String
+    public let agentLabel: String
+    public let daemonBinaryURL: URL
+    public let launchDaemonPlistURL: URL
+    public let launchAgentPlistURL: URL
+    public let stateDirectoryURL: URL
+    public let installedAppRecordURL: URL
+    public let logsDirectoryURL: URL
+    public let socketURL: URL
+    public let enforcementEnvironment: EnforcementEnvironment
+    public let requiresRootForOwnershipAndFlags: Bool
+
+    public init(
+        daemonLabel: String,
+        agentLabel: String = CoreGuardPaths.launchAgentLabel,
+        daemonBinaryURL: URL,
+        launchDaemonPlistURL: URL,
+        launchAgentPlistURL: URL,
+        stateDirectoryURL: URL,
+        installedAppRecordURL: URL? = nil,
+        logsDirectoryURL: URL,
+        socketURL: URL,
+        enforcementEnvironment: EnforcementEnvironment,
+        requiresRootForOwnershipAndFlags: Bool
+    ) {
+        self.daemonLabel = daemonLabel
+        self.agentLabel = agentLabel
+        self.daemonBinaryURL = daemonBinaryURL
+        self.launchDaemonPlistURL = launchDaemonPlistURL
+        self.launchAgentPlistURL = launchAgentPlistURL
+        self.stateDirectoryURL = stateDirectoryURL
+        self.installedAppRecordURL = installedAppRecordURL
+            ?? stateDirectoryURL.appendingPathComponent("installed-app-path.txt", isDirectory: false)
+        self.logsDirectoryURL = logsDirectoryURL
+        self.socketURL = socketURL
+        self.enforcementEnvironment = enforcementEnvironment
+        self.requiresRootForOwnershipAndFlags = requiresRootForOwnershipAndFlags
+    }
+
+    public static let production: InstallEnvironment = {
+        let stateDir = URL(fileURLWithPath: CoreGuardPaths.stateDirectoryPath, isDirectory: true)
+        return InstallEnvironment(
+            daemonLabel: CoreGuardPaths.launchDaemonLabel,
+            agentLabel: CoreGuardPaths.launchAgentLabel,
+            daemonBinaryURL: URL(fileURLWithPath: CoreGuardPaths.daemonBinaryPath),
+            launchDaemonPlistURL: URL(fileURLWithPath: CoreGuardPaths.launchDaemonPlistPath),
+            launchAgentPlistURL: URL(fileURLWithPath: CoreGuardPaths.launchAgentPlistPath),
+            stateDirectoryURL: stateDir,
+            installedAppRecordURL: URL(fileURLWithPath: CoreGuardPaths.installedAppExecutableRecordPath),
+            logsDirectoryURL: URL(fileURLWithPath: CoreGuardPaths.logsDirectoryPath, isDirectory: true),
+            socketURL: URL(fileURLWithPath: CoreGuardPaths.socketPath),
+            enforcementEnvironment: .production(stateDirectoryURL: stateDir),
+            requiresRootForOwnershipAndFlags: true
+        )
+    }()
+
+    public static func testing(rootURL: URL) -> InstallEnvironment {
+        let stateDir = rootURL.appendingPathComponent("Library/Application Support/CoreGuard", isDirectory: true)
+        return InstallEnvironment(
+            daemonLabel: CoreGuardPaths.launchDaemonLabel,
+            agentLabel: CoreGuardPaths.launchAgentLabel,
+            daemonBinaryURL: rootURL.appendingPathComponent("Library/PrivilegedHelperTools/coreguardd"),
+            launchDaemonPlistURL: rootURL.appendingPathComponent("Library/LaunchDaemons/com.blockerlab.coreguard.plist"),
+            launchAgentPlistURL: rootURL.appendingPathComponent("Library/LaunchAgents/com.blockerlab.coreguard.agent.plist"),
+            stateDirectoryURL: stateDir,
+            installedAppRecordURL: stateDir.appendingPathComponent("installed-app-path.txt"),
+            logsDirectoryURL: rootURL.appendingPathComponent("Library/Logs/CoreGuard", isDirectory: true),
+            socketURL: rootURL.appendingPathComponent("var/run/coreguard.sock"),
+            enforcementEnvironment: .testing(rootURL: rootURL),
+            requiresRootForOwnershipAndFlags: false
+        )
+    }
+}
+
+/// Pure-Swift LaunchDaemon installer and cooldown-enforced self-uninstaller (zero `.sh` scripts).
+public struct DaemonLifecycleManager: Sendable {
+    private static let launchctlExecutable = "/bin/launchctl"
+
+    private let environment: InstallEnvironment
+    private let runner: any CommandExecuting
+    private let fileFlags: any FileFlagControlling
+    private let bootstrapRetryDelayMicroseconds: useconds_t
+
+    public init(
+        environment: InstallEnvironment = .production,
+        runner: any CommandExecuting = ProcessCommandRunner(),
+        fileFlags: (any FileFlagControlling)? = nil,
+        bootstrapRetryDelayMicroseconds: useconds_t = 250_000
+    ) {
+        self.environment = environment
+        self.runner = runner
+        self.fileFlags = fileFlags ?? DarwinFileFlagController(
+            requiresRoot: environment.requiresRootForOwnershipAndFlags
+        )
+        self.bootstrapRetryDelayMicroseconds = bootstrapRetryDelayMicroseconds
+    }
+
+    /// Generates `/Library/LaunchDaemons/com.blockerlab.coreguard.plist` XML data.
+    public func generateLaunchDaemonPlist() throws -> Data {
+        let logOut = environment.logsDirectoryURL.appendingPathComponent("coreguardd.out.log").path
+        let logErr = environment.logsDirectoryURL.appendingPathComponent("coreguardd.err.log").path
+
+        let plist: [String: Any] = [
+            "Label": environment.daemonLabel,
+            "ProgramArguments": [environment.daemonBinaryURL.path],
+            "AssociatedBundleIdentifiers": ["com.blockerlab.coreguard.app"],
+            "RunAtLoad": true,
+            "KeepAlive": true,
+            "StandardOutPath": logOut,
+            "StandardErrorPath": logErr,
+            "ProcessType": "Adaptive",
+        ]
+
+        return try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+    }
+
+    /// Generates `/Library/LaunchAgents/com.blockerlab.coreguard.agent.plist` XML data
+    /// keeping `CoreGuardApp` running as a background GUI agent for Accessibility scanning.
+    public func generateLaunchAgentPlist(appExecutableURL: URL) throws -> Data {
+        let logOut = environment.logsDirectoryURL.appendingPathComponent("coreguard-agent.out.log").path
+        let logErr = environment.logsDirectoryURL.appendingPathComponent("coreguard-agent.err.log").path
+
+        let plist: [String: Any] = [
+            "Label": environment.agentLabel,
+            "ProgramArguments": [appExecutableURL.path, "--background-agent"],
+            "RunAtLoad": true,
+            "KeepAlive": true,
+            "ThrottleInterval": 3,
+            "LimitLoadToSessionType": "Aqua",
+            "StandardOutPath": logOut,
+            "StandardErrorPath": logErr,
+        ]
+
+        return try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+    }
+
+    /// Resolves `CoreGuardApp.app/Contents/MacOS/CoreGuardApp` from the bundled `coreguardd` path.
+    public static func resolveAppExecutableURL(fromDaemonSource sourceExecutableURL: URL) -> URL? {
+        let candidate = sourceExecutableURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("MacOS/CoreGuardApp", isDirectory: false)
+        if FileManager.default.isExecutableFile(atPath: candidate.path) {
+            return candidate
+        }
+        let standardApp = URL(fileURLWithPath: "/Applications/CoreGuardApp.app/Contents/MacOS/CoreGuardApp", isDirectory: false)
+        if FileManager.default.isExecutableFile(atPath: standardApp.path) {
+            return standardApp
+        }
+        return nil
+    }
+
+    /// Resolves `/Applications/.../CoreGuardApp.app` from `installed-app-path.txt`, returning `nil`
+    /// for paths outside `/Applications/` so local dev/test builds remain unlocked.
+    public static func resolveInstalledAppBundleURL(fromRecordURL recordURL: URL) -> URL? {
+        guard let raw = try? String(contentsOf: recordURL, encoding: .utf8) else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+        let recordedURL = URL(fileURLWithPath: trimmed)
+        let bundleURL: URL = if recordedURL.pathExtension == "app" {
+            recordedURL.standardizedFileURL
+        } else {
+            recordedURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .standardizedFileURL
+        }
+        guard bundleURL.path.hasPrefix("/Applications/"),
+              bundleURL.pathExtension == "app"
+        else {
+            return nil
+        }
+        return bundleURL
+    }
+
+    /// Applies or clears `chflags schg` across an `/Applications/*.app` CoreGuard bundle using
+    /// bottom-up locking and top-down unlocking so parent directory flags never block child updates.
+    public static func setCoreGuardAppBundleImmutable(
+        _ immutable: Bool,
+        at appBundleURL: URL,
+        using fileFlags: any FileFlagControlling
+    ) {
+        let cleanBundle = appBundleURL.standardizedFileURL
+        guard cleanBundle.path.hasPrefix("/Applications/"),
+              cleanBundle.pathExtension == "app"
+        else {
+            return
+        }
+        let targetsTopDown: [URL] = [
+            cleanBundle,
+            cleanBundle.appendingPathComponent("Contents", isDirectory: true),
+            cleanBundle.appendingPathComponent("Contents/MacOS", isDirectory: true),
+            cleanBundle.appendingPathComponent("Contents/Helpers", isDirectory: true),
+            cleanBundle.appendingPathComponent("Contents/Info.plist", isDirectory: false),
+            cleanBundle.appendingPathComponent("Contents/MacOS/CoreGuardApp", isDirectory: false),
+            cleanBundle.appendingPathComponent("Contents/Helpers/coreguardd", isDirectory: false),
+        ]
+        let ordered = immutable ? Array(targetsTopDown.reversed()) : targetsTopDown
+        for target in ordered {
+            try? fileFlags.setSystemImmutable(immutable, at: target)
+        }
+    }
+
+    /// Installs `coreguardd`, LaunchDaemon plist, LaunchAgent plist (when app bundle exists),
+    /// `visudo -cf` sudoers drop-in, `chflags schg`, and bootstraps services via `launchctl bootstrap`.
+    public func install(from sourceExecutableURL: URL) throws {
+        guard FileManager.default.isExecutableFile(atPath: sourceExecutableURL.path) else {
+            throw EnforcementError.validationFailed("Bundled daemon binary is missing or not executable at \(sourceExecutableURL.path)")
+        }
+
+        try verifyUpgradeAllowedIfLocked(sourceExecutableURL: sourceExecutableURL)
+
+        // Unprotect existing files during upgrade before replacing.
+        try? fileFlags.setSystemImmutable(false, at: environment.daemonBinaryURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.launchDaemonPlistURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.launchAgentPlistURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.enforcementEnvironment.sudoersDropInURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.installedAppRecordURL)
+        if let existingAppURL = Self.resolveInstalledAppBundleURL(fromRecordURL: environment.installedAppRecordURL) {
+            Self.setCoreGuardAppBundleImmutable(false, at: existingAppURL, using: fileFlags)
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: environment.daemonBinaryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: environment.launchDaemonPlistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: environment.stateDirectoryURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: environment.logsDirectoryURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+
+        setRootOwnershipIfApplicable(at: environment.stateDirectoryURL)
+        setRootOwnershipIfApplicable(at: environment.logsDirectoryURL)
+
+        // Atomically install daemon binary
+        let stagedBinary = environment.daemonBinaryURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(".coreguardd.tmp.\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: stagedBinary) }
+        try fm.copyItem(at: sourceExecutableURL, to: stagedBinary)
+        _ = Darwin.chmod(stagedBinary.path, 0o755)
+        setRootOwnershipIfApplicable(at: stagedBinary)
+        _ = try fm.replaceItemAt(environment.daemonBinaryURL, withItemAt: stagedBinary)
+        _ = Darwin.chmod(environment.daemonBinaryURL.path, 0o755)
+        setRootOwnershipIfApplicable(at: environment.daemonBinaryURL)
+
+        // Write LaunchDaemon plist (0o644 root:wheel required by launchd)
+        let plistData = try generateLaunchDaemonPlist()
+        try plistData.write(to: environment.launchDaemonPlistURL, options: [.atomic])
+        _ = Darwin.chmod(environment.launchDaemonPlistURL.path, 0o644)
+        setRootOwnershipIfApplicable(at: environment.launchDaemonPlistURL)
+
+        // Write LaunchAgent plist + installed app path record when installed from a CoreGuardApp.app bundle
+        let appExecutableURL = Self.resolveAppExecutableURL(fromDaemonSource: sourceExecutableURL)
+        if let appExecutableURL {
+            try fm.createDirectory(at: environment.launchAgentPlistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let agentData = try generateLaunchAgentPlist(appExecutableURL: appExecutableURL)
+            try agentData.write(to: environment.launchAgentPlistURL, options: [.atomic])
+            _ = Darwin.chmod(environment.launchAgentPlistURL.path, 0o644)
+            setRootOwnershipIfApplicable(at: environment.launchAgentPlistURL)
+
+            try Data((appExecutableURL.path + "\n").utf8).write(to: environment.installedAppRecordURL, options: [.atomic])
+            _ = Darwin.chmod(environment.installedAppRecordURL.path, 0o600)
+            setRootOwnershipIfApplicable(at: environment.installedAppRecordURL)
+        }
+
+        // Install /etc/sudoers.d/coreguard validated with visudo -cf
+        let hardening = SystemHardeningManager(runner: runner, fileFlags: fileFlags)
+        try hardening.sync(enabled: true, in: environment.enforcementEnvironment)
+        setRootOwnershipIfApplicable(at: environment.enforcementEnvironment.sudoersDropInURL)
+
+        // Apply system immutable flag (chflags schg)
+        try fileFlags.setSystemImmutable(true, at: environment.daemonBinaryURL)
+        try fileFlags.setSystemImmutable(true, at: environment.launchDaemonPlistURL)
+        if appExecutableURL != nil {
+            try fileFlags.setSystemImmutable(true, at: environment.launchAgentPlistURL)
+            try fileFlags.setSystemImmutable(true, at: environment.installedAppRecordURL)
+        }
+        try fileFlags.setSystemImmutable(true, at: environment.enforcementEnvironment.sudoersDropInURL)
+
+        // Replace any existing launchd registration using modern bootstrap/bootout (never launchctl load -w)
+        _ = try? runner.run(
+            executable: Self.launchctlExecutable,
+            arguments: ["bootout", "system/\(environment.daemonLabel)"]
+        )
+
+        try bootstrapLaunchdService(
+            serviceTarget: "system/\(environment.daemonLabel)",
+            domainTarget: "system",
+            plistPath: environment.launchDaemonPlistURL.path,
+            maxAttempts: 24,
+            throwOnFailure: true
+        )
+
+        _ = try? runner.run(
+            executable: Self.launchctlExecutable,
+            arguments: ["kickstart", "-k", "system/\(environment.daemonLabel)"]
+        )
+
+        if appExecutableURL != nil, let consoleUser = ConsoleSessionInspector.activeConsoleUser() {
+            let guiDomain = "gui/\(consoleUser.uid)"
+            _ = try? runner.run(
+                executable: Self.launchctlExecutable,
+                arguments: ["bootout", "\(guiDomain)/\(environment.agentLabel)"]
+            )
+            try? bootstrapLaunchdService(
+                serviceTarget: "\(guiDomain)/\(environment.agentLabel)",
+                domainTarget: guiDomain,
+                plistPath: environment.launchAgentPlistURL.path,
+                maxAttempts: 3,
+                throwOnFailure: false
+            )
+        }
+    }
+
+    private func bootstrapLaunchdService(
+        serviceTarget: String,
+        domainTarget: String,
+        plistPath: String,
+        maxAttempts: Int,
+        throwOnFailure: Bool
+    ) throws {
+        // Clear any disabled override before bootstrapping after bootout.
+        _ = try? runner.run(
+            executable: Self.launchctlExecutable,
+            arguments: ["enable", serviceTarget]
+        )
+
+        var lastResult: CommandResult?
+        for attempt in 0..<maxAttempts {
+            let result: CommandResult?
+            if throwOnFailure {
+                result = try runner.run(
+                    executable: Self.launchctlExecutable,
+                    arguments: ["bootstrap", domainTarget, plistPath]
+                )
+            } else {
+                result = try? runner.run(
+                    executable: Self.launchctlExecutable,
+                    arguments: ["bootstrap", domainTarget, plistPath]
+                )
+            }
+
+            if let result {
+                let loweredStderr = result.stderr.lowercased()
+                if result.exitCode == 0
+                    || loweredStderr.contains("already loaded")
+                    || loweredStderr.contains("already bootstrapped")
+                {
+                    return
+                }
+                lastResult = result
+            }
+
+            if attempt + 1 < maxAttempts, bootstrapRetryDelayMicroseconds > 0 {
+                Darwin.usleep(bootstrapRetryDelayMicroseconds)
+            }
+        }
+
+        if throwOnFailure, let lastResult {
+            throw EnforcementError.commandFailed(
+                executable: Self.launchctlExecutable,
+                exitCode: lastResult.exitCode,
+                stderr: lastResult.stderr
+            )
+        }
+    }
+
+    /// Clears `chflags schg`, unregisters companion LaunchAgent, and removes all CoreGuard files/binaries/plists.
+    /// When `preserveProfileLockbox` is `true`, keeps `profile-lockbox.json` inside `stateDirectoryURL`
+    /// so installed configuration profiles can never become permanently orphaned without their removal passwords.
+    public func cleanupInstalledFilesAndState(preserveProfileLockbox: Bool = false) throws {
+        let hardening = SystemHardeningManager(runner: runner, fileFlags: fileFlags)
+        try? hardening.teardown(in: environment.enforcementEnvironment)
+
+        let env = environment.enforcementEnvironment
+        try? fileFlags.setSystemImmutable(false, at: env.pfAnchorURL)
+        try? fileFlags.setSystemImmutable(false, at: env.pfConfURL)
+        try? fileFlags.setSystemImmutable(false, at: env.hostsURL)
+        try? fileFlags.setSystemImmutable(false, at: env.firefoxPoliciesURL)
+        if let managedFiles = try? FileManager.default.contentsOfDirectory(
+            at: env.managedPreferencesDirectory,
+            includingPropertiesForKeys: nil
+        ) {
+            for plist in managedFiles where plist.pathExtension == "plist" {
+                try? fileFlags.setSystemImmutable(false, at: plist)
+            }
+        }
+
+        let fm = FileManager.default
+        if let installedAppURL = Self.resolveInstalledAppBundleURL(fromRecordURL: environment.installedAppRecordURL) {
+            Self.setCoreGuardAppBundleImmutable(false, at: installedAppURL, using: fileFlags)
+        }
+        try? fileFlags.setSystemImmutable(false, at: environment.launchAgentPlistURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.launchDaemonPlistURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.daemonBinaryURL)
+        try? fileFlags.setSystemImmutable(false, at: env.sudoersDropInURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.installedAppRecordURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.stateDirectoryURL)
+        try? fileFlags.setSystemImmutable(
+            false,
+            at: environment.stateDirectoryURL.appendingPathComponent("state.json", isDirectory: false)
+        )
+        if let stateEntries = try? fm.contentsOfDirectory(
+            at: environment.stateDirectoryURL,
+            includingPropertiesForKeys: nil
+        ) {
+            for entry in stateEntries {
+                try? fileFlags.setSystemImmutable(false, at: entry)
+            }
+        }
+
+        if let consoleUser = ConsoleSessionInspector.activeConsoleUser(),
+           fm.fileExists(atPath: environment.launchAgentPlistURL.path)
+        {
+            _ = try? runner.run(
+                executable: Self.launchctlExecutable,
+                arguments: ["bootout", "gui/\(consoleUser.uid)/\(environment.agentLabel)"]
+            )
+        }
+
+        for target in [
+            environment.enforcementEnvironment.sudoersDropInURL,
+            environment.launchAgentPlistURL,
+            environment.launchDaemonPlistURL,
+            environment.daemonBinaryURL,
+            environment.socketURL,
+            environment.installedAppRecordURL,
+            environment.logsDirectoryURL,
+        ] {
+            if fm.fileExists(atPath: target.path) {
+                try fm.removeItem(at: target)
+            }
+        }
+
+        if preserveProfileLockbox {
+            if let stateEntries = try? fm.contentsOfDirectory(
+                at: environment.stateDirectoryURL,
+                includingPropertiesForKeys: nil
+            ) {
+                for entry in stateEntries where entry.lastPathComponent != "profile-lockbox.json" {
+                    if fm.fileExists(atPath: entry.path) {
+                        try fm.removeItem(at: entry)
+                    }
+                }
+            }
+        } else if fm.fileExists(atPath: environment.stateDirectoryURL.path) {
+            try fm.removeItem(at: environment.stateDirectoryURL)
+        }
+    }
+
+    /// Unregisters the LaunchDaemon from `launchd` (`launchctl bootout system/...`).
+    /// Note: calling this while running inside the LaunchDaemon itself causes launchd to terminate the process.
+    public func bootoutLaunchDaemon() throws {
+        let result = try runner.run(
+            executable: Self.launchctlExecutable,
+            arguments: ["bootout", "system/\(environment.daemonLabel)"]
+        )
+        if result.exitCode != 0 {
+            throw EnforcementError.commandFailed(
+                executable: Self.launchctlExecutable,
+                exitCode: result.exitCode,
+                stderr: result.stderr
+            )
+        }
+    }
+
+    private func setRootOwnershipIfApplicable(at url: URL) {
+        guard !environment.requiresRootForOwnershipAndFlags || Darwin.geteuid() == 0 else {
+            return
+        }
+        if Darwin.geteuid() == 0 {
+            _ = Darwin.chown(url.path, 0, 0)
+        }
+    }
+
+    /// Blocks overwriting an actively locked `coreguardd` installation with an unsigned, ad-hoc-modified,
+    /// or differently-signed fork binary unless Uninstall has been authorized via Cooldown/Passcode.
+    private func verifyUpgradeAllowedIfLocked(sourceExecutableURL: URL) throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: environment.daemonBinaryURL.path) else {
+            return
+        }
+        let stateFileURL = environment.stateDirectoryURL.appendingPathComponent("state.json", isDirectory: false)
+        guard let stateData = try? Data(contentsOf: stateFileURL),
+              let engine = try? CoreGuardCodec.makeDecoder().decode(PolicyEngine.self, from: stateData),
+              engine.configuration.shields.daemonProtectionEnabled,
+              engine.configuration.hasActiveRestrictions,
+              !engine.isUninstallAuthorized
+        else {
+            return
+        }
+
+        let installedSig = AppBundleInspector.inspectCodeSignatureDetails(at: environment.daemonBinaryURL)
+        guard installedSig.isValid else {
+            return
+        }
+
+        let incomingSig = AppBundleInspector.inspectCodeSignatureDetails(at: sourceExecutableURL)
+        guard incomingSig.isValid else {
+            throw EnforcementError.validationFailed(
+                "Refused daemon overwrite while CoreGuard shields are locked: incoming binary lacks a valid code signature."
+            )
+        }
+        if let expectedID = installedSig.signingIdentifier, incomingSig.signingIdentifier != expectedID {
+            throw EnforcementError.validationFailed(
+                "Refused daemon overwrite while CoreGuard shields are locked: signing identifier mismatch."
+            )
+        }
+        if let expectedTeam = installedSig.teamIdentifier, incomingSig.teamIdentifier != expectedTeam {
+            throw EnforcementError.validationFailed(
+                "Refused daemon overwrite while CoreGuard shields are locked: Apple Team ID mismatch."
+            )
+        }
+        if let expectedLeaf = installedSig.leafCertificateSHA256Hex {
+            guard incomingSig.leafCertificateSHA256Hex == expectedLeaf else {
+                throw EnforcementError.validationFailed(
+                    "Refused daemon overwrite while CoreGuard shields are locked: incoming binary is signed by a different certificate than the active installation. Unlock Uninstall via Cooldown first."
+                )
+            }
+        } else {
+            guard incomingSig.cdHashHex != nil, incomingSig.cdHashHex == installedSig.cdHashHex else {
+                throw EnforcementError.validationFailed(
+                    "Refused daemon overwrite while CoreGuard shields are locked: ad-hoc installation cannot be replaced by a modified binary until unlocked via Cooldown."
+                )
+            }
+        }
+    }
+}

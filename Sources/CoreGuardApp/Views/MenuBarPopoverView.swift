@@ -1,0 +1,185 @@
+import AppKit
+import CorePolicy
+import SwiftUI
+
+struct MenuBarPopoverView: View {
+    @Bindable var viewModel: CoreGuardViewModel
+    let openDashboard: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: statusIconName)
+                    .font(.title3)
+                    .foregroundStyle(statusColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("CoreGuard")
+                        .font(.headline)
+                    Text(connectionDescription)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    Task { await viewModel.refresh() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .help("Refresh protection status")
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Active Shields")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(viewModel.activeShieldCount) / \(viewModel.totalShieldCount)")
+                        .fontWeight(.semibold)
+                }
+                HStack {
+                    Text("Active DNS")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(viewModel.configuration.dns.enforcementEnabled ? viewModel.configuration.dns.provider.displayName : "Off")
+                        .fontWeight(.medium)
+                }
+                HStack {
+                    Text("Pending Cooldowns")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(viewModel.pendingChanges.count)")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(viewModel.readyToConfirmCount > 0 ? .green : .primary)
+                }
+            }
+            .font(.caption)
+
+            if !viewModel.pendingChanges.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Cooldown Queue")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(viewModel.pendingChanges.prefix(3)) { change in
+                        menuBarPendingRow(change)
+                    }
+                    if viewModel.pendingChanges.count > 3 {
+                        Button("View all \(viewModel.pendingChanges.count) pending changes...") {
+                            viewModel.selectedTab = .cooldownShield
+                            openDashboard()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+                }
+            }
+
+            Divider()
+
+            if !viewModel.configuration.appBlocker.focusModeEnabled {
+                Button {
+                    Task { await viewModel.submit(.setFocusModeEnabled(true)) }
+                } label: {
+                    Label("Enable Focus Mode Immediately", systemImage: "bolt.shield")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered)
+            }
+
+            Button {
+                openDashboard()
+            } label: {
+                Label("Open CoreGuard Dashboard", systemImage: "macwindow")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.borderedProminent)
+
+            Button {
+                for window in NSApplication.shared.windows where window.canBecomeMain {
+                    window.close()
+                }
+            } label: {
+                Text("Hide Dashboard Window (Protection Stays Active)")
+                    .font(.caption)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .frame(width: 320)
+    }
+
+    @ViewBuilder
+    private func menuBarPendingRow(_ change: PendingChange) -> some View {
+        let status = change.status(at: viewModel.now)
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(change.mutation.summary)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                switch status {
+                case let .coolingDown(remaining):
+                    Text("Ready in \(CoreGuardFormatters.formatCountdown(remaining))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                case let .readyToConfirm(expiresIn):
+                    Text("Confirm within \(CoreGuardFormatters.formatCountdown(expiresIn))")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .monospacedDigit()
+                case .expired:
+                    Text("Expired")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                }
+            }
+            Spacer()
+            if case .readyToConfirm = status {
+                Button("Confirm") {
+                    Task { await viewModel.confirmPendingChange(change.id) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .tint(.green)
+            }
+        }
+    }
+
+    private var statusIconName: String {
+        switch viewModel.connectionMode {
+        case .connected:
+            return viewModel.activeShieldCount > 0 ? "checkmark.shield.fill" : "shield.lefthalf.filled"
+        case .disconnected:
+            return "exclamationmark.shield.fill"
+        case .localSandbox:
+            return "testtube.2"
+        }
+    }
+
+    private var statusColor: Color {
+        switch viewModel.connectionMode {
+        case .connected:
+            return viewModel.activeShieldCount > 0 ? .green : .blue
+        case .disconnected:
+            return .orange
+        case .localSandbox:
+            return .blue
+        }
+    }
+
+    private var connectionDescription: String {
+        switch viewModel.connectionMode {
+        case let .connected(version, _, _):
+            return "Protection Active (v\(version))"
+        case .disconnected:
+            return "Reconnecting protection service"
+        case .localSandbox:
+            return "Local Policy Preview"
+        }
+    }
+}

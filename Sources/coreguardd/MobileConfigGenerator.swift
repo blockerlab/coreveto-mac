@@ -1,0 +1,336 @@
+import CorePolicy
+import Darwin
+import Foundation
+
+/// Generates clean UUIDv4 `.mobileconfig` profiles for System/Safari DoH and Managed Browser MCX policies,
+/// optionally sealed with a dynamically generated `com.apple.profileRemovalPassword`.
+public struct MobileConfigGenerator: Sendable {
+    public static let fileName = MobileConfigProfileKind.dns.fileName
+    public static let rootIdentifier = MobileConfigProfileKind.dns.profileIdentifier
+    public static let settingsIdentifier = "com.blockerlab.coreguard.dns.settings"
+
+    public static let browserFileName = MobileConfigProfileKind.browsers.fileName
+    public static let browserRootIdentifier = MobileConfigProfileKind.browsers.profileIdentifier
+    public static let browserMCXIdentifier = "com.blockerlab.coreguard.browsers.mcx"
+
+    public static let serviceManagementFileName = "coreguard-mdm-servicemanagement.mobileconfig"
+    public static let serviceManagementRootIdentifier = "com.blockerlab.coreguard.mdm.servicemanagement"
+    public static let serviceManagementPayloadIdentifier = "com.blockerlab.coreguard.mdm.servicemanagement.rules"
+
+    public init() {}
+
+    /// Builds an XML `.mobileconfig` configuration profile enforcing `provider` over HTTPS (DoH).
+    public func generateProfileData(
+        for provider: DNSProvider,
+        profileUUID: UUID = UUID(),
+        settingsUUID: UUID = UUID(),
+        removalPasswordUUID: UUID = UUID(),
+        prohibitDisablement: Bool = true,
+        disallowRemoval: Bool = true,
+        removalPasscode: String? = nil
+    ) throws -> Data {
+        try provider.validate()
+
+        let dnsSettingsPayload: [String: Any] = [
+            "PayloadType": "com.apple.dnsSettings.managed",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": Self.settingsIdentifier,
+            "PayloadUUID": settingsUUID.uuidString,
+            "PayloadDisplayName": "\(provider.displayName) DoH",
+            "ProhibitDisablement": prohibitDisablement,
+            "DNSSettings": [
+                "DNSProtocol": "HTTPS",
+                "ServerURL": provider.serverURL,
+                "ServerAddresses": provider.serverAddresses,
+            ],
+            "OnDemandRules": [
+                [
+                    "Action": "Connect",
+                ] as [String: Any],
+            ],
+        ]
+
+        var payloads: [[String: Any]] = [dnsSettingsPayload]
+        let hasPasscode = Self.appendRemovalPasswordIfPresent(
+            removalPasscode,
+            rootIdentifier: Self.rootIdentifier,
+            payloadUUID: removalPasswordUUID,
+            to: &payloads
+        )
+
+        var rootProfile: [String: Any] = [
+            "PayloadType": "Configuration",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": Self.rootIdentifier,
+            "PayloadUUID": profileUUID.uuidString,
+            "PayloadDisplayName": "CoreGuard Filtering DNS (\(provider.displayName))",
+            "PayloadDescription": "Enforces \(provider.displayName) DNS-over-HTTPS (DoH) on macOS.",
+            "PayloadOrganization": "CoreGuard",
+            "PayloadScope": "System",
+            "PayloadRemovalDisallowed": disallowRemoval,
+            "PayloadContent": payloads,
+        ]
+        if hasPasscode {
+            rootProfile["HasRemovalPasscode"] = true
+        }
+
+        return try PropertyListSerialization.data(
+            fromPropertyList: rootProfile,
+            format: .xml,
+            options: 0
+        )
+    }
+
+    /// Builds a password-locked MCX `.mobileconfig` enforcing **static structural browser locks**
+    /// (Incognito, Guest mode, History deletion, DevTools, SafeSearch, DoH) for Chrome, Edge, and Brave,
+    /// leaving dynamic arrays (`URLBlocklist`, `URLAllowlist`, `ExtensionInstallForcelist`, `ImagesAllowedForUrls`)
+    /// to `/Library/Managed Preferences/` so `cfprefsd` merges live updates cleanly without key conflicts.
+    public func generateBrowserProfileData(
+        for config: PolicyConfiguration,
+        remoteBundle: RemoteBlocklistBundle = .empty,
+        profileUUID: UUID = UUID(),
+        mcxUUID: UUID = UUID(),
+        removalPasswordUUID: UUID = UUID(),
+        disallowRemoval: Bool = true,
+        removalPasscode: String? = nil
+    ) throws -> Data {
+        let browserPayloads = BrowserPolicyWriter().chromiumPolicyPayloads(
+            for: config,
+            remoteBundle: remoteBundle,
+            scope: .staticStructuralLocks
+        )
+        var managedDomains: [String: Any] = [:]
+        for entry in browserPayloads where !entry.settings.isEmpty {
+            managedDomains[entry.domain] = [
+                "Forced": [
+                    ["mcx_preference_settings": entry.settings],
+                ],
+            ]
+        }
+
+        let mcxPayload: [String: Any] = [
+            "PayloadType": "com.apple.ManagedClient.preferences",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": Self.browserMCXIdentifier,
+            "PayloadUUID": mcxUUID.uuidString,
+            "PayloadDisplayName": "CoreGuard Browser Policies",
+            "PayloadEnabled": true,
+            "PayloadContent": managedDomains,
+        ]
+
+        var payloads: [[String: Any]] = [mcxPayload]
+        let hasPasscode = Self.appendRemovalPasswordIfPresent(
+            removalPasscode,
+            rootIdentifier: Self.browserRootIdentifier,
+            payloadUUID: removalPasswordUUID,
+            to: &payloads
+        )
+
+        var rootProfile: [String: Any] = [
+            "PayloadType": "Configuration",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": Self.browserRootIdentifier,
+            "PayloadUUID": profileUUID.uuidString,
+            "PayloadDisplayName": "CoreGuard Managed Browser Policies",
+            "PayloadDescription": "Locks browser structural protections (SafeSearch, DoH, Incognito, DevTools, Guest mode) across Chrome, Edge, and Brave while live blocklists update via Managed Preferences.",
+            "PayloadOrganization": "CoreGuard",
+            "PayloadScope": "System",
+            "PayloadRemovalDisallowed": disallowRemoval,
+            "PayloadContent": payloads,
+        ]
+        if hasPasscode {
+            rootProfile["HasRemovalPasscode"] = true
+        }
+
+        return try PropertyListSerialization.data(
+            fromPropertyList: rootProfile,
+            format: .xml,
+            options: 0
+        )
+    }
+
+    /// Builds a separate MDM-only `com.apple.servicemanagement` `.mobileconfig` profile locking the
+    /// macOS 13+/14+ System Settings -> Login Items & Extensions toggle for CoreGuard's daemon and agent.
+    ///
+    /// Kept separate from `coreguard-dns.mobileconfig` because Apple rejects `com.apple.servicemanagement`
+    /// during manual (non-MDM) profile installations on unsupervised Macs.
+    public func generateServiceManagementMDMProfileData(
+        profileUUID: UUID = UUID(),
+        serviceManagementUUID: UUID = UUID(),
+        removalPasswordUUID: UUID = UUID(),
+        disallowRemoval: Bool = true,
+        removalPasscode: String? = nil
+    ) throws -> Data {
+        let rules: [[String: Any]] = [
+            [
+                "RuleType": "BundleIdentifierPrefix",
+                "RuleValue": "com.blockerlab.coreguard",
+                "Comment": "Keep CoreGuard background protection enabled in Login Items & Extensions",
+            ],
+            [
+                "RuleType": "LabelPrefix",
+                "RuleValue": "com.blockerlab.coreguard",
+                "Comment": "Keep CoreGuard LaunchDaemon and LaunchAgent locked enabled",
+            ],
+        ]
+
+        let servicePayload: [String: Any] = [
+            "PayloadType": "com.apple.servicemanagement",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": Self.serviceManagementPayloadIdentifier,
+            "PayloadUUID": serviceManagementUUID.uuidString,
+            "PayloadDisplayName": "CoreGuard Managed Login Items Lock",
+            "Rules": rules,
+        ]
+
+        var payloads: [[String: Any]] = [servicePayload]
+        let hasPasscode = Self.appendRemovalPasswordIfPresent(
+            removalPasscode,
+            rootIdentifier: Self.serviceManagementRootIdentifier,
+            payloadUUID: removalPasswordUUID,
+            to: &payloads
+        )
+
+        var rootProfile: [String: Any] = [
+            "PayloadType": "Configuration",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": Self.serviceManagementRootIdentifier,
+            "PayloadUUID": profileUUID.uuidString,
+            "PayloadDisplayName": "CoreGuard Service Management Lock (MDM)",
+            "PayloadDescription": "Locks CoreGuard LaunchDaemon and LaunchAgent toggles in System Settings (requires MDM enrollment).",
+            "PayloadOrganization": "CoreGuard",
+            "PayloadScope": "System",
+            "PayloadRemovalDisallowed": disallowRemoval,
+            "PayloadContent": payloads,
+        ]
+        if hasPasscode {
+            rootProfile["HasRemovalPasscode"] = true
+        }
+
+        return try PropertyListSerialization.data(
+            fromPropertyList: rootProfile,
+            format: .xml,
+            options: 0
+        )
+    }
+
+    /// Writes or removes `coreguard-dns.mobileconfig` inside `directory`.
+    public func syncProfile(
+        enabled: Bool,
+        provider: DNSProvider,
+        removalPasscode: String? = nil,
+        in directory: URL
+    ) throws -> URL? {
+        let profileURL = directory.appendingPathComponent(Self.fileName, isDirectory: false)
+        guard enabled else {
+            if FileManager.default.fileExists(atPath: profileURL.path) {
+                try FileManager.default.removeItem(at: profileURL)
+            }
+            return nil
+        }
+
+        let (profileUUID, settingsUUID, removalUUID) = existingDNSUUIDs(
+            at: profileURL,
+            matching: provider,
+            removalPasscode: removalPasscode
+        ) ?? (UUID(), UUID(), UUID())
+
+        let data = try generateProfileData(
+            for: provider,
+            profileUUID: profileUUID,
+            settingsUUID: settingsUUID,
+            removalPasswordUUID: removalUUID,
+            removalPasscode: removalPasscode
+        )
+        return try writeProfileIfChanged(data: data, to: profileURL, directory: directory)
+    }
+
+    /// Writes or removes `coreguard-browsers.mobileconfig` inside `directory`.
+    public func syncBrowserProfile(
+        enabled: Bool,
+        config: PolicyConfiguration,
+        remoteBundle: RemoteBlocklistBundle = .empty,
+        removalPasscode: String? = nil,
+        in directory: URL
+    ) throws -> URL? {
+        let profileURL = directory.appendingPathComponent(Self.browserFileName, isDirectory: false)
+        guard enabled else {
+            if FileManager.default.fileExists(atPath: profileURL.path) {
+                try FileManager.default.removeItem(at: profileURL)
+            }
+            return nil
+        }
+
+        let data = try generateBrowserProfileData(
+            for: config,
+            remoteBundle: remoteBundle,
+            removalPasscode: removalPasscode
+        )
+        return try writeProfileIfChanged(data: data, to: profileURL, directory: directory)
+    }
+
+    private func writeProfileIfChanged(data: Data, to profileURL: URL, directory: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if let existingData = try? Data(contentsOf: profileURL), existingData == data {
+            return profileURL
+        }
+        try data.write(to: profileURL, options: [.atomic])
+        _ = Darwin.chmod(profileURL.path, 0o600)
+        return profileURL
+    }
+
+    @discardableResult
+    private static func appendRemovalPasswordIfPresent(
+        _ removalPasscode: String?,
+        rootIdentifier: String,
+        payloadUUID: UUID,
+        to payloads: inout [[String: Any]]
+    ) -> Bool {
+        let cleaned = removalPasscode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !cleaned.isEmpty else { return false }
+        payloads.append([
+            "PayloadType": "com.apple.profileRemovalPassword",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": "\(rootIdentifier).removal",
+            "PayloadUUID": payloadUUID.uuidString,
+            "PayloadDisplayName": "Profile Removal Lock",
+            "PayloadDescription": "Requires a CoreGuard removal password to remove this profile.",
+            "RemovalPassword": cleaned,
+        ])
+        return true
+    }
+
+    private func existingDNSUUIDs(
+        at url: URL,
+        matching provider: DNSProvider,
+        removalPasscode: String?
+    ) -> (UUID, UUID, UUID)? {
+        guard let data = try? Data(contentsOf: url),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let rootUUIDStr = plist["PayloadUUID"] as? String,
+              let rootUUID = UUID(uuidString: rootUUIDStr),
+              let content = plist["PayloadContent"] as? [[String: Any]],
+              let dnsPayload = content.first(where: { ($0["PayloadType"] as? String) == "com.apple.dnsSettings.managed" }),
+              let settingsUUIDStr = dnsPayload["PayloadUUID"] as? String,
+              let settingsUUID = UUID(uuidString: settingsUUIDStr),
+              let dnsSettings = dnsPayload["DNSSettings"] as? [String: Any],
+              let serverURL = dnsSettings["ServerURL"] as? String,
+              let addresses = dnsSettings["ServerAddresses"] as? [String],
+              serverURL == provider.serverURL,
+              addresses == provider.serverAddresses
+        else {
+            return nil
+        }
+
+        let removalPayload = content.first(where: { ($0["PayloadType"] as? String) == "com.apple.profileRemovalPassword" })
+        let existingRemovalPassword = removalPayload?["RemovalPassword"] as? String
+        let expectedRemoval = removalPasscode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedExpected = (expectedRemoval?.isEmpty == true) ? nil : expectedRemoval
+        guard existingRemovalPassword == normalizedExpected else {
+            return nil
+        }
+
+        let removalUUID = (removalPayload?["PayloadUUID"] as? String).flatMap(UUID.init(uuidString:)) ?? UUID()
+        return (rootUUID, settingsUUID, removalUUID)
+    }
+}

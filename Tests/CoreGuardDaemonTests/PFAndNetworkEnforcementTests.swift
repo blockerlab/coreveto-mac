@@ -1,0 +1,527 @@
+import CorePolicy
+import Foundation
+import os
+import Testing
+@testable import coreguardd
+
+final class MockCommandRunner: CommandExecuting, @unchecked Sendable {
+    private let lock = NSLock()
+    var recordedInvocations: [(executable: String, arguments: [String])] = []
+    var stubbedHandler: (@Sendable (String, [String]) -> CommandResult)?
+
+    func run(executable: String, arguments: [String]) throws -> CommandResult {
+        lock.lock()
+        recordedInvocations.append((executable, arguments))
+        let handler = stubbedHandler
+        lock.unlock()
+
+        if let handler {
+            return handler(executable, arguments)
+        }
+        return CommandResult(exitCode: 0)
+    }
+}
+
+final class MockCaptivePortalChecker: CaptivePortalChecking, Sendable {
+    private let state = OSAllocatedUnfairLock(initialState: CaptivePortalStatus.clear)
+
+    func setStatus(_ newStatus: CaptivePortalStatus) {
+        state.withLock { $0 = newStatus }
+    }
+
+    func checkStatus() async -> CaptivePortalStatus {
+        state.withLock { $0 }
+    }
+}
+
+@Suite("PF Anchor, NetworkSetup & Captive Portal Enforcement")
+struct PFAndNetworkEnforcementTests {
+    @Test("PFAnchorManager validates IP addresses, generates 53/853 lock rules, and updates pf.conf markers")
+    func pfAnchorGenerationAndSync() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-pf-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = EnforcementEnvironment.testing(rootURL: root)
+        try FileManager.default.createDirectory(at: env.pfConfURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("scrub-anchor \"com.apple/*\"\n".utf8).write(to: env.pfConfURL)
+
+        let runner = MockCommandRunner()
+        let manager = PFAnchorManager(runner: runner)
+
+        #expect(throws: EnforcementError.invalidIPAddress("8.8.8.8; block drop all")) {
+            _ = try manager.generateAnchorRules(allowedIPs: ["8.8.8.8; block drop all"])
+        }
+
+        try manager.sync(active: true, provider: .cleanBrowsingFamily, in: env)
+
+        let anchorContent = try String(contentsOf: env.pfAnchorURL, encoding: .utf8)
+        #expect(anchorContent.contains("table <coreguard_allowed_dns> persist { 185.228.168.168, 185.228.169.168, 2a0d:2a00:1::, 2a0d:2a00:2:: }"))
+        #expect(anchorContent.contains("block return out quick proto { tcp, udp } from any to any port { 53, 853 }"))
+
+        let pfConf = try String(contentsOf: env.pfConfURL, encoding: .utf8)
+        #expect(pfConf.contains("scrub-anchor \"com.apple/*\""))
+        #expect(pfConf.contains("load anchor \"coreguard\" from \"\(env.pfAnchorURL.path)\""))
+
+        #expect(runner.recordedInvocations.contains { $0.executable == "/sbin/pfctl" && $0.arguments == ["-n", "-f", env.pfAnchorURL.path] })
+        #expect(runner.recordedInvocations.contains { $0.executable == "/sbin/pfctl" && $0.arguments == ["-a", "coreguard", "-f", env.pfAnchorURL.path] })
+
+        try manager.teardown(in: env)
+        #expect(!FileManager.default.fileExists(atPath: env.pfAnchorURL.path))
+        let cleanedPfConf = try String(contentsOf: env.pfConfURL, encoding: .utf8)
+        #expect(!cleanedPfConf.contains("coreguard"))
+        #expect(cleanedPfConf.contains("scrub-anchor \"com.apple/*\""))
+    }
+
+    @Test("NetworkSetupManager parses enabled services and applies or restores DNS")
+    func networkSetupParsingAndSync() throws {
+        let sample = """
+        An asterisk (*) denotes that a network service is disabled.
+        Wi-Fi
+        *Thunderbolt Bridge
+        USB 10/100/1000 LAN
+        """
+        #expect(NetworkSetupManager.parseNetworkServices(from: sample) == ["Wi-Fi", "USB 10/100/1000 LAN"])
+
+        let runner = MockCommandRunner()
+        runner.stubbedHandler = { _, args in
+            if args == ["-listallnetworkservices"] {
+                return CommandResult(exitCode: 0, stdout: sample)
+            }
+            return CommandResult(exitCode: 0)
+        }
+
+        let manager = NetworkSetupManager(runner: runner)
+        let managed = try manager.sync(enforcing: true, provider: .cloudflareFamily, previouslyManaged: false)
+        #expect(managed == true)
+        #expect(runner.recordedInvocations.contains {
+            $0.arguments == ["-setdnsservers", "Wi-Fi", "1.1.1.3", "1.0.0.3", "2606:4700:4700::1113", "2606:4700:4700::1003"]
+        })
+
+        let cleared = try manager.sync(enforcing: false, provider: .cloudflareFamily, previouslyManaged: managed)
+        #expect(cleared == false)
+        #expect(runner.recordedInvocations.contains {
+            $0.arguments == ["-setdnsservers", "Wi-Fi", "Empty"]
+        })
+    }
+
+    @Test("Captive portal detection temporarily opens DNS lock and re-locks when portal clears")
+    func captivePortalGraceAndRelock() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-cap-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = EnforcementEnvironment.testing(rootURL: root)
+        let runner = MockCommandRunner()
+        runner.stubbedHandler = { _, args in
+            if args == ["-listallnetworkservices"] {
+                return CommandResult(exitCode: 0, stdout: "Wi-Fi\n")
+            }
+            return CommandResult(exitCode: 0)
+        }
+        let portalChecker = MockCaptivePortalChecker()
+
+        let coordinator = EnforcementCoordinator(
+            environment: env,
+            runner: runner,
+            captivePortalChecker: portalChecker,
+            processController: MockProcessController(),
+            writeFirefoxIfMissingBundle: true
+        )
+
+        var config = PolicyConfiguration.recommendedHardened
+        config.dns.captivePortalBypassAllowed = true
+
+        // Portal detected -> temporary grace opens pf and clears networksetup
+        portalChecker.setStatus(.captivePortalDetected)
+        let graceReport = await coordinator.reconcile(with: config, uninstallAuthorized: false)
+        #expect(graceReport.inCaptiveGrace == true)
+        #expect(graceReport.pfLockActive == false)
+        #expect(graceReport.dnsManagedActive == false)
+
+        // Portal signed in -> re-locks pf and networksetup immediately
+        portalChecker.setStatus(.clear)
+        let lockedReport = await coordinator.reconcile(with: config, uninstallAuthorized: false)
+        #expect(lockedReport.inCaptiveGrace == false)
+        #expect(lockedReport.pfLockActive == true)
+        #expect(lockedReport.dnsManagedActive == true)
+    }
+
+    @Test("PFAnchorManager generates QUIC block, rogue DoH table, Allowlist-Only, and Internet Blackout rules")
+    func firewallRulesGeneration() throws {
+        let manager = PFAnchorManager(runner: MockCommandRunner())
+
+        let allowlistPolicy = DNSPolicy(
+            enforcementEnabled: true,
+            provider: .cleanBrowsingFamily,
+            pfPortBlockEnabled: true,
+            firewallMode: .allowlistOnly,
+            blockQUICAndDoHBypassIPs: true,
+            allowedDomains: ["140.82.121.4", "github.com"]
+        )
+        let allowlistRules = try manager.generateAnchorRules(dnsPolicy: allowlistPolicy)
+        #expect(allowlistRules.contains("table <coreguard_doh_bypass> persist"))
+        #expect(allowlistRules.contains("block return out quick proto udp from any to any port 443"))
+        #expect(allowlistRules.contains("table <coreguard_allowlist> persist { 185.228.168.168, 185.228.169.168, 2a0d:2a00:1::, 2a0d:2a00:2::, 140.82.121.4 }"))
+        #expect(allowlistRules.contains("block return out quick proto { tcp, udp } from any to any port { 80, 443 }"))
+
+        let blackoutRules = try manager.generateAnchorRules(dnsPolicy: DNSPolicy(), scheduleActiveBlackout: true)
+        #expect(blackoutRules.contains("block return out quick proto { tcp, udp } from any to any port { 80, 443 }"))
+    }
+
+    @Test("SystemHardeningManager expanded sudoers drop-in passes visudo validation and EnforcementCoordinator locks/unlocks immutable enforcement files")
+    func sudoersVisudoValidationAndImmutableFileLocks() async throws {
+        final class SpyFileFlags: FileFlagControlling, @unchecked Sendable {
+            private let lock = NSLock()
+            var lockedPaths: Set<String> = []
+            var unlockedPaths: Set<String> = []
+            private var currentlyImmutable: Set<String> = []
+
+            func setSystemImmutable(_ immutable: Bool, at url: URL) throws {
+                lock.lock()
+                if immutable {
+                    lockedPaths.insert(url.path)
+                    currentlyImmutable.insert(url.path)
+                } else {
+                    unlockedPaths.insert(url.path)
+                    currentlyImmutable.remove(url.path)
+                }
+                lock.unlock()
+            }
+
+            func isSystemImmutable(at url: URL) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return currentlyImmutable.contains(url.path)
+            }
+        }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-tamper-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = EnforcementEnvironment.testing(rootURL: root)
+        let spyFlags = SpyFileFlags()
+
+        // 1. Validate expanded sudoers syntax directly with system visudo if installed
+        let hardening = SystemHardeningManager(fileFlags: spyFlags)
+        let rules = hardening.generateSudoersRules()
+        #expect(rules.contains("/usr/bin/killall *coreguard*"))
+        #expect(rules.contains("/usr/sbin/networksetup -setdnsservers *"))
+        #expect(rules.contains("/usr/bin/profiles remove*"))
+        #expect(rules.contains("system/\(CoreGuardPaths.launchDaemonLabel)*"))
+        #expect(rules.contains("gui/*/\(CoreGuardPaths.launchAgentLabel)*"))
+        #expect(rules.contains("/usr/bin/su"))
+        #expect(rules.contains("/bin/zsh"))
+        #expect(rules.contains("/usr/bin/python*"))
+        #expect(rules.contains("/usr/bin/osascript"))
+        #expect(rules.contains("/bin/cp"))
+        #expect(rules.contains("/usr/bin/install"))
+        #expect(rules.contains("/usr/bin/chflags"))
+        #expect(rules.contains("/usr/sbin/visudo"))
+        #expect(rules.contains("/usr/sbin/dseditgroup"))
+        #expect(rules.contains("/usr/bin/tccutil"))
+        #expect(rules.contains("/usr/bin/sqlite3"))
+        #expect(rules.contains("/usr/bin/sfltool"))
+        #expect(rules.contains("/bin/kill"))
+        #expect(rules.contains("/bin/rm *CoreGuard*"))
+        #expect(rules.contains("/usr/bin/defaults"))
+        #expect(rules.contains("/usr/bin/plutil"))
+        #expect(rules.contains("/usr/libexec/PlistBuddy"))
+        #expect(rules.contains("/sbin/pfctl"))
+        #expect(rules.contains("/usr/sbin/sysadminctl"))
+        #expect(rules.contains("/bin/rm *ScreenTime*"))
+        #expect(rules.contains("/bin/rm *RMAdminStore*"))
+        if FileManager.default.isExecutableFile(atPath: "/usr/sbin/visudo") {
+            let staged = root.appendingPathComponent("sudoers.test")
+            try Data((rules + "\n").utf8).write(to: staged)
+            let result = try ProcessCommandRunner().run(executable: "/usr/sbin/visudo", arguments: ["-cf", staged.path])
+            #expect(result.exitCode == 0)
+        }
+
+        // 2. Verify PF external-disable self-healing + chflags schg tracking across sync and teardown
+        let runner = MockCommandRunner()
+        runner.stubbedHandler = { executable, args in
+            if executable == "/sbin/pfctl" && args == ["-s", "info"] {
+                return CommandResult(exitCode: 0, stdout: "Status: Disabled\n")
+            }
+            if executable == "/usr/sbin/networksetup" && args == ["-listallnetworkservices"] {
+                return CommandResult(exitCode: 0, stdout: "Wi-Fi\n")
+            }
+            return CommandResult(exitCode: 0)
+        }
+
+        let coordinator = EnforcementCoordinator(
+            environment: env,
+            runner: runner,
+            captivePortalChecker: MockCaptivePortalChecker(),
+            processController: MockProcessController(),
+            fileFlags: spyFlags,
+            writeFirefoxIfMissingBundle: true
+        )
+
+        var config = PolicyConfiguration.recommendedHardened
+        config.webFilter.blockedDomains = ["example.com"]
+        config.shields.lockEnforcementFilesImmutable = true
+
+        let report = await coordinator.reconcile(with: config, uninstallAuthorized: false)
+        #expect(report.pfDriftSelfHealed == true)
+        #expect(spyFlags.lockedPaths.contains(env.pfAnchorURL.path))
+        #expect(spyFlags.lockedPaths.contains(env.pfConfURL.path))
+        #expect(spyFlags.lockedPaths.contains(env.hostsURL.path))
+        #expect(spyFlags.lockedPaths.contains(env.firefoxPoliciesURL.path))
+        #expect(spyFlags.lockedPaths.contains(env.sudoersDropInURL.path))
+
+        // Teardown must clear schg on every managed artifact before removing
+        _ = await coordinator.reconcile(with: config, uninstallAuthorized: true)
+        #expect(spyFlags.unlockedPaths.contains(env.pfAnchorURL.path))
+        #expect(spyFlags.unlockedPaths.contains(env.hostsURL.path))
+        #expect(spyFlags.unlockedPaths.contains(env.firefoxPoliciesURL.path))
+        #expect(spyFlags.unlockedPaths.contains(env.sudoersDropInURL.path))
+    }
+
+    @Test("DoHBypassIPSyncManager downloads/caches HaGeZi IPs, rejects HTML, and PFAnchorManager excludes the user's active filtering DNS")
+    func dynamicDoHBypassIPTableAndSync() async throws {
+        final class MockDoHFeedFetcher: RemoteURLFetching, @unchecked Sendable {
+            private let state = OSAllocatedUnfairLock(initialState: (Data(), 200))
+            func setResponse(_ data: Data, status: Int) {
+                state.withLock { $0 = (data, status) }
+            }
+            func fetch(url: URL) async throws -> (data: Data, statusCode: Int) {
+                state.withLock { $0 }
+            }
+        }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-dohips-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fetcher = MockDoHFeedFetcher()
+        fetcher.setResponse(
+            Data("# HaGeZi DoH IPs\n1.1.1.3\n1.0.0.3\n45.90.28.0\n9.9.9.9\nnot-an-ip\n2606:4700:4700::1111\n".utf8),
+            status: 200
+        )
+
+        let syncManager = DoHBypassIPSyncManager(
+            stateDirectoryURL: root.appendingPathComponent("state", isDirectory: true),
+            fetcher: fetcher
+        )
+        let synced = await syncManager.syncNow()
+        #expect(synced.contains("45.90.28.0"))
+        #expect(synced.contains("2606:4700:4700::1111"))
+        #expect(!synced.contains("not-an-ip"))
+
+        // HTML error page must NOT wipe the valid disk cache
+        fetcher.setResponse(Data("<!DOCTYPE html><html>Error 502</html>".utf8), status: 200)
+        let preserved = await syncManager.syncNow(at: Date().addingTimeInterval(90_000))
+        #expect(preserved == synced)
+
+        // Fresh manager reloads validated cache from disk
+        let reloaded = DoHBypassIPSyncManager(
+            stateDirectoryURL: root.appendingPathComponent("state", isDirectory: true),
+            fetcher: fetcher
+        )
+        #expect(reloaded.currentIPs() == synced)
+
+        // PFAnchorManager writes persist-file table excluding the user's active Cloudflare Family IPs (1.1.1.3, 1.0.0.3)
+        let env = EnforcementEnvironment.testing(rootURL: root)
+        let runner = MockCommandRunner()
+        let pf = PFAnchorManager(runner: runner)
+        let dnsPolicy = DNSPolicy(
+            enforcementEnabled: true,
+            provider: .cloudflareFamily,
+            pfPortBlockEnabled: true,
+            firewallMode: .standard,
+            blockQUICAndDoHBypassIPs: true
+        )
+        _ = try pf.sync(
+            active: true,
+            dnsPolicy: dnsPolicy,
+            dynamicDoHBypassIPs: synced,
+            lockImmutable: false,
+            in: env
+        )
+
+        let anchorText = try String(contentsOf: env.pfAnchorURL, encoding: .utf8)
+        #expect(anchorText.contains("table <coreguard_doh_bypass_ips> persist file \"\(env.dohBypassTableFileURL.path)\""))
+        #expect(anchorText.contains("block return out quick proto { tcp, udp } from any to <coreguard_doh_bypass_ips> port 443"))
+
+        let tableText = try String(contentsOf: env.dohBypassTableFileURL, encoding: .utf8)
+        #expect(tableText.contains("45.90.28.0"))
+        #expect(tableText.contains("2606:4700:4700::1111"))
+        #expect(tableText.contains("8.8.8.8")) // baseline fallback merged in
+        #expect(!tableText.contains("1.1.1.3")) // active Cloudflare Family resolver spared!
+        #expect(!tableText.contains("1.0.0.3"))
+
+        // Teardown removes persist-file table cleanly
+        try pf.teardown(in: env)
+        #expect(!FileManager.default.fileExists(atPath: env.dohBypassTableFileURL.path))
+    }
+
+    @Test("CaptivePortalGraceTracker & EnforcementCoordinator enforce 5-minute safety cap and reset on clear")
+    func captivePortalFiveMinuteSafetyCapAndReset() async throws {
+        let start = Date(timeIntervalSince1970: 1_750_000_000)
+        var tracker = CaptivePortalGraceTracker(maxGraceDuration: 300)
+
+        // Offline never opens captive grace
+        let offline = tracker.evaluate(bypassAllowed: true, portalStatus: .offlineOrUnreachable, at: start)
+        #expect(offline.inGrace == false)
+        #expect(offline.remainingSeconds == nil)
+
+        // Captive portal detected at t=0 enters grace for 300s
+        let t0 = tracker.evaluate(bypassAllowed: true, portalStatus: .captivePortalDetected, at: start)
+        #expect(t0.inGrace == true)
+        #expect(t0.remainingSeconds == 300)
+
+        // Still in grace at t=299s
+        let t299 = tracker.evaluate(bypassAllowed: true, portalStatus: .captivePortalDetected, at: start.addingTimeInterval(299))
+        #expect(t299.inGrace == true)
+        #expect(t299.remainingSeconds == 1)
+
+        // Hard cap expires at t=300s even if portal still reports detected
+        let t300 = tracker.evaluate(bypassAllowed: true, portalStatus: .captivePortalDetected, at: start.addingTimeInterval(300))
+        #expect(t300.inGrace == false)
+        #expect(t300.remainingSeconds == nil)
+
+        // Coordinator integration: re-locks PF & DNS once 300s pass, then grants fresh grace after clear
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-cap5m-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = EnforcementEnvironment.testing(rootURL: root)
+        let runner = MockCommandRunner()
+        runner.stubbedHandler = { _, args in
+            if args == ["-listallnetworkservices"] {
+                return CommandResult(exitCode: 0, stdout: "Wi-Fi\n")
+            }
+            return CommandResult(exitCode: 0)
+        }
+        let portalChecker = MockCaptivePortalChecker()
+        let coordinator = EnforcementCoordinator(
+            environment: env,
+            runner: runner,
+            captivePortalChecker: portalChecker,
+            processController: MockProcessController(),
+            writeFirefoxIfMissingBundle: true
+        )
+
+        let config = PolicyConfiguration.recommendedHardened
+        portalChecker.setStatus(.captivePortalDetected)
+
+        let graceReport = await coordinator.reconcile(with: config, uninstallAuthorized: false, at: start)
+        #expect(graceReport.inCaptiveGrace == true)
+        #expect(graceReport.captiveGraceRemainingSeconds == 300)
+        #expect(graceReport.pfLockActive == false)
+        #expect(graceReport.dnsManagedActive == false)
+
+        let expiredReport = await coordinator.reconcile(with: config, uninstallAuthorized: false, at: start.addingTimeInterval(300))
+        #expect(expiredReport.inCaptiveGrace == false)
+        #expect(expiredReport.captiveGraceRemainingSeconds == nil)
+        #expect(expiredReport.pfLockActive == true)
+        #expect(expiredReport.dnsManagedActive == true)
+
+        portalChecker.setStatus(.clear)
+        let clearedReport = await coordinator.reconcile(with: config, uninstallAuthorized: false, at: start.addingTimeInterval(305))
+        #expect(clearedReport.inCaptiveGrace == false)
+
+        // Subsequent captive portal on a new network gets a fresh 5-minute window
+        portalChecker.setStatus(.captivePortalDetected)
+        let freshGraceReport = await coordinator.reconcile(with: config, uninstallAuthorized: false, at: start.addingTimeInterval(310))
+        #expect(freshGraceReport.inCaptiveGrace == true)
+        #expect(freshGraceReport.captiveGraceRemainingSeconds == 300)
+    }
+
+    @Test("Balanced vs Strict CLI self-protection generates visudo-valid drop-ins without blocking dev tools in Balanced mode")
+    func balancedVsStrictCLIProtectionAndCoordinatorSync() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-cli-lvl-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = EnforcementEnvironment.testing(rootURL: root)
+        let hardening = SystemHardeningManager()
+        let app = ProtectedAppEntry(
+            bundleIdentifier: "org.sample.Protected",
+            displayName: "ProtectedApp",
+            bundlePath: "/Applications/ProtectedApp.app"
+        )
+        let folder = ProtectedFolderEntry(path: root.appendingPathComponent("Vault").path)
+
+        let balancedRules = hardening.generateSudoersRules(
+            protectedApps: [app],
+            protectedFolders: [folder],
+            cliProtectionLevel: .balanced
+        )
+        let strictRules = hardening.generateSudoersRules(
+            protectedApps: [app],
+            protectedFolders: [folder],
+            cliProtectionLevel: .strict
+        )
+
+        // Balanced mode retains full CoreGuard, ScreenTime, DNS, PF, profiles, visudo, and protected-app guards
+        #expect(balancedRules.contains("/usr/bin/killall *coreguard*"))
+        #expect(balancedRules.contains("/bin/rm *ScreenTime*"))
+        #expect(balancedRules.contains("/usr/sbin/networksetup -setdnsservers *"))
+        #expect(balancedRules.contains("/sbin/pfctl"))
+        #expect(balancedRules.contains("/usr/bin/profiles remove*"))
+        #expect(balancedRules.contains("/usr/sbin/visudo"))
+        #expect(balancedRules.contains("/usr/bin/killall *ProtectedApp*"))
+        #expect(balancedRules.contains("/usr/bin/defaults *coreguard*"))
+
+        // Balanced mode omits unscoped shells, interpreters, and developer copy/build utilities
+        #expect(!balancedRules.contains("/bin/cp,"))
+        #expect(!balancedRules.contains("/bin/mv,"))
+        #expect(!balancedRules.contains("/usr/bin/install,"))
+        #expect(!balancedRules.contains("/usr/bin/tar,"))
+        #expect(!balancedRules.contains("/bin/bash,"))
+        #expect(!balancedRules.contains("/bin/zsh,"))
+        #expect(!balancedRules.contains("/usr/bin/python*,"))
+        #expect(!balancedRules.contains("/opt/homebrew/bin/python*,"))
+        #expect(!balancedRules.contains("/usr/bin/defaults,"))
+
+        // Strict mode includes the full escape-vector restrictions
+        #expect(strictRules.contains("/bin/cp"))
+        #expect(strictRules.contains("/bin/zsh"))
+        #expect(strictRules.contains("/usr/bin/python*"))
+        #expect(strictRules.contains("/opt/homebrew/bin/python*"))
+
+        if FileManager.default.isExecutableFile(atPath: "/usr/sbin/visudo") {
+            let runner = ProcessCommandRunner()
+            for (name, content) in [("balanced", balancedRules), ("strict", strictRules)] {
+                let file = root.appendingPathComponent("sudoers.\(name)")
+                try Data((content + "\n").utf8).write(to: file)
+                let res = try runner.run(executable: "/usr/sbin/visudo", arguments: ["-cf", file.path])
+                #expect(res.exitCode == 0)
+            }
+        }
+
+        // Coordinator defaults to .balanced (per PolicyConfiguration.recommendedHardened) and transitions cleanly to .strict
+        let spyFlags = MockFileFlagController()
+        let coordinator = EnforcementCoordinator(
+            environment: env,
+            runner: MockCommandRunner(),
+            captivePortalChecker: MockCaptivePortalChecker(),
+            processController: MockProcessController(),
+            fileFlags: spyFlags,
+            writeFirefoxIfMissingBundle: true
+        )
+        var config = PolicyConfiguration.recommendedHardened
+        #expect(config.shields.cliSelfProtectionLevel == .balanced)
+
+        _ = await coordinator.reconcile(with: config, uninstallAuthorized: false)
+        let writtenBalanced = try String(contentsOf: env.sudoersDropInURL, encoding: .utf8)
+        #expect(!writtenBalanced.contains("/bin/zsh"))
+        #expect(spyFlags.isSystemImmutable(at: env.sudoersDropInURL) == true)
+
+        config.shields.cliSelfProtectionLevel = .strict
+        _ = await coordinator.reconcile(with: config, uninstallAuthorized: false)
+        let writtenStrict = try String(contentsOf: env.sudoersDropInURL, encoding: .utf8)
+        #expect(writtenStrict.contains("/bin/zsh"))
+        #expect(spyFlags.isSystemImmutable(at: env.sudoersDropInURL) == true)
+    }
+}

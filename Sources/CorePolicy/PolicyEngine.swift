@@ -1,0 +1,2249 @@
+import Foundation
+
+public struct MonotonicClockAnchor: Codable, Equatable, Sendable {
+    public var wallClockAtAnchor: Date
+    public var continuousSecondsAtAnchor: TimeInterval
+    public var bootSessionID: String
+
+    public init(wallClockAtAnchor: Date, continuousSecondsAtAnchor: TimeInterval, bootSessionID: String) {
+        self.wallClockAtAnchor = wallClockAtAnchor
+        self.continuousSecondsAtAnchor = continuousSecondsAtAnchor
+        self.bootSessionID = bootSessionID
+    }
+}
+
+/// Stateful Asymmetric Cooldown Delay engine enforcing tightening/loosening asymmetry,
+/// two-tier minimum delays, Timed Commitment Locks, 30-minute confirmation windows,
+/// and SHA-256 override passcodes.
+public struct PolicyEngine: Codable, Equatable, Sendable {
+    public static let maxAuditEntries = 1_000
+
+    public private(set) var configuration: PolicyConfiguration
+    public private(set) var cooldown: CooldownSettings
+    public private(set) var passcodeDigest: PasscodeDigest?
+    public private(set) var pendingChanges: [PendingChange]
+    public private(set) var uninstallAuthorizedAt: Date?
+    public private(set) var profileRemovalAuthorizedUntil: Date?
+    public private(set) var monotonicClockAnchor: MonotonicClockAnchor?
+    public private(set) var stats: EnforcementStats
+    public private(set) var demotedAdminUsers: Set<String>
+    public private(set) var protectedResourceOwnerships: [String: ProtectedResourceOwnership]
+    public private(set) var auditLog: [AuditEntry]
+
+    public var isUninstallAuthorized: Bool {
+        uninstallAuthorizedAt != nil
+    }
+
+    public func isProfileRemovalAuthorized(at now: Date = Date()) -> Bool {
+        if isUninstallAuthorized || !configuration.hasActiveRestrictions {
+            return true
+        }
+        guard let profileRemovalAuthorizedUntil else {
+            return false
+        }
+        return now <= profileRemovalAuthorizedUntil
+    }
+
+    public init(
+        configuration: PolicyConfiguration = .default,
+        cooldown: CooldownSettings = try! CooldownSettings(),
+        passcodeDigest: PasscodeDigest? = nil,
+        pendingChanges: [PendingChange] = [],
+        uninstallAuthorizedAt: Date? = nil,
+        profileRemovalAuthorizedUntil: Date? = nil,
+        monotonicClockAnchor: MonotonicClockAnchor? = nil,
+        stats: EnforcementStats = EnforcementStats(),
+        demotedAdminUsers: Set<String> = [],
+        protectedResourceOwnerships: [String: ProtectedResourceOwnership] = [:],
+        auditLog: [AuditEntry] = []
+    ) {
+        self.configuration = configuration
+        self.cooldown = cooldown
+        self.passcodeDigest = passcodeDigest
+        self.pendingChanges = pendingChanges
+        self.uninstallAuthorizedAt = uninstallAuthorizedAt
+        self.profileRemovalAuthorizedUntil = profileRemovalAuthorizedUntil
+        self.monotonicClockAnchor = monotonicClockAnchor
+        self.stats = stats
+        self.demotedAdminUsers = demotedAdminUsers
+        self.protectedResourceOwnerships = protectedResourceOwnerships
+        self.auditLog = auditLog
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.configuration = try c.decode(PolicyConfiguration.self, forKey: .configuration)
+        self.cooldown = try c.decode(CooldownSettings.self, forKey: .cooldown)
+        self.passcodeDigest = try c.decodeIfPresent(PasscodeDigest.self, forKey: .passcodeDigest)
+        self.pendingChanges = try c.decode([PendingChange].self, forKey: .pendingChanges)
+        self.uninstallAuthorizedAt = try c.decodeIfPresent(Date.self, forKey: .uninstallAuthorizedAt)
+        self.profileRemovalAuthorizedUntil = try c.decodeIfPresent(Date.self, forKey: .profileRemovalAuthorizedUntil)
+        self.monotonicClockAnchor = try c.decodeIfPresent(MonotonicClockAnchor.self, forKey: .monotonicClockAnchor)
+        self.stats = try c.decodeIfPresent(EnforcementStats.self, forKey: .stats) ?? EnforcementStats()
+        self.demotedAdminUsers = try c.decodeIfPresent(Set<String>.self, forKey: .demotedAdminUsers) ?? []
+        self.protectedResourceOwnerships = try c.decodeIfPresent([String: ProtectedResourceOwnership].self, forKey: .protectedResourceOwnerships) ?? [:]
+        self.auditLog = try c.decode([AuditEntry].self, forKey: .auditLog)
+    }
+
+    /// Convenience initializer accepting an optional plaintext override passcode during setup.
+    public init(
+        configuration: PolicyConfiguration = .default,
+        cooldown: CooldownSettings = try! CooldownSettings(),
+        passcode: String?
+    ) throws {
+        let digest = try passcode.map { try PasscodeDigest.create(passcode: $0) }
+        self.init(
+            configuration: configuration,
+            cooldown: cooldown,
+            passcodeDigest: digest
+        )
+    }
+
+    /// Verifies a candidate passcode against the stored SHA-256 digest.
+    public func verifyPasscode(_ passcode: String) -> Bool {
+        guard let passcodeDigest else {
+            return false
+        }
+        return passcodeDigest.verify(passcode: passcode)
+    }
+
+    /// Evaluates `action` under Asymmetric Cooldown rules at `now`.
+    ///
+    /// Tightening actions apply immediately; loosening actions and uninstall requests
+    /// create a `PendingChange` with either the `.standard` or `.critical` delay tier.
+    @discardableResult
+    public mutating func submit(_ action: PolicyAction, at now: Date = Date()) throws -> ActionOutcome {
+        _ = pruneExpiredPendingChanges(at: now)
+
+        var evaluated = try evaluateAction(action, at: now)
+        if case let .immediate(summary, _) = evaluated,
+           !cooldown.permitDirectTightening,
+           action.canDeferWhenDirectTighteningDisabled
+        {
+            evaluated = .loosening(
+                tier: action.tighteningDeferredTier,
+                mutation: .deferredTighten(
+                    action: PolicyActionDTO(action),
+                    summary: summary,
+                    dedupeKey: "tighten.\(summary)"
+                )
+            )
+        }
+
+        switch evaluated {
+        case .noOp:
+            return .noOp
+
+        case let .immediate(summary, apply):
+            apply(&self)
+            let entry = recordAudit(kind: .appliedImmediately, tier: nil, summary: summary, at: now)
+            return .appliedImmediately(entry)
+
+        case let .loosening(tier, mutation, minimumDelay):
+            if let existing = pendingChanges.first(where: { $0.mutation.deduplicationKey == mutation.deduplicationKey }) {
+                throw PolicyError.duplicatePendingChange(existingID: existing.id)
+            }
+            let lockRemaining = max(0, (configuration.appBlocker.lockedUntil ?? now).timeIntervalSince(now))
+            let baseDelay = min(CooldownConstants.maximumDelay, max(cooldown.effectiveDelay(for: tier), minimumDelay ?? 0))
+            let delay = max(baseDelay, lockRemaining)
+            let change = PendingChange(
+                tier: tier,
+                mutation: mutation,
+                requestedAt: now,
+                delay: delay
+            )
+            pendingChanges.append(change)
+            recordAudit(
+                kind: .queuedPending,
+                tier: tier,
+                summary: "Queued (\(tier.displayName), \(QueuedPolicyMutation.formatDuration(delay))): \(mutation.summary)",
+                at: now
+            )
+            return .queuedPending(change)
+        }
+    }
+
+    public mutating func applyAdminPrivilegeSync(demoted: [String], restored: [String], at now: Date = Date()) {
+        for username in demoted where demotedAdminUsers.insert(username).inserted {
+            recordEnforcementEvent(
+                summary: "Temporarily moved '\(username)' from Admin to Standard while shields are locked",
+                at: now
+            )
+        }
+        for username in restored where demotedAdminUsers.remove(username) != nil {
+            recordEnforcementEvent(
+                summary: "Restored Admin group privileges for '\(username)'",
+                at: now
+            )
+        }
+    }
+
+    public mutating func updateProtectedResourceOwnerships(
+        added: [String: ProtectedResourceOwnership],
+        removedPaths: [String]
+    ) {
+        for (path, ownership) in added where protectedResourceOwnerships[path] == nil {
+            protectedResourceOwnerships[path] = ownership
+        }
+        for path in removedPaths {
+            protectedResourceOwnerships.removeValue(forKey: path)
+        }
+    }
+
+    /// Updates pinned developer Team ID, update window expiration, or tamper verification warning
+    /// on a protected app entry without going through loosening cooldown queues.
+    @discardableResult
+    public mutating func recordProtectedAppSignatureState(
+        id: String,
+        pinnedTeamID: String?,
+        clearExpiredUpdateWindow: Bool,
+        verificationWarning: String?,
+        shouldUpdateWarning: Bool
+    ) -> Bool {
+        let normalizedID = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let idx = configuration.resourceProtection.protectedApps.firstIndex(where: { $0.id == normalizedID }) else {
+            return false
+        }
+        var changed = false
+        let trimmedTeam = pinnedTeamID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedTeam, !trimmedTeam.isEmpty,
+           configuration.resourceProtection.protectedApps[idx].pinnedTeamID != trimmedTeam
+        {
+            configuration.resourceProtection.protectedApps[idx].pinnedTeamID = trimmedTeam
+            changed = true
+        }
+        if clearExpiredUpdateWindow, configuration.resourceProtection.protectedApps[idx].updateWindowUntil != nil {
+            configuration.resourceProtection.protectedApps[idx].updateWindowUntil = nil
+            changed = true
+        }
+        if shouldUpdateWarning {
+            let trimmedWarning = verificationWarning?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedWarning = (trimmedWarning?.isEmpty == false) ? trimmedWarning : nil
+            if configuration.resourceProtection.protectedApps[idx].lastUpdateVerificationWarning != normalizedWarning {
+                configuration.resourceProtection.protectedApps[idx].lastUpdateVerificationWarning = normalizedWarning
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    /// Appends a runtime enforcement event (such as an active keyword content match) to the audit log.
+    @discardableResult
+    public mutating func recordEnforcementEvent(summary: String, at now: Date = Date()) -> AuditEntry {
+        recordAudit(kind: .appliedImmediately, tier: nil, summary: summary, at: now)
+    }
+
+    public mutating func recordBlockedEvent(_ event: BlockedEventRecord) {
+        stats.record(event)
+    }
+
+    /// Detects abnormal wall-clock jumps within the same macOS boot session using continuous monotonic time
+    /// and shifts active cooldown/lock deadlines so setting the system date forward or backward cannot
+    /// bypass delays or extend allowances. Returns the detected skew in seconds when tamper defense fired.
+    @discardableResult
+    public mutating func defendClockTamper(
+        wallNow: Date,
+        continuousSeconds: TimeInterval,
+        bootSessionID: String,
+        tolerance: TimeInterval = 120
+    ) -> TimeInterval? {
+        guard continuousSeconds.isFinite, continuousSeconds >= 0, !bootSessionID.isEmpty else {
+            return nil
+        }
+        guard let anchor = monotonicClockAnchor,
+              anchor.bootSessionID == bootSessionID,
+              continuousSeconds >= anchor.continuousSecondsAtAnchor
+        else {
+            monotonicClockAnchor = MonotonicClockAnchor(
+                wallClockAtAnchor: wallNow,
+                continuousSecondsAtAnchor: continuousSeconds,
+                bootSessionID: bootSessionID
+            )
+            return nil
+        }
+
+        let continuousDelta = continuousSeconds - anchor.continuousSecondsAtAnchor
+        let wallDelta = wallNow.timeIntervalSince(anchor.wallClockAtAnchor)
+        let skew = wallDelta - continuousDelta
+
+        guard abs(skew) > tolerance else {
+            return nil
+        }
+
+        let hasActiveTimers = !pendingChanges.isEmpty
+            || configuration.appBlocker.lockedUntil != nil
+            || profileRemovalAuthorizedUntil != nil
+            || (skew < 0 && configuration.appBlocker.activeAllowanceLease.activeUntil != nil)
+
+        if hasActiveTimers {
+            pendingChanges = pendingChanges.map { $0.shifted(by: skew) }
+            if let lockedUntil = configuration.appBlocker.lockedUntil {
+                configuration.appBlocker.lockedUntil = lockedUntil.addingTimeInterval(skew)
+            }
+            if let removalUntil = profileRemovalAuthorizedUntil {
+                profileRemovalAuthorizedUntil = removalUntil.addingTimeInterval(skew)
+            }
+            if skew < 0, let activeUntil = configuration.appBlocker.activeAllowanceLease.activeUntil {
+                configuration.appBlocker.activeAllowanceLease.activeUntil = activeUntil.addingTimeInterval(skew)
+            }
+        }
+
+        monotonicClockAnchor = MonotonicClockAnchor(
+            wallClockAtAnchor: wallNow,
+            continuousSecondsAtAnchor: continuousSeconds,
+            bootSessionID: bootSessionID
+        )
+
+        if hasActiveTimers || configuration.hasActiveRestrictions {
+            let direction = skew > 0 ? "forward" : "backward"
+            let absSeconds = Int(abs(skew).rounded())
+            recordAudit(
+                kind: .tamperDefended,
+                tier: .critical,
+                summary: hasActiveTimers
+                    ? "Defended system clock jump (\(direction) by \(absSeconds)s): preserved remaining cooldown/lock durations"
+                    : "Detected abnormal system clock jump (\(direction) by \(absSeconds)s)",
+                at: wallNow
+            )
+            recordBlockedEvent(
+                BlockedEventRecord(
+                    timestamp: wallNow,
+                    kind: .tamperAttempt,
+                    target: "System Clock",
+                    reason: "Wall clock jumped \(direction) by \(absSeconds)s vs monotonic uptime"
+                )
+            )
+        }
+
+        return skew
+    }
+
+    /// Exports a secret-free portable JSON backup of rules and cooldown settings.
+    public func exportBackup(at now: Date = Date()) -> CoreGuardBackupPayload {
+        CoreGuardBackupPayload(exportedAt: now, configuration: configuration, cooldown: cooldown)
+    }
+
+    /// Imports a portable backup through CoreDPC Cooldown rules: tightening settings apply immediately,
+    /// while any loosening settings are automatically queued into `pendingChanges`.
+    public mutating func importBackup(
+        _ backup: CoreGuardBackupPayload,
+        baselineApps: Set<String> = [],
+        at now: Date = Date()
+    ) -> (appliedCount: Int, queuedCount: Int) {
+        let target = backup.configuration
+        let candidateActions: [PolicyAction] = [
+            .setStandardDelay(backup.cooldown.standardDelay),
+            .setCriticalMinimumDelay(backup.cooldown.criticalMinimumDelay),
+            .setPermitDirectTightening(backup.cooldown.permitDirectTightening),
+            .setDNSProvider(target.dns.provider),
+            .setDNSEnforcement(target.dns.enforcementEnabled),
+            .setPFPortBlock(target.dns.pfPortBlockEnabled),
+            .setCaptivePortalBypassAllowed(target.dns.captivePortalBypassAllowed),
+            .setBlockQUICAndDoHBypassIPs(target.dns.blockQUICAndDoHBypassIPs),
+            .setFirewallMode(target.dns.firewallMode),
+            .addAllowedDomains(Array(target.dns.allowedDomains.subtracting(configuration.dns.allowedDomains))),
+            .removeAllowedDomains(Array(configuration.dns.allowedDomains.subtracting(target.dns.allowedDomains))),
+            .addBlockedDomains(Array(target.webFilter.blockedDomains.subtracting(configuration.webFilter.blockedDomains))),
+            .removeBlockedDomains(Array(configuration.webFilter.blockedDomains.subtracting(target.webFilter.blockedDomains))),
+            .addAllowedWebPatterns(Array(target.webFilter.allowedWebPatterns.subtracting(configuration.webFilter.allowedWebPatterns))),
+            .removeAllowedWebPatterns(Array(configuration.webFilter.allowedWebPatterns.subtracting(target.webFilter.allowedWebPatterns))),
+            .addBlockedKeywords(Array(target.webFilter.blockedKeywords.subtracting(configuration.webFilter.blockedKeywords))),
+            .removeBlockedKeywords(Array(configuration.webFilter.blockedKeywords.subtracting(target.webFilter.blockedKeywords))),
+            .addIgnoredKeywords(Array(target.webFilter.ignoredKeywords.subtracting(configuration.webFilter.ignoredKeywords))),
+            .removeIgnoredKeywords(Array(configuration.webFilter.ignoredKeywords.subtracting(target.webFilter.ignoredKeywords))),
+            .setAllowlistExemptsKeywords(target.webFilter.allowlistExemptsKeywords),
+            .setAutoTrustSafeAppleApps(target.webFilter.autoTrustSafeAppleApps),
+            .addTrustedScannerApps(Array(target.webFilter.trustedScannerAppBundleIdentifiers.subtracting(configuration.webFilter.trustedScannerAppBundleIdentifiers))),
+            .removeTrustedScannerApps(Array(configuration.webFilter.trustedScannerAppBundleIdentifiers.subtracting(target.webFilter.trustedScannerAppBundleIdentifiers))),
+            .setSafeSearchEnforced(target.webFilter.safeSearchEnforced),
+            .setHostsProtectionEnabled(target.webFilter.hostsProtectionEnabled),
+            .setKeywordScope(target.webFilter.keywordScope),
+            .setSearchEngineMode(target.webFilter.searchEngineMode),
+            .setApprovedSearchEngines(target.webFilter.approvedSearchEngineIDs),
+            .setRemoteListsBaseURL(target.remoteLists.baseURL),
+            .setRemoteListsEnabled(target.remoteLists.enabled),
+            .setRemoteAutoSync(enabled: target.remoteLists.autoSyncEnabled, intervalHours: target.remoteLists.autoSyncIntervalHours),
+            .setRemoteSearchEngineFeedMode(target.remoteLists.searchEngineFeedMode),
+            .setManagedBrowsersEnabled(target.browserHardening.managedBrowsersEnabled),
+            .setDisableIncognito(target.browserHardening.disableIncognito),
+            .setDisableHistoryDeletion(target.browserHardening.disableHistoryDeletion),
+            .setDisableGuestAndProfileCreation(target.browserHardening.disableGuestAndProfileCreation),
+            .setDisableDeveloperTools(target.browserHardening.disableDeveloperTools),
+            .setTextOnlyNoImagesMode(target.browserHardening.textOnlyNoImagesMode),
+            .addForcedExtensions(Array(target.browserHardening.forceExtensions.subtracting(configuration.browserHardening.forceExtensions))),
+            .removeForcedExtensions(Array(configuration.browserHardening.forceExtensions.subtracting(target.browserHardening.forceExtensions))),
+            .setForceBrowserDoH(target.browserHardening.forceBrowserDoH),
+            .setBlockUnmanagedBrowsers(target.browserHardening.blockUnmanagedBrowsers),
+            .setAutoDetectHeuristicBrowsers(target.browserHardening.autoDetectHeuristicBrowsers),
+            .setAllowSafari(target.browserHardening.allowSafari),
+            .setBlockEmbeddedWebViewApps(target.browserHardening.blockEmbeddedWebViewApps),
+            .addBlockedBrowserNames(Array(target.browserHardening.blockedBrowserNames.subtracting(configuration.browserHardening.blockedBrowserNames))),
+            .removeBlockedBrowserNames(Array(configuration.browserHardening.blockedBrowserNames.subtracting(target.browserHardening.blockedBrowserNames))),
+            .setBlockInternalBrowserEscapeRoutes(target.browserHardening.blockInternalBrowserEscapeRoutes),
+            .setBlockInstallerDownloads(target.browserHardening.blockInstallerDownloads),
+            .setYouTubeMode(target.browserHardening.youtubeMode),
+            .setLockSafeSearchURLParameters(target.browserHardening.lockSafeSearchURLParameters),
+            .setBlockICloudPrivateRelay(target.browserHardening.blockICloudPrivateRelay),
+            .setAllowedManagedBrowsers(target.browserHardening.allowedManagedBrowsers),
+            .setBlockUnapprovedExtensions(target.browserHardening.blockUnapprovedExtensions),
+            .setProtectForcedExtensionSettingsOnDisk(target.browserHardening.protectForcedExtensionSettingsOnDisk),
+            .setFocusModeEnabled(target.appBlocker.focusModeEnabled),
+            .addAlwaysBlockedApps(Array(target.appBlocker.alwaysBlockedAppIdentifiers.subtracting(configuration.appBlocker.alwaysBlockedAppIdentifiers))),
+            .removeAlwaysBlockedApps(Array(configuration.appBlocker.alwaysBlockedAppIdentifiers.subtracting(target.appBlocker.alwaysBlockedAppIdentifiers))),
+            .addBlockedApps(Array(target.appBlocker.blockedAppIdentifiers.subtracting(configuration.appBlocker.blockedAppIdentifiers))),
+            .removeBlockedApps(Array(configuration.appBlocker.blockedAppIdentifiers.subtracting(target.appBlocker.blockedAppIdentifiers))),
+            .setDailySchedule(target.appBlocker.dailySchedule),
+            .setDailyAllowance(target.appBlocker.dailyAllowance),
+            .setNewAppGuardMode(target.appBlocker.newAppGuardMode, baselineApprovedApps: baselineApps),
+            .setDaemonProtectionEnabled(target.shields.daemonProtectionEnabled),
+            .setSystemTimeAndAuthProtectionEnabled(target.shields.systemTimeAndAuthProtectionEnabled),
+            .setCLISelfProtectionLevel(target.shields.cliSelfProtectionLevel),
+            .setBlockTerminalAndActivityMonitor(target.shields.blockTerminalAndActivityMonitorWhenLocked),
+            .setLockEnforcementFilesImmutable(target.shields.lockEnforcementFilesImmutable),
+            .setBlockVPNAndProxyApps(target.shields.blockVPNAndProxyAppsWhenLocked),
+            .setProtectSensitiveSettingsPanes(target.shields.protectSensitiveSettingsPanesWhenLocked),
+            .addBlockedSettingsItems(Array(target.shields.blockedSettingsItems.subtracting(configuration.shields.blockedSettingsItems))),
+            .removeBlockedSettingsItems(Array(configuration.shields.blockedSettingsItems.subtracting(target.shields.blockedSettingsItems))),
+            .setDemoteAdminWhileLocked(target.shields.demoteAdminWhileLocked),
+            .setAdminPrivilegeCustomDelay(target.shields.adminPrivilegeCustomDelay),
+        ]
+
+        var allActions = candidateActions
+        for pack in BlocklistCategoryPack.allCases {
+            allActions.append(.setCategoryPack(pack, enabled: target.webFilter.enabledCategoryPacks.contains(pack)))
+        }
+        for service in MixedService.allCases {
+            allActions.append(.setMixedServiceBlock(service, scope: target.webFilter.mixedServiceScope(for: service)))
+        }
+        for group in RemoteFeedGroup.allCases {
+            allActions.append(.setRemoteFeedGroup(group, enabled: target.remoteLists.isGroupEnabled(group)))
+        }
+        for var appEntry in target.resourceProtection.protectedApps {
+            appEntry.updateWindowUntil = nil
+            allActions.append(.protectApp(appEntry))
+        }
+        for folderEntry in target.resourceProtection.protectedFolders {
+            allActions.append(.protectFolder(folderEntry))
+        }
+        for (rule, delay) in target.shields.settingsRuleCustomDelays {
+            allActions.append(.setSettingsRuleCustomDelay(rule: rule, delaySeconds: delay))
+        }
+        for rule in configuration.shields.settingsRuleCustomDelays.keys where target.shields.settingsRuleCustomDelays[rule] == nil {
+            allActions.append(.setSettingsRuleCustomDelay(rule: rule, delaySeconds: nil))
+        }
+
+        var applied = 0
+        var queued = 0
+        for action in allActions {
+            if let outcome = try? submit(action, at: now) {
+                switch outcome {
+                case .appliedImmediately:
+                    applied += 1
+                case .queuedPending:
+                    queued += 1
+                case .noOp:
+                    break
+                }
+            }
+        }
+        return (applied, queued)
+    }
+
+    /// Queries the status of a pending change at `now` without mutating state.
+    public func pendingStatus(for id: UUID, at now: Date = Date()) -> PendingChangeStatus? {
+        pendingChanges.first(where: { $0.id == id })?.status(at: now)
+    }
+
+    /// Confirms a pending change after its cooldown has elapsed, any Timed Commitment Lock has expired,
+    /// and before the 30-minute confirmation window expires.
+    @discardableResult
+    public mutating func confirmPendingChange(id: UUID, at now: Date = Date()) throws -> AuditEntry {
+        guard let index = pendingChanges.firstIndex(where: { $0.id == id }) else {
+            throw PolicyError.pendingChangeNotFound(id)
+        }
+        let change = pendingChanges[index]
+
+        if let lockedUntil = configuration.appBlocker.lockedUntil, now < lockedUntil {
+            throw PolicyError.focusSessionLocked(until: lockedUntil)
+        }
+
+        switch change.status(at: now) {
+        case let .coolingDown(remaining):
+            throw PolicyError.cooldownNotElapsed(remaining: remaining)
+
+        case .expired:
+            pendingChanges.remove(at: index)
+            recordAudit(
+                kind: .expiredPending,
+                tier: change.tier,
+                summary: "Expired confirmation window: \(change.mutation.summary)",
+                at: now
+            )
+            throw PolicyError.confirmationWindowExpired
+
+        case .readyToConfirm:
+            pendingChanges.remove(at: index)
+            applyQueuedMutation(change.mutation, at: now)
+            let kind: AuditEventKind = change.mutation == .authorizeUninstall ? .uninstallAuthorized : .confirmedPending
+            return recordAudit(
+                kind: kind,
+                tier: change.tier,
+                summary: "Confirmed after cooldown: \(change.mutation.summary)",
+                at: now
+            )
+        }
+    }
+
+    /// Immediately approves a non-expired pending change using the SHA-256 emergency override passcode.
+    @discardableResult
+    public mutating func overridePendingChange(
+        id: UUID,
+        passcode: String,
+        at now: Date = Date()
+    ) throws -> AuditEntry {
+        guard let index = pendingChanges.firstIndex(where: { $0.id == id }) else {
+            throw PolicyError.pendingChangeNotFound(id)
+        }
+        let change = pendingChanges[index]
+
+        if change.status(at: now) == .expired {
+            pendingChanges.remove(at: index)
+            recordAudit(
+                kind: .expiredPending,
+                tier: change.tier,
+                summary: "Expired before override: \(change.mutation.summary)",
+                at: now
+            )
+            throw PolicyError.confirmationWindowExpired
+        }
+
+        guard let digest = passcodeDigest else {
+            throw PolicyError.noPasscodeConfigured
+        }
+
+        guard digest.verify(passcode: passcode) else {
+            recordAudit(
+                kind: .overrideFailedInvalidPasscode,
+                tier: change.tier,
+                summary: "Rejected invalid override passcode for: \(change.mutation.summary)",
+                at: now
+            )
+            throw PolicyError.invalidPasscode
+        }
+
+        pendingChanges.remove(at: index)
+        applyQueuedMutation(change.mutation, at: now)
+        let kind: AuditEventKind = change.mutation == .authorizeUninstall ? .uninstallAuthorized : .overriddenWithPasscode
+        return recordAudit(
+            kind: kind,
+            tier: change.tier,
+            summary: "Overridden with passcode: \(change.mutation.summary)",
+            at: now
+        )
+    }
+
+    /// Cancels an active pending change before it is applied.
+    @discardableResult
+    public mutating func cancelPendingChange(id: UUID, at now: Date = Date()) throws -> AuditEntry {
+        guard let index = pendingChanges.firstIndex(where: { $0.id == id }) else {
+            throw PolicyError.pendingChangeNotFound(id)
+        }
+        let change = pendingChanges.remove(at: index)
+        return recordAudit(
+            kind: .cancelledPending,
+            tier: change.tier,
+            summary: "Cancelled pending change: \(change.mutation.summary)",
+            at: now
+        )
+    }
+
+    /// Removes any pending changes whose 30-minute confirmation window has expired at `now`.
+    @discardableResult
+    public mutating func pruneExpiredPendingChanges(at now: Date = Date()) -> [PendingChange] {
+        var expired: [PendingChange] = []
+        pendingChanges.removeAll { change in
+            if change.status(at: now) == .expired {
+                expired.append(change)
+                return true
+            }
+            return false
+        }
+        for change in expired {
+            recordAudit(
+                kind: .expiredPending,
+                tier: change.tier,
+                summary: "Expired confirmation window: \(change.mutation.summary)",
+                at: now
+            )
+        }
+        return expired
+    }
+
+    // MARK: - Classification & Application Helpers
+
+    private enum EvaluatedAction {
+        case noOp
+        case immediate(summary: String, apply: (inout PolicyEngine) -> Void)
+        case loosening(tier: DelayTier, mutation: QueuedPolicyMutation, minimumDelay: TimeInterval? = nil)
+    }
+
+    private mutating func evaluateAction(_ action: PolicyAction, at now: Date) throws -> EvaluatedAction {
+        switch action {
+        case let .setStandardDelay(newDelay):
+            try CooldownConstants.validateDelay(newDelay)
+            if newDelay == cooldown.standardDelay {
+                return .noOp
+            }
+            if newDelay > cooldown.standardDelay || !configuration.hasActiveRestrictions {
+                let verb = newDelay > cooldown.standardDelay ? "Increased" : "Configured"
+                return .immediate(summary: "\(verb) standard cooldown delay to \(QueuedPolicyMutation.formatDuration(newDelay))") {
+                    try? $0.cooldown.setStandardDelay(newDelay)
+                    $0.cancelPendingChanges(matchingKey: "cooldown.standardDelay", at: now)
+                }
+            }
+            return .loosening(tier: .standard, mutation: .setStandardDelay(newDelay))
+
+        case let .setCriticalMinimumDelay(newDelay):
+            try CooldownConstants.validateDelay(newDelay)
+            if newDelay == cooldown.criticalMinimumDelay {
+                return .noOp
+            }
+            if newDelay > cooldown.criticalMinimumDelay || !configuration.hasActiveRestrictions {
+                let verb = newDelay > cooldown.criticalMinimumDelay ? "Increased" : "Configured"
+                return .immediate(summary: "\(verb) critical minimum delay to \(QueuedPolicyMutation.formatDuration(newDelay))") {
+                    try? $0.cooldown.setCriticalMinimumDelay(newDelay)
+                    $0.cancelPendingChanges(matchingKey: "cooldown.criticalMinimumDelay", at: now)
+                }
+            }
+            return .loosening(tier: .critical, mutation: .setCriticalMinimumDelay(newDelay))
+
+        case let .setPermitDirectTightening(allow):
+            if allow == cooldown.permitDirectTightening {
+                return .noOp
+            }
+            if !allow || !configuration.hasActiveRestrictions {
+                let summary = allow
+                    ? "Permitted immediate tightening changes without cooldown"
+                    : "Enabled strict mode: all tightening changes require Cooldown"
+                return .immediate(summary: summary) {
+                    $0.cooldown.setPermitDirectTightening(allow)
+                    $0.cancelPendingChanges(matchingKey: "cooldown.permitDirectTightening", at: now)
+                }
+            }
+            return .loosening(tier: .critical, mutation: .setPermitDirectTightening(true))
+
+        case let .setPasscode(newPasscode, currentPasscode):
+            let newDigest = try PasscodeDigest.create(passcode: newPasscode)
+            if let existingDigest = passcodeDigest {
+                if let currentPasscode {
+                    guard existingDigest.verify(passcode: currentPasscode) else {
+                        recordAudit(
+                            kind: .overrideFailedInvalidPasscode,
+                            tier: .critical,
+                            summary: "Rejected invalid passcode during passcode update",
+                            at: now
+                        )
+                        throw PolicyError.invalidPasscode
+                    }
+                    return .immediate(summary: "Updated SHA-256 emergency override passcode") {
+                        $0.passcodeDigest = newDigest
+                        $0.cancelPendingChanges(matchingKey: "passcode.set", at: now)
+                        $0.cancelPendingChanges(matchingKey: "passcode.clear", at: now)
+                    }
+                }
+                return .loosening(tier: .critical, mutation: .setPasscodeDigest(newDigest))
+            } else {
+                if !configuration.hasActiveRestrictions {
+                    return .immediate(summary: "Configured SHA-256 emergency override passcode") {
+                        $0.passcodeDigest = newDigest
+                    }
+                }
+                return .loosening(tier: .critical, mutation: .setPasscodeDigest(newDigest))
+            }
+
+        case let .clearPasscode(currentPasscode):
+            guard let existingDigest = passcodeDigest else {
+                return .noOp
+            }
+            if let currentPasscode {
+                guard existingDigest.verify(passcode: currentPasscode) else {
+                    recordAudit(
+                        kind: .overrideFailedInvalidPasscode,
+                        tier: .critical,
+                        summary: "Rejected invalid passcode during passcode removal",
+                        at: now
+                    )
+                    throw PolicyError.invalidPasscode
+                }
+                return .immediate(summary: "Removed SHA-256 emergency override passcode") {
+                    $0.passcodeDigest = nil
+                    $0.cancelPendingChanges(matchingKey: "passcode.set", at: now)
+                    $0.cancelPendingChanges(matchingKey: "passcode.clear", at: now)
+                }
+            }
+            return .loosening(tier: .critical, mutation: .clearPasscodeDigest)
+
+        case let .setDNSEnforcement(enabled):
+            return evaluateBooleanShield(
+                current: configuration.dns.enforcementEnabled,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled DNS enforcement",
+                mutation: .setDNSEnforcement(enabled)
+            ) { $0.configuration.dns.enforcementEnabled = enabled }
+
+        case let .setDNSProvider(provider):
+            try provider.validate()
+            if configuration.dns.provider == provider {
+                return .noOp
+            }
+            if !configuration.dns.enforcementEnabled {
+                return .immediate(summary: "Selected DNS provider \(provider.displayName)") {
+                    $0.configuration.dns.provider = provider
+                }
+            }
+            return .loosening(tier: .critical, mutation: .setDNSProvider(provider))
+
+        case let .setPFPortBlock(enabled):
+            return evaluateBooleanShield(
+                current: configuration.dns.pfPortBlockEnabled,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled port 53/853 block",
+                mutation: .setPFPortBlock(enabled)
+            ) { $0.configuration.dns.pfPortBlockEnabled = enabled }
+
+        case let .setCaptivePortalBypassAllowed(allowed):
+            return evaluateBooleanShield(
+                current: configuration.dns.captivePortalBypassAllowed,
+                target: allowed,
+                tightenIsTrue: false,
+                tier: .critical,
+                immediateSummary: "Disallowed captive portal bypass",
+                mutation: .setCaptivePortalBypassAllowed(allowed)
+            ) { $0.configuration.dns.captivePortalBypassAllowed = allowed }
+
+        case let .setFirewallMode(mode):
+            let current = configuration.dns.firewallMode
+            if current == mode {
+                return .noOp
+            }
+            if mode.strictnessRank > current.strictnessRank {
+                return .immediate(summary: "Tightened firewall mode to \(mode.displayName)") {
+                    $0.configuration.dns.firewallMode = mode
+                    $0.cancelPendingChanges(matchingKey: "dns.firewallMode", at: now)
+                }
+            }
+            return .loosening(tier: .critical, mutation: .setFirewallMode(mode))
+
+        case let .setBlockQUICAndDoHBypassIPs(enabled):
+            return evaluateBooleanShield(
+                current: configuration.dns.blockQUICAndDoHBypassIPs,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled QUIC & rogue DoH IP blocking",
+                mutation: .setBlockQUICAndDoHBypassIPs(enabled)
+            ) { $0.configuration.dns.blockQUICAndDoHBypassIPs = enabled }
+
+        case let .addAllowedDomains(rawDomains):
+            let tokens = Self.normalizeLowercaseDomains(rawDomains)
+            let additions = tokens.subtracting(configuration.dns.allowedDomains).sorted()
+            guard !additions.isEmpty else { return .noOp }
+            if configuration.dns.firewallMode == .allowlistOnly || configuration.browserHardening.textOnlyNoImagesMode {
+                return .loosening(tier: .critical, mutation: .addAllowedDomains(additions))
+            }
+            return .immediate(summary: "Added allowed domains: \(additions.joined(separator: ", "))") {
+                $0.configuration.dns.allowedDomains.formUnion(additions)
+            }
+
+        case let .removeAllowedDomains(rawDomains):
+            let tokens = Self.normalizeLowercaseDomains(rawDomains)
+            let removals = tokens.intersection(configuration.dns.allowedDomains)
+            guard !removals.isEmpty else { return .noOp }
+            return .immediate(summary: "Removed allowed domains: \(removals.sorted().joined(separator: ", "))") {
+                $0.configuration.dns.allowedDomains.subtract(removals)
+            }
+
+        case let .addBlockedDomains(rawDomains):
+            let tokens = Self.normalizeLowercaseDomains(rawDomains)
+            let additions = tokens.subtracting(configuration.webFilter.blockedDomains)
+            guard !additions.isEmpty else { return .noOp }
+            return .immediate(summary: "Blocked domains: \(additions.sorted().joined(separator: ", "))") {
+                $0.configuration.webFilter.blockedDomains.formUnion(additions)
+                $0.configuration.browserHardening.managedBrowsersEnabled = true
+            }
+
+        case let .removeBlockedDomains(rawDomains):
+            let tokens = Self.normalizeLowercaseDomains(rawDomains)
+            let removals = tokens.intersection(configuration.webFilter.blockedDomains).sorted()
+            guard !removals.isEmpty else { return .noOp }
+            return .loosening(tier: .standard, mutation: .removeBlockedDomains(removals))
+
+        case let .addAllowedWebPatterns(rawPatterns):
+            let tokens = Self.normalizeWebPatterns(rawPatterns)
+            let additions = tokens.subtracting(configuration.webFilter.allowedWebPatterns).sorted()
+            guard !additions.isEmpty else { return .noOp }
+            if configuration.webFilter.hasActiveRestrictions {
+                return .loosening(tier: .standard, mutation: .addAllowedWebPatterns(additions))
+            }
+            return .immediate(summary: "Added website/path exceptions: \(additions.joined(separator: ", "))") {
+                $0.configuration.webFilter.allowedWebPatterns.formUnion(additions)
+                $0.configuration.browserHardening.managedBrowsersEnabled = true
+            }
+
+        case let .removeAllowedWebPatterns(rawPatterns):
+            let tokens = Self.normalizeWebPatterns(rawPatterns)
+            let removals = tokens.intersection(configuration.webFilter.allowedWebPatterns)
+            guard !removals.isEmpty else { return .noOp }
+            return .immediate(summary: "Removed website/path exceptions: \(removals.sorted().joined(separator: ", "))") {
+                $0.configuration.webFilter.allowedWebPatterns.subtract(removals)
+            }
+
+        case let .addBlockedKeywords(rawKeywords):
+            let tokens = Self.normalizeLowercaseTokens(rawKeywords)
+            let additions = tokens.subtracting(configuration.webFilter.blockedKeywords)
+            guard !additions.isEmpty else { return .noOp }
+            return .immediate(summary: "Blocked keywords: \(additions.sorted().joined(separator: ", "))") {
+                $0.configuration.webFilter.blockedKeywords.formUnion(additions)
+            }
+
+        case let .removeBlockedKeywords(rawKeywords):
+            let tokens = Self.normalizeLowercaseTokens(rawKeywords)
+            let removals = tokens.intersection(configuration.webFilter.blockedKeywords).sorted()
+            guard !removals.isEmpty else { return .noOp }
+            return .loosening(tier: .standard, mutation: .removeBlockedKeywords(removals))
+
+        case let .addIgnoredKeywords(rawKeywords):
+            let tokens = Self.normalizeLowercaseTokens(rawKeywords)
+            let additions = tokens.subtracting(configuration.webFilter.ignoredKeywords).sorted()
+            guard !additions.isEmpty else { return .noOp }
+            if !configuration.webFilter.blockedKeywords.isEmpty || configuration.remoteLists.hasActiveRestrictions {
+                return .loosening(tier: .standard, mutation: .addIgnoredKeywords(additions))
+            }
+            return .immediate(summary: "Ignored keywords: \(additions.joined(separator: ", "))") {
+                $0.configuration.webFilter.ignoredKeywords.formUnion(additions)
+            }
+
+        case let .removeIgnoredKeywords(rawKeywords):
+            let tokens = Self.normalizeLowercaseTokens(rawKeywords)
+            let removals = tokens.intersection(configuration.webFilter.ignoredKeywords)
+            guard !removals.isEmpty else { return .noOp }
+            return .immediate(summary: "Removed ignored keywords: \(removals.sorted().joined(separator: ", "))") {
+                $0.configuration.webFilter.ignoredKeywords.subtract(removals)
+            }
+
+        case let .setAllowlistExemptsKeywords(exempts):
+            return evaluateBooleanShield(
+                current: configuration.webFilter.allowlistExemptsKeywords,
+                target: exempts,
+                tightenIsTrue: false,
+                tier: .standard,
+                immediateSummary: "Required keyword checks even on allowed pages",
+                mutation: .setAllowlistExemptsKeywords(exempts)
+            ) { $0.configuration.webFilter.allowlistExemptsKeywords = exempts }
+
+        case let .setAutoTrustSafeAppleApps(enabled):
+            guard configuration.webFilter.autoTrustSafeAppleApps != enabled else { return .noOp }
+            if !enabled {
+                return .immediate(summary: "Disabled auto-trust for safe Apple apps in keyword scanning") {
+                    $0.configuration.webFilter.autoTrustSafeAppleApps = false
+                }
+            }
+            if configuration.webFilter.keywordScope == .browsersAndWindowContent
+                && (!configuration.webFilter.blockedKeywords.isEmpty || configuration.remoteLists.hasActiveRestrictions)
+            {
+                return .loosening(tier: .standard, mutation: .setAutoTrustSafeAppleApps(true))
+            }
+            return .immediate(summary: "Auto-trusted verified safe Apple apps for keyword scanning") {
+                $0.configuration.webFilter.autoTrustSafeAppleApps = true
+            }
+
+        case let .addTrustedScannerApps(rawApps):
+            let tokens = Self.normalizeTrimmedTokens(rawApps)
+            let filtered = Set(tokens.filter { !WebFilterPolicy.isManagedBrowserBundleIdentifier($0) })
+            let additions = filtered.subtracting(configuration.webFilter.trustedScannerAppBundleIdentifiers).sorted()
+            guard !additions.isEmpty else { return .noOp }
+            if configuration.webFilter.keywordScope == .browsersAndWindowContent
+                && (!configuration.webFilter.blockedKeywords.isEmpty || configuration.remoteLists.hasActiveRestrictions)
+            {
+                return .loosening(tier: .standard, mutation: .addTrustedScannerApps(additions))
+            }
+            return .immediate(summary: "Trusted scanner apps: \(additions.joined(separator: ", "))") {
+                $0.configuration.webFilter.trustedScannerAppBundleIdentifiers.formUnion(additions)
+            }
+
+        case let .removeTrustedScannerApps(rawApps):
+            let tokens = Self.normalizeTrimmedTokens(rawApps)
+            let removals = tokens.intersection(configuration.webFilter.trustedScannerAppBundleIdentifiers)
+            guard !removals.isEmpty else { return .noOp }
+            return .immediate(summary: "Removed scanner trust for: \(removals.sorted().joined(separator: ", "))") {
+                $0.configuration.webFilter.trustedScannerAppBundleIdentifiers.subtract(removals)
+            }
+
+        case let .setSafeSearchEnforced(enabled):
+            return evaluateBooleanShield(
+                current: configuration.webFilter.safeSearchEnforced,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .standard,
+                immediateSummary: "Enabled SafeSearch enforcement",
+                mutation: .setSafeSearchEnforced(enabled)
+            ) {
+                $0.configuration.webFilter.safeSearchEnforced = enabled
+                if enabled {
+                    $0.configuration.browserHardening.managedBrowsersEnabled = true
+                }
+            }
+
+        case let .setHostsProtectionEnabled(enabled):
+            return evaluateBooleanShield(
+                current: configuration.webFilter.hostsProtectionEnabled,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled system-wide domain blocking",
+                mutation: .setHostsProtectionEnabled(enabled)
+            ) { $0.configuration.webFilter.hostsProtectionEnabled = enabled }
+
+        case let .setCategoryPack(pack, enabled):
+            let currentlyEnabled = configuration.webFilter.enabledCategoryPacks.contains(pack)
+            if currentlyEnabled == enabled {
+                return .noOp
+            }
+            if enabled {
+                return .immediate(summary: "Enabled \(pack.displayName) blocklist pack") {
+                    $0.configuration.webFilter.enabledCategoryPacks.insert(pack)
+                    $0.cancelPendingChanges(matchingKey: "web.categoryPack:\(pack.rawValue)", at: now)
+                }
+            }
+            return .loosening(tier: .standard, mutation: .setCategoryPack(pack, enabled: false))
+
+        case let .setMixedServiceBlock(service, scope):
+            let current = configuration.webFilter.mixedServiceScope(for: service)
+            if current == scope {
+                return .noOp
+            }
+            let isTightening: Bool
+            switch (current, scope) {
+            case (.none, .some):
+                isTightening = true
+            case (.some, .none):
+                isTightening = false
+            case let (.some(old), .some(new)):
+                isTightening = new.covers(old)
+            case (.none, .none):
+                return .noOp
+            }
+            if isTightening, let scope {
+                return .immediate(summary: "Blocked \(service.displayName) (\(scope.displayName))") {
+                    $0.configuration.webFilter.setMixedServiceScope(scope, for: service)
+                    $0.cancelPendingChanges(matchingKey: "web.mixedService:\(service.rawValue)", at: now)
+                }
+            }
+            return .loosening(tier: .standard, mutation: .setMixedServiceBlock(service, scope: scope))
+
+        case let .setKeywordScope(scope):
+            let current = configuration.webFilter.keywordScope
+            if current == scope {
+                return .noOp
+            }
+            if scope.strictnessRank > current.strictnessRank {
+                return .immediate(summary: "Expanded keyword blocking scope to \(scope.displayName)") {
+                    $0.configuration.webFilter.keywordScope = scope
+                    $0.cancelPendingChanges(matchingKey: "web.keywordScope", at: now)
+                }
+            }
+            return .loosening(tier: .standard, mutation: .setKeywordScope(scope))
+
+        case let .setSearchEngineMode(mode):
+            let current = configuration.webFilter.searchEngineMode
+            if current == mode {
+                return .noOp
+            }
+            if mode.strictnessRank > current.strictnessRank {
+                return .immediate(summary: "Tightened Search Engine control to \(mode.displayName)") {
+                    $0.configuration.webFilter.searchEngineMode = mode
+                    if mode != .unrestricted {
+                        $0.configuration.browserHardening.managedBrowsersEnabled = true
+                    }
+                    $0.cancelPendingChanges(matchingKey: "web.searchEngineMode", at: now)
+                }
+            }
+            return .loosening(tier: .standard, mutation: .setSearchEngineMode(mode))
+
+        case let .setApprovedSearchEngines(rawIDs):
+            let cleaned = Self.normalizeLowercaseTokens(Array(rawIDs))
+            let current = configuration.webFilter.approvedSearchEngineIDs
+            if cleaned == current {
+                return .noOp
+            }
+            let added = !cleaned.subtracting(current).isEmpty
+            if added && configuration.webFilter.searchEngineMode == .strictAllowlist {
+                return .loosening(tier: .standard, mutation: .setApprovedSearchEngines(cleaned))
+            }
+            return .immediate(summary: "Restricted approved search engines to \(cleaned.sorted().joined(separator: ", "))") {
+                $0.configuration.webFilter.approvedSearchEngineIDs = cleaned
+                $0.cancelPendingChanges(matchingKey: "web.approvedSearchEngines", at: now)
+            }
+
+        case let .setRemoteListsEnabled(enabled):
+            return evaluateBooleanShield(
+                current: configuration.remoteLists.enabled,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled GitLab remote blocklist auto-sync",
+                mutation: .setRemoteListsEnabled(enabled)
+            ) { $0.configuration.remoteLists.enabled = enabled }
+
+        case let .setRemoteListsBaseURL(rawURL):
+            let validated = try RemoteBlocklistsPolicy.validateHTTPSBaseURL(rawURL)
+            if validated == configuration.remoteLists.baseURL {
+                return .noOp
+            }
+            if configuration.remoteLists.enabled {
+                return .loosening(tier: .critical, mutation: .setRemoteListsBaseURL(validated))
+            }
+            return .immediate(summary: "Updated remote blocklist base URL to \(validated)") {
+                $0.configuration.remoteLists.baseURL = validated
+                $0.cancelPendingChanges(matchingKey: "remoteLists.baseURL", at: now)
+            }
+
+        case let .setRemoteAutoSync(enabled, intervalHours):
+            let clamped = max(1, min(168, intervalHours))
+            let currentEnabled = configuration.remoteLists.autoSyncEnabled
+            let currentHours = configuration.remoteLists.autoSyncIntervalHours
+            if currentEnabled == enabled && currentHours == clamped {
+                return .noOp
+            }
+            let loosening = configuration.remoteLists.enabled && (!enabled || (currentEnabled && clamped > currentHours))
+            if loosening {
+                return .loosening(tier: .critical, mutation: .setRemoteAutoSync(enabled: enabled, intervalHours: clamped))
+            }
+            return .immediate(summary: enabled ? "Enabled remote feed auto-refresh every \(clamped)h" : "Updated remote feed auto-sync") {
+                $0.configuration.remoteLists.autoSyncEnabled = enabled
+                $0.configuration.remoteLists.autoSyncIntervalHours = clamped
+                $0.cancelPendingChanges(matchingKey: "remoteLists.autoSync", at: now)
+            }
+
+        case let .setRemoteFeedGroup(group, enabled):
+            let currentlyEnabled = configuration.remoteLists.isGroupEnabled(group)
+            if currentlyEnabled == enabled {
+                return .noOp
+            }
+            if enabled || !configuration.remoteLists.enabled {
+                return .immediate(summary: enabled ? "Enabled remote feed: \(group.displayName)" : "Configured remote feed: \(group.displayName) off") {
+                    $0.configuration.remoteLists.setGroup(group, enabled: enabled)
+                    $0.cancelPendingChanges(matchingKey: "remoteLists.group:\(group.rawValue)", at: now)
+                }
+            }
+            return .loosening(tier: .critical, mutation: .setRemoteFeedGroup(group, enabled: false))
+
+        case let .setRemoteSearchEngineFeedMode(mode):
+            let current = configuration.remoteLists.searchEngineFeedMode
+            if current == mode {
+                return .noOp
+            }
+            if mode.strictnessRank > current.strictnessRank || !configuration.remoteLists.enabled {
+                return .immediate(summary: "Updated remote search-engine feed to \(mode.displayName)") {
+                    $0.configuration.remoteLists.searchEngineFeedMode = mode
+                    $0.cancelPendingChanges(matchingKey: "remoteLists.searchEngineMode", at: now)
+                }
+            }
+            return .loosening(tier: .critical, mutation: .setRemoteSearchEngineFeedMode(mode))
+
+        case let .setManagedBrowsersEnabled(enabled):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.managedBrowsersEnabled,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled managed browser enterprise policies",
+                mutation: .setManagedBrowsersEnabled(enabled)
+            ) { $0.configuration.browserHardening.managedBrowsersEnabled = enabled }
+
+        case let .setDisableIncognito(disabled):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.disableIncognito,
+                target: disabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Disabled browser Incognito mode",
+                mutation: .setDisableIncognito(disabled)
+            ) {
+                $0.configuration.browserHardening.disableIncognito = disabled
+                if disabled { $0.configuration.browserHardening.managedBrowsersEnabled = true }
+            }
+
+        case let .setDisableHistoryDeletion(disabled):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.disableHistoryDeletion,
+                target: disabled,
+                tightenIsTrue: true,
+                tier: .standard,
+                immediateSummary: "Disabled browser history deletion",
+                mutation: .setDisableHistoryDeletion(disabled)
+            ) {
+                $0.configuration.browserHardening.disableHistoryDeletion = disabled
+                if disabled { $0.configuration.browserHardening.managedBrowsersEnabled = true }
+            }
+
+        case let .setDisableGuestAndProfileCreation(disabled):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.disableGuestAndProfileCreation,
+                target: disabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Disabled Guest mode & new browser profile creation",
+                mutation: .setDisableGuestAndProfileCreation(disabled)
+            ) {
+                $0.configuration.browserHardening.disableGuestAndProfileCreation = disabled
+                if disabled { $0.configuration.browserHardening.managedBrowsersEnabled = true }
+            }
+
+        case let .setDisableDeveloperTools(disabled):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.disableDeveloperTools,
+                target: disabled,
+                tightenIsTrue: true,
+                tier: .standard,
+                immediateSummary: "Disabled browser Developer Tools",
+                mutation: .setDisableDeveloperTools(disabled)
+            ) {
+                $0.configuration.browserHardening.disableDeveloperTools = disabled
+                if disabled { $0.configuration.browserHardening.managedBrowsersEnabled = true }
+            }
+
+        case let .setTextOnlyNoImagesMode(enabled):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.textOnlyNoImagesMode,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .standard,
+                immediateSummary: "Enabled Text-Only / No-Images mode",
+                mutation: .setTextOnlyNoImagesMode(enabled)
+            ) {
+                $0.configuration.browserHardening.textOnlyNoImagesMode = enabled
+                if enabled { $0.configuration.browserHardening.managedBrowsersEnabled = true }
+            }
+
+        case let .addForcedExtensions(rawExtensions):
+            let tokens = Self.normalizeTrimmedTokens(rawExtensions)
+            let additions = tokens.subtracting(configuration.browserHardening.forceExtensions)
+            guard !additions.isEmpty else { return .noOp }
+            return .immediate(summary: "Forced browser extensions: \(additions.sorted().joined(separator: ", "))") {
+                $0.configuration.browserHardening.forceExtensions.formUnion(additions)
+                $0.configuration.browserHardening.managedBrowsersEnabled = true
+            }
+
+        case let .removeForcedExtensions(rawExtensions):
+            let tokens = Self.normalizeTrimmedTokens(rawExtensions)
+            let removals = tokens.intersection(configuration.browserHardening.forceExtensions).sorted()
+            guard !removals.isEmpty else { return .noOp }
+            return .loosening(tier: .standard, mutation: .removeForcedExtensions(removals))
+
+        case let .setForceBrowserDoH(forced):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.forceBrowserDoH,
+                target: forced,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled forced browser DoH",
+                mutation: .setForceBrowserDoH(forced)
+            ) {
+                $0.configuration.browserHardening.forceBrowserDoH = forced
+                if forced { $0.configuration.browserHardening.managedBrowsersEnabled = true }
+            }
+
+        case let .setBlockUnmanagedBrowsers(blocked):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.blockUnmanagedBrowsers,
+                target: blocked,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled unmanaged browser blocking",
+                mutation: .setBlockUnmanagedBrowsers(blocked)
+            ) { $0.configuration.browserHardening.blockUnmanagedBrowsers = blocked }
+
+        case let .setAutoDetectHeuristicBrowsers(enabled):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.autoDetectHeuristicBrowsers,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled automatic browser detection",
+                mutation: .setAutoDetectHeuristicBrowsers(enabled)
+            ) { $0.configuration.browserHardening.autoDetectHeuristicBrowsers = enabled }
+
+        case let .setAllowSafari(allowed):
+            // Blocking Safari is tightening; allowing Safari is critical loosening.
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.allowSafari,
+                target: allowed,
+                tightenIsTrue: false,
+                tier: .critical,
+                immediateSummary: "Blocked Safari (forcing managed browsers only)",
+                mutation: .setAllowSafari(allowed)
+            ) { $0.configuration.browserHardening.allowSafari = allowed }
+
+        case let .setBlockEmbeddedWebViewApps(blocked):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.blockEmbeddedWebViewApps,
+                target: blocked,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Blocked unapproved embedded web-engine apps",
+                mutation: .setBlockEmbeddedWebViewApps(blocked)
+            ) { $0.configuration.browserHardening.blockEmbeddedWebViewApps = blocked }
+
+        case let .addBlockedBrowserNames(rawNames):
+            let tokens = Self.normalizeTrimmedTokens(rawNames)
+            let additions = tokens.subtracting(configuration.browserHardening.blockedBrowserNames)
+            guard !additions.isEmpty else { return .noOp }
+            return .immediate(summary: "Added blocked unmanaged browsers: \(additions.sorted().joined(separator: ", "))") {
+                $0.configuration.browserHardening.blockedBrowserNames.formUnion(additions)
+            }
+
+        case let .removeBlockedBrowserNames(rawNames):
+            let tokens = Self.normalizeTrimmedTokens(rawNames)
+            let removals = tokens.intersection(configuration.browserHardening.blockedBrowserNames).sorted()
+            guard !removals.isEmpty else { return .noOp }
+            return .loosening(tier: .critical, mutation: .removeBlockedBrowserNames(removals))
+
+        case let .setBlockInternalBrowserEscapeRoutes(blocked):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.blockInternalBrowserEscapeRoutes,
+                target: blocked,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Blocked browser extensions/flags/settings escape URLs",
+                mutation: .setBlockInternalBrowserEscapeRoutes(blocked)
+            ) {
+                $0.configuration.browserHardening.blockInternalBrowserEscapeRoutes = blocked
+                if blocked { $0.configuration.browserHardening.managedBrowsersEnabled = true }
+            }
+
+        case let .setBlockInstallerDownloads(blocked):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.blockInstallerDownloads,
+                target: blocked,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Blocked .dmg/.pkg installer downloads in managed browsers",
+                mutation: .setBlockInstallerDownloads(blocked)
+            ) {
+                $0.configuration.browserHardening.blockInstallerDownloads = blocked
+                if blocked { $0.configuration.browserHardening.managedBrowsersEnabled = true }
+            }
+
+        case let .setStrictYouTubeRestrict(strict):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.strictYouTubeRestrict,
+                target: strict,
+                tightenIsTrue: true,
+                tier: .standard,
+                immediateSummary: "Enabled Strict YouTube Restricted Mode",
+                mutation: .setStrictYouTubeRestrict(strict)
+            ) {
+                $0.configuration.browserHardening.strictYouTubeRestrict = strict
+                $0.configuration.browserHardening.youtubeMode = strict ? .strict : .moderate
+                if strict {
+                    $0.configuration.browserHardening.managedBrowsersEnabled = true
+                }
+            }
+
+        case let .setYouTubeMode(mode):
+            let current = configuration.browserHardening.youtubeMode
+            if current == mode {
+                return .noOp
+            }
+            if mode.strictnessRank > current.strictnessRank {
+                return .immediate(summary: "Set YouTube Restriction Mode to \(mode.displayName)") {
+                    $0.configuration.browserHardening.youtubeMode = mode
+                    $0.configuration.browserHardening.strictYouTubeRestrict = (mode == .strict)
+                    $0.configuration.browserHardening.managedBrowsersEnabled = true
+                    $0.cancelPendingChanges(matchingKey: "browser.youtubeMode", at: now)
+                }
+            }
+            return .loosening(tier: .standard, mutation: .setYouTubeMode(mode))
+
+        case let .setLockSafeSearchURLParameters(locked):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.lockSafeSearchURLParameters,
+                target: locked,
+                tightenIsTrue: true,
+                tier: .standard,
+                immediateSummary: "Locked SafeSearch opt-out URL parameters",
+                mutation: .setLockSafeSearchURLParameters(locked)
+            ) {
+                $0.configuration.browserHardening.lockSafeSearchURLParameters = locked
+                if locked { $0.configuration.browserHardening.managedBrowsersEnabled = true }
+            }
+
+        case let .setBlockICloudPrivateRelay(blocked):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.blockICloudPrivateRelay,
+                target: blocked,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Blocked iCloud Private Relay canary domains",
+                mutation: .setBlockICloudPrivateRelay(blocked)
+            ) { $0.configuration.browserHardening.blockICloudPrivateRelay = blocked }
+
+        case let .setAllowedManagedBrowsers(proposed):
+            let current = configuration.browserHardening.allowedManagedBrowsers
+            guard proposed != current else { return .noOp }
+            let names = proposed.map(\.displayName).sorted().joined(separator: ", ")
+            if proposed.isSubset(of: current) {
+                let summary = proposed.isEmpty
+                    ? "Blocked all managed browsers"
+                    : "Restricted managed browsers to: \(names)"
+                return .immediate(summary: summary) {
+                    $0.configuration.browserHardening.allowedManagedBrowsers = proposed
+                }
+            }
+            if configuration.hasActiveRestrictions {
+                return .loosening(tier: .critical, mutation: .setAllowedManagedBrowsers(proposed))
+            }
+            return .immediate(summary: "Allowed managed browsers: \(names)") {
+                $0.configuration.browserHardening.allowedManagedBrowsers = proposed
+            }
+
+        case let .setBlockUnapprovedExtensions(blocked):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.blockUnapprovedExtensions,
+                target: blocked,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Blocked unapproved browser extensions",
+                mutation: .setBlockUnapprovedExtensions(blocked)
+            ) {
+                $0.configuration.browserHardening.blockUnapprovedExtensions = blocked
+                if blocked { $0.configuration.browserHardening.managedBrowsersEnabled = true }
+            }
+
+        case let .setProtectForcedExtensionSettingsOnDisk(enabled):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.protectForcedExtensionSettingsOnDisk,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Protected forced browser extension settings on disk",
+                mutation: .setProtectForcedExtensionSettingsOnDisk(enabled)
+            ) {
+                $0.configuration.browserHardening.protectForcedExtensionSettingsOnDisk = enabled
+            }
+
+        case let .setFocusModeEnabled(enabled):
+            return evaluateBooleanShield(
+                current: configuration.appBlocker.focusModeEnabled,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .standard,
+                immediateSummary: "Enabled Focus Mode",
+                mutation: .setFocusModeEnabled(enabled)
+            ) { $0.configuration.appBlocker.focusModeEnabled = enabled }
+
+        case let .addAlwaysBlockedApps(rawApps):
+            let tokens = Self.normalizeTrimmedTokens(rawApps)
+            for token in tokens.sorted() where configuration.isProtectedFromBlocking(token) {
+                throw PolicyError.protectedTargetCannotBeBlocked(token)
+            }
+            let additions = tokens.subtracting(configuration.appBlocker.alwaysBlockedAppIdentifiers)
+            guard !additions.isEmpty else { return .noOp }
+            return .immediate(summary: "Blocked 24/7 apps: \(additions.sorted().joined(separator: ", "))") {
+                $0.configuration.appBlocker.alwaysBlockedAppIdentifiers.formUnion(additions)
+                $0.configuration.appBlocker.approvedAppIdentifiers.subtract(additions)
+            }
+
+        case let .removeAlwaysBlockedApps(rawApps):
+            let tokens = Self.normalizeTrimmedTokens(rawApps)
+            let removals = tokens.intersection(configuration.appBlocker.alwaysBlockedAppIdentifiers).sorted()
+            guard !removals.isEmpty else { return .noOp }
+            return .loosening(tier: .standard, mutation: .removeAlwaysBlockedApps(removals))
+
+        case let .addBlockedApps(rawApps):
+            let tokens = Self.normalizeTrimmedTokens(rawApps)
+            for token in tokens.sorted() where configuration.isProtectedFromBlocking(token) {
+                throw PolicyError.protectedTargetCannotBeBlocked(token)
+            }
+            let additions = tokens.subtracting(configuration.appBlocker.blockedAppIdentifiers)
+            guard !additions.isEmpty else { return .noOp }
+            return .immediate(summary: "Blocked Focus apps: \(additions.sorted().joined(separator: ", "))") {
+                $0.configuration.appBlocker.blockedAppIdentifiers.formUnion(additions)
+                $0.configuration.appBlocker.approvedAppIdentifiers.subtract(additions)
+            }
+
+        case let .removeBlockedApps(rawApps):
+            let tokens = Self.normalizeTrimmedTokens(rawApps)
+            let removals = tokens.intersection(configuration.appBlocker.blockedAppIdentifiers).sorted()
+            guard !removals.isEmpty else { return .noOp }
+            return .loosening(tier: .standard, mutation: .removeBlockedApps(removals))
+
+        case let .lockFocusSession(until):
+            let currentLock = configuration.appBlocker.lockedUntil ?? now
+            guard until > currentLock else { return .noOp }
+            return .immediate(summary: "Locked Focus Session until \(until.formatted(date: .abbreviated, time: .shortened))") {
+                $0.configuration.appBlocker.lockedUntil = until
+                $0.configuration.appBlocker.focusModeEnabled = true
+                $0.pendingChanges = $0.pendingChanges.map { existing in
+                    guard existing.readyAt < until else { return existing }
+                    return PendingChange(
+                        id: existing.id,
+                        tier: existing.tier,
+                        mutation: existing.mutation,
+                        requestedAt: existing.requestedAt,
+                        delay: until.timeIntervalSince(existing.requestedAt)
+                    )
+                }
+            }
+
+        case let .setDailySchedule(schedule):
+            let current = configuration.appBlocker.dailySchedule
+            if current == schedule {
+                return .noOp
+            }
+            let loosensFlags = (current.enabled && !schedule.enabled)
+                || (current.enforcesInternetBlackout && !schedule.enforcesInternetBlackout)
+                || (current.enforcesFocusAppsAndWeb && !schedule.enforcesFocusAppsAndWeb)
+                || (current.enforcesScreenLock && !schedule.enforcesScreenLock)
+                || (current.enabled && !current.activeWeekdays.subtracting(schedule.activeWeekdays).isEmpty)
+            if schedule.enabled && !loosensFlags {
+                return .immediate(summary: "Updated daily schedule (\(schedule.formattedRange))") {
+                    $0.configuration.appBlocker.dailySchedule = schedule
+                    $0.cancelPendingChanges(matchingKey: "app.dailySchedule", at: now)
+                }
+            }
+            return .loosening(tier: .standard, mutation: .setDailySchedule(schedule))
+
+        case let .setDailyAllowance(rawAllowance):
+            var normalized = rawAllowance
+            normalized.eligibleAppIdentifiers = Self.normalizeTrimmedTokens(Array(rawAllowance.eligibleAppIdentifiers))
+            normalized.dailyBudgetMinutes = max(0, min(240, rawAllowance.dailyBudgetMinutes))
+            let current = configuration.appBlocker.dailyAllowance
+            if current == normalized {
+                return .noOp
+            }
+            let loosens = (!current.enabled && normalized.enabled)
+                || (normalized.enabled && normalized.dailyBudgetMinutes > current.dailyBudgetMinutes)
+                || (normalized.enabled && !normalized.eligibleAppIdentifiers.subtracting(current.eligibleAppIdentifiers).isEmpty)
+            if loosens {
+                return .loosening(tier: .standard, mutation: .setDailyAllowance(normalized))
+            }
+            return .immediate(summary: normalized.enabled ? "Tightened daily break allowance to \(normalized.dailyBudgetMinutes)m/day" : "Disabled daily break allowances") {
+                $0.configuration.appBlocker.dailyAllowance = normalized
+                if !normalized.enabled {
+                    $0.configuration.appBlocker.activeAllowanceLease.activeUntil = nil
+                }
+                $0.cancelPendingChanges(matchingKey: "app.dailyAllowance", at: now)
+            }
+
+        case let .startAllowanceBreak(minutes):
+            if let lockedUntil = configuration.appBlocker.lockedUntil, now < lockedUntil {
+                throw PolicyError.focusSessionLocked(until: lockedUntil)
+            }
+            let allowance = configuration.appBlocker.dailyAllowance
+            guard allowance.enabled, !allowance.eligibleAppIdentifiers.isEmpty, allowance.dailyBudgetMinutes > 0 else {
+                throw PolicyError.dailyAllowanceUnavailable("Enable Daily Break Allowance and mark at least one eligible app first.")
+            }
+            let todayKey = TemporaryAllowanceLease.dayKey(for: now)
+            var lease = configuration.appBlocker.activeAllowanceLease
+            if lease.dayKey != todayKey {
+                lease.dayKey = todayKey
+                lease.secondsUsedToday = 0
+                lease.activeUntil = nil
+            }
+            let budgetSeconds = allowance.dailyBudgetMinutes * 60
+            let remaining = max(0, budgetSeconds - lease.secondsUsedToday)
+            guard remaining > 0 else {
+                throw PolicyError.dailyAllowanceUnavailable("Today's daily allowance budget (\(allowance.dailyBudgetMinutes)m) is exhausted.")
+            }
+            let grantSeconds = min(max(60, minutes * 60), remaining)
+            let expiresAt = now.addingTimeInterval(TimeInterval(grantSeconds))
+            lease.secondsUsedToday += grantSeconds
+            lease.activeUntil = expiresAt
+            return .immediate(summary: "Started \(grantSeconds / 60)m allowance break (remaining today: \((remaining - grantSeconds) / 60)m)") {
+                $0.configuration.appBlocker.activeAllowanceLease = lease
+            }
+
+        case .endAllowanceBreakEarly:
+            guard configuration.appBlocker.activeAllowanceLease.isActive(at: now) else {
+                return .noOp
+            }
+            return .immediate(summary: "Ended daily allowance break early and re-locked apps") {
+                $0.configuration.appBlocker.activeAllowanceLease.activeUntil = nil
+            }
+
+        case let .setNewAppGuardMode(mode, baselineApprovedApps):
+            let current = configuration.appBlocker.newAppGuardMode
+            if current == mode {
+                return .noOp
+            }
+            if mode.strictnessRank > current.strictnessRank {
+                let normalizedBaseline = Self.normalizeTrimmedTokens(Array(baselineApprovedApps))
+                return .immediate(summary: "Tightened New-App Guard to \(mode.displayName)") {
+                    if current == .off {
+                        let filtered = normalizedBaseline
+                            .subtracting($0.configuration.appBlocker.blockedAppIdentifiers)
+                            .subtracting($0.configuration.appBlocker.alwaysBlockedAppIdentifiers)
+                        $0.configuration.appBlocker.approvedAppIdentifiers.formUnion(filtered)
+                    }
+                    $0.configuration.appBlocker.newAppGuardMode = mode
+                    $0.cancelPendingChanges(matchingKey: "app.newAppGuard", at: now)
+                }
+            }
+            return .loosening(tier: .critical, mutation: .setNewAppGuardMode(mode))
+
+        case let .approveNewApp(identifier, isBrowserOrWebEngine):
+            let cleaned = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return .noOp }
+            if configuration.appBlocker.approvedAppIdentifiers.contains(cleaned) {
+                return .noOp
+            }
+            if configuration.appBlocker.newAppGuardMode == .lockCompletely {
+                throw PolicyError.newAppsLockedCompletely
+            }
+            if configuration.appBlocker.newAppGuardMode == .off {
+                return .immediate(summary: "Approved app \(cleaned)") {
+                    $0.configuration.appBlocker.approvedAppIdentifiers.insert(cleaned)
+                }
+            }
+            let tier: DelayTier = isBrowserOrWebEngine ? .critical : .standard
+            return .loosening(tier: tier, mutation: .approveNewApp(identifier: cleaned))
+
+        case let .revokeApprovedApp(identifier):
+            let cleaned = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            if configuration.isProtectedFromBlocking(cleaned) {
+                throw PolicyError.protectedTargetCannotBeBlocked(cleaned)
+            }
+            guard configuration.appBlocker.approvedAppIdentifiers.contains(cleaned) else {
+                return .noOp
+            }
+            return .immediate(summary: "Revoked approval for \(cleaned)") {
+                $0.configuration.appBlocker.approvedAppIdentifiers.remove(cleaned)
+            }
+
+        case let .protectApp(entry):
+            if let existing = configuration.resourceProtection.protectedApps.first(where: { $0.id == entry.id }) {
+                let userFieldsMatch = existing.bundleIdentifier == entry.bundleIdentifier
+                    && existing.displayName == entry.displayName
+                    && existing.bundlePath == entry.bundlePath
+                    && existing.protectBundleImmutable == entry.protectBundleImmutable
+                if userFieldsMatch {
+                    return .noOp
+                }
+                if existing.protectBundleImmutable && !entry.protectBundleImmutable {
+                    return .loosening(
+                        tier: .critical,
+                        mutation: .setProtectedAppImmutable(id: existing.id, immutable: false)
+                    )
+                }
+            }
+            return .immediate(summary: "Protected application: \(entry.displayName)") {
+                let existing = $0.configuration.resourceProtection.protectedApps.first(where: { $0.id == entry.id })
+                var updated = entry
+                if updated.pinnedTeamID == nil {
+                    updated.pinnedTeamID = existing?.pinnedTeamID
+                }
+                if let existing, !existing.protectBundleImmutable && updated.protectBundleImmutable {
+                    updated.updateWindowUntil = nil
+                } else if updated.updateWindowUntil == nil {
+                    updated.updateWindowUntil = existing?.updateWindowUntil
+                }
+                if updated.lastUpdateVerificationWarning == nil {
+                    updated.lastUpdateVerificationWarning = existing?.lastUpdateVerificationWarning
+                }
+                $0.configuration.resourceProtection.protectedApps.removeAll { $0.id == entry.id }
+                $0.configuration.resourceProtection.protectedApps.append(updated)
+                $0.configuration.appBlocker.blockedAppIdentifiers.remove(entry.bundleIdentifier)
+                $0.configuration.appBlocker.blockedAppIdentifiers.remove(entry.displayName)
+                $0.configuration.appBlocker.alwaysBlockedAppIdentifiers.remove(entry.bundleIdentifier)
+                $0.configuration.appBlocker.alwaysBlockedAppIdentifiers.remove(entry.displayName)
+                $0.cancelPendingChanges(matchingKey: "protector.unprotectApp:\(entry.id)", at: now)
+                if let existing, existing.protectBundleImmutable != updated.protectBundleImmutable {
+                    $0.cancelPendingChanges(matchingKey: "protector.appImmutable:\(entry.id):false", at: now)
+                }
+            }
+
+        case let .unprotectApp(id):
+            let normalizedID = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let existing = configuration.resourceProtection.protectedApps.first(where: { $0.id == normalizedID }) else {
+                return .noOp
+            }
+            return .loosening(tier: .critical, mutation: .unprotectApp(id: existing.id))
+
+        case let .requestProtectedAppUpdateWindow(id, durationMinutes):
+            let normalizedID = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let clampedMinutes = min(max(durationMinutes, 5), 60)
+            guard let existing = configuration.resourceProtection.protectedApps.first(where: { $0.id == normalizedID }),
+                  existing.protectBundleImmutable
+            else {
+                return .noOp
+            }
+            let targetUntil = now.addingTimeInterval(Double(clampedMinutes) * 60)
+            if existing.isUpdateWindowActive(at: now),
+               let currentUntil = existing.updateWindowUntil,
+               currentUntil >= targetUntil
+            {
+                return .noOp
+            }
+            return .loosening(
+                tier: .standard,
+                mutation: .openProtectedAppUpdateWindow(id: existing.id, durationMinutes: clampedMinutes)
+            )
+
+        case let .endProtectedAppUpdateWindow(id):
+            let normalizedID = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let existing = configuration.resourceProtection.protectedApps.first(where: { $0.id == normalizedID }) else {
+                return .noOp
+            }
+            let pendingKey = "protector.appUpdateWindow:\(existing.id)"
+            let hasPending = pendingChanges.contains { $0.mutation.deduplicationKey == pendingKey }
+            guard existing.updateWindowUntil != nil || hasPending else {
+                return .noOp
+            }
+            return .immediate(summary: "Re-locked protected application: \(existing.displayName)") {
+                if let idx = $0.configuration.resourceProtection.protectedApps.firstIndex(where: { $0.id == existing.id }) {
+                    $0.configuration.resourceProtection.protectedApps[idx].updateWindowUntil = nil
+                }
+                $0.cancelPendingChanges(matchingKey: pendingKey, at: now)
+            }
+
+        case let .protectFolder(entry):
+            guard ProtectedFolderEntry.isSafeProtectableFolderPath(entry.path) else {
+                throw PolicyError.unsafeProtectedFolderPath(entry.path)
+            }
+            if let existing = configuration.resourceProtection.protectedFolders.first(where: { $0.id == entry.id }) {
+                if existing == entry {
+                    return .noOp
+                }
+                if entry.mode.strictnessRank < existing.mode.strictnessRank {
+                    return .loosening(
+                        tier: .critical,
+                        mutation: .setProtectedFolderMode(id: existing.id, mode: entry.mode)
+                    )
+                }
+            }
+            return .immediate(summary: "Protected folder (\(entry.mode.displayName)): \(entry.displayName)") {
+                $0.configuration.resourceProtection.protectedFolders.removeAll { $0.id == entry.id }
+                $0.configuration.resourceProtection.protectedFolders.append(entry)
+                $0.cancelPendingChanges(matchingKey: "protector.unprotectFolder:\(entry.id)", at: now)
+            }
+
+        case let .unprotectFolder(id):
+            let cleanID = URL(fileURLWithPath: id).standardizedFileURL.path
+            guard let existing = configuration.resourceProtection.protectedFolders.first(where: { $0.id == cleanID || $0.id.lowercased() == id.lowercased() }) else {
+                return .noOp
+            }
+            return .loosening(tier: .critical, mutation: .unprotectFolder(id: existing.id))
+
+        case let .setDaemonProtectionEnabled(enabled):
+            return evaluateBooleanShield(
+                current: configuration.shields.daemonProtectionEnabled,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled daemon tamper protection",
+                mutation: .setDaemonProtectionEnabled(enabled)
+            ) { $0.configuration.shields.daemonProtectionEnabled = enabled }
+
+        case let .setSystemTimeAndAuthProtectionEnabled(enabled):
+            return evaluateBooleanShield(
+                current: configuration.shields.systemTimeAndAuthProtectionEnabled,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled system time & auth protection",
+                mutation: .setSystemTimeAndAuthProtectionEnabled(enabled)
+            ) { $0.configuration.shields.systemTimeAndAuthProtectionEnabled = enabled }
+
+        case let .setCLISelfProtectionLevel(level):
+            if configuration.shields.cliSelfProtectionLevel == level {
+                return .noOp
+            }
+            if level.strictnessRank > configuration.shields.cliSelfProtectionLevel.strictnessRank {
+                return .immediate(summary: "Raised command-line tamper shield to \(level.displayName)") {
+                    $0.configuration.shields.cliSelfProtectionLevel = level
+                    $0.cancelPendingChanges(matchingKey: "shield.cliProtectionLevel", at: now)
+                }
+            }
+            return .loosening(tier: .critical, mutation: .setCLISelfProtectionLevel(level))
+
+        case let .setBlockTerminalAndActivityMonitor(enabled):
+            return evaluateBooleanShield(
+                current: configuration.shields.blockTerminalAndActivityMonitorWhenLocked,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled Terminal & Activity Monitor block",
+                mutation: .setBlockTerminalAndActivityMonitor(enabled)
+            ) { $0.configuration.shields.blockTerminalAndActivityMonitorWhenLocked = enabled }
+
+        case let .setLockEnforcementFilesImmutable(enabled):
+            return evaluateBooleanShield(
+                current: configuration.shields.lockEnforcementFilesImmutable,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Locked enforcement files immutable (chflags schg)",
+                mutation: .setLockEnforcementFilesImmutable(enabled)
+            ) { $0.configuration.shields.lockEnforcementFilesImmutable = enabled }
+
+        case let .setBlockVPNAndProxyApps(enabled):
+            return evaluateBooleanShield(
+                current: configuration.shields.blockVPNAndProxyAppsWhenLocked,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled VPN & proxy bypass app shield",
+                mutation: .setBlockVPNAndProxyApps(enabled)
+            ) { $0.configuration.shields.blockVPNAndProxyAppsWhenLocked = enabled }
+
+        case let .setProtectSensitiveSettingsPanes(enabled):
+            if !enabled,
+               configuration.shields.protectSensitiveSettingsPanesWhenLocked,
+               configuration.hasActiveRestrictions
+            {
+                let customFloor = configuration.shields.maximumActiveSettingsRuleCustomDelay
+                if customFloor > cooldown.effectiveDelay(for: .critical) {
+                    return .loosening(
+                        tier: .critical,
+                        mutation: .setProtectSensitiveSettingsPanes(false),
+                        minimumDelay: customFloor
+                    )
+                }
+            }
+            return evaluateBooleanShield(
+                current: configuration.shields.protectSensitiveSettingsPanesWhenLocked,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled System Settings pane tamper guard",
+                mutation: .setProtectSensitiveSettingsPanes(enabled)
+            ) { $0.configuration.shields.protectSensitiveSettingsPanesWhenLocked = enabled }
+
+        case let .addBlockedSettingsItems(rawItems):
+            let normalized = Set(rawItems.map(ShieldProtectionPolicy.normalizeSettingsItem).filter { !$0.isEmpty })
+            let additions = normalized.subtracting(configuration.shields.blockedSettingsItems)
+            let pendingKeys = normalized.map { "shields.removeBlockedSettingsItems.\($0)" }
+            let hasMatchingPending = pendingChanges.contains { pendingKeys.contains($0.mutation.deduplicationKey) }
+            guard !additions.isEmpty || hasMatchingPending else { return .noOp }
+            let summaryItems = (additions.isEmpty ? normalized : additions).sorted().joined(separator: ", ")
+            let summaryPrefix = additions.isEmpty ? "Re-locked System Settings item(s)" : "Blocked System Settings item(s)"
+            return .immediate(
+                summary: "\(summaryPrefix): \(summaryItems)"
+            ) {
+                $0.configuration.shields.blockedSettingsItems.formUnion(additions)
+                for key in pendingKeys {
+                    $0.cancelPendingChanges(matchingKey: key, at: now)
+                }
+            }
+
+        case let .removeBlockedSettingsItems(rawItems):
+            let normalized = Set(rawItems.map(ShieldProtectionPolicy.normalizeSettingsItem).filter { !$0.isEmpty })
+            let removals = normalized.intersection(configuration.shields.blockedSettingsItems).sorted()
+            guard !removals.isEmpty else { return .noOp }
+            if !configuration.hasActiveRestrictions {
+                return .immediate(
+                    summary: "Unblocked System Settings item(s): \(removals.joined(separator: ", "))"
+                ) {
+                    $0.configuration.shields.blockedSettingsItems.subtract(removals)
+                }
+            }
+            let baseCritical = cooldown.effectiveDelay(for: .critical)
+            let requiredDelay = removals.map {
+                configuration.shields.effectiveMinimumDelay(
+                    forRemovingEncodedRule: $0,
+                    baseCriticalDelay: baseCritical
+                )
+            }.max() ?? baseCritical
+            return .loosening(
+                tier: .critical,
+                mutation: .removeBlockedSettingsItems(removals),
+                minimumDelay: requiredDelay
+            )
+
+        case let .setSettingsRuleCustomDelay(rule: rawRule, delaySeconds: rawDelay):
+            let ruleKey = ShieldProtectionPolicy.normalizeSettingsItem(rawRule)
+            guard !ruleKey.isEmpty else { return .noOp }
+            if let rawDelay {
+                try CooldownConstants.validateDelay(rawDelay)
+            }
+            let targetCustom = (rawDelay ?? 0) > 0 ? rawDelay! : 0
+            let currentCustom = configuration.shields.settingsRuleCustomDelays[ruleKey] ?? 0
+            let pendingKey = "shields.settingsRuleCustomDelay.\(ruleKey)"
+            let hasMatchingPending = pendingChanges.contains { $0.mutation.deduplicationKey == pendingKey }
+            if targetCustom == currentCustom {
+                guard hasMatchingPending else { return .noOp }
+                return .immediate(summary: "Maintained unlock delay for '\(ruleKey)'") {
+                    $0.cancelPendingChanges(matchingKey: pendingKey, at: now)
+                }
+            }
+            if targetCustom > currentCustom {
+                return .immediate(
+                    summary: "Increased unlock delay for '\(ruleKey)' to \(QueuedPolicyMutation.formatDuration(targetCustom))"
+                ) {
+                    $0.configuration.shields.settingsRuleCustomDelays[ruleKey] = targetCustom
+                    $0.cancelPendingChanges(matchingKey: pendingKey, at: now)
+                }
+            }
+            if !configuration.hasActiveRestrictions || !configuration.shields.blockedSettingsItems.contains(ruleKey) {
+                let summaryText = targetCustom > 0
+                    ? "Configured unlock delay for '\(ruleKey)' to \(QueuedPolicyMutation.formatDuration(targetCustom))"
+                    : "Reset unlock delay for '\(ruleKey)' to Critical Default"
+                return .immediate(summary: summaryText) {
+                    if targetCustom > 0 {
+                        $0.configuration.shields.settingsRuleCustomDelays[ruleKey] = targetCustom
+                    } else {
+                        $0.configuration.shields.settingsRuleCustomDelays.removeValue(forKey: ruleKey)
+                    }
+                    $0.cancelPendingChanges(matchingKey: pendingKey, at: now)
+                }
+            }
+            let effectiveFloor = configuration.shields.effectiveMinimumDelay(
+                forRemovingEncodedRule: ruleKey,
+                baseCriticalDelay: cooldown.effectiveDelay(for: .critical)
+            )
+            return .loosening(
+                tier: .critical,
+                mutation: .setSettingsRuleCustomDelay(
+                    rule: ruleKey,
+                    delaySeconds: targetCustom > 0 ? targetCustom : nil
+                ),
+                minimumDelay: effectiveFloor
+            )
+
+        case let .setDemoteAdminWhileLocked(enabled):
+            return evaluateBooleanShield(
+                current: configuration.shields.demoteAdminWhileLocked,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled temporary Standard-user lock while shielded",
+                mutation: .setDemoteAdminWhileLocked(enabled)
+            ) { $0.configuration.shields.demoteAdminWhileLocked = enabled }
+
+        case let .setAdminPrivilegeCustomDelay(delaySeconds):
+            let target = delaySeconds.map {
+                min(CooldownConstants.maximumDelay, max(CooldownConstants.minimumDelay, $0))
+            } ?? 0
+            let current = configuration.shields.adminPrivilegeCustomDelay ?? 0
+            let pendingKey = "shields.adminPrivilegeCustomDelay"
+            let hasPending = pendingChanges.contains { $0.mutation.deduplicationKey == pendingKey }
+            if target == current {
+                guard hasPending else { return .noOp }
+                return .immediate(summary: "Maintained temporary Admin switch delay") {
+                    $0.cancelPendingChanges(matchingKey: pendingKey, at: now)
+                }
+            }
+            if target > current || !configuration.shields.demoteAdminWhileLocked {
+                let summaryText = target > 0
+                    ? "Updated temporary Admin switch delay to \(QueuedPolicyMutation.formatDuration(target))"
+                    : "Reset temporary Admin switch delay to Critical Default"
+                return .immediate(summary: summaryText) {
+                    $0.configuration.shields.adminPrivilegeCustomDelay = target > 0 ? target : nil
+                    $0.cancelPendingChanges(matchingKey: pendingKey, at: now)
+                }
+            }
+            let effectiveFloor = max(cooldown.effectiveDelay(for: .critical), current)
+            return .loosening(
+                tier: .critical,
+                mutation: .setAdminPrivilegeCustomDelay(target > 0 ? target : nil),
+                minimumDelay: effectiveFloor
+            )
+
+        case let .requestTemporaryAdminWindow(durationMinutes):
+            guard configuration.shields.demoteAdminWhileLocked else {
+                return .noOp
+            }
+            let clamped = min(max(durationMinutes, 5), 120)
+            let targetUntil = now.addingTimeInterval(Double(clamped) * 60)
+            if configuration.shields.isTemporaryAdminWindowActive(at: now),
+               let until = configuration.shields.temporaryAdminWindowUntil,
+               until >= targetUntil
+            {
+                return .noOp
+            }
+            let floor = max(
+                cooldown.effectiveDelay(for: .critical),
+                configuration.shields.adminPrivilegeCustomDelay ?? 0
+            )
+            return .loosening(
+                tier: .critical,
+                mutation: .openTemporaryAdminWindow(durationMinutes: clamped),
+                minimumDelay: floor
+            )
+
+        case .endTemporaryAdminWindow:
+            let pendingKey = "shields.tempAdminWindow"
+            let hasPending = pendingChanges.contains { $0.mutation.deduplicationKey == pendingKey }
+            guard configuration.shields.temporaryAdminWindowUntil != nil || hasPending else {
+                return .noOp
+            }
+            return .immediate(summary: "Re-locked Standard-User mode and ended temporary Admin window") {
+                $0.configuration.shields.temporaryAdminWindowUntil = nil
+                $0.cancelPendingChanges(matchingKey: pendingKey, at: now)
+            }
+
+        case .requestProfileRemovalPasscode:
+            if let existingUntil = profileRemovalAuthorizedUntil, now <= existingUntil {
+                return .noOp
+            }
+            if !configuration.hasActiveRestrictions {
+                return .immediate(summary: "Authorized .mobileconfig removal passwords (15m window)") {
+                    $0.profileRemovalAuthorizedUntil = now.addingTimeInterval(15 * 60)
+                }
+            }
+            return .loosening(tier: .critical, mutation: .authorizeProfileRemoval)
+
+        case .requestUninstall:
+            if isUninstallAuthorized {
+                return .noOp
+            }
+            return .loosening(tier: .critical, mutation: .authorizeUninstall)
+        }
+    }
+
+    private func evaluateBooleanShield(
+        current: Bool,
+        target: Bool,
+        tightenIsTrue: Bool,
+        tier: DelayTier,
+        immediateSummary: String,
+        mutation: QueuedPolicyMutation,
+        applyImmediate: @escaping (inout PolicyEngine) -> Void
+    ) -> EvaluatedAction {
+        if current == target {
+            return .noOp
+        }
+        if target == tightenIsTrue {
+            return .immediate(summary: immediateSummary, apply: applyImmediate)
+        }
+        return .loosening(tier: tier, mutation: mutation)
+    }
+
+    private mutating func applyQueuedMutation(_ mutation: QueuedPolicyMutation, at now: Date) {
+        switch mutation {
+        case let .setStandardDelay(seconds):
+            try? cooldown.setStandardDelay(seconds)
+        case let .setCriticalMinimumDelay(seconds):
+            try? cooldown.setCriticalMinimumDelay(seconds)
+        case let .setPermitDirectTightening(allow):
+            cooldown.setPermitDirectTightening(allow)
+        case let .setPasscodeDigest(digest):
+            passcodeDigest = digest
+        case .clearPasscodeDigest:
+            passcodeDigest = nil
+        case let .setDNSEnforcement(enabled):
+            configuration.dns.enforcementEnabled = enabled
+        case let .setDNSProvider(provider):
+            configuration.dns.provider = provider
+        case let .setPFPortBlock(enabled):
+            configuration.dns.pfPortBlockEnabled = enabled
+        case let .setCaptivePortalBypassAllowed(allowed):
+            configuration.dns.captivePortalBypassAllowed = allowed
+        case let .setFirewallMode(mode):
+            configuration.dns.firewallMode = mode
+        case let .setBlockQUICAndDoHBypassIPs(enabled):
+            configuration.dns.blockQUICAndDoHBypassIPs = enabled
+        case let .addAllowedDomains(domains):
+            configuration.dns.allowedDomains.formUnion(domains)
+        case let .removeBlockedDomains(domains):
+            configuration.webFilter.blockedDomains.subtract(domains)
+        case let .addAllowedWebPatterns(patterns):
+            configuration.webFilter.allowedWebPatterns.formUnion(patterns)
+        case let .removeBlockedKeywords(keywords):
+            configuration.webFilter.blockedKeywords.subtract(keywords)
+        case let .addIgnoredKeywords(keywords):
+            configuration.webFilter.ignoredKeywords.formUnion(keywords)
+        case let .setAllowlistExemptsKeywords(exempts):
+            configuration.webFilter.allowlistExemptsKeywords = exempts
+        case let .setAutoTrustSafeAppleApps(enabled):
+            configuration.webFilter.autoTrustSafeAppleApps = enabled
+        case let .addTrustedScannerApps(apps):
+            configuration.webFilter.trustedScannerAppBundleIdentifiers.formUnion(apps)
+        case let .setSafeSearchEnforced(enabled):
+            configuration.webFilter.safeSearchEnforced = enabled
+        case let .setHostsProtectionEnabled(enabled):
+            configuration.webFilter.hostsProtectionEnabled = enabled
+        case let .setCategoryPack(pack, enabled):
+            if enabled {
+                configuration.webFilter.enabledCategoryPacks.insert(pack)
+            } else {
+                configuration.webFilter.enabledCategoryPacks.remove(pack)
+            }
+        case let .setMixedServiceBlock(service, scope):
+            configuration.webFilter.setMixedServiceScope(scope, for: service)
+        case let .setKeywordScope(scope):
+            configuration.webFilter.keywordScope = scope
+        case let .setSearchEngineMode(mode):
+            configuration.webFilter.searchEngineMode = mode
+        case let .setApprovedSearchEngines(ids):
+            configuration.webFilter.approvedSearchEngineIDs = ids
+        case let .setRemoteListsEnabled(enabled):
+            configuration.remoteLists.enabled = enabled
+        case let .setRemoteListsBaseURL(url):
+            configuration.remoteLists.baseURL = RemoteBlocklistsPolicy.sanitizeBaseURL(url)
+        case let .setRemoteAutoSync(enabled, intervalHours):
+            configuration.remoteLists.autoSyncEnabled = enabled
+            configuration.remoteLists.autoSyncIntervalHours = max(1, min(168, intervalHours))
+        case let .setRemoteFeedGroup(group, enabled):
+            configuration.remoteLists.setGroup(group, enabled: enabled)
+        case let .setRemoteSearchEngineFeedMode(mode):
+            configuration.remoteLists.searchEngineFeedMode = mode
+        case let .setManagedBrowsersEnabled(enabled):
+            configuration.browserHardening.managedBrowsersEnabled = enabled
+        case let .setDisableIncognito(disabled):
+            configuration.browserHardening.disableIncognito = disabled
+        case let .setDisableHistoryDeletion(disabled):
+            configuration.browserHardening.disableHistoryDeletion = disabled
+        case let .setDisableGuestAndProfileCreation(disabled):
+            configuration.browserHardening.disableGuestAndProfileCreation = disabled
+        case let .setDisableDeveloperTools(disabled):
+            configuration.browserHardening.disableDeveloperTools = disabled
+        case let .setTextOnlyNoImagesMode(enabled):
+            configuration.browserHardening.textOnlyNoImagesMode = enabled
+        case let .removeForcedExtensions(extensions):
+            configuration.browserHardening.forceExtensions.subtract(extensions)
+        case let .setForceBrowserDoH(forced):
+            configuration.browserHardening.forceBrowserDoH = forced
+        case let .setBlockUnmanagedBrowsers(blocked):
+            configuration.browserHardening.blockUnmanagedBrowsers = blocked
+        case let .setAutoDetectHeuristicBrowsers(enabled):
+            configuration.browserHardening.autoDetectHeuristicBrowsers = enabled
+        case let .setAllowSafari(allowed):
+            configuration.browserHardening.allowSafari = allowed
+        case let .setBlockEmbeddedWebViewApps(blocked):
+            configuration.browserHardening.blockEmbeddedWebViewApps = blocked
+        case let .removeBlockedBrowserNames(names):
+            configuration.browserHardening.blockedBrowserNames.subtract(names)
+        case let .setBlockInternalBrowserEscapeRoutes(blocked):
+            configuration.browserHardening.blockInternalBrowserEscapeRoutes = blocked
+        case let .setBlockInstallerDownloads(blocked):
+            configuration.browserHardening.blockInstallerDownloads = blocked
+        case let .setStrictYouTubeRestrict(strict):
+            configuration.browserHardening.strictYouTubeRestrict = strict
+            configuration.browserHardening.youtubeMode = strict ? .strict : .moderate
+            if strict {
+                configuration.browserHardening.managedBrowsersEnabled = true
+            }
+        case let .setYouTubeMode(mode):
+            configuration.browserHardening.youtubeMode = mode
+            configuration.browserHardening.strictYouTubeRestrict = (mode == .strict)
+            if mode != .unrestricted {
+                configuration.browserHardening.managedBrowsersEnabled = true
+            }
+        case let .setLockSafeSearchURLParameters(locked):
+            configuration.browserHardening.lockSafeSearchURLParameters = locked
+            if locked { configuration.browserHardening.managedBrowsersEnabled = true }
+        case let .setBlockICloudPrivateRelay(blocked):
+            configuration.browserHardening.blockICloudPrivateRelay = blocked
+        case let .setAllowedManagedBrowsers(browsers):
+            configuration.browserHardening.allowedManagedBrowsers = browsers
+        case let .setBlockUnapprovedExtensions(blocked):
+            configuration.browserHardening.blockUnapprovedExtensions = blocked
+            if blocked { configuration.browserHardening.managedBrowsersEnabled = true }
+        case let .setProtectForcedExtensionSettingsOnDisk(enabled):
+            configuration.browserHardening.protectForcedExtensionSettingsOnDisk = enabled
+        case let .setFocusModeEnabled(enabled):
+            configuration.appBlocker.focusModeEnabled = enabled
+        case let .removeAlwaysBlockedApps(apps):
+            configuration.appBlocker.alwaysBlockedAppIdentifiers.subtract(apps)
+        case let .removeBlockedApps(apps):
+            configuration.appBlocker.blockedAppIdentifiers.subtract(apps)
+        case let .setDailySchedule(schedule):
+            configuration.appBlocker.dailySchedule = schedule
+        case let .setDailyAllowance(allowance):
+            configuration.appBlocker.dailyAllowance = allowance
+        case let .setNewAppGuardMode(mode):
+            configuration.appBlocker.newAppGuardMode = mode
+        case let .approveNewApp(identifier):
+            configuration.appBlocker.approvedAppIdentifiers.insert(identifier)
+        case let .setProtectedAppImmutable(id, immutable):
+            if let idx = configuration.resourceProtection.protectedApps.firstIndex(where: { $0.id == id }) {
+                configuration.resourceProtection.protectedApps[idx].protectBundleImmutable = immutable
+                if !immutable {
+                    configuration.resourceProtection.protectedApps[idx].updateWindowUntil = nil
+                    cancelPendingChanges(matchingKey: "protector.appUpdateWindow:\(id)", at: now)
+                }
+            }
+        case let .openProtectedAppUpdateWindow(id, durationMinutes):
+            if let idx = configuration.resourceProtection.protectedApps.firstIndex(where: { $0.id == id }),
+               configuration.resourceProtection.protectedApps[idx].protectBundleImmutable
+            {
+                let clampedMinutes = min(max(durationMinutes, 5), 60)
+                configuration.resourceProtection.protectedApps[idx].updateWindowUntil = now.addingTimeInterval(Double(clampedMinutes) * 60)
+                configuration.resourceProtection.protectedApps[idx].lastUpdateVerificationWarning = nil
+            }
+        case let .unprotectApp(id):
+            configuration.resourceProtection.protectedApps.removeAll { $0.id == id }
+            cancelPendingChanges(matchingKey: "protector.appUpdateWindow:\(id)", at: now)
+        case let .setProtectedFolderMode(id, mode):
+            if let idx = configuration.resourceProtection.protectedFolders.firstIndex(where: { $0.id == id }) {
+                configuration.resourceProtection.protectedFolders[idx].mode = mode
+            }
+        case let .unprotectFolder(id):
+            configuration.resourceProtection.protectedFolders.removeAll { $0.id == id }
+        case let .deferredTighten(dto, _, _):
+            if case let .immediate(_, apply) = try? evaluateAction(dto.policyAction, at: now) {
+                apply(&self)
+            }
+        case let .setDaemonProtectionEnabled(enabled):
+            configuration.shields.daemonProtectionEnabled = enabled
+        case let .setSystemTimeAndAuthProtectionEnabled(enabled):
+            configuration.shields.systemTimeAndAuthProtectionEnabled = enabled
+        case let .setCLISelfProtectionLevel(level):
+            configuration.shields.cliSelfProtectionLevel = level
+        case let .setBlockTerminalAndActivityMonitor(enabled):
+            configuration.shields.blockTerminalAndActivityMonitorWhenLocked = enabled
+        case let .setLockEnforcementFilesImmutable(enabled):
+            configuration.shields.lockEnforcementFilesImmutable = enabled
+        case let .setBlockVPNAndProxyApps(enabled):
+            configuration.shields.blockVPNAndProxyAppsWhenLocked = enabled
+        case let .setProtectSensitiveSettingsPanes(enabled):
+            configuration.shields.protectSensitiveSettingsPanesWhenLocked = enabled
+        case let .removeBlockedSettingsItems(items):
+            configuration.shields.blockedSettingsItems.subtract(items)
+        case let .setSettingsRuleCustomDelay(rule, delaySeconds):
+            let key = ShieldProtectionPolicy.normalizeSettingsItem(rule)
+            if let delaySeconds, delaySeconds > 0 {
+                configuration.shields.settingsRuleCustomDelays[key] = min(CooldownConstants.maximumDelay, delaySeconds)
+            } else {
+                configuration.shields.settingsRuleCustomDelays.removeValue(forKey: key)
+            }
+        case let .setDemoteAdminWhileLocked(enabled):
+            configuration.shields.demoteAdminWhileLocked = enabled
+            if !enabled {
+                configuration.shields.temporaryAdminWindowUntil = nil
+                cancelPendingChanges(matchingKey: "shields.tempAdminWindow", at: now)
+            }
+        case let .setAdminPrivilegeCustomDelay(delaySeconds):
+            if let delaySeconds, delaySeconds > 0 {
+                configuration.shields.adminPrivilegeCustomDelay = min(
+                    CooldownConstants.maximumDelay,
+                    max(CooldownConstants.minimumDelay, delaySeconds)
+                )
+            } else {
+                configuration.shields.adminPrivilegeCustomDelay = nil
+            }
+        case let .openTemporaryAdminWindow(durationMinutes):
+            if configuration.shields.demoteAdminWhileLocked {
+                let clamped = min(max(durationMinutes, 5), 120)
+                configuration.shields.temporaryAdminWindowUntil = now.addingTimeInterval(Double(clamped) * 60)
+            }
+        case .authorizeProfileRemoval:
+            profileRemovalAuthorizedUntil = now.addingTimeInterval(15 * 60)
+        case .authorizeUninstall:
+            uninstallAuthorizedAt = now
+        }
+    }
+
+    /// Authorizes revealing `.mobileconfig` removal passwords via either active cooldown approval
+    /// or direct SHA-256 emergency override passcode verification.
+    @discardableResult
+    public mutating func authorizeProfileRemovalAccess(
+        overridePasscode: String? = nil,
+        at now: Date = Date()
+    ) throws -> Date {
+        if isProfileRemovalAuthorized(at: now) {
+            let until = max(profileRemovalAuthorizedUntil ?? now.addingTimeInterval(15 * 60), now.addingTimeInterval(15 * 60))
+            profileRemovalAuthorizedUntil = until
+            return until
+        }
+
+        if let overridePasscode, !overridePasscode.isEmpty {
+            guard let digest = passcodeDigest else {
+                throw PolicyError.noPasscodeConfigured
+            }
+            guard digest.verify(passcode: overridePasscode) else {
+                recordAudit(
+                    kind: .overrideFailedInvalidPasscode,
+                    tier: .critical,
+                    summary: "Rejected invalid override passcode for unlocking .mobileconfig removal passwords",
+                    at: now
+                )
+                throw PolicyError.invalidPasscode
+            }
+            let until = now.addingTimeInterval(15 * 60)
+            profileRemovalAuthorizedUntil = until
+            pendingChanges.removeAll { $0.mutation == .authorizeProfileRemoval }
+            recordAudit(
+                kind: .overriddenWithPasscode,
+                tier: .critical,
+                summary: "Overridden with passcode: Unlock .mobileconfig removal passwords (15m window)",
+                at: now
+            )
+            return until
+        }
+
+        throw PolicyError.profileRemovalPasscodeLocked
+    }
+
+    private mutating func cancelPendingChanges(matchingKey key: String, at timestamp: Date) {
+        var cancelled: [PendingChange] = []
+        pendingChanges.removeAll { change in
+            if change.mutation.deduplicationKey == key {
+                cancelled.append(change)
+                return true
+            }
+            return false
+        }
+        for change in cancelled {
+            recordAudit(
+                kind: .cancelledPending,
+                tier: change.tier,
+                summary: "Superseded pending change: \(change.mutation.summary)",
+                at: timestamp
+            )
+        }
+    }
+
+    @discardableResult
+    private mutating func recordAudit(
+        kind: AuditEventKind,
+        tier: DelayTier?,
+        summary: String,
+        at timestamp: Date
+    ) -> AuditEntry {
+        let entry = AuditEntry(timestamp: timestamp, kind: kind, tier: tier, summary: summary)
+        auditLog.append(entry)
+        if auditLog.count > Self.maxAuditEntries {
+            auditLog.removeFirst(auditLog.count - Self.maxAuditEntries)
+        }
+        return entry
+    }
+
+    private static func normalizeLowercaseDomains(_ raw: [String]) -> Set<String> {
+        Set(raw.compactMap { item in
+            let cleaned = item
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                .lowercased()
+            return cleaned.isEmpty ? nil : cleaned
+        })
+    }
+
+    private static func normalizeLowercaseTokens(_ raw: [String]) -> Set<String> {
+        Set(raw.compactMap { item in
+            let cleaned = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return cleaned.isEmpty ? nil : cleaned
+        })
+    }
+
+    private static func normalizeTrimmedTokens(_ raw: [String]) -> Set<String> {
+        Set(raw.compactMap { item in
+            let cleaned = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? nil : cleaned
+        })
+    }
+
+    private static func normalizeWebPatterns(_ raw: [String]) -> Set<String> {
+        Set(raw.compactMap { item in
+            let cleaned = KeywordMatcher.normalizeWebPattern(item)
+            return cleaned.isEmpty ? nil : cleaned
+        })
+    }
+}

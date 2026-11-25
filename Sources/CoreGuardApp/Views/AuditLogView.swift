@@ -1,0 +1,290 @@
+import CorePolicy
+import SwiftUI
+
+struct AuditLogView: View {
+    @Bindable var viewModel: CoreGuardViewModel
+    @State private var selectedTab: AuditLogTab = .auditLog
+    @State private var searchText: String = ""
+    @State private var selectedFilter: AuditFilter = .all
+
+    private enum AuditLogTab: String, CaseIterable, Identifiable {
+        case auditLog
+        case blockedEvents
+
+        var id: String { rawValue }
+    }
+
+    private enum AuditFilter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case immediate = "Immediate"
+        case queued = "Queued"
+        case confirmed = "Confirmed"
+        case overrides = "Overrides"
+        case tamper = "Tamper"
+        case rejected = "Rejected"
+        case closed = "Expired/Cancelled"
+
+        var id: String { rawValue }
+
+        func matches(_ kind: AuditEventKind) -> Bool {
+            switch self {
+            case .all: return true
+            case .immediate: return kind == .appliedImmediately
+            case .queued: return kind == .queuedPending
+            case .confirmed: return kind == .confirmedPending || kind == .uninstallAuthorized
+            case .overrides: return kind == .overriddenWithPasscode
+            case .tamper: return kind == .tamperDefended
+            case .rejected: return kind == .overrideFailedInvalidPasscode
+            case .closed: return kind == .expiredPending || kind == .cancelledPending
+            }
+        }
+    }
+
+    /// Retroactively matches historical keyword-block audit entries (recorded before the keyword was embedded
+    /// into the summary string) to the corresponding `BlockedEventRecord` within a short timestamp window.
+    nonisolated static func matchedKeyword(for entry: AuditEntry, in blockedEvents: [BlockedEventRecord]) -> String? {
+        guard entry.summary.localizedCaseInsensitiveContains("keyword match"),
+              !entry.summary.localizedCaseInsensitiveContains("matched keyword '")
+        else {
+            return nil
+        }
+
+        let candidates = blockedEvents.filter { event in
+            event.kind == .keywordMatch
+                && abs(event.timestamp.timeIntervalSince(entry.timestamp)) <= 2.0
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        // Prefer a candidate whose reason shares the quoted app/process name (e.g. 'Microsoft Edge').
+        if let firstQuote = entry.summary.firstIndex(of: "'"),
+           let secondQuote = entry.summary[entry.summary.index(after: firstQuote)...].firstIndex(of: "'")
+        {
+            let quotedApp = String(entry.summary[entry.summary.index(after: firstQuote)..<secondQuote])
+            if !quotedApp.isEmpty,
+               let exactMatch = candidates
+                   .filter({ $0.reason.localizedCaseInsensitiveContains(quotedApp) })
+                   .min(by: {
+                       abs($0.timestamp.timeIntervalSince(entry.timestamp))
+                           < abs($1.timestamp.timeIntervalSince(entry.timestamp))
+                   })
+            {
+                return exactMatch.target
+            }
+        }
+
+        return candidates.min(by: {
+            abs($0.timestamp.timeIntervalSince(entry.timestamp))
+                < abs($1.timestamp.timeIntervalSince(entry.timestamp))
+        })?.target
+    }
+
+    private var filteredEntries: [AuditEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return viewModel.auditLog.reversed().filter { entry in
+            guard selectedFilter.matches(entry.kind) else { return false }
+            guard !query.isEmpty else { return true }
+            if entry.summary.localizedCaseInsensitiveContains(query)
+                || entry.kind.rawValue.localizedCaseInsensitiveContains(query)
+            {
+                return true
+            }
+            if let retro = Self.matchedKeyword(for: entry, in: viewModel.stats.recentBlockedEvents),
+               retro.localizedCaseInsensitiveContains(query)
+            {
+                return true
+            }
+            return false
+        }
+    }
+
+    private var filteredBlockedEvents: [BlockedEventRecord] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return viewModel.stats.recentBlockedEvents.reversed().filter { event in
+            guard !query.isEmpty else { return true }
+            return event.target.localizedCaseInsensitiveContains(query)
+                || event.reason.localizedCaseInsensitiveContains(query)
+                || event.kind.rawValue.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Picker("Audit View", selection: $selectedTab) {
+                    Text("Audit Log (\(viewModel.auditLog.count))").tag(AuditLogTab.auditLog)
+                    Text("Blocked Events (\(viewModel.stats.recentBlockedEvents.count))").tag(AuditLogTab.blockedEvents)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 360)
+
+                Spacer()
+
+                TextField("Filter events or keywords...", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 240)
+            }
+            .padding([.horizontal, .top])
+
+            if selectedTab == .auditLog {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(AuditFilter.allCases) { filter in
+                            Button(filter.rawValue) {
+                                selectedFilter = filter
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(selectedFilter == filter ? .accentColor : .secondary)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.horizontal)
+                }
+
+                if filteredEntries.isEmpty {
+                    ContentUnavailableView(
+                        "No Matching Audit Events",
+                        systemImage: "doc.text.magnifyingglass",
+                        description: Text("Policy tightening, cooldown requests, confirmations, and passcode overrides appear here.")
+                    )
+                } else {
+                    List(filteredEntries) { entry in
+                        let retroactiveKeyword = Self.matchedKeyword(
+                            for: entry,
+                            in: viewModel.stats.recentBlockedEvents
+                        )
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: iconName(for: entry.kind))
+                                .foregroundStyle(iconColor(for: entry.kind))
+                                .frame(width: 20)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(entry.summary)
+                                    .fontWeight(.medium)
+
+                                if let retroactiveKeyword {
+                                    Text("Matched keyword: \(retroactiveKeyword)")
+                                        .font(.caption.monospaced().weight(.semibold))
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(.orange.opacity(0.14), in: Capsule())
+                                }
+
+                                HStack(spacing: 8) {
+                                    Text(entry.timestamp.formatted(date: .abbreviated, time: .standard))
+                                    Text(entry.kind.rawValue)
+                                        .font(.caption2)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.secondary.opacity(0.15))
+                                        .clipShape(Capsule())
+                                    if let tier = entry.tier {
+                                        TierBadge(tier: tier)
+                                    }
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            } else {
+                if filteredBlockedEvents.isEmpty {
+                    ContentUnavailableView(
+                        "No Blocked Events Recorded",
+                        systemImage: "shield.slash",
+                        description: Text("Matched keywords, terminated processes, and tamper defense triggers appear here with full details.")
+                    )
+                } else {
+                    List(filteredBlockedEvents) { event in
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: blockedIconName(for: event.kind))
+                                .foregroundStyle(blockedIconColor(for: event.kind))
+                                .frame(width: 20)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 8) {
+                                    if event.kind == .keywordMatch {
+                                        Text("Keyword: \(event.target)")
+                                            .font(.subheadline.monospaced().weight(.semibold))
+                                            .foregroundStyle(.orange)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(.orange.opacity(0.14), in: Capsule())
+                                    } else {
+                                        Text(event.target)
+                                            .fontWeight(.medium)
+                                    }
+                                }
+
+                                Text(event.reason)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+
+                                Text(event.timestamp.formatted(date: .abbreviated, time: .standard))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer()
+
+                            if event.kind == .keywordMatch {
+                                let normalizedKW = event.target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                let alreadyIgnored = viewModel.configuration.webFilter.ignoredKeywords.contains(normalizedKW)
+                                Button(alreadyIgnored ? "Ignored" : "Ignore Keyword") {
+                                    Task { await viewModel.submit(.addIgnoredKeywords([event.target])) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(alreadyIgnored || normalizedKW.isEmpty)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+        }
+    }
+
+    private func iconName(for kind: AuditEventKind) -> String {
+        switch kind {
+        case .appliedImmediately: return "bolt.shield.fill"
+        case .queuedPending: return "hourglass"
+        case .confirmedPending: return "checkmark.circle.fill"
+        case .overriddenWithPasscode: return "key.fill"
+        case .overrideFailedInvalidPasscode: return "exclamationmark.triangle.fill"
+        case .cancelledPending: return "xmark.circle"
+        case .expiredPending: return "clock.badge.xmark"
+        case .tamperDefended: return "lock.trianglebadge.exclamationmark.fill"
+        case .uninstallAuthorized: return "trash.circle.fill"
+        }
+    }
+
+    private func iconColor(for kind: AuditEventKind) -> Color {
+        switch kind {
+        case .appliedImmediately, .confirmedPending: return .green
+        case .queuedPending: return .orange
+        case .overriddenWithPasscode: return .blue
+        case .overrideFailedInvalidPasscode, .tamperDefended, .uninstallAuthorized: return .red
+        case .cancelledPending, .expiredPending: return .secondary
+        }
+    }
+
+    private func blockedIconName(for kind: BlockedEventRecord.Kind) -> String {
+        switch kind {
+        case .keywordMatch: return "text.magnifyingglass"
+        case .processTerminated: return "xmark.octagon.fill"
+        case .tamperAttempt: return "lock.trianglebadge.exclamationmark.fill"
+        }
+    }
+
+    private func blockedIconColor(for kind: BlockedEventRecord.Kind) -> Color {
+        switch kind {
+        case .keywordMatch: return .orange
+        case .processTerminated: return .red
+        case .tamperAttempt: return .purple
+        }
+    }
+}

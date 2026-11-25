@@ -1,0 +1,322 @@
+import CorePolicy
+import SwiftUI
+
+struct ContentView: View {
+    @Bindable var viewModel: CoreGuardViewModel
+
+    var body: some View {
+        Group {
+            if viewModel.shouldShowOnboarding {
+                OnboardingView(viewModel: viewModel)
+            } else {
+                NavigationSplitView {
+                    List(selection: sidebarSelection) {
+                        ForEach(SidebarTab.allCases, id: \.self) { tab in
+                            Label(tab.rawValue, systemImage: tab.systemImage)
+                                .tag(tab)
+                                .badge(tab == .cooldownShield ? viewModel.pendingChanges.count : 0)
+                        }
+                    }
+                    .listStyle(.sidebar)
+                    .navigationSplitViewColumnWidth(min: 205, ideal: 230)
+                } detail: {
+                    VStack(spacing: 0) {
+                        connectionBanner
+                        feedbackBanners
+                        pendingCooldownBanner
+                        detailView
+                    }
+                }
+            }
+        }
+        .frame(minWidth: 920, minHeight: 620)
+        .task {
+            await viewModel.refresh()
+        }
+        .sheet(item: $viewModel.revealedProfilePasscodes) { passcodes in
+            ProfileRemovalPasscodesSheet(viewModel: viewModel, passcodes: passcodes)
+        }
+        .sheet(isPresented: $viewModel.showQuickSetupSheet) {
+            QuickSetupSheetView(viewModel: viewModel)
+        }
+        .overlay(alignment: .topTrailing) {
+            if let event = viewModel.latestTriggeredBlockNotification {
+                blockNotificationToast(event)
+                    .padding(14)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+    }
+
+    private func blockNotificationToast(_ event: BlockedEventRecord) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "shield.lefthalf.filled")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Blocked: \(event.target)")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Text(event.reason)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Button("View in Audit Log") {
+                viewModel.selectedTab = .auditLog
+                viewModel.dismissTriggeredBlockNotification()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            Button {
+                viewModel.dismissTriggeredBlockNotification()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+        )
+        .shadow(radius: 6)
+    }
+
+    private var sidebarSelection: Binding<SidebarTab?> {
+        Binding(
+            get: { viewModel.selectedTab },
+            set: { newValue in
+                if let newValue {
+                    viewModel.selectedTab = newValue
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var detailView: some View {
+        switch viewModel.selectedTab {
+        case .dashboard:
+            DashboardView(viewModel: viewModel)
+        case .cooldownShield:
+            CooldownShieldView(viewModel: viewModel)
+        case .screenTimeLocks:
+            ScreenTimeLocksView(viewModel: viewModel)
+        case .elementPicker:
+            ElementPickerView(viewModel: viewModel)
+        case .systemProfiles:
+            SystemProfilesView(viewModel: viewModel)
+        case .dnsPresets:
+            UnifiedDNSView(viewModel: viewModel)
+        case .webFilter:
+            WebFilterView(viewModel: viewModel)
+        case .browserHardening:
+            BrowserHardeningView(viewModel: viewModel)
+        case .appBlocker:
+            AppBlockerView(viewModel: viewModel)
+        case .focusSchedules:
+            FocusSchedulesView(viewModel: viewModel)
+        case .protector:
+            ResourceProtectorView(viewModel: viewModel)
+        case .auditLog:
+            AuditLogView(viewModel: viewModel)
+        }
+    }
+
+    @ViewBuilder
+    private var pendingCooldownBanner: some View {
+        if !viewModel.pendingChanges.isEmpty && viewModel.selectedTab != .cooldownShield {
+            let readyCount = viewModel.readyToConfirmCount
+            let coolingCount = viewModel.coolingDownCount
+            let hasReady = readyCount > 0
+
+            HStack(spacing: 8) {
+                Image(systemName: "hourglass.circle.fill")
+                    .foregroundStyle(hasReady ? .green : .orange)
+                Text(pendingCooldownBannerText(readyCount: readyCount, coolingCount: coolingCount))
+                    .font(.caption.weight(.medium))
+                Spacer()
+                if hasReady {
+                    Button("View Cooldowns") {
+                        viewModel.selectedTab = .cooldownShield
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .controlSize(.small)
+                } else {
+                    Button("View Cooldowns") {
+                        viewModel.selectedTab = .cooldownShield
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 6)
+            .background((hasReady ? Color.green : Color.orange).opacity(0.10))
+        }
+    }
+
+    private func pendingCooldownBannerText(readyCount: Int, coolingCount: Int) -> String {
+        if readyCount > 0 {
+            let base = "\(readyCount) change\(readyCount == 1 ? "" : "s") ready to confirm"
+            if coolingCount > 0 {
+                return "\(base) · \(coolingCount) cooling down"
+            }
+            return base
+        }
+        let total = viewModel.pendingChanges.count
+        let prefix = "\(total) pending change\(total == 1 ? "" : "s")"
+        if let nextReady = viewModel.earliestPendingReadyDate {
+            let remaining = max(0, nextReady.timeIntervalSince(viewModel.now))
+            return "\(prefix) · next unlocks in \(CoreGuardFormatters.formatCountdown(remaining))"
+        }
+        return prefix
+    }
+
+    @ViewBuilder
+    private var connectionBanner: some View {
+        switch viewModel.connectionMode {
+        case let .connected(version, _, isRoot):
+            HStack(spacing: 8) {
+                Image(systemName: viewModel.isDaemonUpdateAvailable ? "arrow.triangle.2.circlepath.circle.fill" : "checkmark.circle.fill")
+                    .foregroundStyle(viewModel.isDaemonUpdateAvailable ? .orange : .green)
+                Text("CoreGuard Protection Active (v\(version))")
+                    .font(.caption)
+                Spacer()
+                if viewModel.isDaemonUpdateAvailable {
+                    Button(viewModel.isInstallingOSProtection ? "Updating Service..." : "Update Service to \(CoreGuardPaths.daemonVersion)...") {
+                        Task { await viewModel.updateHelperDaemon() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+                    .disabled(viewModel.isInstallingOSProtection)
+                } else if isRoot {
+                    Button(viewModel.isInstallingOSProtection ? "Updating Service..." : "Reinstall Service...") {
+                        Task { await viewModel.updateHelperDaemon() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(viewModel.isInstallingOSProtection)
+                }
+                Button("Refresh") {
+                    Task { await viewModel.refresh() }
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 6)
+            .background((viewModel.isDaemonUpdateAvailable ? Color.orange : Color.green).opacity(0.08))
+
+        case .disconnected:
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text("Background protection service is updating or reconnecting")
+                    .font(.caption)
+                    .lineLimit(1)
+                Spacer()
+                if viewModel.isOSProtectionInstalled {
+                    Button(viewModel.isInstallingOSProtection ? "Repairing Service..." : "Start / Repair Service...") {
+                        Task { await viewModel.updateHelperDaemon() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(viewModel.isInstallingOSProtection)
+                } else {
+                    Button("Enable OS Protection...") {
+                        viewModel.explicitOnboardingRequested = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                Button("Retry") {
+                    Task { await viewModel.retryDaemonConnection() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button("Preview Locally") {
+                    viewModel.enableLocalSandbox()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(Color.orange.opacity(0.12))
+
+        case .localSandbox:
+            HStack(spacing: 8) {
+                Image(systemName: "testtube.2")
+                    .foregroundStyle(.blue)
+                Text("Local Policy Preview Active — Enable Protection to enforce rules")
+                    .font(.caption)
+                Spacer()
+                if viewModel.isOSProtectionInstalled {
+                    Button(viewModel.isInstallingOSProtection ? "Repairing Service..." : "Repair Service...") {
+                        Task { await viewModel.updateHelperDaemon() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(viewModel.isInstallingOSProtection)
+                } else {
+                    Button("Enable OS Protection...") {
+                        viewModel.explicitOnboardingRequested = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                Button("Reconnect") {
+                    Task { await viewModel.retryDaemonConnection() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 6)
+            .background(Color.blue.opacity(0.08))
+        }
+    }
+
+    @ViewBuilder
+    private var feedbackBanners: some View {
+        if let error = viewModel.errorBannerMessage {
+            HStack {
+                Image(systemName: "xmark.octagon.fill")
+                    .foregroundStyle(.red)
+                Text(error)
+                    .font(.caption)
+                Spacer()
+                Button("Dismiss") {
+                    viewModel.errorBannerMessage = nil
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 6)
+            .background(Color.red.opacity(0.12))
+        } else if let status = viewModel.statusBannerMessage {
+            HStack {
+                Image(systemName: "info.circle.fill")
+                    .foregroundStyle(.secondary)
+                Text(status)
+                    .font(.caption)
+                Spacer()
+                Button("Dismiss") {
+                    viewModel.statusBannerMessage = nil
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 5)
+            .background(Color.secondary.opacity(0.08))
+        }
+    }
+}
