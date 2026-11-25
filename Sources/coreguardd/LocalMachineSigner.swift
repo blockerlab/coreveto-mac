@@ -1,0 +1,281 @@
+import CorePolicy
+import Darwin
+import Foundation
+import OSLog
+import Security
+
+/// Manages a root-owned per-machine Keychain signing identity (`CoreGuard Local Machine Signer`)
+/// so free/ad-hoc Ed25519-verified CoreGuard releases preserve macOS TCC permissions
+/// (Accessibility, Full Disk Access, App Management) across future updates without needing a paid
+/// Apple Developer ID certificate.
+public struct LocalMachineSigner: Sendable {
+    private static let logger = Logger(subsystem: "com.blockerlab.coreguard", category: "local-signer")
+    private static let opensslExecutable = "/usr/bin/openssl"
+    private static let securityExecutable = "/usr/bin/security"
+    private static let codesignExecutable = "/usr/bin/codesign"
+
+    public let keychainURL: URL
+    public let passwordFileURL: URL
+    public let systemKeychainPath: String
+    public let identityName: String
+    public let runner: any CommandExecuting
+    public let fileFlags: any FileFlagControlling
+    public let requiresRoot: Bool
+
+    public init(
+        keychainURL: URL = URL(fileURLWithPath: CoreGuardPaths.localSignerKeychainPath),
+        passwordFileURL: URL = URL(fileURLWithPath: CoreGuardPaths.localSignerPasswordPath),
+        systemKeychainPath: String = "/Library/Keychains/System.keychain",
+        identityName: String = CoreGuardPaths.localSignerIdentityName,
+        runner: any CommandExecuting = ProcessCommandRunner(),
+        fileFlags: (any FileFlagControlling)? = nil,
+        requiresRoot: Bool = true
+    ) {
+        self.keychainURL = keychainURL
+        self.passwordFileURL = passwordFileURL
+        self.systemKeychainPath = systemKeychainPath
+        self.identityName = identityName
+        self.runner = runner
+        self.fileFlags = fileFlags ?? DarwinFileFlagController(requiresRoot: requiresRoot)
+        self.requiresRoot = requiresRoot
+    }
+
+    /// Returns `true` only for valid ad-hoc bundles (`TeamIdentifier == nil` and `leafCertificate == nil`).
+    /// Paid Apple Developer ID bundles and already cert-signed bundles are left untouched.
+    public static func shouldLocallySignBundle(
+        signatureDetails: AppBundleInspector.CodeSignatureDetails
+    ) -> Bool {
+        signatureDetails.isValid
+            && signatureDetails.teamIdentifier == nil
+            && signatureDetails.leafCertificateSHA256Hex == nil
+    }
+
+    /// Ensures the per-machine keychain & code-signing certificate exist and returns the keychain password.
+    @discardableResult
+    public func ensureIdentityExists() throws -> String {
+        let fm = FileManager.default
+        try? fileFlags.setSystemImmutable(false, at: keychainURL)
+        try? fileFlags.setSystemImmutable(false, at: passwordFileURL)
+
+        if fm.fileExists(atPath: keychainURL.path),
+           fm.fileExists(atPath: passwordFileURL.path),
+           let existingPass = try? String(contentsOf: passwordFileURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !existingPass.isEmpty
+        {
+            let check = try? runner.run(
+                executable: Self.securityExecutable,
+                arguments: ["find-identity", "-v", "-p", "codesigning", keychainURL.path]
+            )
+            if check?.exitCode == 0, check?.stdout.contains(identityName) == true {
+                return existingPass
+            }
+        }
+
+        let parentDir = keychainURL.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        setRootOwnershipIfApplicable(at: parentDir)
+
+        let keychainPassword = try generateRandomHex(byteCount: 32)
+        try writeSecretFile(keychainPassword + "\n", to: passwordFileURL)
+
+        let workDir = fm.temporaryDirectory.appendingPathComponent("cg-local-signer-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: workDir) }
+
+        let configURL = workDir.appendingPathComponent("openssl.cnf")
+        let keyURL = workDir.appendingPathComponent("signer.key.pem")
+        let certURL = workDir.appendingPathComponent("signer.cert.pem")
+        let p12URL = workDir.appendingPathComponent("signer.p12")
+        let p12PassURL = workDir.appendingPathComponent("p12.pass")
+
+        let opensslConfig = """
+        [req]
+        distinguished_name = req_distinguished_name
+        x509_extensions = codesign_ext
+        prompt = no
+
+        [req_distinguished_name]
+        CN = \(identityName)
+        O = CoreGuard Local
+
+        [codesign_ext]
+        basicConstraints = critical,CA:FALSE
+        keyUsage = critical,digitalSignature
+        extendedKeyUsage = critical,codeSigning
+        """
+        try Data(opensslConfig.utf8).write(to: configURL, options: [.atomic])
+
+        try runChecked(
+            executable: Self.opensslExecutable,
+            arguments: [
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+                "-days", "7300", "-config", configURL.path,
+                "-keyout", keyURL.path, "-out", certURL.path,
+            ]
+        )
+
+        let p12Password = try generateRandomHex(byteCount: 24)
+        try writeSecretFile(p12Password, to: p12PassURL)
+
+        try runChecked(
+            executable: Self.opensslExecutable,
+            arguments: [
+                "pkcs12", "-export", "-inkey", keyURL.path, "-in", certURL.path,
+                "-out", p12URL.path, "-passout", "file:\(p12PassURL.path)",
+            ]
+        )
+
+        if fm.fileExists(atPath: keychainURL.path) {
+            try? fm.removeItem(at: keychainURL)
+        }
+
+        try runChecked(
+            executable: Self.securityExecutable,
+            arguments: ["create-keychain", "-p", keychainPassword, keychainURL.path]
+        )
+        try runChecked(
+            executable: Self.securityExecutable,
+            arguments: ["set-keychain-settings", keychainURL.path]
+        )
+        try runChecked(
+            executable: Self.securityExecutable,
+            arguments: ["unlock-keychain", "-p", keychainPassword, keychainURL.path]
+        )
+        try runChecked(
+            executable: Self.securityExecutable,
+            arguments: [
+                "import", p12URL.path, "-k", keychainURL.path, "-f", "pkcs12",
+                "-P", p12Password, "-T", Self.codesignExecutable,
+            ]
+        )
+        try runChecked(
+            executable: Self.securityExecutable,
+            arguments: [
+                "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
+                "-s", "-k", keychainPassword, keychainURL.path,
+            ]
+        )
+        try runChecked(
+            executable: Self.securityExecutable,
+            arguments: [
+                "add-trusted-cert", "-d", "-r", "trustRoot", "-p", "codeSign",
+                "-k", systemKeychainPath, certURL.path,
+            ]
+        )
+
+        _ = Darwin.chmod(keychainURL.path, 0o600)
+        setRootOwnershipIfApplicable(at: keychainURL)
+        _ = Darwin.chmod(passwordFileURL.path, 0o600)
+        setRootOwnershipIfApplicable(at: passwordFileURL)
+
+        Self.logger.notice("Provisioned per-machine CoreGuard local signing identity at \(keychainURL.path, privacy: .public)")
+        return keychainPassword
+    }
+
+    /// Re-signs an ad-hoc `CoreGuardApp.app` bundle (and its embedded `coreguardd`) with the per-machine
+    /// trusted local certificate so TCC permissions survive upgrades. Returns `false` if skipped.
+    @discardableResult
+    public func signAppBundleIfAdHoc(at appBundleURL: URL, lockKeychainAfter: Bool = true) throws -> Bool {
+        let details = AppBundleInspector.inspectCodeSignatureDetails(at: appBundleURL)
+        guard Self.shouldLocallySignBundle(signatureDetails: details) else {
+            return false
+        }
+
+        let password = try ensureIdentityExists()
+        try runChecked(
+            executable: Self.securityExecutable,
+            arguments: ["unlock-keychain", "-p", password, keychainURL.path]
+        )
+        defer {
+            if lockKeychainAfter {
+                _ = try? runner.run(
+                    executable: Self.securityExecutable,
+                    arguments: ["lock-keychain", keychainURL.path]
+                )
+            }
+        }
+
+        let daemonBinaryURL = appBundleURL.appendingPathComponent("Contents/Helpers/coreguardd", isDirectory: false)
+        if FileManager.default.isExecutableFile(atPath: daemonBinaryURL.path) {
+            try runChecked(
+                executable: Self.codesignExecutable,
+                arguments: [
+                    "--force", "--options", "runtime",
+                    "--keychain", keychainURL.path,
+                    "--sign", identityName,
+                    daemonBinaryURL.path,
+                ]
+            )
+        }
+
+        try runChecked(
+            executable: Self.codesignExecutable,
+            arguments: [
+                "--force", "--options", "runtime",
+                "--keychain", keychainURL.path,
+                "--sign", identityName,
+                appBundleURL.path,
+            ]
+        )
+        try runChecked(
+            executable: Self.codesignExecutable,
+            arguments: ["--verify", "--deep", "--strict", appBundleURL.path]
+        )
+
+        Self.logger.notice("Locally re-signed ad-hoc bundle at \(appBundleURL.path, privacy: .public) for TCC continuity")
+        return true
+    }
+
+    /// Removes the per-machine signer keychain, password file, and trusted System.keychain certificate.
+    public func removeAllLocalSignerArtifacts() {
+        try? fileFlags.setSystemImmutable(false, at: keychainURL)
+        try? fileFlags.setSystemImmutable(false, at: passwordFileURL)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: keychainURL.path) {
+            try? fm.removeItem(at: keychainURL)
+        }
+        if fm.fileExists(atPath: passwordFileURL.path) {
+            try? fm.removeItem(at: passwordFileURL)
+        }
+        _ = try? runner.run(
+            executable: Self.securityExecutable,
+            arguments: ["delete-certificate", "-c", identityName, systemKeychainPath]
+        )
+    }
+
+    private func runChecked(executable: String, arguments: [String]) throws {
+        let result = try runner.run(executable: executable, arguments: arguments)
+        if result.exitCode != 0 {
+            throw EnforcementError.commandFailed(
+                executable: executable,
+                exitCode: result.exitCode,
+                stderr: result.stderr
+            )
+        }
+    }
+
+    private func writeSecretFile(_ content: String, to url: URL) throws {
+        try Data(content.utf8).write(to: url, options: [.atomic])
+        _ = Darwin.chmod(url.path, 0o600)
+        setRootOwnershipIfApplicable(at: url)
+    }
+
+    private func setRootOwnershipIfApplicable(at url: URL) {
+        guard !requiresRoot || Darwin.geteuid() == 0 else {
+            return
+        }
+        if Darwin.geteuid() == 0 {
+            _ = Darwin.chown(url.path, 0, 0)
+        }
+    }
+
+    private func generateRandomHex(byteCount: Int) throws -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        let status = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+        guard status == errSecSuccess else {
+            throw EnforcementError.validationFailed("SecRandomCopyBytes failed with status \(status).")
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+}

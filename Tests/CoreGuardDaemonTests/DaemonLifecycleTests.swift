@@ -158,7 +158,10 @@ struct DaemonLifecycleTests {
             return
         }
 
-        try await Task.sleep(for: .milliseconds(250))
+        for _ in 0..<40 {
+            if uninstallTriggered.withLock({ $0 }) { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
         #expect(uninstallTriggered.withLock { $0 } == true)
     }
 
@@ -378,6 +381,9 @@ struct DaemonLifecycleTests {
         #expect(agentPlist["Label"] as? String == CoreGuardPaths.launchAgentLabel)
         #expect(agentPlist["ProgramArguments"] as? [String] == [fakeAppExec.path, "--background-agent"])
         #expect(agentPlist["LimitLoadToSessionType"] as? String == "Aqua")
+        #expect((agentPlist["KeepAlive"] as? [String: Any])?["SuccessfulExit"] as? Bool == false)
+        #expect(agentPlist["StandardOutPath"] == nil)
+        #expect(agentPlist["StandardErrorPath"] == nil)
         let lockedPaths = flags.recordedOperations.filter { $0.immutable }.map(\.path)
         #expect(lockedPaths.contains(env.launchAgentPlistURL.path))
 

@@ -51,6 +51,10 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
     private var entriesByFeed: [RemoteBlocklistFeed: [String]] = [:]
     private var manifest = Manifest()
     private var isSyncing = false
+    private var cacheGeneration: UInt64 = 0
+    private var cachedPolicy: RemoteBlocklistsPolicy?
+    private var cachedGeneration: UInt64 = .max
+    private var cachedBundleResult: (bundle: RemoteBlocklistBundle, status: RemoteBlocklistStatus)?
 
     public init(
         stateDirectoryURL: URL,
@@ -70,17 +74,35 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
 
     public func currentBundleAndStatus(for policy: RemoteBlocklistsPolicy) -> (bundle: RemoteBlocklistBundle, status: RemoteBlocklistStatus) {
         lock.lock()
+        if let hit = cachedBundleResult,
+           cachedGeneration == cacheGeneration,
+           cachedPolicy == policy
+        {
+            lock.unlock()
+            return hit
+        }
         let snapshotEntries = entriesByFeed
         let currentManifest = manifest
         let syncing = isSyncing
+        let generation = cacheGeneration
         lock.unlock()
 
-        return Self.computeBundleAndStatus(
+        let computed = Self.computeBundleAndStatus(
             policy: policy,
             entriesByFeed: snapshotEntries,
             manifest: currentManifest,
             isSyncing: syncing
         )
+
+        lock.lock()
+        if cacheGeneration == generation {
+            cachedPolicy = policy
+            cachedGeneration = generation
+            cachedBundleResult = computed
+        }
+        lock.unlock()
+
+        return computed
     }
 
     public func isAutoSyncDue(for policy: RemoteBlocklistsPolicy, at now: Date = Date()) -> Bool {
@@ -165,6 +187,7 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
             }
             isSyncing = true
             manifest.lastAttemptAt = now
+            cacheGeneration &+= 1
             return nil
         }
     }
@@ -179,7 +202,7 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         var errors: [String] = []
         var succeededCount = 0
 
-        let (finalEntries, finalManifest) = lock.withLock { () -> ([RemoteBlocklistFeed: [String]], Manifest) in
+        let (finalEntries, finalManifest, finishedGeneration) = lock.withLock { () -> ([RemoteBlocklistFeed: [String]], Manifest, UInt64) in
             for feed in feedsToFetch {
                 switch fetchedResults[feed] {
                 case let .success(entries):
@@ -208,12 +231,14 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
                 manifest.lastError = errors.first ?? "Remote feed download failed."
             }
             isSyncing = false
+            cacheGeneration &+= 1
+            let finishedGeneration = cacheGeneration
 
             if let encodedManifest = try? CoreGuardCodec.makePrettyEncoder().encode(manifest) {
                 try? encodedManifest.write(to: manifestURL, options: [.atomic])
                 _ = Darwin.chmod(manifestURL.path, 0o600)
             }
-            return (entriesByFeed, manifest)
+            return (entriesByFeed, manifest, finishedGeneration)
         }
 
         if !errors.isEmpty {
@@ -222,12 +247,20 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
             Self.logger.info("Synced \(succeededCount) remote feed(s) from \(baseURL, privacy: .public)")
         }
 
-        return Self.computeBundleAndStatus(
+        let computed = Self.computeBundleAndStatus(
             policy: policy,
             entriesByFeed: finalEntries,
             manifest: finalManifest,
             isSyncing: false
         )
+        lock.withLock {
+            if cacheGeneration == finishedGeneration {
+                cachedPolicy = policy
+                cachedGeneration = finishedGeneration
+                cachedBundleResult = computed
+            }
+        }
+        return computed
     }
 
     private func fetchFeedEntries(_ feed: RemoteBlocklistFeed, baseURL: String) async throws -> [String] {
@@ -281,6 +314,7 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
                 }
             }
         }
+        cacheGeneration &+= 1
     }
 
     private static func computeBundleAndStatus(

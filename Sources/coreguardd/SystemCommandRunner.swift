@@ -79,14 +79,14 @@ public struct ProcessCommandRunner: CommandExecuting {
         let errBox = LockedDataBox()
 
         group.enter()
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let data = outPipe.fileHandleForReading.readDataToEndOfFile()
             outBox.set(data)
             group.leave()
         }
 
         group.enter()
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let data = errPipe.fileHandleForReading.readDataToEndOfFile()
             errBox.set(data)
             group.leave()
@@ -110,7 +110,7 @@ public struct ProcessCommandRunner: CommandExecuting {
             exitSemaphore.wait()
         }
 
-        _ = group.wait(timeout: .now() + 2.0)
+        _ = group.wait(timeout: .now() + 5.0)
 
         return CommandResult(
             exitCode: process.terminationStatus,

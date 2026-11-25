@@ -370,6 +370,64 @@ public final class ProcessEnforcer: @unchecked Sendable {
 
     private static let safariBundleID = "com.apple.Safari"
 
+    private struct CompiledTargetSet: Sendable {
+        let lowerTargets: Set<String>
+        let canonicalTargets: Set<String>
+
+        init(targets: Set<String>) {
+            var lowered = Set<String>()
+            var canonical = Set<String>()
+            lowered.reserveCapacity(targets.count)
+            canonical.reserveCapacity(targets.count)
+            for target in targets {
+                let low = target.lowercased()
+                lowered.insert(low)
+                let canon = PolicyConfiguration.canonicalAppToken(low)
+                if canon.count >= 4 {
+                    canonical.insert(canon)
+                }
+            }
+            self.lowerTargets = lowered
+            self.canonicalTargets = canonical
+        }
+    }
+
+    private struct CompiledProtectionSet: Sendable {
+        let exactLowerTokens: Set<String>
+        let customCanonicalTokens: Set<String>
+        let protectedBundlePaths: [String]
+
+        init(config: PolicyConfiguration?) {
+            var exact = PolicyConfiguration.coreProtectedSystemAndSelfTokens
+            var canonical = Set<String>()
+            var paths: [String] = []
+            if let apps = config?.resourceProtection.protectedApps {
+                paths.reserveCapacity(apps.count)
+                for entry in apps {
+                    paths.append(entry.bundlePath)
+                    let bid = entry.bundleIdentifier.lowercased()
+                    let dname = entry.displayName.lowercased()
+                    let appName = URL(fileURLWithPath: entry.bundlePath).deletingPathExtension().lastPathComponent.lowercased()
+                    let entryPath = entry.bundlePath.lowercased()
+                    if !bid.isEmpty { exact.insert(bid) }
+                    if !dname.isEmpty { exact.insert(dname) }
+                    if !appName.isEmpty { exact.insert(appName) }
+                    if !entryPath.isEmpty { exact.insert(entryPath) }
+                    let canonDisplay = PolicyConfiguration.canonicalAppToken(dname)
+                    if canonDisplay.count >= 4 { canonical.insert(canonDisplay) }
+                    let canonApp = PolicyConfiguration.canonicalAppToken(appName)
+                    if canonApp.count >= 4 { canonical.insert(canonApp) }
+                }
+            }
+            self.exactLowerTokens = exact
+            self.customCanonicalTokens = canonical
+            self.protectedBundlePaths = paths
+        }
+    }
+
+    private static let compiledAntiTamperTargets = CompiledTargetSet(targets: antiTamperAppTargets)
+    private static let compiledVPNAndProxyTargets = CompiledTargetSet(targets: vpnAndProxyAppTargets)
+
     private struct MatcherCacheKey: Equatable {
         let remoteRevisionID: String
         let localKeywords: Set<String>
@@ -406,7 +464,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
             return false
         }
         if let proc = controller.listRunningProcesses().first(where: { $0.pid == pid }) {
-            guard !Self.isProtected(proc, config: config, selfPID: selfPID) else {
+            let compiledProtection = CompiledProtectionSet(config: config)
+            guard !Self.isProtected(proc, compiledProtection: compiledProtection, selfPID: selfPID) else {
                 return false
             }
         }
@@ -469,9 +528,10 @@ public final class ProcessEnforcer: @unchecked Sendable {
         }
 
         let running = controller.listRunningProcesses()
-        let normalizedBrowsers = Set(combinedBrowserTargets.map { $0.lowercased() })
-        let normalizedAlwaysApps = Set(alwaysApps.map { $0.lowercased() })
-        let normalizedApps = Set(effectiveApps.map { $0.lowercased() })
+        let compiledProtection = CompiledProtectionSet(config: config)
+        let compiledBrowsers = blockBrowsers ? CompiledTargetSet(targets: Set(combinedBrowserTargets)) : CompiledTargetSet(targets: [])
+        let compiledAlwaysApps = blockAlwaysApps ? CompiledTargetSet(targets: alwaysApps) : CompiledTargetSet(targets: [])
+        let compiledApps = blockFocusApps ? CompiledTargetSet(targets: effectiveApps) : CompiledTargetSet(targets: [])
         let normalizedApproved = Set(config.appBlocker.approvedAppIdentifiers.map { $0.lowercased() })
         let normalizedTrustedScannerApps = Set(config.webFilter.trustedScannerAppBundleIdentifiers.map { $0.lowercased() })
         let safeAppleAppIDs = WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers
@@ -514,7 +574,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
         var terminatedDescriptions: [String] = []
 
         for proc in running {
-            guard !Self.isProtected(proc, config: config, selfPID: selfPID) else {
+            guard !Self.isProtected(proc, compiledProtection: compiledProtection, selfPID: selfPID) else {
                 continue
             }
 
@@ -549,7 +609,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
             ].compactMap { $0 }
             let underAllowanceBreak = config.appBlocker.isAllowanceTemporarilyActive(forCandidates: processCandidates, at: now)
 
-            let hitUnmanagedList = blockBrowsers && !isAllowedManagedBrowser && Self.matches(process: proc, targets: normalizedBrowsers)
+            let hitUnmanagedList = blockBrowsers && !isAllowedManagedBrowser && Self.matches(process: proc, compiled: compiledBrowsers)
             let hitSafariBlock = blockSafari && isSafari
             let hitHeuristicBrowser = heuristicBrowsers
                 && proc.declaresHTTPHandler
@@ -567,10 +627,10 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 && !isAllowedManagedBrowser
                 && !isSafari
                 && !isApprovedApp
-            let hitAlwaysApp = blockAlwaysApps && !underAllowanceBreak && Self.matches(process: proc, targets: normalizedAlwaysApps)
-            let hitFocusApp = blockFocusApps && !underAllowanceBreak && Self.matches(process: proc, targets: normalizedApps)
-            let hitTamperTool = blockAntiTamperTools && Self.matches(process: proc, targets: Self.antiTamperAppTargets)
-            let hitVPNOrProxy = blockVPNAndProxyApps && Self.matches(process: proc, targets: Self.vpnAndProxyAppTargets)
+            let hitAlwaysApp = blockAlwaysApps && !underAllowanceBreak && Self.matches(process: proc, compiled: compiledAlwaysApps)
+            let hitFocusApp = blockFocusApps && !underAllowanceBreak && Self.matches(process: proc, compiled: compiledApps)
+            let hitTamperTool = blockAntiTamperTools && Self.matches(process: proc, compiled: Self.compiledAntiTamperTargets)
+            let hitVPNOrProxy = blockVPNAndProxyApps && Self.matches(process: proc, compiled: Self.compiledVPNAndProxyTargets)
             let hitSettingsExtensionPane = blockSettingsExtensions
                 ? Self.matchingProtectedSettingsExtension(for: proc, config: config, context: settingsGuardContext)
                 : nil
@@ -754,7 +814,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
 
     private static func isProtected(
         _ proc: RunningProcessInfo,
-        config: PolicyConfiguration? = nil,
+        compiledProtection: CompiledProtectionSet,
         selfPID: pid_t
     ) -> Bool {
         if proc.pid <= 1 || proc.pid == selfPID {
@@ -777,6 +837,11 @@ public final class ProcessEnforcer: @unchecked Sendable {
 
         // Only trust bundle/signing/display identities when code signature is valid (prevent Info.plist spoofing).
         if proc.hasValidCodeSignature {
+            for bundlePath in compiledProtection.protectedBundlePaths {
+                if proc.executablePath == bundlePath || proc.executablePath.hasPrefix(bundlePath + "/") {
+                    return true
+                }
+            }
             let verifiedCandidates = [
                 proc.signingIdentifier,
                 proc.bundleIdentifier,
@@ -784,16 +849,17 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 proc.bundleName,
                 proc.bundleDisplayName,
             ].compactMap { $0 }
-            let checkConfig = config ?? PolicyConfiguration.default
-            if verifiedCandidates.contains(where: { checkConfig.isProtectedFromBlocking($0) }) {
-                return true
-            }
-
-            if let config {
-                for entry in config.resourceProtection.protectedApps {
-                    if proc.executablePath == entry.bundlePath || proc.executablePath.hasPrefix(entry.bundlePath + "/") {
-                        return true
-                    }
+            for candidate in verifiedCandidates {
+                let lower = candidate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !lower.isEmpty else { continue }
+                if compiledProtection.exactLowerTokens.contains(lower) {
+                    return true
+                }
+                let canon = PolicyConfiguration.canonicalAppToken(lower)
+                if PolicyConfiguration.coreProtectedSystemAndSelfTokens.contains(canon)
+                    || (canon.count >= 4 && compiledProtection.customCanonicalTokens.contains(canon))
+                {
+                    return true
                 }
             }
         }
@@ -811,6 +877,11 @@ public final class ProcessEnforcer: @unchecked Sendable {
     }
 
     static func matches(process: RunningProcessInfo, targets: Set<String>) -> Bool {
+        matches(process: process, compiled: CompiledTargetSet(targets: targets))
+    }
+
+    private static func matches(process: RunningProcessInfo, compiled: CompiledTargetSet) -> Bool {
+        let targets = compiled.lowerTargets
         if let signingID = process.signingIdentifier?.lowercased(), targets.contains(signingID) {
             return true
         }
@@ -835,9 +906,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
         }
 
         // Space/punctuation-collapsed fallback (e.g., user typed "hand brake" -> "handbrake" matches "HandBrake").
-        let canonicalTargets = Set(
-            targets.map(PolicyConfiguration.canonicalAppToken).filter { $0.count >= 4 }
-        )
+        let canonicalTargets = compiled.canonicalTargets
         if !canonicalTargets.isEmpty {
             let nameCandidates = [process.processName, process.bundleName, process.bundleDisplayName, appComponent].compactMap { $0 }
             for candidate in nameCandidates {

@@ -210,4 +210,62 @@ struct InstallerAndOnboardingTests {
         viewModel.finishOnboardingPermissionsStep()
         #expect(viewModel.isCompletingOnboardingPermissions == false)
     }
+
+    @Test("SingleInstanceGuard ignores current/terminated PIDs and prefers /Applications copy")
+    func singleInstancePrimarySelection() {
+        let currentPID: pid_t = 9001
+
+        let onlySelfOrTerminated = [
+            SingleInstanceGuard.RunningAppDescriptor(
+                pid: currentPID,
+                bundlePath: "/Users/example/dist/CoreGuardApp.app",
+                isTerminated: false
+            ),
+            SingleInstanceGuard.RunningAppDescriptor(
+                pid: 8000,
+                bundlePath: "/Applications/CoreGuardApp.app",
+                isTerminated: true
+            ),
+        ]
+        #expect(
+            SingleInstanceGuard.selectPrimaryInstance(from: onlySelfOrTerminated, currentPID: currentPID) == nil
+        )
+
+        let devOnly = [
+            SingleInstanceGuard.RunningAppDescriptor(
+                pid: 4100,
+                bundlePath: "/Users/example/dist/CoreGuardApp.app",
+                isTerminated: false
+            ),
+            SingleInstanceGuard.RunningAppDescriptor(
+                pid: currentPID,
+                bundlePath: "/Applications/CoreGuardApp.app",
+                isTerminated: false
+            ),
+        ]
+        #expect(
+            SingleInstanceGuard.selectPrimaryInstance(from: devOnly, currentPID: currentPID)?.pid == 4100
+        )
+
+        let devAndInstalled = [
+            SingleInstanceGuard.RunningAppDescriptor(
+                pid: 4100,
+                bundlePath: "/Users/example/dist/CoreGuardApp.app",
+                isTerminated: false
+            ),
+            SingleInstanceGuard.RunningAppDescriptor(
+                pid: 3300,
+                bundlePath: "/Applications/CoreGuardApp.app",
+                isTerminated: false
+            ),
+            SingleInstanceGuard.RunningAppDescriptor(
+                pid: currentPID,
+                bundlePath: "/Users/example/Other/CoreGuardApp.app",
+                isTerminated: false
+            ),
+        ]
+        let selected = SingleInstanceGuard.selectPrimaryInstance(from: devAndInstalled, currentPID: currentPID)
+        #expect(selected?.pid == 3300)
+        #expect(selected?.bundlePath == "/Applications/CoreGuardApp.app")
+    }
 }

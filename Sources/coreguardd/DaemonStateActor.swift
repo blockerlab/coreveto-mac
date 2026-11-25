@@ -75,6 +75,8 @@ public actor DaemonStateActor {
     private var recentKeywordTermPIDs: [pid_t: Date] = [:]
     private var latestCaptiveGraceActive: Bool = false
     private var latestCaptiveGraceRemainingSeconds: TimeInterval? = nil
+    private let updateManager: AppUpdateManager
+    private let updateInstallHandler: (@Sendable () async throws -> ReleaseManifest)?
     private let uninstallHandler: (@Sendable () async -> Void)?
 
     public init(
@@ -91,6 +93,8 @@ public actor DaemonStateActor {
         enableAgentWatchdog: Bool? = nil,
         enableDoHBypassAutoSync: Bool? = nil,
         enableFileTamperWatcher: Bool = true,
+        updateManager: AppUpdateManager? = nil,
+        updateInstallHandler: (@Sendable () async throws -> ReleaseManifest)? = nil,
         uninstallHandler: (@Sendable () async -> Void)? = nil
     ) throws {
         let stateDirURL = URL(fileURLWithPath: stateDirectoryPath, isDirectory: true)
@@ -120,6 +124,8 @@ public actor DaemonStateActor {
         self.fileFlags = resolvedFileFlags
         self.enableAgentWatchdog = enableAgentWatchdog ?? isProductionRoot
         self.enableDoHBypassAutoSync = enableDoHBypassAutoSync ?? isProductionRoot
+        self.updateManager = updateManager ?? AppUpdateManager(fetcher: remoteURLFetcher)
+        self.updateInstallHandler = updateInstallHandler
         self.uninstallHandler = uninstallHandler
 
         try FileManager.default.createDirectory(
@@ -790,6 +796,30 @@ public actor DaemonStateActor {
                 ? "Verified and locked all protected apps & folders."
                 : "Protection re-checked with \(errCount) macOS permission error(s) — grant Full Disk Access / App Management below."
             return .actionApplied(message: message, snapshot: makeSnapshot(at: now))
+
+        case .checkForAppUpdates:
+            let status = await updateManager.checkForUpdates(currentVersion: Self.version, at: now)
+            return .appUpdateStatus(status)
+
+        case .installVerifiedAppUpdate:
+            do {
+                let manifest: ReleaseManifest
+                if let updateInstallHandler {
+                    manifest = try await updateInstallHandler()
+                } else {
+                    let manager = DaemonLifecycleManager(environment: .production)
+                    manifest = try await updateManager.downloadAndInstallVerifiedUpdate(lifecycle: manager)
+                }
+                engine.recordEnforcementEvent(
+                    summary: "Installed verified CoreGuard update v\(manifest.version) cleanly (TCC permissions preserved).",
+                    at: now
+                )
+                try? persistCurrentState()
+                let msg = "Verified CoreGuard v\(manifest.version) installed. Relaunch CoreGuard to finish switching the UI."
+                return .appUpdateInstalled(newVersion: manifest.version, message: msg)
+            } catch {
+                return .error(message: "Update installation failed: \(error.localizedDescription)")
+            }
 
         case .executeUninstall:
             guard engine.isUninstallAuthorized else {

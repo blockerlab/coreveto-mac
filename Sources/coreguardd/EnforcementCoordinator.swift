@@ -317,12 +317,20 @@ public actor EnforcementCoordinator {
 
         if environment.requiresRootForSystemPaths {
             let appRecordURL = URL(fileURLWithPath: CoreGuardPaths.installedAppExecutableRecordPath)
+            let signerKeychainURL = URL(fileURLWithPath: CoreGuardPaths.localSignerKeychainPath)
+            let signerPasswordURL = URL(fileURLWithPath: CoreGuardPaths.localSignerPasswordPath)
             let installedAppURL = DaemonLifecycleManager.resolveInstalledAppBundleURL(fromRecordURL: appRecordURL)
             if config.shields.daemonProtectionEnabled {
                 try? fileFlags.setSystemImmutable(true, at: URL(fileURLWithPath: CoreGuardPaths.daemonBinaryPath))
                 try? fileFlags.setSystemImmutable(true, at: URL(fileURLWithPath: CoreGuardPaths.launchDaemonPlistPath))
                 try? fileFlags.setSystemImmutable(true, at: URL(fileURLWithPath: CoreGuardPaths.launchAgentPlistPath))
                 try? fileFlags.setSystemImmutable(true, at: appRecordURL)
+                if FileManager.default.fileExists(atPath: signerKeychainURL.path) {
+                    try? fileFlags.setSystemImmutable(true, at: signerKeychainURL)
+                }
+                if FileManager.default.fileExists(atPath: signerPasswordURL.path) {
+                    try? fileFlags.setSystemImmutable(true, at: signerPasswordURL)
+                }
                 if let installedAppURL, FileManager.default.fileExists(atPath: installedAppURL.path) {
                     DaemonLifecycleManager.setCoreGuardAppBundleImmutable(
                         config.hasActiveRestrictions,
@@ -330,8 +338,12 @@ public actor EnforcementCoordinator {
                         using: fileFlags
                     )
                 }
-            } else if let installedAppURL {
-                DaemonLifecycleManager.setCoreGuardAppBundleImmutable(false, at: installedAppURL, using: fileFlags)
+            } else {
+                try? fileFlags.setSystemImmutable(false, at: signerKeychainURL)
+                try? fileFlags.setSystemImmutable(false, at: signerPasswordURL)
+                if let installedAppURL {
+                    DaemonLifecycleManager.setCoreGuardAppBundleImmutable(false, at: installedAppURL, using: fileFlags)
+                }
             }
         }
 

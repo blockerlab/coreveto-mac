@@ -97,6 +97,35 @@ struct MenuBarPopoverView: View {
             }
             .buttonStyle(.borderedProminent)
 
+            if viewModel.isConnectedToDaemon {
+                Button {
+                    Task {
+                        if viewModel.appUpdateStatus?.updateAvailable == true {
+                            openDashboard()
+                        } else {
+                            await viewModel.checkForUpdates()
+                        }
+                    }
+                } label: {
+                    if let latest = viewModel.appUpdateStatus?.latestVersion,
+                       viewModel.appUpdateStatus?.updateAvailable == true
+                    {
+                        Label("Update Available (v\(latest))", systemImage: "arrow.down.circle.fill")
+                            .font(.caption)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Label(
+                            viewModel.isCheckingForUpdates ? "Checking for Updates..." : "Check for Updates (v\(CoreGuardPaths.daemonVersion))",
+                            systemImage: "arrow.down.circle"
+                        )
+                        .font(.caption)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(viewModel.isCheckingForUpdates || viewModel.isInstallingAppUpdate)
+            }
+
             Button {
                 for window in NSApplication.shared.windows where window.canBecomeMain {
                     window.close()

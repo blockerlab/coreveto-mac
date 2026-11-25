@@ -9,6 +9,10 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 18) {
                 heroCard
 
+                if shouldShowUpdateCard {
+                    updateBannerCard
+                }
+
                 if viewModel.isConnectedToDaemon && (!viewModel.daemonHasFullDiskAccess || !viewModel.accessibilityGranted) {
                     permissionsChecklistCard
                 }
@@ -150,13 +154,90 @@ struct DashboardView: View {
 
             Spacer()
 
-            Button("Quick Setup & Recommended Hardening...") {
-                viewModel.showQuickSetupSheet = true
+            VStack(alignment: .trailing, spacing: 8) {
+                Button("Quick Setup & Recommended Hardening...") {
+                    viewModel.showQuickSetupSheet = true
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(viewModel.isBusy)
+
+                HStack(spacing: 8) {
+                    Text("v\(CoreGuardPaths.daemonVersion)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                    Button {
+                        Task { await viewModel.checkForUpdates() }
+                    } label: {
+                        if viewModel.isCheckingForUpdates {
+                            Label("Checking...", systemImage: "arrow.triangle.2.circlepath")
+                        } else {
+                            Label("Check for Updates", systemImage: "arrow.down.circle")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(viewModel.isCheckingForUpdates || viewModel.isInstallingAppUpdate)
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(viewModel.isBusy)
         }
         .padding(.vertical, 4)
+    }
+
+    private var shouldShowUpdateCard: Bool {
+        viewModel.appUpdateStatus?.updateAvailable == true
+            || viewModel.appUpdateMessage != nil
+            || viewModel.pendingAppRelaunchVersion != nil
+    }
+
+    private var updateBannerCard: some View {
+        GroupBox {
+            HStack(alignment: .center, spacing: 14) {
+                Image(systemName: viewModel.pendingAppRelaunchVersion != nil ? "checkmark.circle.fill" : "arrow.down.app.fill")
+                    .font(.title2)
+                    .foregroundStyle(viewModel.pendingAppRelaunchVersion != nil ? .green : .blue)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    if let newVer = viewModel.pendingAppRelaunchVersion {
+                        Text("CoreGuard v\(newVer) Installed")
+                            .font(.headline)
+                    } else if viewModel.appUpdateStatus?.updateAvailable == true,
+                              let latest = viewModel.appUpdateStatus?.latestVersion
+                    {
+                        Text("Update Available: CoreGuard v\(latest)")
+                            .font(.headline)
+                    } else {
+                        Text("Software Update Status")
+                            .font(.headline)
+                    }
+
+                    Text(viewModel.appUpdateMessage ?? "Ed25519-verified universal updates upgrade cleanly without resetting macOS permissions.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if let newVer = viewModel.pendingAppRelaunchVersion {
+                    Button("Relaunch CoreGuard v\(newVer)") {
+                        viewModel.relaunchInstalledApp()
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else if viewModel.appUpdateStatus?.updateAvailable == true {
+                    Button(viewModel.isInstallingAppUpdate ? "Installing Update..." : "Install Verified Update") {
+                        Task { await viewModel.installVerifiedUpdate() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(viewModel.isInstallingAppUpdate)
+                } else {
+                    Button("Check Again") {
+                        Task { await viewModel.checkForUpdates() }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(viewModel.isCheckingForUpdates)
+                }
+            }
+            .padding(.vertical, 4)
+        }
     }
 
     private var permissionsChecklistCard: some View {

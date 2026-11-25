@@ -108,7 +108,38 @@ public enum DaemonRequest: Codable, Equatable, Sendable {
     case revealProfileRemovalPasscodes(overridePasscode: String?)
     case importBackup(CoreGuardBackupPayload)
     case reapplyResourceProtector
+    case checkForAppUpdates
+    case installVerifiedAppUpdate
     case executeUninstall
+}
+
+/// Verified update check metadata returned by `coreguardd`.
+public struct AppUpdateStatus: Codable, Equatable, Sendable {
+    public let currentVersion: String
+    public let latestVersion: String?
+    public let updateAvailable: Bool
+    public let publishedAtISO8601: String?
+    public let releasePageURL: String?
+    public let checkedAt: Date
+    public let errorMessage: String?
+
+    public init(
+        currentVersion: String,
+        latestVersion: String?,
+        updateAvailable: Bool,
+        publishedAtISO8601: String? = nil,
+        releasePageURL: String? = nil,
+        checkedAt: Date = Date(),
+        errorMessage: String? = nil
+    ) {
+        self.currentVersion = currentVersion
+        self.latestVersion = latestVersion
+        self.updateAvailable = updateAvailable
+        self.publishedAtISO8601 = publishedAtISO8601
+        self.releasePageURL = releasePageURL
+        self.checkedAt = checkedAt
+        self.errorMessage = errorMessage
+    }
 }
 
 /// Codable transport DTO mirroring `PolicyAction` across the Unix socket boundary.
@@ -462,6 +493,8 @@ public enum DaemonResponse: Codable, Equatable, Sendable {
     case mobileConfigExported(MobileConfigExportPayload, snapshot: DaemonSnapshot)
     case profilePasscodesRevealed(RevealedProfilePasscodes, snapshot: DaemonSnapshot)
     case remoteBlocklistBundle(RemoteBlocklistBundle, snapshot: DaemonSnapshot)
+    case appUpdateStatus(AppUpdateStatus)
+    case appUpdateInstalled(newVersion: String, message: String)
     case noOp(snapshot: DaemonSnapshot)
     case error(message: String)
 }

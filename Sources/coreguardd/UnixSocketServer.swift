@@ -1,6 +1,7 @@
 import CorePolicy
 import Darwin
 import Foundation
+import os
 import OSLog
 import Security
 
@@ -23,9 +24,26 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
         "com.blockerlab.coreguard.app",
     ]
 
+    private struct AuthCacheKey: Hashable, Sendable {
+        let pid: pid_t
+        let startSec: UInt64
+        let startUsec: UInt64
+        let path: String
+    }
+
+    private struct AuthCacheEntry: Sendable {
+        let expiresAt: Date
+        let fileInode: UInt64
+        let fileMtime: TimeInterval
+        let recordMtime: TimeInterval
+    }
+
+    private static let authCacheTTLSeconds: TimeInterval = 15
+
     private let selfPID: pid_t
     private let installedAppRecordURL: URL?
     private let daemonTeamID: String?
+    private let authorizedPeerCache = OSAllocatedUnfairLock<[AuthCacheKey: AuthCacheEntry]>(initialState: [:])
 
     public init(
         selfPID: pid_t = getpid(),
@@ -34,6 +52,34 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
         self.selfPID = selfPID
         self.installedAppRecordURL = installedAppRecordURL
         self.daemonTeamID = Self.inspectRunningPIDCodeSignature(pid: selfPID)?.teamIdentifier
+    }
+
+    private static func processStartTime(pid: pid_t) -> (UInt64, UInt64)? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else {
+            return nil
+        }
+        return (UInt64(info.pbi_start_tvsec), UInt64(info.pbi_start_tvusec))
+    }
+
+    private static func fileStamp(atPath path: String) -> (inode: UInt64, mtime: TimeInterval)? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+        else {
+            return nil
+        }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return (inode, mtime)
+    }
+
+    private func recordMtime() -> TimeInterval {
+        guard let recordURL = installedAppRecordURL,
+              let stamp = Self.fileStamp(atPath: recordURL.path)
+        else {
+            return -1
+        }
+        return stamp.mtime
     }
 
     public static func isTeamIdentifierAuthorized(daemonTeamID: String?, clientTeamID: String?) -> Bool {
@@ -71,6 +117,30 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
 
         guard !AppBundleInspector.isTransientDownloadLocation(peerPath) else {
             return .denied("Refusing IPC connection from transient location: \(peerPath)")
+        }
+
+        let startTime = Self.processStartTime(pid: peerPID)
+        let binaryStamp = Self.fileStamp(atPath: peerPath)
+        let currentRecordMtime = recordMtime()
+        let cacheKey = startTime.map { AuthCacheKey(pid: peerPID, startSec: $0.0, startUsec: $0.1, path: peerPath) }
+        let now = Date()
+
+        if let cacheKey, let binaryStamp {
+            let cachedHit = authorizedPeerCache.withLock { cache -> Bool in
+                guard let entry = cache[cacheKey] else { return false }
+                if entry.expiresAt > now,
+                   entry.fileInode == binaryStamp.inode,
+                   entry.fileMtime == binaryStamp.mtime,
+                   entry.recordMtime == currentRecordMtime
+                {
+                    return true
+                }
+                cache.removeValue(forKey: cacheKey)
+                return false
+            }
+            if cachedHit {
+                return .authorized(peerPID)
+            }
         }
 
         guard let sigInfo = Self.inspectRunningPIDCodeSignature(pid: peerPID) else {
@@ -138,6 +208,19 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
 
         if authorizedViaOnDiskRebuild {
             Self.logger.notice("Authorizing updated on-disk CoreGuardApp for transition PID \(peerPID)")
+        } else if let cacheKey, let binaryStamp {
+            let entry = AuthCacheEntry(
+                expiresAt: now.addingTimeInterval(Self.authCacheTTLSeconds),
+                fileInode: binaryStamp.inode,
+                fileMtime: binaryStamp.mtime,
+                recordMtime: currentRecordMtime
+            )
+            authorizedPeerCache.withLock { cache in
+                if cache.count >= 32 {
+                    cache = cache.filter { $0.value.expiresAt > now }
+                }
+                cache[cacheKey] = entry
+            }
         }
 
         return .authorized(peerPID)

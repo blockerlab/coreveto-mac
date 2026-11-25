@@ -8,6 +8,7 @@ private struct DaemonLaunchOptions {
     enum Mode {
         case daemon
         case install(sourcePath: String?)
+        case upgrade(bundlePath: String, signaturePath: String?)
     }
 
     let mode: Mode
@@ -19,6 +20,8 @@ private struct DaemonLaunchOptions {
         var stateDir = environment["COREGUARD_STATE_DIR"] ?? CoreGuardPaths.stateDirectoryPath
         var isInstall = false
         var sourcePath: String?
+        var upgradeBundlePath: String?
+        var upgradeSignaturePath: String?
 
         var index = 1
         while index < arguments.count {
@@ -28,6 +31,12 @@ private struct DaemonLaunchOptions {
                 index += 1
             } else if arg == "--source", index + 1 < arguments.count {
                 sourcePath = arguments[index + 1]
+                index += 2
+            } else if arg == "--upgrade-from-bundle", index + 1 < arguments.count {
+                upgradeBundlePath = arguments[index + 1]
+                index += 2
+            } else if arg == "--signature", index + 1 < arguments.count {
+                upgradeSignaturePath = arguments[index + 1]
                 index += 2
             } else if arg == "--socket", index + 1 < arguments.count {
                 socketPath = arguments[index + 1]
@@ -40,8 +49,17 @@ private struct DaemonLaunchOptions {
             }
         }
 
+        let mode: Mode
+        if let upgradeBundlePath {
+            mode = .upgrade(bundlePath: upgradeBundlePath, signaturePath: upgradeSignaturePath)
+        } else if isInstall {
+            mode = .install(sourcePath: sourcePath)
+        } else {
+            mode = .daemon
+        }
+
         return DaemonLaunchOptions(
-            mode: isInstall ? .install(sourcePath: sourcePath) : .daemon,
+            mode: mode,
             socketPath: socketPath,
             stateDirectoryPath: stateDir
         )
@@ -103,12 +121,49 @@ struct CoreGuardDaemonMain {
             }
         }
 
+        if case let .upgrade(bundlePath, signaturePath) = options.mode {
+            do {
+                let bundleURL = URL(fileURLWithPath: bundlePath, isDirectory: true)
+                let resolvedSigURL = signaturePath.map { URL(fileURLWithPath: $0, isDirectory: false) }
+                    ?? bundleURL.deletingLastPathComponent().appendingPathComponent("ReleaseSignature.json", isDirectory: false)
+                let manager = DaemonLifecycleManager(environment: .production)
+                let manifest = try manager.upgradeFromVerifiedBundle(
+                    stagedAppBundleURL: bundleURL,
+                    signatureFileURL: resolvedSigURL
+                )
+                logger.notice("Upgraded CoreGuard cleanly to verified v\(manifest.version, privacy: .public).")
+                print("CoreGuard upgraded to v\(manifest.version).")
+                Foundation.exit(EXIT_SUCCESS)
+            } catch {
+                logger.fault("Verified upgrade failed: \(error.localizedDescription, privacy: .public)")
+                fputs("coreguardd upgrade error: \(error.localizedDescription)\n", stderr)
+                Foundation.exit(EXIT_FAILURE)
+            }
+        }
+
         do {
             let shutdownBox = OSAllocatedUnfairLock<ShutdownSignalCoordinator?>(initialState: nil)
             let isProductionPaths = options.stateDirectoryPath == CoreGuardPaths.stateDirectoryPath
+            let updateManager = AppUpdateManager()
 
             let stateActor = try DaemonStateActor(
                 stateDirectoryPath: options.stateDirectoryPath,
+                updateManager: updateManager,
+                updateInstallHandler: {
+                    let manager = DaemonLifecycleManager(environment: .production)
+                    let manifest = try await updateManager.downloadAndInstallVerifiedUpdate(lifecycle: manager)
+                    if isProductionPaths && Darwin.geteuid() == 0 {
+                        // Delay daemon restart slightly so UnixSocketServer finishes flushing `.appUpdateInstalled`.
+                        Task.detached {
+                            try? await Task.sleep(for: .milliseconds(450))
+                            let proc = Process()
+                            proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                            proc.arguments = ["kickstart", "-k", "system/\(CoreGuardPaths.launchDaemonLabel)"]
+                            try? proc.run()
+                        }
+                    }
+                    return manifest
+                },
                 uninstallHandler: {
                     logger.notice("Authorized uninstall executing self-cleanup and removal.")
                     if isProductionPaths && Darwin.geteuid() == 0 {

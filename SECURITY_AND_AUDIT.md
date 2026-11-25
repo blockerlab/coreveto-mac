@@ -21,7 +21,7 @@ bash ./scripts/audit-source.sh
    - User-chosen Filtering DNS-over-HTTPS resolvers (CleanBrowsing, Cloudflare Family, AdGuard Family, Mullvad Family, Control D, NextDNS)
    - Apple's captive portal probe (`https://captive.apple.com/hotspot-detect.html`)
    - Official Chrome Web Store, Microsoft Edge Add-ons, and Mozilla AMO extension update endpoints
-   - Optional HaGeZi DoH server IP feed & user-configured GitLab plain-text blocklist feed
+   - Optional HaGeZi DoH server IP feed, user-configured GitLab plain-text blocklist feed, and official GitLab release metadata/archives (`https://gitlab.com/blockerguy/coreguard-mac/-/releases/permalink/latest/downloads/*`, verified with Ed25519 + SHA-256)
 4. **Code-Signature & SHA-256 Verification:** Prints the exact `CDHash`, signing certificate authority, Hardened Runtime flag, and SHA-256 binary digests.
 
 ---
@@ -33,9 +33,10 @@ bash ./scripts/audit-source.sh
 
 ---
 
-## 3. Open-Source Anti-Bypass Architecture
+## 3. Open-Source Anti-Bypass & Zero-Cost Signing Architecture
 
-Even with public source code on GitLab, CoreGuard prevents impulsive self-compile bypasses during an active locked session:
-1. **Certificate-Pinned In-Place Upgrades (`DaemonLifecycleManager`):** While `daemonProtectionEnabled` and active restrictions are locked, `--install` verifies the X.509 leaf certificate SHA-256 fingerprint (and Apple Team ID when present) of the incoming binary against `/Library/PrivilegedHelperTools/coreguardd`. A locally modified self-compiled fork cannot overwrite an official signed release until Uninstall is unlocked via Cooldown.
-2. **Hardened Runtime (`--options runtime`) & Socket Authentication (`UnixSocketServer`):** Blocks `DYLD_INSERT_LIBRARIES` process injection and verifies connecting `CoreGuardApp` code signatures and `CDHash` over `LOCAL_PEERPID`.
-3. **Immutable Filesystem & Administrative Shields:** Protects active plists, binaries, and `/etc/sudoers.d/coreguard` with `SF_IMMUTABLE` (`chflags schg`), with optional **Temporary Standard-User Lock** to block macOS Administrator GUI overrides during active shields.
+Even with public source code on GitLab and no \$99/yr Apple Developer ID, CoreGuard prevents impulsive self-compile bypasses during an active locked session while eliminating TCC permission resets:
+1. **Ed25519 Release Manifest Pinning (`ReleaseSignatureVerifier`):** Every official release ships `ReleaseSignature.json` signed offline with Ed25519 key ID `blockerguy-release-2026-v1` (pinned public key `WsTJQlC4j1Hb8j+stvGFooK0AB3jOqNTgkAfV7LXxx0=`). Locked-state upgrades (`--upgrade-from-bundle` or in-app **Install Verified Update**) verify the signature, both universal Mach-O SHA-256 digests, and `incomingVersion >= currentVersion` anti-downgrade ordering, rejecting unverified local forks.
+2. **Per-Machine Root-Protected TCC Continuity (`LocalMachineSigner`):** When installing an ad-hoc open-source build on your Mac, `coreguardd` provisions a unique local `"CoreGuard Local Machine Signer"` certificate trusted in `/Library/Keychains/System.keychain` with its private key locked in `/Library/Application Support/CoreGuard/local-signer.keychain-db` (`0600 root:wheel`, `chflags schg`). Future Ed25519-verified updates are re-signed with that same per-machine certificate so macOS preserves **Accessibility**, **Full Disk Access**, and **App Management** without resetting permissions (paid Apple Developer ID builds skip this automatically).
+3. **Hardened Runtime (`--options runtime`) & Socket Authentication (`UnixSocketServer`):** Blocks `DYLD_INSERT_LIBRARIES` process injection and verifies connecting `CoreGuardApp` code signatures and `CDHash` over `LOCAL_PEERPID`.
+4. **Immutable Filesystem & Administrative Shields:** Protects active plists, binaries, `/etc/sudoers.d/coreguard`, and the local-signer keychain with `SF_IMMUTABLE` (`chflags schg`), with optional **Temporary Standard-User Lock** to block macOS Administrator GUI overrides during active shields.

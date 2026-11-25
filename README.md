@@ -36,13 +36,26 @@ Like its Android counterpart ([CoreDPC](https://gitlab.com/blockerguy/coredpc)),
 
 ## Installation
 
-### Option 1: Install Latest Release from GitLab (Recommended)
+### Option 1: Install or Upgrade Without Gatekeeper Warnings (Recommended)
 ```bash
 curl -fsSL https://gitlab.com/blockerguy/coreguard-mac/-/raw/main/scripts/install-from-gitlab.sh | bash
 ```
-*(Downloads the latest release archive, verifies `SHA256SUMS.txt`, installs to `/Applications/CoreGuardApp.app`, and opens CoreGuard.)*
+*(Downloads the latest universal Apple Silicon + Intel `arm64`/`x86_64` archive, verifies `SHA256SUMS.txt` and `ReleaseSignature.json`, performs an in-place verified upgrade if `coreguardd` is already active, or installs cleanly to `/Applications/CoreGuardApp.app` without browser Gatekeeper quarantine.)*
 
-### Option 2: Audit & Build From Source (Xcode Command Line Tools / Swift 6+)
+### Option 2: Homebrew Cask
+```bash
+brew install --cask --no-quarantine https://gitlab.com/blockerguy/coreguard-mac/-/raw/main/Casks/coreguard.rb
+```
+
+### Option 3: Manual DMG Download & Verification
+1. Download `CoreGuard-macOS.dmg` from the [GitLab Releases](https://gitlab.com/blockerguy/coreguard-mac/-/releases) page and drag **CoreGuardApp.app** into **Applications**.
+2. Because this \$0 open-source release is ad-hoc signed rather than Apple Notarized (\$99/yr Developer ID), macOS attaches `com.apple.quarantine` to browser downloads. Clear it once before launching:
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/CoreGuardApp.app
+   ```
+3. After enabling **OS Protection**, CoreGuard provisions a local per-machine Keychain signing identity and verifies all future **Check for Updates** upgrades offline via **Ed25519**, so updates work while locked without resetting **Accessibility**, **Full Disk Access**, or **App Management** permissions.
+
+### Option 4: Audit & Build From Source (Xcode Command Line Tools / Swift 6+)
 ```bash
 git clone https://gitlab.com/blockerguy/coreguard-mac.git
 cd coreguard-mac

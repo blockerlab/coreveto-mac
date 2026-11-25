@@ -155,6 +155,11 @@ public final class CoreGuardViewModel {
     public var latestTriggeredBlockNotification: BlockedEventRecord?
     public private(set) var isInstallingOSProtection: Bool = false
     public private(set) var isExecutingUninstall: Bool = false
+    public private(set) var appUpdateStatus: AppUpdateStatus?
+    public private(set) var isCheckingForUpdates: Bool = false
+    public private(set) var isInstallingAppUpdate: Bool = false
+    public private(set) var appUpdateMessage: String?
+    public private(set) var pendingAppRelaunchVersion: String?
 
     public var statusBannerMessage: String?
     public var errorBannerMessage: String?
@@ -1263,6 +1268,46 @@ public final class CoreGuardViewModel {
         }
     }
 
+    public func checkForUpdates() async {
+        guard isConnectedToDaemon else {
+            errorBannerMessage = "Enable or start CoreGuard OS Protection first so coreguardd can verify releases securely."
+            return
+        }
+        isCheckingForUpdates = true
+        errorBannerMessage = nil
+        defer { isCheckingForUpdates = false }
+
+        do {
+            let response = try await client.send(.checkForAppUpdates)
+            applyResponse(response)
+        } catch {
+            appUpdateMessage = "Update check failed: \(error.localizedDescription)"
+        }
+    }
+
+    public func installVerifiedUpdate() async {
+        guard isConnectedToDaemon else {
+            errorBannerMessage = "Enable or start CoreGuard OS Protection first to install verified updates."
+            return
+        }
+        isInstallingAppUpdate = true
+        errorBannerMessage = nil
+        appUpdateMessage = nil
+        defer { isInstallingAppUpdate = false }
+
+        do {
+            let response = try await client.send(.installVerifiedAppUpdate)
+            applyResponse(response)
+        } catch {
+            errorBannerMessage = error.localizedDescription
+            appUpdateMessage = error.localizedDescription
+        }
+    }
+
+    public func relaunchInstalledApp() {
+        checkAndAutoRelaunchIfBinaryUpdatedOnDisk(force: true)
+    }
+
     private func cleanupAllTemporaryExports() {
         for (_, url) in temporaryExportURLs {
             try? FileManager.default.removeItem(at: url)
@@ -1294,6 +1339,24 @@ public final class CoreGuardViewModel {
         case let .remoteBlocklistBundle(bundle, snapshot):
             cachedRemoteBundle = bundle
             applySnapshot(snapshot)
+        case let .appUpdateStatus(status):
+            appUpdateStatus = status
+            if let errorMsg = status.errorMessage {
+                appUpdateMessage = errorMsg
+            } else if status.updateAvailable, let latest = status.latestVersion {
+                appUpdateMessage = "Verified CoreGuard v\(latest) is available (Ed25519 signed; keeps permissions & locks)."
+            } else if let latest = status.latestVersion {
+                appUpdateMessage = "You are on the latest verified version (v\(latest))."
+            }
+        case let .appUpdateInstalled(newVersion, message):
+            pendingAppRelaunchVersion = newVersion
+            appUpdateStatus = AppUpdateStatus(
+                currentVersion: newVersion,
+                latestVersion: newVersion,
+                updateAvailable: false
+            )
+            appUpdateMessage = message
+            statusBannerMessage = message
         case let .noOp(snapshot):
             applySnapshot(snapshot)
             statusBannerMessage = "No policy changes required."
@@ -1348,7 +1411,13 @@ public final class CoreGuardViewModel {
         isRelaunchingUpdatedApp = true
         let launcher = Process()
         launcher.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        launcher.arguments = ["-n", Bundle.main.bundleURL.path]
+        launcher.arguments = [
+            "-n",
+            Bundle.main.bundleURL.path,
+            "--args",
+            "--relaunch-from-pid",
+            "\(ProcessInfo.processInfo.processIdentifier)",
+        ]
         try? launcher.run()
         NSApplication.shared.terminate(nil)
     }

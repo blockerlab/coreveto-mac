@@ -1,0 +1,31 @@
+cask "coreguard" do
+  version "1.0.1"
+  sha256 :no_check # Updated automatically per tagged GitLab release in SHA256SUMS.txt
+
+  url "https://gitlab.com/blockerguy/coreguard-mac/-/releases/v#{version}/downloads/CoreGuard-macOS.zip"
+  name "CoreGuard"
+  desc "Tamper-resistant self-control, DNS/PF firewall, keyword filter, and Settings locker"
+  homepage "https://gitlab.com/blockerguy/coreguard-mac"
+
+  depends_on macos: ">= :sonoma"
+
+  app "CoreGuardApp.app"
+
+  postflight do
+    system_command "/usr/bin/xattr",
+                   args: ["-dr", "com.apple.quarantine", "#{appdir}/CoreGuardApp.app"],
+                   sudo: false
+  end
+
+  caveats <<~EOS
+    CoreGuard is open-source software signed with Hardened Runtime + Ed25519
+    release manifest verification (no paid Apple Developer ID).
+    If installing via Homebrew without --no-quarantine, postflight clears
+    quarantine automatically; or install/upgrade directly with:
+      curl -fsSL https://gitlab.com/blockerguy/coreguard-mac/-/raw/main/scripts/install-from-gitlab.sh | bash
+
+    On first launch, enable OS Protection inside CoreGuard to provision a local
+    per-machine signing identity so future in-app updates never reset Accessibility,
+    Full Disk Access, or App Management permissions.
+  EOS
+end

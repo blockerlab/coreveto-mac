@@ -27,7 +27,9 @@ if [[ "$MODE" == "source-build" ]]; then
   bash ./scripts/audit-source.sh
   echo "Building CoreGuardApp.app (--release)..."
   swift package --disable-sandbox plugin --allow-writing-to-package-directory package-app -- --release
-  rm -rf "$INSTALL_DEST"
+  if [[ -d "$INSTALL_DEST" ]]; then
+    rm -rf "$INSTALL_DEST"
+  fi
   cp -R "dist/CoreGuardApp.app" "$INSTALL_DEST"
 else
   WORK_DIR="$(mktemp -d)"
@@ -44,8 +46,15 @@ else
   xattr -dr com.apple.quarantine "$WORK_DIR/extracted/CoreGuardApp.app" 2>/dev/null || true
   codesign --verify --deep --strict "$WORK_DIR/extracted/CoreGuardApp.app"
 
-  rm -rf "$INSTALL_DEST"
-  cp -R "$WORK_DIR/extracted/CoreGuardApp.app" "$INSTALL_DEST"
+  if [[ -x "/Library/PrivilegedHelperTools/coreguardd" && -f "$WORK_DIR/extracted/ReleaseSignature.json" ]]; then
+    echo "Existing CoreGuard daemon detected — running Ed25519-verified upgrade (preserves locks & TCC permissions)..."
+    sudo /Library/PrivilegedHelperTools/coreguardd \
+      --upgrade-from-bundle "$WORK_DIR/extracted/CoreGuardApp.app" \
+      --signature "$WORK_DIR/extracted/ReleaseSignature.json"
+  else
+    rm -rf "$INSTALL_DEST"
+    cp -R "$WORK_DIR/extracted/CoreGuardApp.app" "$INSTALL_DEST"
+  fi
 fi
 
 echo "Installed CoreGuard to $INSTALL_DEST"

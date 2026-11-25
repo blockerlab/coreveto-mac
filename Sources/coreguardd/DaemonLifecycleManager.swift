@@ -89,6 +89,8 @@ public struct InstallEnvironment: Sendable {
     public let launchAgentPlistURL: URL
     public let stateDirectoryURL: URL
     public let installedAppRecordURL: URL
+    public let localSignerKeychainURL: URL
+    public let localSignerPasswordURL: URL
     public let logsDirectoryURL: URL
     public let socketURL: URL
     public let enforcementEnvironment: EnforcementEnvironment
@@ -102,6 +104,8 @@ public struct InstallEnvironment: Sendable {
         launchAgentPlistURL: URL,
         stateDirectoryURL: URL,
         installedAppRecordURL: URL? = nil,
+        localSignerKeychainURL: URL? = nil,
+        localSignerPasswordURL: URL? = nil,
         logsDirectoryURL: URL,
         socketURL: URL,
         enforcementEnvironment: EnforcementEnvironment,
@@ -115,6 +119,10 @@ public struct InstallEnvironment: Sendable {
         self.stateDirectoryURL = stateDirectoryURL
         self.installedAppRecordURL = installedAppRecordURL
             ?? stateDirectoryURL.appendingPathComponent("installed-app-path.txt", isDirectory: false)
+        self.localSignerKeychainURL = localSignerKeychainURL
+            ?? stateDirectoryURL.appendingPathComponent("local-signer.keychain-db", isDirectory: false)
+        self.localSignerPasswordURL = localSignerPasswordURL
+            ?? stateDirectoryURL.appendingPathComponent("local-signer.keychain-pass", isDirectory: false)
         self.logsDirectoryURL = logsDirectoryURL
         self.socketURL = socketURL
         self.enforcementEnvironment = enforcementEnvironment
@@ -131,6 +139,8 @@ public struct InstallEnvironment: Sendable {
             launchAgentPlistURL: URL(fileURLWithPath: CoreGuardPaths.launchAgentPlistPath),
             stateDirectoryURL: stateDir,
             installedAppRecordURL: URL(fileURLWithPath: CoreGuardPaths.installedAppExecutableRecordPath),
+            localSignerKeychainURL: URL(fileURLWithPath: CoreGuardPaths.localSignerKeychainPath),
+            localSignerPasswordURL: URL(fileURLWithPath: CoreGuardPaths.localSignerPasswordPath),
             logsDirectoryURL: URL(fileURLWithPath: CoreGuardPaths.logsDirectoryPath, isDirectory: true),
             socketURL: URL(fileURLWithPath: CoreGuardPaths.socketPath),
             enforcementEnvironment: .production(stateDirectoryURL: stateDir),
@@ -148,6 +158,8 @@ public struct InstallEnvironment: Sendable {
             launchAgentPlistURL: rootURL.appendingPathComponent("Library/LaunchAgents/com.blockerlab.coreguard.agent.plist"),
             stateDirectoryURL: stateDir,
             installedAppRecordURL: stateDir.appendingPathComponent("installed-app-path.txt"),
+            localSignerKeychainURL: stateDir.appendingPathComponent("local-signer.keychain-db"),
+            localSignerPasswordURL: stateDir.appendingPathComponent("local-signer.keychain-pass"),
             logsDirectoryURL: rootURL.appendingPathComponent("Library/Logs/CoreGuard", isDirectory: true),
             socketURL: rootURL.appendingPathComponent("var/run/coreguard.sock"),
             enforcementEnvironment: .testing(rootURL: rootURL),
@@ -201,18 +213,17 @@ public struct DaemonLifecycleManager: Sendable {
     /// Generates `/Library/LaunchAgents/com.blockerlab.coreguard.agent.plist` XML data
     /// keeping `CoreGuardApp` running as a background GUI agent for Accessibility scanning.
     public func generateLaunchAgentPlist(appExecutableURL: URL) throws -> Data {
-        let logOut = environment.logsDirectoryURL.appendingPathComponent("coreguard-agent.out.log").path
-        let logErr = environment.logsDirectoryURL.appendingPathComponent("coreguard-agent.err.log").path
-
+        // Non-root Aqua session users cannot open log files under root-owned /Library/Logs/CoreGuard
+        // (which causes launchd 78: EX_CONFIG failures), so omit StandardOutPath/StandardErrorPath and
+        // let CoreGuardApp log via unified os.Logger. KeepAlive only restarts non-zero exits so a clean
+        // exit(0) when handing off to an already-running foreground GUI instance does not spin-loop.
         let plist: [String: Any] = [
             "Label": environment.agentLabel,
             "ProgramArguments": [appExecutableURL.path, "--background-agent"],
             "RunAtLoad": true,
-            "KeepAlive": true,
+            "KeepAlive": ["SuccessfulExit": false],
             "ThrottleInterval": 3,
             "LimitLoadToSessionType": "Aqua",
-            "StandardOutPath": logOut,
-            "StandardErrorPath": logErr,
         ]
 
         return try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
@@ -290,14 +301,44 @@ public struct DaemonLifecycleManager: Sendable {
         }
     }
 
+    /// Builds a `LocalMachineSigner` wired to this lifecycle manager's environment and command runner.
+    public func makeLocalMachineSigner(systemKeychainPath: String = "/Library/Keychains/System.keychain") -> LocalMachineSigner {
+        LocalMachineSigner(
+            keychainURL: environment.localSignerKeychainURL,
+            passwordFileURL: environment.localSignerPasswordURL,
+            systemKeychainPath: systemKeychainPath,
+            runner: runner,
+            fileFlags: fileFlags,
+            requiresRoot: environment.requiresRootForOwnershipAndFlags
+        )
+    }
+
+    /// Resolves `CoreGuardApp.app` from `Contents/Helpers/coreguardd`.
+    public static func resolveAppBundleURL(fromDaemonSource sourceExecutableURL: URL) -> URL? {
+        let candidate = sourceExecutableURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        guard candidate.pathExtension == "app", FileManager.default.fileExists(atPath: candidate.path) else {
+            return nil
+        }
+        return candidate
+    }
+
     /// Installs `coreguardd`, LaunchDaemon plist, LaunchAgent plist (when app bundle exists),
     /// `visudo -cf` sudoers drop-in, `chflags schg`, and bootstraps services via `launchctl bootstrap`.
-    public func install(from sourceExecutableURL: URL) throws {
+    public func install(
+        from sourceExecutableURL: URL,
+        verifiedReleaseManifest: ReleaseManifest? = nil
+    ) throws {
         guard FileManager.default.isExecutableFile(atPath: sourceExecutableURL.path) else {
             throw EnforcementError.validationFailed("Bundled daemon binary is missing or not executable at \(sourceExecutableURL.path)")
         }
 
-        try verifyUpgradeAllowedIfLocked(sourceExecutableURL: sourceExecutableURL)
+        try verifyUpgradeAllowedIfLocked(
+            sourceExecutableURL: sourceExecutableURL,
+            verifiedReleaseManifest: verifiedReleaseManifest
+        )
 
         // Unprotect existing files during upgrade before replacing.
         try? fileFlags.setSystemImmutable(false, at: environment.daemonBinaryURL)
@@ -305,8 +346,16 @@ public struct DaemonLifecycleManager: Sendable {
         try? fileFlags.setSystemImmutable(false, at: environment.launchAgentPlistURL)
         try? fileFlags.setSystemImmutable(false, at: environment.enforcementEnvironment.sudoersDropInURL)
         try? fileFlags.setSystemImmutable(false, at: environment.installedAppRecordURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.localSignerKeychainURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.localSignerPasswordURL)
         if let existingAppURL = Self.resolveInstalledAppBundleURL(fromRecordURL: environment.installedAppRecordURL) {
             Self.setCoreGuardAppBundleImmutable(false, at: existingAppURL, using: fileFlags)
+        }
+        if let sourceAppBundleURL = Self.resolveAppBundleURL(fromDaemonSource: sourceExecutableURL) {
+            Self.setCoreGuardAppBundleImmutable(false, at: sourceAppBundleURL, using: fileFlags)
+            if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
+                _ = try makeLocalMachineSigner().signAppBundleIfAdHoc(at: sourceAppBundleURL)
+            }
         }
 
         let fm = FileManager.default
@@ -361,6 +410,12 @@ public struct DaemonLifecycleManager: Sendable {
         if appExecutableURL != nil {
             try fileFlags.setSystemImmutable(true, at: environment.launchAgentPlistURL)
             try fileFlags.setSystemImmutable(true, at: environment.installedAppRecordURL)
+        }
+        if FileManager.default.fileExists(atPath: environment.localSignerKeychainURL.path) {
+            try? fileFlags.setSystemImmutable(true, at: environment.localSignerKeychainURL)
+        }
+        if FileManager.default.fileExists(atPath: environment.localSignerPasswordURL.path) {
+            try? fileFlags.setSystemImmutable(true, at: environment.localSignerPasswordURL)
         }
         try fileFlags.setSystemImmutable(true, at: environment.enforcementEnvironment.sudoersDropInURL)
 
@@ -482,6 +537,7 @@ public struct DaemonLifecycleManager: Sendable {
         try? fileFlags.setSystemImmutable(false, at: environment.daemonBinaryURL)
         try? fileFlags.setSystemImmutable(false, at: env.sudoersDropInURL)
         try? fileFlags.setSystemImmutable(false, at: environment.installedAppRecordURL)
+        makeLocalMachineSigner().removeAllLocalSignerArtifacts()
         try? fileFlags.setSystemImmutable(false, at: environment.stateDirectoryURL)
         try? fileFlags.setSystemImmutable(
             false,
@@ -560,9 +616,81 @@ public struct DaemonLifecycleManager: Sendable {
         }
     }
 
+    /// Verifies an offline Ed25519-signed release bundle (`stagedAppBundleURL` + `ReleaseSignature.json`),
+    /// re-signs ad-hoc builds with the per-machine TCC signer, atomically swaps `targetAppBundleURL`,
+    /// and updates the installed root LaunchDaemon/LaunchAgent even while shields are locked.
+    @discardableResult
+    public func upgradeFromVerifiedBundle(
+        stagedAppBundleURL: URL,
+        signatureFileURL: URL,
+        targetAppBundleURL: URL = URL(fileURLWithPath: "/Applications/CoreGuardApp.app"),
+        currentVersion: String = CoreGuardPaths.daemonVersion,
+        publicKeyBase64: String = ReleaseSignatureVerifier.officialPublicKeyBase64
+    ) throws -> ReleaseManifest {
+        let manifest = try ReleaseSignatureVerifier.verifyBundle(
+            at: stagedAppBundleURL,
+            signatureFileURL: signatureFileURL,
+            minimumVersion: currentVersion,
+            publicKeyBase64: publicKeyBase64
+        )
+
+        let fm = FileManager.default
+        Self.setCoreGuardAppBundleImmutable(false, at: targetAppBundleURL, using: fileFlags)
+        if let existingAppURL = Self.resolveInstalledAppBundleURL(fromRecordURL: environment.installedAppRecordURL),
+           existingAppURL.standardizedFileURL != targetAppBundleURL.standardizedFileURL
+        {
+            Self.setCoreGuardAppBundleImmutable(false, at: existingAppURL, using: fileFlags)
+        }
+        try? fileFlags.setSystemImmutable(false, at: environment.daemonBinaryURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.launchDaemonPlistURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.launchAgentPlistURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.installedAppRecordURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.localSignerKeychainURL)
+        try? fileFlags.setSystemImmutable(false, at: environment.localSignerPasswordURL)
+
+        let targetParent = targetAppBundleURL.deletingLastPathComponent()
+        try fm.createDirectory(at: targetParent, withIntermediateDirectories: true)
+
+        let stagingURL = targetParent.appendingPathComponent(".\(targetAppBundleURL.lastPathComponent).staging.\(UUID().uuidString)", isDirectory: true)
+        let previousURL = targetParent.appendingPathComponent(".\(targetAppBundleURL.lastPathComponent).previous.\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: stagingURL) }
+
+        try fm.copyItem(at: stagedAppBundleURL, to: stagingURL)
+        if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
+            _ = try makeLocalMachineSigner().signAppBundleIfAdHoc(at: stagingURL)
+        }
+
+        let hadExistingTarget = fm.fileExists(atPath: targetAppBundleURL.path)
+        if hadExistingTarget {
+            try fm.moveItem(at: targetAppBundleURL, to: previousURL)
+        }
+        do {
+            try fm.moveItem(at: stagingURL, to: targetAppBundleURL)
+            if hadExistingTarget, fm.fileExists(atPath: previousURL.path) {
+                try? fm.removeItem(at: previousURL)
+            }
+        } catch {
+            if hadExistingTarget, fm.fileExists(atPath: previousURL.path), !fm.fileExists(atPath: targetAppBundleURL.path) {
+                try? fm.moveItem(at: previousURL, to: targetAppBundleURL)
+            }
+            throw error
+        }
+
+        let updatedDaemonURL = targetAppBundleURL.appendingPathComponent("Contents/Helpers/coreguardd", isDirectory: false)
+        try install(from: updatedDaemonURL, verifiedReleaseManifest: manifest)
+        return manifest
+    }
+
     /// Blocks overwriting an actively locked `coreguardd` installation with an unsigned, ad-hoc-modified,
-    /// or differently-signed fork binary unless Uninstall has been authorized via Cooldown/Passcode.
-    private func verifyUpgradeAllowedIfLocked(sourceExecutableURL: URL) throws {
+    /// or differently-signed fork binary unless Uninstall has been authorized via Cooldown/Passcode
+    /// or the incoming bundle carries a valid monotonic Ed25519 official release signature.
+    private func verifyUpgradeAllowedIfLocked(
+        sourceExecutableURL: URL,
+        verifiedReleaseManifest: ReleaseManifest? = nil
+    ) throws {
+        if verifiedReleaseManifest != nil {
+            return
+        }
         let fm = FileManager.default
         guard fm.fileExists(atPath: environment.daemonBinaryURL.path) else {
             return
