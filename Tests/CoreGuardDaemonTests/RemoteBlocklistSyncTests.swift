@@ -301,4 +301,72 @@ struct RemoteBlocklistSyncTests {
         #expect(parsed.contains("adultkeyword1"))
         #expect(parsed.contains("xxx"))
     }
+
+    @Test("HTTP 429 aborts remaining feeds immediately, preserves cache, and enforces persisted backoff")
+    func remoteSyncRateLimitAndFailureBackoff() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-ratelimit-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fetcher = MockRemoteURLFetcher()
+        fetcher.responsesByFileName = [
+            "adult_domains.txt": (Data("adult-one.com\n".utf8), 200),
+            "adult_keywords.txt": (Data("adultkeyword1\n".utf8), 200),
+            "adult_url_substrings.txt": (Data("camsoda\n".utf8), 200),
+            "proxy_domains.txt": (Data("proxy-one.net\n".utf8), 200),
+            "proxy_keywords.txt": (Data("free web proxy\n".utf8), 200),
+            "proxy_url_substrings.txt": (Data("croxyproxy\n".utf8), 200),
+            "ai_nsfw_domains.txt": (Data("ai-undress.example\n".utf8), 200),
+            "ai_nsfw_keywords.txt": (Data("nudify ai\n".utf8), 200),
+            "ai_nsfw_url_substrings.txt": (Data("deepnude\n".utf8), 200),
+            "anon_viewer_domains.txt": (Data("picuki.com\n".utf8), 200),
+            "anon_viewer_url_substrings.txt": (Data("iganony\n".utf8), 200),
+            "search_engines_high_priority_domains.txt": (Data("perplexity.ai\n".utf8), 200),
+            "unmanaged_proxy_browsers.txt": (Data("com.vivaldi.browser\n".utf8), 200),
+        ]
+
+        var policy = RemoteBlocklistsPolicy(enabled: true)
+        policy.autoSyncEnabled = true
+        policy.autoSyncIntervalHours = 12
+        policy.searchEngineFeedMode = .highPriorityOnly
+
+        let manager = RemoteBlocklistSyncManager(stateDirectoryURL: root, fetcher: fetcher)
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+        _ = await manager.syncNow(for: policy, at: t0)
+
+        // Reset request log and simulate stale interval + HTTP 429 on every feed
+        fetcher.requestedURLs.removeAll()
+        for fileName in fetcher.responsesByFileName.keys {
+            fetcher.responsesByFileName[fileName] = (Data(), 429)
+        }
+
+        let tStale = t0.addingTimeInterval(13 * 3600)
+        #expect(manager.isAutoSyncDue(for: policy, at: tStale) == true)
+
+        let rateLimited = await manager.syncNow(for: policy, at: tStale)
+        // Must abort on first HTTP 429 without requesting the remaining feeds
+        #expect(fetcher.requestedURLs.count == 1)
+        #expect(rateLimited.bundle.keywords.contains("adultkeyword1"))
+        #expect(rateLimited.status.lastError?.contains("HTTP 429") == true)
+        #expect(manager.isRetryBackoffActive(at: tStale.addingTimeInterval(30)) == true)
+        #expect(manager.isAutoSyncDue(for: policy, at: tStale.addingTimeInterval(15)) == false)
+        #expect(manager.isAutoSyncDue(for: policy, at: tStale.addingTimeInterval(59 * 60)) == false)
+        #expect(manager.isAutoSyncDue(for: policy, at: tStale.addingTimeInterval(61 * 60)) == true)
+
+        // Reload from disk and verify persisted backoff survives daemon restart
+        let reloaded = RemoteBlocklistSyncManager(stateDirectoryURL: root, fetcher: fetcher)
+        #expect(reloaded.isRetryBackoffActive(at: tStale.addingTimeInterval(30)) == true)
+        #expect(reloaded.isAutoSyncDue(for: policy, at: tStale.addingTimeInterval(30)) == false)
+        #expect(reloaded.isAutoSyncDue(for: policy, at: tStale.addingTimeInterval(61 * 60)) == true)
+
+        // Non-429 total failure on a stale prior sync must also enforce >= 10m backoff
+        for fileName in fetcher.responsesByFileName.keys {
+            fetcher.responsesByFileName[fileName] = (Data(), 503)
+        }
+        let tSecond = tStale.addingTimeInterval(62 * 60)
+        let serviceUnavailable = await reloaded.syncNow(for: policy, at: tSecond)
+        #expect(serviceUnavailable.bundle.keywords.contains("adultkeyword1"))
+        #expect(reloaded.isAutoSyncDue(for: policy, at: tSecond.addingTimeInterval(15)) == false)
+    }
 }

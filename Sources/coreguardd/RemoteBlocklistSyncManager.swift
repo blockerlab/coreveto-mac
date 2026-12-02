@@ -41,6 +41,16 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         var lastAttemptAt: Date?
         var lastSucceededAt: Date?
         var lastError: String?
+        var consecutiveFailures: Int?
+        var nextRetryAfter: Date?
+    }
+
+    private struct RateLimitedError: LocalizedError {
+        let fileName: String
+
+        var errorDescription: String? {
+            "HTTP 429 for \(fileName)"
+        }
     }
 
     private let listsDirectoryURL: URL
@@ -105,6 +115,12 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         return computed
     }
 
+    public func isRetryBackoffActive(at now: Date = Date()) -> Bool {
+        lock.withLock {
+            manifest.nextRetryAfter.map { now < $0 } ?? false
+        }
+    }
+
     public func isAutoSyncDue(for policy: RemoteBlocklistsPolicy, at now: Date = Date()) -> Bool {
         guard policy.enabled, policy.autoSyncEnabled, !policy.activeFeeds.isEmpty else {
             return false
@@ -112,15 +128,21 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         lock.lock()
         let lastAttempt = manifest.lastAttemptAt
         let lastSuccess = manifest.lastSucceededAt
+        let nextRetryAfter = manifest.nextRetryAfter
         let syncing = isSyncing
         lock.unlock()
 
         guard !syncing else { return false }
+        if let nextRetryAfter, now < nextRetryAfter {
+            return false
+        }
+        if let lastAttempt,
+           lastSuccess == nil || lastAttempt > lastSuccess!,
+           now.timeIntervalSince(lastAttempt) < 10 * 60
+        {
+            return false
+        }
         guard let lastSuccess else {
-            // If never succeeded, retry with at least a 10-minute backoff after failures.
-            if let lastAttempt, now.timeIntervalSince(lastAttempt) < 10 * 60 {
-                return false
-            }
             return true
         }
         let intervalSeconds = TimeInterval(max(1, policy.autoSyncIntervalHours) * 3600)
@@ -145,20 +167,18 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
 
         let baseURL = policy.baseURL
         var fetchedResults: [RemoteBlocklistFeed: Result<[String], Error>] = [:]
+        var hitRateLimit = false
 
-        await withTaskGroup(of: (RemoteBlocklistFeed, Result<[String], Error>).self) { group in
-            for feed in feedsToFetch {
-                group.addTask {
-                    do {
-                        let entries = try await self.fetchFeedEntries(feed, baseURL: baseURL)
-                        return (feed, .success(entries))
-                    } catch {
-                        return (feed, .failure(error))
-                    }
-                }
-            }
-            for await (feed, result) in group {
-                fetchedResults[feed] = result
+        for feed in feedsToFetch {
+            do {
+                let entries = try await self.fetchFeedEntries(feed, baseURL: baseURL)
+                fetchedResults[feed] = .success(entries)
+            } catch let rateLimit as RateLimitedError {
+                fetchedResults[feed] = .failure(rateLimit)
+                hitRateLimit = true
+                break
+            } catch {
+                fetchedResults[feed] = .failure(error)
             }
         }
 
@@ -172,6 +192,7 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
             policy: policy,
             feedsToFetch: feedsToFetch,
             fetchedResults: fetchedResults,
+            hitRateLimit: hitRateLimit,
             baseURL: baseURL,
             at: now
         )
@@ -196,6 +217,7 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         policy: RemoteBlocklistsPolicy,
         feedsToFetch: [RemoteBlocklistFeed],
         fetchedResults: [RemoteBlocklistFeed: Result<[String], Error>],
+        hitRateLimit: Bool,
         baseURL: String,
         at now: Date
     ) -> (bundle: RemoteBlocklistBundle, status: RemoteBlocklistStatus) {
@@ -224,10 +246,27 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
             if errors.isEmpty {
                 manifest.lastSucceededAt = now
                 manifest.lastError = nil
+                manifest.consecutiveFailures = nil
+                manifest.nextRetryAfter = nil
+            } else if hitRateLimit {
+                let failures = (manifest.consecutiveFailures ?? 0) + 1
+                manifest.consecutiveFailures = failures
+                let backoffSeconds = TimeInterval(min(6 * 3600, 3600 * (1 << min(failures - 1, 2))))
+                manifest.nextRetryAfter = now.addingTimeInterval(backoffSeconds)
+                if succeededCount > 0 {
+                    manifest.lastSucceededAt = now
+                }
+                manifest.lastError = "GitLab rate-limited sync (HTTP 429); using cached lists and retrying in \(Int(backoffSeconds / 60)) min."
             } else if succeededCount > 0 {
                 manifest.lastSucceededAt = now
                 manifest.lastError = "Partial sync (\(errors.count) feed error(s)): \(errors.first ?? "")"
+                manifest.consecutiveFailures = nil
+                manifest.nextRetryAfter = nil
             } else {
+                let failures = (manifest.consecutiveFailures ?? 0) + 1
+                manifest.consecutiveFailures = failures
+                let backoffSeconds = TimeInterval(min(6 * 3600, 10 * 60 * (1 << min(failures - 1, 5))))
+                manifest.nextRetryAfter = now.addingTimeInterval(backoffSeconds)
                 manifest.lastError = errors.first ?? "Remote feed download failed."
             }
             isSyncing = false
@@ -241,7 +280,10 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
             return (entriesByFeed, manifest, finishedGeneration)
         }
 
-        if !errors.isEmpty {
+        if hitRateLimit {
+            let retryMins = Int((finalManifest.nextRetryAfter?.timeIntervalSince(now) ?? 3600) / 60)
+            Self.logger.warning("Remote list sync rate-limited (HTTP 429); preserving cached lists and backing off for \(retryMins) min")
+        } else if !errors.isEmpty {
             Self.logger.error("Remote list sync completed with warnings: \(errors.joined(separator: "; "), privacy: .public)")
         } else {
             Self.logger.info("Synced \(succeededCount) remote feed(s) from \(baseURL, privacy: .public)")
@@ -273,6 +315,9 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         for url in candidates {
             do {
                 let (data, statusCode) = try await fetcher.fetch(url: url)
+                if statusCode == 429 {
+                    throw RateLimitedError(fileName: feed.fileName)
+                }
                 guard (200 ... 299).contains(statusCode) else {
                     lastFailure = PolicyError.invalidRemoteFeedURL("HTTP \(statusCode) for \(feed.fileName)")
                     continue
@@ -288,6 +333,8 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
                     continue
                 }
                 return entries
+            } catch let rateLimit as RateLimitedError {
+                throw rateLimit
             } catch {
                 lastFailure = error
             }

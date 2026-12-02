@@ -31,6 +31,48 @@ struct MenuBarPopoverView: View {
 
             Divider()
 
+            if viewModel.isConnectedToDaemon && !viewModel.accessibilityGranted {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Keyword Blocker Paused", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text("Re-enable Accessibility for CoreGuard in Privacy & Security (if already listed, toggle it OFF then ON).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Open Accessibility Settings") {
+                        viewModel.openAccessibilitySettings()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .tint(.orange)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if viewModel.isConnectedToDaemon && (!viewModel.daemonHasFullDiskAccess || !viewModel.resourceProtectorErrors.isEmpty) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Full Disk Access Needed", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text("Enable Full Disk Access for CoreGuard Helper (/Library/PrivilegedHelperTools/coreguardd) to lock protected apps.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Open Full Disk Access Settings") {
+                        viewModel.openFullDiskAccessSettings()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .tint(.orange)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("Active Shields")
@@ -183,6 +225,9 @@ struct MenuBarPopoverView: View {
     private var statusIconName: String {
         switch viewModel.connectionMode {
         case .connected:
+            if !viewModel.accessibilityGranted || !viewModel.daemonHasFullDiskAccess || !viewModel.resourceProtectorErrors.isEmpty {
+                return "exclamationmark.triangle.fill"
+            }
             return viewModel.activeShieldCount > 0 ? "checkmark.shield.fill" : "shield.lefthalf.filled"
         case .disconnected:
             return "exclamationmark.shield.fill"
@@ -194,6 +239,9 @@ struct MenuBarPopoverView: View {
     private var statusColor: Color {
         switch viewModel.connectionMode {
         case .connected:
+            if !viewModel.accessibilityGranted || !viewModel.daemonHasFullDiskAccess || !viewModel.resourceProtectorErrors.isEmpty {
+                return .orange
+            }
             return viewModel.activeShieldCount > 0 ? .green : .blue
         case .disconnected:
             return .orange
@@ -205,6 +253,12 @@ struct MenuBarPopoverView: View {
     private var connectionDescription: String {
         switch viewModel.connectionMode {
         case let .connected(version, _, _):
+            if !viewModel.accessibilityGranted {
+                return "Accessibility Required (v\(version))"
+            }
+            if !viewModel.daemonHasFullDiskAccess || !viewModel.resourceProtectorErrors.isEmpty {
+                return "Full Disk Access Needed (v\(version))"
+            }
             return "Protection Active (v\(version))"
         case .disconnected:
             return "Reconnecting protection service"

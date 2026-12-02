@@ -104,6 +104,7 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate {
     private var activationObserver: NSObjectProtocol?
     private var powerOffObserver: NSObjectProtocol?
     private var windowCloseObserver: NSObjectProtocol?
+    private var backgroundProtectionActivity: NSObjectProtocol?
 
     func showMainWindow() {
         didSuppressInitialBackgroundWindow = true
@@ -124,6 +125,13 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        ProcessInfo.processInfo.disableAutomaticTermination("CoreGuard continuous background protection")
+        ProcessInfo.processInfo.disableSuddenTermination()
+        backgroundProtectionActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "CoreGuard continuous browser and keyword protection"
+        )
+
         activationObserver = DistributedNotificationCenter.default().addObserver(
             forName: SingleInstanceGuard.activateMainWindowNotification,
             object: nil,
@@ -194,6 +202,13 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let backgroundProtectionActivity {
+            ProcessInfo.processInfo.endActivity(backgroundProtectionActivity)
+            self.backgroundProtectionActivity = nil
+        }
+        ProcessInfo.processInfo.enableAutomaticTermination("CoreGuard continuous background protection")
+        ProcessInfo.processInfo.enableSuddenTermination()
+
         if let activationObserver {
             DistributedNotificationCenter.default().removeObserver(activationObserver)
             self.activationObserver = nil
@@ -286,6 +301,9 @@ struct CoreGuardApp: App {
     private var menuBarSymbolName: String {
         if !viewModel.isConnectedToDaemon, case .disconnected = viewModel.connectionMode {
             return "exclamationmark.shield"
+        }
+        if viewModel.isConnectedToDaemon && (!viewModel.accessibilityGranted || !viewModel.daemonHasFullDiskAccess || !viewModel.resourceProtectorErrors.isEmpty) {
+            return "exclamationmark.triangle.fill"
         }
         if viewModel.readyToConfirmCount > 0 {
             return "checkmark.shield.fill"

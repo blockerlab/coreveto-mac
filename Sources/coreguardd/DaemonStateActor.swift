@@ -999,7 +999,7 @@ public actor DaemonStateActor {
             if config.remoteLists.enabled && !config.remoteLists.activeFeeds.isEmpty {
                 let (_, status) = remoteSyncManager.currentBundleAndStatus(for: config.remoteLists)
                 let hasMissingFeed = config.remoteLists.activeFeeds.contains { status.count(for: $0) == 0 }
-                if forceRemoteSync || hasMissingFeed {
+                if forceRemoteSync || (hasMissingFeed && !remoteSyncManager.isRetryBackoffActive(at: Date())) {
                     _ = await remoteSyncManager.syncNow(for: config.remoteLists, at: Date())
                 }
             }
