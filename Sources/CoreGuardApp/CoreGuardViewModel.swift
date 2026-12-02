@@ -1539,6 +1539,23 @@ public final class CoreGuardViewModel {
         }
     }
 
+    /// Returns the identifier used for 1-click Quarantine approval (verified bundle/signing ID,
+    /// or exact executable path for standalone CLI binaries outside AppTranslocation).
+    public static func quarantineApprovalIdentifier(for event: BlockedEventRecord) -> String? {
+        if let bundleID = event.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bundleID.isEmpty
+        {
+            return bundleID
+        }
+        if let execPath = event.executablePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !execPath.isEmpty,
+           !execPath.localizedCaseInsensitiveContains("/AppTranslocation/")
+        {
+            return execPath
+        }
+        return nil
+    }
+
     /// Combines recently terminated quarantined apps from `stats.recentBlockedEvents` and unapproved newly
     /// installed apps discovered on disk so users can immediately see and allow new apps with 1 click.
     public func quarantinedApps(from discoveredApps: [InstalledApplicationInfo]) -> [QuarantinedAppItem] {
@@ -1566,8 +1583,7 @@ public final class CoreGuardViewModel {
         // 1. Actively terminated apps reported by coreguardd (newest first)
         for event in stats.recentBlockedEvents.reversed() {
             guard event.canApproveFromQuarantine == true,
-                  let rawID = event.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawID.isEmpty
+                  let rawID = Self.quarantineApprovalIdentifier(for: event)
             else {
                 continue
             }

@@ -240,17 +240,16 @@ struct AuditLogView: View {
                                 .controlSize(.small)
                                 .disabled(alreadyIgnored || normalizedKW.isEmpty)
                             } else if event.canApproveFromQuarantine == true,
-                                      let bundleID = event.bundleIdentifier,
-                                      !bundleID.isEmpty
+                                      let approvalID = CoreGuardViewModel.quarantineApprovalIdentifier(for: event)
                             {
-                                if viewModel.isAppApproved(bundleID) {
+                                if viewModel.isAppApproved(approvalID) {
                                     Text("Allowed")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.green)
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 3)
                                         .background(.green.opacity(0.14), in: Capsule())
-                                } else if viewModel.isAppPendingApproval(bundleID) {
+                                } else if viewModel.isAppPendingApproval(approvalID) {
                                     Text("Pending Cooldown")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.blue)
@@ -266,7 +265,7 @@ struct AuditLogView: View {
                                         Task {
                                             await viewModel.submit(
                                                 .approveNewApp(
-                                                    identifier: bundleID,
+                                                    identifier: approvalID,
                                                     isBrowserOrWebEngine: event.isBrowserOrWebEngine ?? false
                                                 )
                                             )

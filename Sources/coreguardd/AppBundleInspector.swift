@@ -28,15 +28,6 @@ public enum AppBundleInspector {
         "/Library/PrivilegedHelperTools/",
     ]
 
-    private static let transientPathFragments: [String] = [
-        "/Downloads/",
-        "/Volumes/",
-        "/tmp/",
-        "/var/tmp/",
-        "/private/tmp/",
-        "/AppTranslocation/",
-    ]
-
     public struct BundleInspection: Equatable, Sendable {
         public let bundleName: String?
         public let bundleDisplayName: String?
@@ -391,7 +382,30 @@ public enum AppBundleInspector {
     }
 
     public static func isTransientDownloadLocation(_ executablePath: String) -> Bool {
-        transientPathFragments.contains { executablePath.localizedCaseInsensitiveContains($0) }
+        let lower = URL(fileURLWithPath: executablePath.lowercased()).standardizedFileURL.path
+        // Exempt Bazel's per-user build cache (`/private/var/tmp/_bazel_<user>/...`) just like `$TMPDIR` compiler helpers.
+        if lower.contains("/var/tmp/_bazel_") {
+            return false
+        }
+        if lower.contains("/apptranslocation/")
+            || lower.contains("/volumes/")
+            || lower.hasPrefix("/tmp/")
+            || lower.hasPrefix("/private/tmp/")
+            || lower.hasPrefix("/var/tmp/")
+            || lower.hasPrefix("/private/var/tmp/")
+        {
+            return true
+        }
+        // Only treat real user Downloads directories (`/Users/<user>/Downloads/...` or top-level `/Downloads/...`)
+        // as transient downloads—never developer package caches like `~/Library/Caches/bazelisk/downloads/...`.
+        let components = URL(fileURLWithPath: lower).pathComponents
+        if components.count >= 4 && components[1] == "users" && components[3] == "downloads" {
+            return true
+        }
+        if components.count >= 2 && components[1] == "downloads" {
+            return true
+        }
+        return false
     }
 
     /// Scans `/Applications` and `~/Applications` to build the initial trusted baseline when enabling New-App Guard.

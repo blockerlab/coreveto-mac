@@ -622,7 +622,13 @@ public final class ProcessEnforcer: @unchecked Sendable {
             let hitDisallowedManagedBrowser = blockDisallowedManagedBrowsers && isKnownManagedBrowser && !isAllowedManagedBrowser
             let isSafari = verifiedIDLower == Self.safariBundleID.lowercased()
                 || (proc.bundleIdentifier?.lowercased() == Self.safariBundleID.lowercased() && AppBundleInspector.isSystemLocation(proc.executablePath))
-            let isApprovedApp = proc.hasValidCodeSignature && Self.matchesVerifiedIdentity(process: proc, targets: normalizedApproved)
+            let normalizedExecutablePath = URL(fileURLWithPath: proc.executablePath).standardizedFileURL.path.lowercased()
+            let isApprovedStandaloneBinary = !proc.declaresHTTPHandler
+                && !proc.hasEmbeddedWebEngine
+                && !normalizedExecutablePath.isEmpty
+                && normalizedApproved.contains(normalizedExecutablePath)
+            let isApprovedApp = (proc.hasValidCodeSignature && Self.matchesVerifiedIdentity(process: proc, targets: normalizedApproved))
+                || isApprovedStandaloneBinary
             let isTrustedScannerApp = proc.hasValidCodeSignature && Self.matchesVerifiedIdentity(process: proc, targets: normalizedTrustedScannerApps)
             let isSafeAppleApp = config.webFilter.autoTrustSafeAppleApps
                 && proc.hasValidCodeSignature

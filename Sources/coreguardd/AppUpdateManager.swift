@@ -13,6 +13,9 @@ public enum AppUpdateError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case let .downloadFailed(statusCode, resource):
+            if statusCode == 429 {
+                return "GitLab temporarily rate-limited downloads from this IP (HTTP 429). Please retry later."
+            }
             return "Failed downloading \(resource) (HTTP \(statusCode))."
         case let .missingChecksum(fileName):
             return "Missing SHA-256 checksum entry for \(fileName) in SHA256SUMS.txt."
@@ -73,12 +76,15 @@ public struct AppUpdateManager: Sendable {
         do {
             let (data, statusCode) = try await fetcher.fetch(url: signatureURL)
             guard (200 ... 299).contains(statusCode) else {
+                let message = statusCode == 429
+                    ? "GitLab temporarily rate-limited update checks from this IP (HTTP 429). Please retry later, or install an offline verified release bundle."
+                    : "Update check failed: ReleaseSignature.json returned HTTP \(statusCode)."
                 return AppUpdateStatus(
                     currentVersion: currentVersion,
                     latestVersion: nil,
                     updateAvailable: false,
                     checkedAt: now,
-                    errorMessage: "Update check failed: ReleaseSignature.json returned HTTP \(statusCode)."
+                    errorMessage: message
                 )
             }
 

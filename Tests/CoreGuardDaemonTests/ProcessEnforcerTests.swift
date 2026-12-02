@@ -1044,5 +1044,54 @@ struct ProcessEnforcerTests {
                 "/private/var/folders/g3/abc/T/TemporaryDirectory.xyz/coreguard-mac-manifest"
             ) == false
         )
+        #expect(
+            AppBundleInspector.isTransientDownloadLocation(
+                "/Users/alice/Downloads/TorBrowser.app/Contents/MacOS/firefox"
+            ) == true
+        )
+        #expect(
+            AppBundleInspector.isTransientDownloadLocation(
+                "/Volumes/Installer/BadApp.app/Contents/MacOS/BadApp"
+            ) == true
+        )
+        #expect(
+            AppBundleInspector.isTransientDownloadLocation(
+                "/private/var/tmp/dropper"
+            ) == true
+        )
+        #expect(
+            AppBundleInspector.isTransientDownloadLocation(
+                "/Users/alice/Library/Caches/bazelisk/downloads/sha256/abc/bin/bazel"
+            ) == false
+        )
+        #expect(
+            AppBundleInspector.isTransientDownloadLocation(
+                "/private/var/tmp/_bazel_alice/abc/install/def/bazel"
+            ) == false
+        )
+
+        // Approved standalone CLI executable path works under New-App Guard, while unapproved Downloads binary is blocked
+        let cliController = MockProcessController()
+        cliController.processes = [
+            RunningProcessInfo(
+                pid: 910,
+                executablePath: "/Users/alice/Downloads/custom-cli",
+                hasValidCodeSignature: false
+            ),
+            RunningProcessInfo(
+                pid: 911,
+                executablePath: "/Users/alice/Downloads/blocked-cli",
+                hasValidCodeSignature: false
+            ),
+        ]
+        var cliConfig = PolicyConfiguration.default
+        cliConfig.appBlocker.newAppGuardMode = .delayBeforeLaunch
+        cliConfig.appBlocker.approvedAppIdentifiers = ["/Users/alice/Downloads/custom-cli"]
+
+        let cliOutcome = ProcessEnforcer(controller: cliController, selfPID: 999, gracePeriod: 0)
+            .enforce(with: cliConfig)
+        #expect(cliOutcome.sentSIGTERM == [911])
+        #expect(cliOutcome.terminatedEvents.first?.executablePath == "/Users/alice/Downloads/blocked-cli")
+        #expect(cliOutcome.terminatedEvents.first?.canApproveFromQuarantine == true)
     }
 }
