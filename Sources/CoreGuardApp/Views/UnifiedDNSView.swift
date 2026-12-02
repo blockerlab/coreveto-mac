@@ -370,7 +370,9 @@ struct UnifiedDNSView: View {
 
     @ViewBuilder
     private func firewallModeCard(_ mode: FirewallMode) -> some View {
-        let isActive = viewModel.configuration.dns.firewallMode == mode
+        let isActive = viewModel.isConnectedToDaemon
+            && viewModel.configuration.dns.enforcementEnabled
+            && viewModel.configuration.dns.firewallMode == mode
         HStack(alignment: .top, spacing: 6) {
             Button {
                 Task { await viewModel.submit(.setFirewallMode(mode)) }
@@ -449,8 +451,10 @@ struct UnifiedDNSView: View {
     @ViewBuilder
     private func presetCard(_ preset: DNSPreset) -> some View {
         let isSelected = selectedPreset == preset
-        let isActive = preset.defaultProvider == viewModel.configuration.dns.provider
-            || (preset == .custom && isCustomActive)
+        let isActive = viewModel.isConnectedToDaemon
+            && viewModel.configuration.dns.enforcementEnabled
+            && (preset.defaultProvider == viewModel.configuration.dns.provider
+                || (preset == .custom && isCustomActive))
 
         Button {
             selectedPreset = preset

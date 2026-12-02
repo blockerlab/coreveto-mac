@@ -230,8 +230,12 @@ struct AuditLogView: View {
 
                             Spacer()
 
-                            if event.kind == .keywordMatch {
-                                let normalizedKW = event.target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            let lowerTarget = event.target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if event.kind == .keywordMatch,
+                               !lowerTarget.hasPrefix("http://"),
+                               !lowerTarget.hasPrefix("https://")
+                            {
+                                let normalizedKW = lowerTarget
                                 let alreadyIgnored = viewModel.configuration.webFilter.ignoredKeywords.contains(normalizedKW)
                                 Button(alreadyIgnored ? "Ignored" : "Ignore Keyword") {
                                     Task { await viewModel.submit(.addIgnoredKeywords([event.target])) }

@@ -261,12 +261,63 @@ public struct MobileConfigGenerator: Sendable {
             return nil
         }
 
-        let data = try generateBrowserProfileData(
+        let (profileUUID, mcxUUID, removalUUID) = existingBrowserUUIDs(
+            at: profileURL,
             for: config,
             remoteBundle: remoteBundle,
             removalPasscode: removalPasscode
+        ) ?? (UUID(), UUID(), UUID())
+
+        let data = try generateBrowserProfileData(
+            for: config,
+            remoteBundle: remoteBundle,
+            profileUUID: profileUUID,
+            mcxUUID: mcxUUID,
+            removalPasswordUUID: removalUUID,
+            removalPasscode: removalPasscode
         )
         return try writeProfileIfChanged(data: data, to: profileURL, directory: directory)
+    }
+
+    private func existingBrowserUUIDs(
+        at profileURL: URL,
+        for config: PolicyConfiguration,
+        remoteBundle: RemoteBlocklistBundle,
+        removalPasscode: String?
+    ) -> (UUID, UUID, UUID)? {
+        guard let existingData = try? Data(contentsOf: profileURL),
+              let existingPlist = try? PropertyListSerialization.propertyList(from: existingData, format: nil) as? [String: Any],
+              let rootStr = existingPlist["PayloadUUID"] as? String,
+              let rootUUID = UUID(uuidString: rootStr),
+              let payloads = existingPlist["PayloadContent"] as? [[String: Any]],
+              let mcxPayload = payloads.first(where: { ($0["PayloadType"] as? String) == "com.apple.ManagedClient.preferences" }),
+              let mcxStr = mcxPayload["PayloadUUID"] as? String,
+              let mcxUUID = UUID(uuidString: mcxStr)
+        else {
+            return nil
+        }
+        let removalUUID: UUID
+        if let remPayload = payloads.first(where: { ($0["PayloadType"] as? String) == "com.apple.profileRemovalPassword" }) {
+            guard let remStr = remPayload["PayloadUUID"] as? String, let parsed = UUID(uuidString: remStr) else {
+                return nil
+            }
+            removalUUID = parsed
+        } else {
+            removalUUID = UUID()
+        }
+        guard let regenerated = try? generateBrowserProfileData(
+            for: config,
+            remoteBundle: remoteBundle,
+            profileUUID: rootUUID,
+            mcxUUID: mcxUUID,
+            removalPasswordUUID: removalUUID,
+            removalPasscode: removalPasscode
+        ),
+              regenerated == existingData
+        else {
+            return nil
+        }
+        return (rootUUID, mcxUUID, removalUUID)
     }
 
     private func writeProfileIfChanged(data: Data, to profileURL: URL, directory: URL) throws -> URL {

@@ -113,21 +113,32 @@ public struct CompiledKeywordMatcher: Sendable {
 
         if allowlistExemptsKeywords && !normalizedAllowedPatterns.isEmpty {
             if texts.contains(where: { text in
-                let lower = text.lowercased()
-                return normalizedAllowedPatterns.contains(where: { pattern in lower.contains(pattern) })
+                Self.urlMatchesAnyAllowlistPattern(text, patterns: normalizedAllowedPatterns)
             }) {
                 return nil
             }
         }
 
         for raw in texts where !raw.isEmpty {
-            var variants = [raw]
-            if raw.contains("+") || raw.contains("%") {
-                let plusDecoded = raw.replacingOccurrences(of: "+", with: " ")
-                let decoded = plusDecoded.removingPercentEncoding ?? plusDecoded
-                if decoded != raw && !decoded.isEmpty {
-                    variants.append(decoded)
+            let normalizedRaw = KeywordMatcher.stripInvisibleCharacters(raw)
+            var variants = [normalizedRaw]
+            if normalizedRaw.contains("+") || normalizedRaw.contains("%") {
+                var current = normalizedRaw
+                for _ in 0 ..< 2 {
+                    let plusDecoded = current.replacingOccurrences(of: "+", with: " ")
+                    let decoded = KeywordMatcher.lenientPercentDecode(plusDecoded)
+                    if decoded != current && !decoded.isEmpty {
+                        variants.append(decoded)
+                        current = decoded
+                    } else {
+                        break
+                    }
                 }
+            }
+
+            let asciiFolded = normalizedRaw.folding(options: [.diacriticInsensitive], locale: .current)
+            if asciiFolded != normalizedRaw && !variants.contains(asciiFolded) {
+                variants.append(asciiFolded)
             }
 
             for variant in variants {
@@ -214,6 +225,50 @@ public struct CompiledKeywordMatcher: Sendable {
         }
 
         return nil
+    }
+
+    private static func urlMatchesAnyAllowlistPattern(_ rawText: String, patterns: [String]) -> Bool {
+        let lower = rawText.lowercased()
+        guard let httpRange = lower.range(of: "https://") ?? lower.range(of: "http://") else {
+            return false
+        }
+        var candidates: [String] = []
+        var searchStart = httpRange.lowerBound
+        while searchStart < lower.endIndex,
+              let start = lower.range(of: "https://", range: searchStart ..< lower.endIndex)?.lowerBound
+              ?? lower.range(of: "http://", range: searchStart ..< lower.endIndex)?.lowerBound
+        {
+            var end = start
+            while end < lower.endIndex && !lower[end].isWhitespace {
+                end = lower.index(after: end)
+            }
+            candidates.append(String(lower[start ..< end]))
+            searchStart = end
+        }
+        return candidates.contains { rawURL in
+            let normalizedURL = KeywordMatcher.normalizeWebPattern(rawURL)
+            guard !normalizedURL.isEmpty else { return false }
+            let pathOnly: String
+            if let qIdx = normalizedURL.firstIndex(of: "?") {
+                pathOnly = String(normalizedURL[..<qIdx])
+            } else if let fIdx = normalizedURL.firstIndex(of: "#") {
+                pathOnly = String(normalizedURL[..<fIdx])
+            } else {
+                pathOnly = normalizedURL
+            }
+            return patterns.contains { pattern in
+                let target = pattern.contains("?") ? normalizedURL : pathOnly
+                guard let range = target.range(of: pattern) else { return false }
+                let beforeOK = range.lowerBound == target.startIndex
+                    || target[target.index(before: range.lowerBound)] == "."
+                    || target[target.index(before: range.lowerBound)] == "/"
+                let afterOK = range.upperBound == target.endIndex
+                    || target[range.upperBound] == "/"
+                    || target[range.upperBound] == ":"
+                    || target[range.upperBound] == "?"
+                return beforeOK && afterOK
+            }
+        }
     }
 
     private static func matchesOrderedPhrase(
@@ -524,5 +579,44 @@ public enum KeywordMatcher {
 
     fileprivate static func isWordScalar(_ scalar: Unicode.Scalar) -> Bool {
         CharacterSet.alphanumerics.contains(scalar)
+    }
+
+    fileprivate static func stripInvisibleCharacters(_ text: String) -> String {
+        let invisibleScalars: Set<UInt32> = [0x00AD, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2060, 0xFEFF]
+        guard text.unicodeScalars.contains(where: { invisibleScalars.contains($0.value) }) else {
+            return text
+        }
+        return String(String.UnicodeScalarView(text.unicodeScalars.filter { !invisibleScalars.contains($0.value) }))
+    }
+
+    fileprivate static func lenientPercentDecode(_ text: String) -> String {
+        if let exact = text.removingPercentEncoding {
+            return exact
+        }
+        var bytes: [UInt8] = []
+        let utf8 = Array(text.utf8)
+        var i = 0
+        while i < utf8.count {
+            if utf8[i] == 0x25, i + 2 < utf8.count,
+               let hi = hexValue(utf8[i + 1]),
+               let lo = hexValue(utf8[i + 2])
+            {
+                bytes.append((hi << 4) | lo)
+                i += 3
+            } else {
+                bytes.append(utf8[i])
+                i += 1
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func hexValue(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30 ... 0x39: return byte - 0x30
+        case 0x41 ... 0x46: return byte - 0x41 + 10
+        case 0x61 ... 0x66: return byte - 0x61 + 10
+        default: return nil
+        }
     }
 }

@@ -383,8 +383,11 @@ public struct BrowserPolicyWriter: Sendable {
             appendUnique([
                 "brave://extensions",
                 "brave://flags",
+                "brave://settings/security",
                 "chrome://extensions",
                 "chrome://flags",
+                "chrome://policy",
+                "chrome://settings/privacy",
                 "chrome://settings/security",
                 "edge://extensions",
                 "edge://flags",
@@ -509,8 +512,24 @@ public struct BrowserPolicyWriter: Sendable {
         let reclaimHostsDomains = Self.canReclaimPureHostsDomains(for: config)
         let exceptionHosts = Set(config.webFilter.allowedWebPatterns.compactMap { WebFilterPolicy.extractHost(from: $0) })
 
+        let appendFirefoxDomains: ([String]) -> Void = { items in
+            for raw in items {
+                guard patterns.count < 1_000 else { break }
+                let primary = toFirefoxPattern(raw)
+                if seen.insert(primary).inserted {
+                    patterns.append(primary)
+                }
+                if raw != "*", !raw.contains("/"), !raw.contains("*"), raw.contains("."), patterns.count < 1_000 {
+                    let subPattern = "*://*.\(raw)/*"
+                    if seen.insert(subPattern).inserted {
+                        patterns.append(subPattern)
+                    }
+                }
+            }
+        }
+
         if config.browserHardening.blockInternalBrowserEscapeRoutes {
-            appendUnique(["about:addons", "about:config", "about:profiles"], into: &patterns, seen: &seen)
+            appendUnique(["about:addons", "about:config", "about:networking", "about:policies", "about:profiles", "about:support"], into: &patterns, seen: &seen)
         }
         if config.browserHardening.blockInstallerDownloads {
             appendUnique(["*://*/*.dmg*", "*://*/*.pkg*"], into: &patterns, seen: &seen)
@@ -532,7 +551,7 @@ public struct BrowserPolicyWriter: Sendable {
         let userDomainsToInclude = reclaimHostsDomains
             ? config.webFilter.blockedDomains.sorted().filter { !Self.isPureHostCoveredByHosts($0, exceptionHosts: exceptionHosts) }
             : config.webFilter.blockedDomains.sorted()
-        appendUnique(userDomainsToInclude.map(toFirefoxPattern), into: &patterns, seen: &seen)
+        appendFirefoxDomains(userDomainsToInclude)
         appendUnique(config.webFilter.blockedKeywords.sorted().map { "*://*/*\($0)*" }, into: &patterns, seen: &seen)
         appendUnique(remoteBundle.urlSubstrings.map { "*://*/*\($0)*" }, into: &patterns, seen: &seen)
 

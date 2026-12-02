@@ -454,11 +454,6 @@ struct BrowserHardeningView: View {
             if installedEmbeddedApps.isEmpty {
                 loadInstalledEmbeddedApps()
             }
-            if viewModel.configuration.browserHardening.hasAnyManagedBrowserRule,
-               !viewModel.configuration.browserHardening.managedBrowsersEnabled
-            {
-                Task { await viewModel.submit(.setManagedBrowsersEnabled(true)) }
-            }
         }
     }
 

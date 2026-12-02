@@ -13,7 +13,7 @@ struct DashboardView: View {
                     updateBannerCard
                 }
 
-                if viewModel.isConnectedToDaemon && (!viewModel.daemonHasFullDiskAccess || !viewModel.accessibilityGranted) {
+                if viewModel.isConnectedToDaemon && (!viewModel.daemonHasFullDiskAccess || !viewModel.accessibilityGranted || !viewModel.resourceProtectorErrors.isEmpty) {
                     permissionsChecklistCard
                 }
 
@@ -76,10 +76,42 @@ struct DashboardView: View {
         GroupBox {
             if case let .disconnected(reason) = viewModel.connectionMode {
                 disconnectedHeroContent(reason: reason)
+            } else if case .localSandbox = viewModel.connectionMode {
+                sandboxHeroContent
             } else {
                 connectedHeroContent
             }
         }
+    }
+
+    private var sandboxHeroContent: some View {
+        HStack(alignment: .center, spacing: 16) {
+            Image(systemName: "testtube.2")
+                .font(.system(size: 36))
+                .foregroundStyle(.blue)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("Local Policy Preview (Not Enforced)")
+                        .font(.title3.bold())
+                    Text("Sandbox Mode")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(Color.blue.opacity(0.14))
+                        .foregroundStyle(.blue)
+                        .clipShape(Capsule())
+                }
+                Text("Rules in sandbox mode are local previews only. Reconnect to the CoreGuard Background Service to enforce shields.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Reconnect Service") {
+                Task { await viewModel.retryDaemonConnection() }
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(.vertical, 4)
     }
 
     private func disconnectedHeroContent(reason: String) -> some View {
@@ -386,7 +418,11 @@ struct DashboardView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                             Spacer()
-                            if event.kind == .keywordMatch {
+                            let lowerTarget = event.target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if event.kind == .keywordMatch,
+                               !lowerTarget.hasPrefix("http://"),
+                               !lowerTarget.hasPrefix("https://")
+                            {
                                 Button("Ignore Word") {
                                     Task { await viewModel.submit(.addIgnoredKeywords([event.target])) }
                                 }

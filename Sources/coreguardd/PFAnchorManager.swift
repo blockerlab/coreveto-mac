@@ -45,6 +45,15 @@ public struct PFAnchorManager: Sendable {
         "76.76.10.2",
         "76.76.2.3",
         "76.76.10.3",
+        "2606:4700:4700::1111",
+        "2606:4700:4700::1001",
+        "2001:4860:4860::8888",
+        "2001:4860:4860::8844",
+        "2620:fe::fe",
+        "2620:fe::9",
+        "2620:fe::10",
+        "2620:119:35::35",
+        "2620:119:53::53",
     ]
 
     private static let beginMarker = "# BEGIN COREGUARD ANCHOR"
@@ -146,6 +155,8 @@ public struct PFAnchorManager: Sendable {
                 lines.append("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443")
             }
             lines.append("block return out quick proto { tcp, udp } from any to any port { 80, 443 }")
+            lines.append("pass out quick proto udp from any to any port { 67, 68 }")
+            lines.append("block return out quick proto { tcp, udp } from any to any")
         } else if dnsPolicy.firewallMode == .allowlistOnly {
             let extraAllowedIPs = dnsPolicy.allowedDomains
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -155,6 +166,8 @@ public struct PFAnchorManager: Sendable {
             lines.append("table <coreguard_allowlist> persist { \(allowlistIPs) }")
             lines.append("pass out quick proto tcp from any to <coreguard_allowlist> port { 80, 443 }")
             lines.append("block return out quick proto { tcp, udp } from any to any port { 80, 443 }")
+            lines.append("pass out quick proto udp from any to any port { 67, 68 }")
+            lines.append("block return out quick proto { tcp, udp } from any to any")
         }
 
         return lines.joined(separator: "\n")
@@ -225,7 +238,8 @@ public struct PFAnchorManager: Sendable {
             try FileManager.default.createDirectory(at: anchorDir, withIntermediateDirectories: true)
 
             let existingRules = try? String(contentsOf: env.pfAnchorURL, encoding: .utf8)
-            if existingRules != rules + "\n" {
+            let rulesChanged = existingRules != rules + "\n"
+            if rulesChanged {
                 try? fileFlags.setSystemImmutable(false, at: env.pfAnchorURL)
                 try Data((rules + "\n").utf8).write(to: env.pfAnchorURL, options: [.atomic])
                 _ = Darwin.chmod(env.pfAnchorURL.path, 0o644)
@@ -248,13 +262,22 @@ public struct PFAnchorManager: Sendable {
             load anchor "\(env.pfAnchorName)" from "\(env.pfAnchorURL.path)"
             """
             try? fileFlags.setSystemImmutable(false, at: env.pfConfURL)
-            _ = try ManagedMarkerFile.upsert(
+            let pfConfChanged = try ManagedMarkerFile.upsert(
                 in: env.pfConfURL,
                 beginMarker: Self.beginMarker,
                 endMarker: Self.endMarker,
                 body: anchorBlock,
                 permissions: 0o644
             )
+
+            let mainRules = try? runner.run(executable: Self.pfctlExecutable, arguments: ["-s", "rules"])
+            let anchorMissingFromLiveRules = mainRules.map { !$0.stdout.contains("anchor \"\(env.pfAnchorName)\"") } ?? false
+            if pfConfChanged || anchorMissingFromLiveRules {
+                _ = try? runner.run(
+                    executable: Self.pfctlExecutable,
+                    arguments: ["-f", env.pfConfURL.path]
+                )
+            }
 
             let loadResult = try runner.run(
                 executable: Self.pfctlExecutable,
@@ -266,6 +289,10 @@ public struct PFAnchorManager: Sendable {
                     exitCode: loadResult.exitCode,
                     stderr: loadResult.stderr
                 )
+            }
+
+            if rulesChanged || pfConfChanged {
+                _ = try? runner.run(executable: Self.pfctlExecutable, arguments: ["-F", "states"])
             }
 
             _ = try? runner.run(executable: Self.pfctlExecutable, arguments: ["-E"])

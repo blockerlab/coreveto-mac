@@ -190,14 +190,22 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
            let rawRecorded = try? String(contentsOf: recordURL, encoding: .utf8)
         {
             let recordedPath = rawRecorded.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !recordedPath.isEmpty && FileManager.default.isExecutableFile(atPath: recordedPath) {
+            if !recordedPath.isEmpty {
                 let pathMatches = peerPath == recordedPath
-                let recordedSig = AppBundleInspector.inspectCodeSignature(at: URL(fileURLWithPath: recordedPath))
-                let cdHashMatches = recordedSig.isValid
-                    && recordedSig.cdHashHex != nil
-                    && recordedSig.cdHashHex == effectiveCDHashHex
-                guard pathMatches || cdHashMatches else {
-                    return .denied("Client executable '\(peerPath)' does not match installed CoreGuardApp.")
+                if FileManager.default.isExecutableFile(atPath: recordedPath) {
+                    let recordedSig = AppBundleInspector.inspectCodeSignature(at: URL(fileURLWithPath: recordedPath))
+                    let cdHashMatches = recordedSig.isValid
+                        && recordedSig.cdHashHex != nil
+                        && recordedSig.cdHashHex == effectiveCDHashHex
+                    guard pathMatches || cdHashMatches else {
+                        return .denied("Client executable '\(peerPath)' does not match installed CoreGuardApp.")
+                    }
+                } else if !pathMatches {
+                    return .denied("Installed CoreGuardApp missing at '\(recordedPath)'; refusing alternate executable '\(peerPath)'.")
+                }
+            } else {
+                guard peerPath.hasSuffix("/CoreGuardApp.app/Contents/MacOS/CoreGuardApp") else {
+                    return .denied("Client path '\(peerPath)' is not CoreGuardApp.app.")
                 }
             }
         } else {

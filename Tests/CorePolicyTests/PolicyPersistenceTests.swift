@@ -195,6 +195,30 @@ struct PolicyPersistenceTests {
                 ignoredKeywords: ["laan fucknig rhoades"]
             ) == nil
         )
+        // Query-parameter & plain-text mention of allowlisted domains must NOT exempt blocked keywords
+        #expect(
+            KeywordMatcher.findMatch(
+                in: ["https://www.google.com/search?q=badword+swift.org"],
+                blockedKeywords: ["badword"],
+                allowedWebPatterns: ["swift.org"],
+                allowlistExemptsKeywords: true
+            ) == "badword"
+        )
+        #expect(
+            KeywordMatcher.findMatch(
+                in: ["searching swift.org for badword"],
+                blockedKeywords: ["badword"],
+                allowedWebPatterns: ["swift.org"],
+                allowlistExemptsKeywords: true
+            ) == "badword"
+        )
+        // Zero-width characters, diacritics, and double percent-encoding must still match
+        #expect(
+            KeywordMatcher.findMatch(
+                in: ["b\u{200B}adw\u{00AD}ord", "caf\u{00E9} badw\u{200D}ord", "https://search.example/?q=badw%256Frd"],
+                blockedKeywords: ["badword"]
+            ) == "badword"
+        )
 
         // 2. DNS presets AdGuard Family & Control D Family
         #expect(DNSProvider.adGuardFamily.serverURL == "https://family.adguard-dns.com/dns-query")

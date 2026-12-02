@@ -329,7 +329,8 @@ public struct DaemonLifecycleManager: Sendable {
     /// `visudo -cf` sudoers drop-in, `chflags schg`, and bootstraps services via `launchctl bootstrap`.
     public func install(
         from sourceExecutableURL: URL,
-        verifiedReleaseManifest: ReleaseManifest? = nil
+        verifiedReleaseManifest: ReleaseManifest? = nil,
+        skipSelfBootout: Bool = false
     ) throws {
         guard FileManager.default.isExecutableFile(atPath: sourceExecutableURL.path) else {
             throw EnforcementError.validationFailed("Bundled daemon binary is missing or not executable at \(sourceExecutableURL.path)")
@@ -339,6 +340,13 @@ public struct DaemonLifecycleManager: Sendable {
             sourceExecutableURL: sourceExecutableURL,
             verifiedReleaseManifest: verifiedReleaseManifest
         )
+
+        if !skipSelfBootout && environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
+            _ = try? runner.run(
+                executable: Self.launchctlExecutable,
+                arguments: ["bootout", "system/\(environment.daemonLabel)"]
+            )
+        }
 
         // Unprotect existing files during upgrade before replacing.
         try? fileFlags.setSystemImmutable(false, at: environment.daemonBinaryURL)
@@ -354,7 +362,7 @@ public struct DaemonLifecycleManager: Sendable {
         if let sourceAppBundleURL = Self.resolveAppBundleURL(fromDaemonSource: sourceExecutableURL) {
             Self.setCoreGuardAppBundleImmutable(false, at: sourceAppBundleURL, using: fileFlags)
             if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
-                _ = try makeLocalMachineSigner().signAppBundleIfAdHoc(at: sourceAppBundleURL)
+                _ = try? makeLocalMachineSigner().signAppBundleIfAdHoc(at: sourceAppBundleURL)
             }
         }
 
@@ -420,23 +428,25 @@ public struct DaemonLifecycleManager: Sendable {
         try fileFlags.setSystemImmutable(true, at: environment.enforcementEnvironment.sudoersDropInURL)
 
         // Replace any existing launchd registration using modern bootstrap/bootout (never launchctl load -w)
-        _ = try? runner.run(
-            executable: Self.launchctlExecutable,
-            arguments: ["bootout", "system/\(environment.daemonLabel)"]
-        )
+        if !skipSelfBootout {
+            _ = try? runner.run(
+                executable: Self.launchctlExecutable,
+                arguments: ["bootout", "system/\(environment.daemonLabel)"]
+            )
 
-        try bootstrapLaunchdService(
-            serviceTarget: "system/\(environment.daemonLabel)",
-            domainTarget: "system",
-            plistPath: environment.launchDaemonPlistURL.path,
-            maxAttempts: 24,
-            throwOnFailure: true
-        )
+            try bootstrapLaunchdService(
+                serviceTarget: "system/\(environment.daemonLabel)",
+                domainTarget: "system",
+                plistPath: environment.launchDaemonPlistURL.path,
+                maxAttempts: 24,
+                throwOnFailure: true
+            )
 
-        _ = try? runner.run(
-            executable: Self.launchctlExecutable,
-            arguments: ["kickstart", "-k", "system/\(environment.daemonLabel)"]
-        )
+            _ = try? runner.run(
+                executable: Self.launchctlExecutable,
+                arguments: ["kickstart", "-k", "system/\(environment.daemonLabel)"]
+            )
+        }
 
         if appExecutableURL != nil, let consoleUser = ConsoleSessionInspector.activeConsoleUser() {
             let guiDomain = "gui/\(consoleUser.uid)"
@@ -625,7 +635,8 @@ public struct DaemonLifecycleManager: Sendable {
         signatureFileURL: URL,
         targetAppBundleURL: URL = URL(fileURLWithPath: "/Applications/CoreGuardApp.app"),
         currentVersion: String = CoreGuardPaths.daemonVersion,
-        publicKeyBase64: String = ReleaseSignatureVerifier.officialPublicKeyBase64
+        publicKeyBase64: String = ReleaseSignatureVerifier.officialPublicKeyBase64,
+        skipSelfBootout: Bool = false
     ) throws -> ReleaseManifest {
         let manifest = try ReleaseSignatureVerifier.verifyBundle(
             at: stagedAppBundleURL,
@@ -633,6 +644,14 @@ public struct DaemonLifecycleManager: Sendable {
             minimumVersion: currentVersion,
             publicKeyBase64: publicKeyBase64
         )
+
+        if !skipSelfBootout && environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
+            // Stop the active LaunchDaemon before unprotecting files so FileTamperWatcher doesn't re-lock schg mid-swap.
+            _ = try? runner.run(
+                executable: Self.launchctlExecutable,
+                arguments: ["bootout", "system/\(environment.daemonLabel)"]
+            )
+        }
 
         let fm = FileManager.default
         Self.setCoreGuardAppBundleImmutable(false, at: targetAppBundleURL, using: fileFlags)
@@ -678,7 +697,7 @@ public struct DaemonLifecycleManager: Sendable {
         }
 
         let updatedDaemonURL = targetAppBundleURL.appendingPathComponent("Contents/Helpers/coreguardd", isDirectory: false)
-        try install(from: updatedDaemonURL, verifiedReleaseManifest: manifest)
+        try install(from: updatedDaemonURL, verifiedReleaseManifest: manifest, skipSelfBootout: skipSelfBootout)
         return manifest
     }
 

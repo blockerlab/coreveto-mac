@@ -719,6 +719,11 @@ public final class CoreGuardViewModel {
                 applyResponse(retried)
                 return
             }
+            try? await Task.sleep(for: .milliseconds(150))
+            if let retried = try? await client.send(.submitAction(PolicyActionDTO(action))) {
+                applyResponse(retried)
+                return
+            }
             connectionMode = .disconnected(reason: error.localizedDescription)
             errorBannerMessage = error.localizedDescription
         }
@@ -1250,7 +1255,7 @@ public final class CoreGuardViewModel {
     }
 
     public func openFullDiskAccessSettings() {
-        if !daemonHasFullDiskAccess || !resourceProtectorErrors.isEmpty || isCompletingOnboardingPermissions || !configuration.hasActiveRestrictions {
+        if !configuration.hasActiveRestrictions {
             pauseSettingsPaneGuardUntil = Date().addingTimeInterval(20)
         }
         syncInputInterceptorState()
@@ -1260,7 +1265,7 @@ public final class CoreGuardViewModel {
     }
 
     public func openAppManagementSettings() {
-        if !daemonHasFullDiskAccess || !resourceProtectorErrors.isEmpty || isCompletingOnboardingPermissions || !configuration.hasActiveRestrictions {
+        if !configuration.hasActiveRestrictions {
             pauseSettingsPaneGuardUntil = Date().addingTimeInterval(20)
         }
         syncInputInterceptorState()
@@ -1892,25 +1897,37 @@ public final class CoreGuardViewModel {
             return
         }
         isRelaunchingUpdatedApp = true
+        let hasVisibleMain = NSApplication.shared.windows.contains { $0.canBecomeMain && $0.isVisible }
         let launcher = Process()
         launcher.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        launcher.arguments = [
+        var args = [
             "-n",
             Bundle.main.bundleURL.path,
             "--args",
             "--relaunch-from-pid",
             "\(ProcessInfo.processInfo.processIdentifier)",
         ]
-        try? launcher.run()
-        NSApplication.shared.terminate(nil)
+        if !hasVisibleMain {
+            args.append("--background-agent")
+        }
+        launcher.arguments = args
+        do {
+            try launcher.run()
+            NSApplication.shared.terminate(nil)
+        } catch {
+            isRelaunchingUpdatedApp = false
+        }
     }
 
     private func applySnapshot(_ snapshot: DaemonSnapshot) {
+        let prevFDA = daemonHasFullDiskAccess
+        let prevAX = accessibilityGranted
         connectionMode = .connected(
             version: snapshot.daemonVersion,
             pid: snapshot.pid,
             isRoot: snapshot.isRunningAsRoot
         )
+        errorBannerMessage = nil
         configuration = snapshot.configuration
         cooldown = snapshot.cooldown
         hasPasscodeConfigured = snapshot.hasPasscodeConfigured
@@ -1928,6 +1945,9 @@ public final class CoreGuardViewModel {
         captivePortalGraceRemainingSeconds = snapshot.captivePortalGraceRemainingSeconds
         nativeSystemSettingsStatus = snapshot.nativeSystemSettingsStatus
         accessibilityGranted = ContentKeywordScanner.isAccessibilityGranted()
+        if (!prevFDA && daemonHasFullDiskAccess) || (!prevAX && accessibilityGranted) {
+            pauseSettingsPaneGuardUntil = nil
+        }
         stats = snapshot.stats
         auditLog = snapshot.auditLog
         handleBlockedEventNotifications(events: snapshot.stats.recentBlockedEvents)
@@ -1972,7 +1992,8 @@ public final class CoreGuardViewModel {
     private func syncInputInterceptorState() {
         guard startBackgroundSyncEnabled else { return }
         let now = Date()
-        let paused = isCompletingOnboardingPermissions
+        let onboardingPaused = isCompletingOnboardingPermissions && !(accessibilityGranted && configuration.hasActiveRestrictions)
+        let paused = onboardingPaused
             || (pauseSettingsPaneGuardUntil.map { now < $0 } ?? false)
         let shouldEnable = !paused
             && accessibilityGranted
@@ -2063,7 +2084,12 @@ public final class CoreGuardViewModel {
                         _ = self.sandboxEngine.pruneExpiredPendingChanges(at: current)
                         self.syncFromSandbox()
                     }
-                } else if self.isCompletingOnboardingPermissions || self.remoteListsStatus.isSyncing || crossedBoundary || self.tickCounter % 5 == 0 {
+                } else if self.isCompletingOnboardingPermissions
+                    || self.remoteListsStatus.isSyncing
+                    || crossedBoundary
+                    || (!self.isConnectedToDaemon && self.tickCounter % 2 == 0)
+                    || self.tickCounter % 5 == 0
+                {
                     await self.refresh()
                 }
 
@@ -2124,7 +2150,8 @@ public final class CoreGuardViewModel {
                 let frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() ?? ""
                 let isSettingsOrAuthFrontmost = frontmostBundleID == "com.apple.systempreferences"
                     || frontmostBundleID == "com.apple.securityagent"
-                let settingsGuardPaused = self.isCompletingOnboardingPermissions
+                let onboardingSettingsPaused = self.isCompletingOnboardingPermissions && !(self.accessibilityGranted && self.configuration.hasActiveRestrictions)
+                let settingsGuardPaused = onboardingSettingsPaused
                     || self.isApplyingScreenTimeSettings
                     || (self.pauseSettingsPaneGuardUntil.map { current < $0 } ?? false)
                 let debouncePassed = self.lastSettingsTamperReportAt.map {

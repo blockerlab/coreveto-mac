@@ -17,6 +17,14 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
         var lastAttemptAt: Date?
         var lastSuccessAt: Date?
         var feedURL: String?
+        var consecutiveFailures: Int?
+        var nextRetryAfter: Date?
+    }
+
+    private struct RateLimitedError: LocalizedError {
+        var errorDescription: String? {
+            "HTTP 429 from DoH bypass IP feed"
+        }
     }
 
     private let listsDirectoryURL: URL
@@ -53,8 +61,16 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
     public func isSyncDue(at now: Date = Date()) -> Bool {
         lock.withLock {
             if isSyncing { return false }
-            guard let lastAttempt = manifest.lastAttemptAt else { return true }
-            return now.timeIntervalSince(lastAttempt) >= syncIntervalSeconds
+            if let retryAfter = manifest.nextRetryAfter {
+                return now >= retryAfter
+            }
+            if let lastSuccess = manifest.lastSuccessAt {
+                return now.timeIntervalSince(lastSuccess) >= syncIntervalSeconds
+            }
+            if let lastAttempt = manifest.lastAttemptAt {
+                return now.timeIntervalSince(lastAttempt) >= min(syncIntervalSeconds, 15 * 60)
+            }
+            return true
         }
     }
 
@@ -73,6 +89,9 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
 
         do {
             let (data, statusCode) = try await fetcher.fetch(url: feedURL)
+            if statusCode == 429 {
+                throw RateLimitedError()
+            }
             guard (200 ... 299).contains(statusCode) else {
                 throw EnforcementError.validationFailed("HTTP \(statusCode) from \(feedURL.absoluteString)")
             }
@@ -103,6 +122,8 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
                 cachedIPs = parsed
                 manifest.lastSuccessAt = now
                 manifest.feedURL = feedURL.absoluteString
+                manifest.consecutiveFailures = nil
+                manifest.nextRetryAfter = nil
                 isSyncing = false
                 return manifest
             }
@@ -111,7 +132,13 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
             return parsed
         } catch {
             Self.logger.warning("DoH bypass IP sync failed (preserving cached list): \(error.localizedDescription, privacy: .public)")
+            let isRateLimited = error is RateLimitedError
             let fallback: ([String], Manifest) = lock.withLock {
+                let failures = (manifest.consecutiveFailures ?? 0) + 1
+                manifest.consecutiveFailures = failures
+                let baseSeconds: TimeInterval = isRateLimited ? 3600 : min(syncIntervalSeconds, 15 * 60)
+                let backoff = min(6 * 3600, baseSeconds * TimeInterval(1 << min(failures - 1, 4)))
+                manifest.nextRetryAfter = now.addingTimeInterval(backoff)
                 isSyncing = false
                 return (cachedIPs, manifest)
             }

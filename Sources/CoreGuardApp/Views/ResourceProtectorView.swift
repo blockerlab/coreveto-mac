@@ -406,7 +406,10 @@ struct ResourceProtectorView: View {
                                 bundleIdentifier: entry.bundleIdentifier,
                                 displayName: entry.displayName,
                                 bundlePath: entry.bundlePath,
-                                protectBundleImmutable: true
+                                protectBundleImmutable: true,
+                                updateWindowUntil: entry.updateWindowUntil,
+                                pinnedTeamID: entry.pinnedTeamID,
+                                lastUpdateVerificationWarning: entry.lastUpdateVerificationWarning
                             )
                             Task { await viewModel.submit(.protectApp(updated)) }
                         } label: {
@@ -423,7 +426,10 @@ struct ResourceProtectorView: View {
                                 bundleIdentifier: entry.bundleIdentifier,
                                 displayName: entry.displayName,
                                 bundlePath: entry.bundlePath,
-                                protectBundleImmutable: false
+                                protectBundleImmutable: false,
+                                updateWindowUntil: entry.updateWindowUntil,
+                                pinnedTeamID: entry.pinnedTeamID,
+                                lastUpdateVerificationWarning: entry.lastUpdateVerificationWarning
                             )
                             Task { await viewModel.submit(.protectApp(updated)) }
                         } label: {
@@ -493,6 +499,7 @@ struct ResourceProtectorView: View {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
+        panel.treatsFilePackagesAsDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.applicationBundle]
         panel.prompt = "Protect Application"

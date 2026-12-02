@@ -143,6 +143,7 @@ struct MenuBarPopoverView: View {
                 Button {
                     Task {
                         if viewModel.appUpdateStatus?.updateAvailable == true {
+                            viewModel.selectedTab = .dashboard
                             openDashboard()
                         } else {
                             await viewModel.checkForUpdates()

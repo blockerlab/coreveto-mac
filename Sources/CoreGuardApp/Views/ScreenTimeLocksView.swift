@@ -808,9 +808,14 @@ struct ScreenTimeLocksView: View {
         if !viewModel.configuration.shields.protectSensitiveSettingsPanesWhenLocked {
             await viewModel.submit(.setProtectSensitiveSettingsPanes(true))
         }
-        await viewModel.submit(.addBlockedSettingsItems([encoded]))
         if let existing, existing.rawEntry != encoded {
             await viewModel.submit(.removeBlockedSettingsItems([existing.rawEntry]))
+            let stillPresent = viewModel.configuration.shields.blockedSettingsItems.contains(existing.rawEntry)
+            if stillPresent {
+                viewModel.statusBannerMessage = "Removal of existing '\(existing.target)' lock is queued under Cooldown. Apply '\(mode.displayName)' once removal finishes to avoid conflicting rules."
+                return
+            }
         }
+        await viewModel.submit(.addBlockedSettingsItems([encoded]))
     }
 }

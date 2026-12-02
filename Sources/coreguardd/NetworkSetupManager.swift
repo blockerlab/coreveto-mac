@@ -46,19 +46,26 @@ public struct NetworkSetupManager: Sendable {
 
         let services = Self.parseNetworkServices(from: listResult.stdout)
         let targetArgs = enforcing ? provider.serverAddresses : ["Empty"]
+        var succeededCount = 0
+        var lastFailure: EnforcementError?
 
         for service in services {
             let result = try runner.run(
                 executable: Self.networksetupExecutable,
                 arguments: ["-setdnsservers", service] + targetArgs
             )
-            if result.exitCode != 0 {
-                throw EnforcementError.commandFailed(
+            if result.exitCode == 0 {
+                succeededCount += 1
+            } else {
+                lastFailure = EnforcementError.commandFailed(
                     executable: Self.networksetupExecutable,
                     exitCode: result.exitCode,
                     stderr: result.stderr
                 )
             }
+        }
+        if succeededCount == 0, let lastFailure {
+            throw lastFailure
         }
 
         return enforcing

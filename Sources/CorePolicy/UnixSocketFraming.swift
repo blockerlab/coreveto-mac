@@ -25,7 +25,7 @@ public enum SocketTransportError: Error, Sendable, LocalizedError {
 
 /// Shared POSIX Unix domain socket helpers used by both `coreguardd` and `CoreGuardApp`.
 public enum UnixSocketFraming {
-    public static let maxFrameBytes = 4 * 1024 * 1024
+    public static let maxFrameBytes = 16 * 1024 * 1024
 
     /// Builds a `sockaddr_un` structure for the given filesystem socket path.
     public static func makeUnixAddress(path: String) throws -> (addr: sockaddr_un, length: socklen_t) {

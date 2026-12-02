@@ -232,6 +232,7 @@ public actor ResourceProtectorManager {
         var restoredPaths: [String] = []
         var watchedURLs: [URL] = []
         var desiredSignatures: [String: String] = [:]
+        var configuredPaths = Set<String>()
         var appSignatureEvents: [AppSignatureUpdateEvent] = []
         var activeImmutableAppIDs: Set<String> = []
 
@@ -266,6 +267,8 @@ public actor ResourceProtectorManager {
                 activeUpdateWindowAppIDs.insert(appEntry.id)
                 continue
             }
+
+            configuredPaths.insert(cleanPath)
 
             guard bundleExists else {
                 lockErrorsByPath[cleanPath] = "Application bundle was not found at \(cleanPath)."
@@ -456,6 +459,7 @@ public actor ResourceProtectorManager {
             guard ProtectedFolderEntry.isSafeProtectableFolderPath(cleanPath) else {
                 continue
             }
+            configuredPaths.insert(cleanPath)
             guard FileManager.default.fileExists(atPath: cleanPath) else {
                 lockErrorsByPath[cleanPath] = "Protected folder was not found at \(cleanPath)."
                 continue
@@ -499,14 +503,14 @@ public actor ResourceProtectorManager {
         }
 
         // Prune errors for resources removed or downgraded to Anti-Kill-only.
-        for existingErrorPath in Array(lockErrorsByPath.keys) where desiredSignatures[existingErrorPath] == nil {
+        for existingErrorPath in Array(lockErrorsByPath.keys) where !configuredPaths.contains(existingErrorPath) {
             lockErrorsByPath.removeValue(forKey: existingErrorPath)
             lastFailedAttemptAt.removeValue(forKey: existingErrorPath)
         }
 
         // Restore anything previously locked that is no longer active (or app protectBundleImmutable flipped to false).
         let staleTrackedPaths = Set(trackedOwnerships.keys).union(lastAppliedSignatures.keys)
-            .subtracting(desiredSignatures.keys)
+            .subtracting(configuredPaths)
         for stalePath in staleTrackedPaths.sorted() {
             restoreResource(atPath: stalePath, originalOwner: trackedOwnerships[stalePath])
             lastAppliedSignatures.removeValue(forKey: stalePath)

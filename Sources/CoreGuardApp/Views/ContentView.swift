@@ -243,11 +243,11 @@ struct ContentView: View {
             .padding(.vertical, 6)
             .background((viewModel.isDaemonUpdateAvailable ? Color.orange : Color.green).opacity(0.08))
 
-        case .disconnected:
+        case let .disconnected(reason):
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
-                Text("Background protection service is updating or reconnecting")
+                Text("Protection service disconnected: \(reason)")
                     .font(.caption)
                     .lineLimit(1)
                 Spacer()

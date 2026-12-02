@@ -369,4 +369,32 @@ struct RemoteBlocklistSyncTests {
         #expect(serviceUnavailable.bundle.keywords.contains("adultkeyword1"))
         #expect(reloaded.isAutoSyncDue(for: policy, at: tSecond.addingTimeInterval(15)) == false)
     }
+
+    @Test("DoHBypassIPSyncManager uses backoff on failure instead of 24-hour lockout")
+    func dohBypassSyncFailureAndRateLimitBackoff() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-dohsync-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fetcher = MockRemoteURLFetcher()
+        fetcher.responsesByFileName["doh.txt"] = (Data(), 503)
+        let manager = DoHBypassIPSyncManager(
+            stateDirectoryURL: root,
+            feedURL: URL(string: "https://example.org/doh.txt")!,
+            syncIntervalSeconds: 24 * 3600,
+            fetcher: fetcher
+        )
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+        _ = await manager.syncNow(at: t0)
+        #expect(manager.isSyncDue(at: t0.addingTimeInterval(60)) == false)
+        // Retries after 15m backoff rather than waiting 24h!
+        #expect(manager.isSyncDue(at: t0.addingTimeInterval(16 * 60)) == true)
+
+        fetcher.responsesByFileName["doh.txt"] = (Data(), 429)
+        let t1 = t0.addingTimeInterval(20 * 60)
+        _ = await manager.syncNow(at: t1)
+        #expect(manager.isSyncDue(at: t1.addingTimeInterval(30 * 60)) == false)
+        #expect(manager.isSyncDue(at: t1.addingTimeInterval(2 * 3600 + 60)) == true)
+    }
 }

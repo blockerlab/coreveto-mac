@@ -11,9 +11,14 @@ public struct RunningProcessInfo: Equatable, Sendable {
     public let bundleIdentifier: String?
     public let signingIdentifier: String?
     public let hasValidCodeSignature: Bool
+    public let hasTrustedSigningAuthority: Bool?
     public let declaresHTTPHandler: Bool
     public let hasEmbeddedWebEngine: Bool
     public let isIOSAppWrapper: Bool
+
+    public var hasTrustedSigningAuthorityEffective: Bool {
+        hasTrustedSigningAuthority ?? hasValidCodeSignature
+    }
 
     public init(
         pid: pid_t,
@@ -24,6 +29,7 @@ public struct RunningProcessInfo: Equatable, Sendable {
         bundleIdentifier: String? = nil,
         signingIdentifier: String? = nil,
         hasValidCodeSignature: Bool = true,
+        hasTrustedSigningAuthority: Bool? = nil,
         declaresHTTPHandler: Bool = false,
         hasEmbeddedWebEngine: Bool = false,
         isIOSAppWrapper: Bool = false
@@ -36,6 +42,7 @@ public struct RunningProcessInfo: Equatable, Sendable {
         self.bundleIdentifier = bundleIdentifier
         self.signingIdentifier = signingIdentifier
         self.hasValidCodeSignature = hasValidCodeSignature
+        self.hasTrustedSigningAuthority = hasTrustedSigningAuthority
         self.declaresHTTPHandler = declaresHTTPHandler
         self.hasEmbeddedWebEngine = hasEmbeddedWebEngine
         self.isIOSAppWrapper = isIOSAppWrapper
@@ -142,6 +149,7 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                         bundleIdentifier: inspection?.bundleIdentifier,
                         signingIdentifier: inspection?.signingIdentifier,
                         hasValidCodeSignature: inspection?.hasValidCodeSignature ?? false,
+                        hasTrustedSigningAuthority: inspection?.hasTrustedSigningAuthority ?? false,
                         declaresHTTPHandler: inspection?.declaresHTTPHandler ?? false,
                         hasEmbeddedWebEngine: inspection?.hasEmbeddedWebEngine ?? false,
                         isIOSAppWrapper: inspection?.isIOSAppWrapper ?? false
@@ -613,8 +621,10 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 continue
             }
 
-            // Use cryptographically verified signingIdentifier when present; fall back to bundleIdentifier only when unsigned tests omit it.
-            let verifiedIDLower = proc.hasValidCodeSignature
+            // Use cryptographically verified signingIdentifier when backed by a trusted signing authority
+            // (Apple-signed, Developer ID Team ID, or CoreGuard Local Machine Signer) to block ad-hoc spoofing.
+            let hasTrustedSig = proc.hasTrustedSigningAuthorityEffective
+            let verifiedIDLower = (proc.hasValidCodeSignature && hasTrustedSig)
                 ? (proc.signingIdentifier ?? proc.bundleIdentifier)?.lowercased()
                 : nil
             let isKnownManagedBrowser = verifiedIDLower.map { allManagedBrowserIDs.contains($0) } ?? false
@@ -627,15 +637,18 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 && !proc.hasEmbeddedWebEngine
                 && !normalizedExecutablePath.isEmpty
                 && normalizedApproved.contains(normalizedExecutablePath)
-            let isApprovedApp = (proc.hasValidCodeSignature && Self.matchesVerifiedIdentity(process: proc, targets: normalizedApproved))
+            let isApprovedApp = (proc.hasValidCodeSignature && hasTrustedSig && Self.matchesVerifiedIdentity(process: proc, targets: normalizedApproved))
                 || isApprovedStandaloneBinary
-            let isTrustedScannerApp = proc.hasValidCodeSignature && Self.matchesVerifiedIdentity(process: proc, targets: normalizedTrustedScannerApps)
+            let isTrustedScannerApp = proc.hasValidCodeSignature && hasTrustedSig && Self.matchesVerifiedIdentity(process: proc, targets: normalizedTrustedScannerApps)
             let isSafeAppleApp = config.webFilter.autoTrustSafeAppleApps
                 && proc.hasValidCodeSignature
+                && hasTrustedSig
                 && AppBundleInspector.isSystemLocation(proc.executablePath)
                 && (verifiedIDLower.map { safeAppleAppIDs.contains($0) } ?? false)
             let isAppleDeveloperTool = proc.hasValidCodeSignature
-                && (proc.signingIdentifier?.hasPrefix("com.apple.dt.") == true
+                && hasTrustedSig
+                && ((proc.signingIdentifier?.hasPrefix("com.apple.dt.") == true
+                        && (AppBundleInspector.isSystemLocation(proc.executablePath) || proc.executablePath.hasPrefix("/Applications/Xcode.app/")))
                     || (proc.executablePath.hasPrefix("/Applications/Xcode.app/Contents/Developer/")
                         && proc.signingIdentifier?.hasPrefix("com.apple.") == true))
             let isSystemLocation = AppBundleInspector.isSystemLocation(proc.executablePath) || isAppleDeveloperTool
@@ -897,19 +910,21 @@ public final class ProcessEnforcer: @unchecked Sendable {
             return true
         }
         if proc.hasValidCodeSignature,
+           proc.hasTrustedSigningAuthorityEffective,
            let sid = (proc.signingIdentifier ?? proc.bundleIdentifier),
            sid == "com.blockerlab.coreguard" || sid == "com.blockerlab.coreguard.app"
         {
             return true
         }
-        if proc.executablePath.hasSuffix("/CoreGuardApp.app/Contents/MacOS/CoreGuardApp")
+        if (proc.executablePath == "/Applications/CoreGuardApp.app/Contents/MacOS/CoreGuardApp"
+            || proc.executablePath.hasPrefix("/Users/") && proc.executablePath.hasSuffix("/CoreGuardApp.app/Contents/MacOS/CoreGuardApp"))
             && proc.hasValidCodeSignature
         {
             return true
         }
 
-        // Only trust bundle/signing/display identities when code signature is valid (prevent Info.plist spoofing).
-        if proc.hasValidCodeSignature {
+        // Only trust bundle/signing/display identities backed by a non-ad-hoc trusted signature.
+        if proc.hasValidCodeSignature && proc.hasTrustedSigningAuthorityEffective {
             for bundlePath in compiledProtection.protectedBundlePaths {
                 if proc.executablePath == bundlePath || proc.executablePath.hasPrefix(bundlePath + "/") {
                     return true

@@ -44,7 +44,7 @@ enum SingleInstanceGuard {
         var ignoredPIDs: Set<pid_t> = []
         if let dyingPID = relaunchParentPID(arguments: arguments), dyingPID != currentPID {
             ignoredPIDs.insert(dyingPID)
-            for _ in 0..<30 where Darwin.kill(dyingPID, 0) == 0 {
+            for _ in 0..<100 where Darwin.kill(dyingPID, 0) == 0 {
                 Thread.sleep(forTimeInterval: 0.05)
             }
         }

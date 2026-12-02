@@ -2,11 +2,14 @@ import AppKit
 import CoreGraphics
 import CorePolicy
 import Foundation
+import OSLog
 
 /// Synchronous pre-click and pre-keystroke `CGEventTap` guard that intercepts protected System Settings
 /// (and custom Element Picker) controls at 0ms before macOS processes the input event.
 @MainActor
 public final class SettingsInputInterceptor {
+    private static let logger = Logger(subsystem: "com.blockerlab.coreguard", category: "input-interceptor")
+
     public struct GuardState: Equatable, Sendable {
         public var isEnabled: Bool
         public var blockedSettingsItems: Set<String>
@@ -148,6 +151,7 @@ public final class SettingsInputInterceptor {
             },
             userInfo: selfPtr
         ) else {
+            Self.logger.error("Failed to create CGEventTap for System Settings input protection.")
             return
         }
 
@@ -167,6 +171,7 @@ public final class SettingsInputInterceptor {
 
     fileprivate func shouldPassTapEvent(type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            Self.logger.warning("CGEventTap disabled (\(type == .tapDisabledByTimeout ? "timeout" : "userInput", privacy: .public)); re-enabling.")
             swallowedCurrentMousePress = false
             if state.isEnabled, let port = storage.snapshotMachPort() {
                 CGEvent.tapEnable(tap: port, enable: true)
@@ -186,12 +191,16 @@ public final class SettingsInputInterceptor {
         }
 
         let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        guard GuardState.shouldInspectFrontmostApp(bundleIdentifier: frontBundleID, state: state) else {
+        let isMouseEvent = (type == .leftMouseDown || type == .rightMouseDown)
+        let mouseTargetIsSystemSettings = isMouseEvent && state.isEnabled && ContentKeywordScanner.isQuartzLocationInsideSystemSettings(event.location)
+        let shouldInspect = mouseTargetIsSystemSettings
+            || GuardState.shouldInspectFrontmostApp(bundleIdentifier: frontBundleID, state: state)
+        guard shouldInspect else {
             swallowedCurrentMousePress = false
             return true
         }
 
-        let isSystemSettings = frontBundleID?.lowercased() == "com.apple.systempreferences"
+        let isSystemSettings = mouseTargetIsSystemSettings || frontBundleID?.lowercased() == "com.apple.systempreferences"
 
         switch type {
         case .leftMouseDown, .rightMouseDown:

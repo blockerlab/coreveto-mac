@@ -36,9 +36,45 @@ public struct AppUpdateManager: Sendable {
         string: "https://gitlab.com/blockerlab/coreguard-mac/-/releases/permalink/latest/downloads"
     )!
 
+    private final class CacheState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cachedEnvelope: (data: Data, fetchedAt: Date)?
+        private var rateLimitedUntil: Date?
+
+        func snapshotEnvelope(now: Date, maxAge: TimeInterval = 300) -> Data? {
+            lock.withLock {
+                guard let entry = cachedEnvelope, now.timeIntervalSince(entry.fetchedAt) < maxAge else {
+                    return nil
+                }
+                return entry.data
+            }
+        }
+
+        func storeEnvelope(_ data: Data, at now: Date) {
+            lock.withLock {
+                cachedEnvelope = (data, now)
+                rateLimitedUntil = nil
+            }
+        }
+
+        func activeRateLimitUntil(now: Date) -> Date? {
+            lock.withLock {
+                guard let until = rateLimitedUntil, now < until else { return nil }
+                return until
+            }
+        }
+
+        func recordRateLimit(until: Date) {
+            lock.withLock {
+                rateLimitedUntil = until
+            }
+        }
+    }
+
     private let fetcher: any RemoteURLFetching
     private let runner: any CommandExecuting
     private let baseDownloadsURL: URL
+    private let cacheState = CacheState()
 
     public init(
         fetcher: any RemoteURLFetching = URLSessionRemoteFetcher(timeoutSeconds: 30),
@@ -74,22 +110,41 @@ public struct AppUpdateManager: Sendable {
     ) async -> AppUpdateStatus {
         let signatureURL = baseDownloadsURL.appendingPathComponent("ReleaseSignature.json")
         do {
-            let (data, statusCode) = try await fetcher.fetch(url: signatureURL)
-            guard (200 ... 299).contains(statusCode) else {
-                let message = statusCode == 429
-                    ? "GitLab temporarily rate-limited update checks from this IP (HTTP 429). Please retry later, or install an offline verified release bundle."
-                    : "Update check failed: ReleaseSignature.json returned HTTP \(statusCode)."
+            let envelopeData: Data
+            if let cached = cacheState.snapshotEnvelope(now: now) {
+                envelopeData = cached
+            } else if let blockedUntil = cacheState.activeRateLimitUntil(now: now) {
+                let mins = max(1, Int(ceil(blockedUntil.timeIntervalSince(now) / 60)))
                 return AppUpdateStatus(
                     currentVersion: currentVersion,
                     latestVersion: nil,
                     updateAvailable: false,
                     checkedAt: now,
-                    errorMessage: message
+                    errorMessage: "GitLab rate-limited update checks (HTTP 429). Next retry allowed in ~\(mins) min."
                 )
+            } else {
+                let (data, statusCode) = try await fetcher.fetch(url: signatureURL)
+                guard (200 ... 299).contains(statusCode) else {
+                    if statusCode == 429 {
+                        cacheState.recordRateLimit(until: now.addingTimeInterval(30 * 60))
+                    }
+                    let message = statusCode == 429
+                        ? "GitLab temporarily rate-limited update checks from this IP (HTTP 429). Please retry later, or install an offline verified release bundle."
+                        : "Update check failed: ReleaseSignature.json returned HTTP \(statusCode)."
+                    return AppUpdateStatus(
+                        currentVersion: currentVersion,
+                        latestVersion: nil,
+                        updateAvailable: false,
+                        checkedAt: now,
+                        errorMessage: message
+                    )
+                }
+                cacheState.storeEnvelope(data, at: now)
+                envelopeData = data
             }
 
             let manifest = try ReleaseSignatureVerifier.verifyEnvelopeData(
-                data,
+                envelopeData,
                 minimumVersion: nil,
                 publicKeyBase64: publicKeyBase64
             )
@@ -131,7 +186,26 @@ public struct AppUpdateManager: Sendable {
         targetAppBundleURL: URL = URL(fileURLWithPath: "/Applications/CoreGuardApp.app"),
         publicKeyBase64: String = ReleaseSignatureVerifier.officialPublicKeyBase64
     ) async throws -> ReleaseManifest {
-        let checksumsURL = baseDownloadsURL.appendingPathComponent("SHA256SUMS.txt")
+        // Resolve the target release version first so SHA256SUMS.txt + CoreGuard-macOS.zip are pinned
+        // to the exact version tag when using the official GitLab downloads endpoint (avoids permalink race).
+        var downloadRootURL = baseDownloadsURL
+        if baseDownloadsURL == Self.defaultBaseDownloadsURL {
+            let sigURL = baseDownloadsURL.appendingPathComponent("ReleaseSignature.json")
+            let (sigData, sigStatus) = try await fetcher.fetch(url: sigURL)
+            guard (200 ... 299).contains(sigStatus) else {
+                throw AppUpdateError.downloadFailed(statusCode: sigStatus, resource: "ReleaseSignature.json")
+            }
+            let previewManifest = try ReleaseSignatureVerifier.verifyEnvelopeData(
+                sigData,
+                minimumVersion: currentVersion,
+                publicKeyBase64: publicKeyBase64
+            )
+            if let pinned = URL(string: "https://gitlab.com/blockerlab/coreguard-mac/-/releases/v" + previewManifest.version + "/downloads") {
+                downloadRootURL = pinned
+            }
+        }
+
+        let checksumsURL = downloadRootURL.appendingPathComponent("SHA256SUMS.txt")
         let (sumsData, sumsStatus) = try await fetcher.fetch(url: checksumsURL)
         guard (200 ... 299).contains(sumsStatus) else {
             throw AppUpdateError.downloadFailed(statusCode: sumsStatus, resource: "SHA256SUMS.txt")
@@ -141,7 +215,7 @@ public struct AppUpdateManager: Sendable {
             throw AppUpdateError.missingChecksum("CoreGuard-macOS.zip")
         }
 
-        let zipURL = baseDownloadsURL.appendingPathComponent("CoreGuard-macOS.zip")
+        let zipURL = downloadRootURL.appendingPathComponent("CoreGuard-macOS.zip")
         let (zipData, zipStatus) = try await fetcher.fetch(url: zipURL)
         guard (200 ... 299).contains(zipStatus) else {
             throw AppUpdateError.downloadFailed(statusCode: zipStatus, resource: "CoreGuard-macOS.zip")
@@ -185,7 +259,8 @@ public struct AppUpdateManager: Sendable {
             signatureFileURL: extractedSigURL,
             targetAppBundleURL: targetAppBundleURL,
             currentVersion: currentVersion,
-            publicKeyBase64: publicKeyBase64
+            publicKeyBase64: publicKeyBase64,
+            skipSelfBootout: true
         )
         Self.logger.notice("Installed verified CoreGuard update v\(manifest.version, privacy: .public)")
         return manifest

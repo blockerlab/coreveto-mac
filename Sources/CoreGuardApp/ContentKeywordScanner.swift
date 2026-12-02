@@ -177,7 +177,7 @@ public struct DiscoveredScreenTimeControl: Identifiable, Equatable, Hashable, Se
 
 public enum ContentKeywordScanner {
     @MainActor private static var lastTamperControlTrigger: (timestamp: Date, reason: String)?
-    @MainActor private static var lastLegitimatePermissionInteractionAt: Date?
+    @MainActor private static var lastLegitimatePermissionInteraction: (timestamp: Date, headerSignature: String)?
     @MainActor private static var cachedSettingsAppexPIDs: (timestamp: Date, pids: [pid_t])?
     @MainActor private static var lastControlEnforcePressAt: [String: Date] = [:]
     private static let exemptBundleIDs: Set<String> = [
@@ -494,7 +494,8 @@ public enum ContentKeywordScanner {
                 pid: pid,
                 blockedItems: normalizedBlocked,
                 headerCandidates: headerCandidates,
-                isSystemSettings: true
+                isSystemSettings: true,
+                allowAccessibilityPane: allowAccessibilityPane
             ) {
                 return SettingsPaneTamperMatch(pid: pid, paneName: surgicalHit)
             }
@@ -1183,9 +1184,9 @@ public enum ContentKeywordScanner {
             return false
         }
         guard let sz = elementSize(of: element) else {
-            return role == "AXRow"
+            return role == "AXRow" || role == "AXCell" || role == "AXGroup"
         }
-        return sz.height > 2 && sz.height <= 130 && sz.width <= 980
+        return sz.height > 2 && sz.height <= 160 && sz.width <= 1600
     }
 
     private static func matchesNormalizedTerms(
@@ -1642,7 +1643,7 @@ public enum ContentKeywordScanner {
                 if rowContainer == nil || role == "AXRow" {
                     rowContainer = ancestor
                 }
-                let extracted = extractCleanLabels(from: ancestor, maxNodes: 20, maxDepth: 4)
+                let extracted = extractCleanLabels(from: ancestor, maxNodes: 40, maxDepth: 6)
                 for t in extracted where !texts.contains(t) {
                     texts.append(t)
                 }
@@ -1677,7 +1678,7 @@ public enum ContentKeywordScanner {
     private static func hasSelectedCoreGuardRow(in roots: [AXUIElement]) -> Bool {
         var queue: [(element: AXUIElement, depth: Int)] = roots.map { ($0, 0) }
         var visited = 0
-        while !queue.isEmpty && visited < 160 {
+        while !queue.isEmpty && visited < 320 {
             let (elem, depth) = queue.removeFirst()
             visited += 1
             let (role, _) = axRoleAndSubrole(of: elem)
@@ -2402,7 +2403,8 @@ public enum ContentKeywordScanner {
         pid: pid_t,
         blockedItems: Set<String>,
         headerCandidates: [String] = [],
-        isSystemSettings: Bool = true
+        isSystemSettings: Bool = true,
+        allowAccessibilityPane: Bool = false
     ) -> String? {
         var inspectSeeds: [(element: AXUIElement, isFocused: Bool)] = []
         if let hovered = hoveredSystemWideAXElement() {
@@ -2494,6 +2496,8 @@ public enum ContentKeywordScanner {
             if let switchElem {
                 let switchOn = isAXToggleOn(switchElem)
                 let switchStrings = directAXStrings(from: switchElem)
+                let headerSig = headerCandidates.joined(separator: "|").lowercased()
+                let isInAccessibilityHeader = headerSig.contains("accessibility")
                 if isCoreGuardMentioned(in: switchStrings) || isCoreGuardMentioned(in: containerTexts) {
                     if switchOn {
                         lastTamperControlTrigger = (now, "CoreGuard Permission Switch (Locked ON)")
@@ -2501,9 +2505,12 @@ public enum ContentKeywordScanner {
                             unfocusElement(switchElem)
                             return "CoreGuard Permission Switch"
                         }
+                    } else if allowAccessibilityPane || !isInAccessibilityHeader {
+                        // Switch is currently OFF while permission grant is needed -> allow and permit password popup.
+                        lastLegitimatePermissionInteraction = (now, headerSig)
+                        return nil
                     } else {
-                        // Switch is currently OFF: user is enabling CoreGuard permission -> allow and permit password popup.
-                        lastLegitimatePermissionInteractionAt = now
+                        lastTamperControlTrigger = (now, "CoreGuard Accessibility Switch Disabled")
                         return nil
                     }
                 }
@@ -2525,7 +2532,7 @@ public enum ContentKeywordScanner {
                             // Flip-back is handled seamlessly by enforceVisibleLockedSwitches without closing System Settings.
                             return nil
                         } else {
-                            lastLegitimatePermissionInteractionAt = now
+                            lastLegitimatePermissionInteraction = (now, headerSig)
                             return nil
                         }
                     case .lockOff:
@@ -2533,7 +2540,7 @@ public enum ContentKeywordScanner {
                             lastTamperControlTrigger = (now, "Locked-OFF Switch (\(matchedRule.target))")
                             return nil
                         } else {
-                            lastLegitimatePermissionInteractionAt = now
+                            lastLegitimatePermissionInteraction = (now, headerSig)
                             return nil
                         }
                     case .trapClose:
@@ -2549,7 +2556,7 @@ public enum ContentKeywordScanner {
                 }
 
                 // Another app's switch (not CoreGuard and not locked): record legitimate interaction so its auth popup works.
-                lastLegitimatePermissionInteractionAt = now
+                lastLegitimatePermissionInteraction = (now, headerSig)
             }
 
             if let btnElem = chain.first(where: { axRoleAndSubrole(of: $0).role == "AXButton" }) {
@@ -2571,7 +2578,7 @@ public enum ContentKeywordScanner {
                             return "CoreGuard Permission Removal"
                         }
                     } else {
-                        lastLegitimatePermissionInteractionAt = now
+                        lastLegitimatePermissionInteraction = (now, headerCandidates.joined(separator: "|").lowercased())
                     }
                 }
             }
@@ -2637,6 +2644,24 @@ public enum ContentKeywordScanner {
         default:
             return false
         }
+    }
+
+    @MainActor
+    public static func isQuartzLocationInsideSystemSettings(_ location: CGPoint) -> Bool {
+        guard isAccessibilityGranted() else { return false }
+        let systemWide = AXUIElementCreateSystemWide()
+        _ = AXUIElementSetMessagingTimeout(systemWide, 0.04)
+        var hitRef: AXUIElement?
+        var hitPID: pid_t = 0
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(location.x), Float(location.y), &hitRef) == .success,
+              let hit = hitRef,
+              AXUIElementGetPid(hit, &hitPID) == .success,
+              hitPID > 1,
+              let app = NSRunningApplication(processIdentifier: hitPID)
+        else {
+            return false
+        }
+        return app.bundleIdentifier?.lowercased() == "com.apple.systempreferences"
     }
 
     /// Synchronously evaluates whether a discrete mouse click (at Quartz coordinates) or activation/arrow key
@@ -2709,6 +2734,9 @@ public enum ContentKeywordScanner {
         guard let seed = seedElement else {
             return InputInterceptionDecision(shouldBlock: false)
         }
+        _ = AXUIElementSetMessagingTimeout(seed, 0.08)
+        let axSeedApp = AXUIElementCreateApplication(seedPID)
+        _ = AXUIElementSetMessagingTimeout(axSeedApp, 0.08)
 
         let wholePaneOnlyKeys: Set<String> = [
             "privacy & security",
@@ -2767,6 +2795,12 @@ public enum ContentKeywordScanner {
         }) ?? rowContainer.flatMap { findSwitchInSubtree(of: $0) }
 
         let now = Date()
+        let currentHeaderSignature = isSystemSettings ? {
+            guard let settingsApp = runningSystemSettingsApp(),
+                  let win = allSettingsWindows(for: AXUIElementCreateApplication(settingsApp.processIdentifier)).first
+            else { return "" }
+            return collectSettingsWindowHeaderCandidates(from: win, maxNodes: 30, maxDepth: 5).joined(separator: "|").lowercased()
+        }() : ""
 
         // 1. CoreGuard self-protection in System Settings (Accessibility, FDA, App Management, Login Items)
         if isSystemSettings {
@@ -2781,7 +2815,7 @@ public enum ContentKeywordScanner {
                         }
                         return InputInterceptionDecision(shouldBlock: false)
                     } else {
-                        lastLegitimatePermissionInteractionAt = now
+                        lastLegitimatePermissionInteraction = (now, currentHeaderSignature)
                         return InputInterceptionDecision(shouldBlock: false)
                     }
                 }
@@ -2805,7 +2839,7 @@ public enum ContentKeywordScanner {
                         lastTamperControlTrigger = (now, "CoreGuard Permission Removal")
                         return InputInterceptionDecision(shouldBlock: true, reason: "CoreGuard Permission Removal")
                     } else {
-                        lastLegitimatePermissionInteractionAt = now
+                        lastLegitimatePermissionInteraction = (now, currentHeaderSignature)
                     }
                 }
             }
@@ -2910,7 +2944,7 @@ public enum ContentKeywordScanner {
                             return InputInterceptionDecision(shouldBlock: true, reason: "Locked-ON Switch (\(matchedRule.target))")
                         }
                     } else {
-                        lastLegitimatePermissionInteractionAt = now
+                        lastLegitimatePermissionInteraction = (now, currentHeaderSignature)
                         return InputInterceptionDecision(shouldBlock: false)
                     }
                 case .lockOff:
@@ -2920,7 +2954,7 @@ public enum ContentKeywordScanner {
                             return InputInterceptionDecision(shouldBlock: true, reason: "Locked-OFF Switch (\(matchedRule.target))")
                         }
                     } else {
-                        lastLegitimatePermissionInteractionAt = now
+                        lastLegitimatePermissionInteraction = (now, currentHeaderSignature)
                         return InputInterceptionDecision(shouldBlock: false)
                     }
                 case .trapClose:
@@ -2936,7 +2970,7 @@ public enum ContentKeywordScanner {
                     break
                 }
             } else if isSystemSettings {
-                lastLegitimatePermissionInteractionAt = now
+                lastLegitimatePermissionInteraction = (now, currentHeaderSignature)
             }
         }
 
@@ -3438,17 +3472,22 @@ public enum ContentKeywordScanner {
             return true
         }
 
+        let currentHeaderSignature = headerCandidates.joined(separator: "|").lowercased()
         if let trigger = lastTamperControlTrigger,
            now.timeIntervalSince(trigger.timestamp) <= 5.0
         {
-            if let legit = lastLegitimatePermissionInteractionAt, legit > trigger.timestamp {
+            if let legit = lastLegitimatePermissionInteraction,
+               legit.timestamp > trigger.timestamp,
+               legit.headerSignature == currentHeaderSignature
+            {
                 return false
             }
             return true
         }
 
-        if let legit = lastLegitimatePermissionInteractionAt,
-           now.timeIntervalSince(legit) <= 12.0
+        if let legit = lastLegitimatePermissionInteraction,
+           now.timeIntervalSince(legit.timestamp) <= 4.0,
+           legit.headerSignature == currentHeaderSignature
         {
             return false
         }
@@ -3703,7 +3742,6 @@ public enum ContentKeywordScanner {
 
     private static let nonWebAreaChromeContainerRoles: Set<String> = [
         "AXToolbar",
-        "AXTabGroup",
         "AXMenuBar",
         "AXMenu",
         "AXButton",
@@ -4018,11 +4056,11 @@ public enum ContentKeywordScanner {
                isManagedBrowser,
                windowsToScan.first != nil
             {
-                if isChromiumBrowserBundleID(app.bundleIdentifier) && !manualAXEnabledPIDs.contains(pid) {
+                if (isChromiumBrowserBundleID(app.bundleIdentifier) || app.bundleIdentifier?.lowercased() == "org.mozilla.firefox") && !manualAXEnabledPIDs.contains(pid) {
                     _ = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
                 }
                 if let webArea = activeWebArea ?? windowsToScan.first.flatMap({ findWebArea(in: $0, axApp: axApp) }) {
-                    if isChromiumBrowserBundleID(app.bundleIdentifier) {
+                    if isChromiumBrowserBundleID(app.bundleIdentifier) || app.bundleIdentifier?.lowercased() == "org.mozilla.firefox" {
                         manualAXEnabledPIDs.insert(pid)
                     }
                     var webAreaTexts: [String] = []
@@ -4358,7 +4396,7 @@ public enum ContentKeywordScanner {
 
         var queue: [(element: AXUIElement, depth: Int)] = [(window, 0)]
         var visited = 0
-        while !queue.isEmpty && visited < 40 {
+        while !queue.isEmpty && visited < 150 {
             let (elem, depth) = queue.removeFirst()
             visited += 1
 
@@ -4379,12 +4417,12 @@ public enum ContentKeywordScanner {
                 }
             }
 
-            guard depth < 4 else { continue }
+            guard depth < 10 else { continue }
             var childrenRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                let children = childrenRef as? [AXUIElement]
             {
-                for child in children.prefix(15) {
+                for child in children.prefix(25) {
                     queue.append((child, depth + 1))
                 }
             }
@@ -4417,7 +4455,7 @@ public enum ContentKeywordScanner {
     private static func findSafariAddressField(in window: AXUIElement) -> AXUIElement? {
         var queue: [(element: AXUIElement, depth: Int)] = [(window, 0)]
         var visited = 0
-        while !queue.isEmpty && visited < 45 {
+        while !queue.isEmpty && visited < 150 {
             let (elem, depth) = queue.removeFirst()
             visited += 1
 
@@ -4439,12 +4477,12 @@ public enum ContentKeywordScanner {
                 }
             }
 
-            guard depth < 4 else { continue }
+            guard depth < 10 else { continue }
             var childrenRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                let children = childrenRef as? [AXUIElement]
             {
-                for child in children.prefix(15) {
+                for child in children.prefix(25) {
                     queue.append((child, depth + 1))
                 }
             }
@@ -4678,17 +4716,14 @@ public enum ContentKeywordScanner {
         }
         try? await Task.sleep(for: .milliseconds(35))
         let confirmRes = AXUIElementPerformAction(field, kAXConfirmAction as CFString)
-        if confirmRes != .success {
-            if isFrontmost {
-                postKeyCombo(virtualKey: 36, flags: [])
-            } else if let down = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true),
-                      let up = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: false)
-            {
-                down.postToPid(pid)
-                up.postToPid(pid)
-            }
+        if confirmRes == .success {
+            return true
         }
-        return true
+        if isFrontmost {
+            postKeyCombo(virtualKey: 36, flags: [])
+            return true
+        }
+        return false
     }
 
     private static func findBrowserAddressField(in root: AXUIElement) -> AXUIElement? {

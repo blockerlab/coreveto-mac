@@ -72,6 +72,9 @@ public actor DaemonStateActor {
     private var previousAccessibilityGranted: Bool?
     private var latestAccessibilityGranted: Bool = false
     private var lastFullDiskAccessCheckAt: Date?
+    private var lastFullDiskAccessCheckUptime: TimeInterval?
+    private let daemonStartedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var lastKnownInstalledProfiles: Set<String> = []
     private var recentKeywordTermPIDs: [pid_t: Date] = [:]
     private var latestCaptiveGraceActive: Bool = false
     private var latestCaptiveGraceRemainingSeconds: TimeInterval? = nil
@@ -336,6 +339,10 @@ public actor DaemonStateActor {
             return
         }
 
+        let isBootWarmup = (ProcessInfo.processInfo.systemUptime - daemonStartedUptime) < 10.0
+        if lastAXHeartbeatAt == nil && isBootWarmup {
+            return
+        }
         let heartbeatMissingOrStale = lastAXHeartbeatAt.map { now.timeIntervalSince($0) > 6 } ?? true
         let throttleOK = lastAgentKickstartAt.map { now.timeIntervalSince($0) >= 6 } ?? true
         guard heartbeatMissingOrStale && throttleOK else {
@@ -344,6 +351,10 @@ public actor DaemonStateActor {
 
         lastAgentKickstartAt = now
         let guiDomain = "gui/\(consoleUser.uid)"
+        _ = try? agentRunner.run(
+            executable: "/bin/launchctl",
+            arguments: ["enable", "\(guiDomain)/\(CoreGuardPaths.launchAgentLabel)"]
+        )
         // Do not pass -k so an already-running CoreGuardApp GUI instance is never killed.
         let kickstart = try? agentRunner.run(
             executable: "/bin/launchctl",
@@ -379,6 +390,7 @@ public actor DaemonStateActor {
             _ = await dohBypassSyncManager.syncNow(at: now)
         }
         let dynamicDoHIPs = needsDoHBypassList ? dohBypassSyncManager.currentIPs() : []
+        let guardContext = settingsGuardContext(at: now)
         let report = await coordinator.reconcile(
             with: engine.configuration,
             remoteBundle: result.bundle,
@@ -388,6 +400,7 @@ public actor DaemonStateActor {
             browserRemovalPasscode: lockbox.passcode(for: .browsers),
             trackedDemotedUsers: engine.demotedAdminUsers,
             trackedResourceOwnerships: engine.protectedResourceOwnerships,
+            settingsGuardContext: guardContext,
             at: now
         )
         applyAdminPrivilegeSyncReport(report.adminPrivilegeSync, at: now)
@@ -396,12 +409,26 @@ public actor DaemonStateActor {
         return result
     }
 
+    private func currentInstalledProfilesFailClosed() -> Set<String> {
+        if let probed = profileInspector.tryInstalledProfileIdentifiers() {
+            lastKnownInstalledProfiles = probed
+            return probed
+        }
+        return lastKnownInstalledProfiles
+    }
+
     private func settingsGuardContext(at now: Date) -> SettingsExtensionGuardContext {
         let allowProfiles = engine.isProfileRemovalAuthorized(at: now)
-            || profileInspector.installedProfileIdentifiers().isEmpty
+            || currentInstalledProfilesFailClosed().isEmpty
+        let hasPermissionDenialError = latestResourceProtectorErrors.values.contains { msg in
+            let lower = msg.lowercased()
+            return lower.contains("operation not permitted")
+                || lower.contains("full disk access")
+                || lower.contains("app management")
+        }
         let allowPrivacy = !latestAccessibilityGranted
             || !cachedFullDiskAccessGranted
-            || !latestResourceProtectorErrors.isEmpty
+            || hasPermissionDenialError
         return SettingsExtensionGuardContext(
             allowPrivacySecurityExtension: allowPrivacy,
             allowProfilesExtension: allowProfiles
@@ -1037,9 +1064,11 @@ public actor DaemonStateActor {
     }
 
     private func refreshFullDiskAccessStatus(at now: Date, force: Bool = false) -> Bool {
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        let minCacheSeconds = cachedFullDiskAccessGranted ? 2.0 : 0.5
         if !force,
-           let lastCheck = lastFullDiskAccessCheckAt,
-           now.timeIntervalSince(lastCheck) < 2.0
+           let lastUptime = lastFullDiskAccessCheckUptime,
+           (uptimeNow - lastUptime) < minCacheSeconds
         {
             return cachedFullDiskAccessGranted
         }
@@ -1048,6 +1077,7 @@ public actor DaemonStateActor {
         cachedFullDiskAccessGranted = granted
         previousFullDiskAccessGranted = granted
         lastFullDiskAccessCheckAt = now
+        lastFullDiskAccessCheckUptime = uptimeNow
         if previous != true && granted && !latestResourceProtectorErrors.isEmpty {
             Task {
                 await self.reconcileNow(forceProtectorReapply: true)
@@ -1076,7 +1106,7 @@ public actor DaemonStateActor {
         installedProfiles: Set<String>? = nil,
         remoteStatus: RemoteBlocklistStatus? = nil
     ) -> DaemonSnapshot {
-        let installed = installedProfiles ?? profileInspector.installedProfileIdentifiers()
+        let installed = installedProfiles ?? currentInstalledProfilesFailClosed()
         let resolvedRemoteStatus = remoteStatus ?? remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists).status
         let hasFDA = refreshFullDiskAccessStatus(at: now)
         return DaemonSnapshot(

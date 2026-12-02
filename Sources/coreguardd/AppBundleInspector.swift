@@ -34,6 +34,7 @@ public enum AppBundleInspector {
         public let bundleIdentifier: String?
         public let signingIdentifier: String?
         public let hasValidCodeSignature: Bool
+        public let hasTrustedSigningAuthority: Bool
         public let cdHashHex: String?
         public let declaresHTTPHandler: Bool
         public let hasEmbeddedWebEngine: Bool
@@ -45,6 +46,7 @@ public enum AppBundleInspector {
             bundleIdentifier: String?,
             signingIdentifier: String?,
             hasValidCodeSignature: Bool,
+            hasTrustedSigningAuthority: Bool? = nil,
             cdHashHex: String?,
             declaresHTTPHandler: Bool,
             hasEmbeddedWebEngine: Bool,
@@ -55,6 +57,7 @@ public enum AppBundleInspector {
             self.bundleIdentifier = bundleIdentifier
             self.signingIdentifier = signingIdentifier
             self.hasValidCodeSignature = hasValidCodeSignature
+            self.hasTrustedSigningAuthority = hasTrustedSigningAuthority ?? hasValidCodeSignature
             self.cdHashHex = cdHashHex
             self.declaresHTTPHandler = declaresHTTPHandler
             self.hasEmbeddedWebEngine = hasEmbeddedWebEngine
@@ -156,7 +159,7 @@ public enum AppBundleInspector {
             }
         }
 
-        let signatureInfo = inspectCodeSignature(at: appURL, allowManagedBrowserResourceFallback: true)
+        let signatureInfo = inspectCodeSignatureDetails(at: appURL, allowManagedBrowserResourceFallback: true)
 
         return BundleInspection(
             bundleName: name,
@@ -164,6 +167,7 @@ public enum AppBundleInspector {
             bundleIdentifier: bundleID,
             signingIdentifier: signatureInfo.signingIdentifier,
             hasValidCodeSignature: signatureInfo.isValid,
+            hasTrustedSigningAuthority: signatureInfo.isValid && !signatureInfo.isAdHocSignature,
             cdHashHex: signatureInfo.cdHashHex,
             declaresHTTPHandler: declaresHTTP,
             hasEmbeddedWebEngine: hasEmbeddedEngine,
@@ -279,19 +283,22 @@ public enum AppBundleInspector {
         public let teamIdentifier: String?
         public let cdHashHex: String?
         public let leafCertificateSHA256Hex: String?
+        public let isAdHocSignature: Bool
 
         public init(
             isValid: Bool,
             signingIdentifier: String?,
             teamIdentifier: String?,
             cdHashHex: String?,
-            leafCertificateSHA256Hex: String? = nil
+            leafCertificateSHA256Hex: String? = nil,
+            isAdHocSignature: Bool = false
         ) {
             self.isValid = isValid
             self.signingIdentifier = signingIdentifier
             self.teamIdentifier = teamIdentifier
             self.cdHashHex = cdHashHex
             self.leafCertificateSHA256Hex = leafCertificateSHA256Hex
+            self.isAdHocSignature = isAdHocSignature
         }
     }
 
@@ -345,6 +352,9 @@ public enum AppBundleInspector {
             let derData = SecCertificateCopyData(leaf) as Data
             return SHA256.hash(data: derData).map { String(format: "%02x", $0) }.joined()
         }()
+        let rawFlags = (dict[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
+        let adHocFlagSet = (rawFlags & SecCodeSignatureFlags.adhoc.rawValue) != 0
+        let isAdHocSignature = adHocFlagSet || (normalizedTeamID == nil && leafCertHex == nil)
 
         var isValid = (validityStatus == errSecSuccess)
         if !isValid && allowManagedBrowserResourceFallback {
@@ -373,7 +383,8 @@ public enum AppBundleInspector {
             signingIdentifier: signingID,
             teamIdentifier: normalizedTeamID,
             cdHashHex: cdHashHex,
-            leafCertificateSHA256Hex: leafCertHex
+            leafCertificateSHA256Hex: leafCertHex,
+            isAdHocSignature: isAdHocSignature
         )
     }
 
@@ -408,12 +419,29 @@ public enum AppBundleInspector {
         return false
     }
 
-    /// Scans `/Applications` and `~/Applications` to build the initial trusted baseline when enabling New-App Guard.
-    public static func scanInstalledAppIdentifiers(
-        searchRoots: [URL] = [
+    public static func defaultApplicationSearchRoots() -> [URL] {
+        var roots: [URL] = [
             URL(fileURLWithPath: "/Applications", isDirectory: true),
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true),
         ]
+        if let userDirs = try? FileManager.default.contentsOfDirectory(
+            at: URL(fileURLWithPath: "/Users", isDirectory: true),
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for userDir in userDirs {
+                let userApps = userDir.appendingPathComponent("Applications", isDirectory: true)
+                if !roots.contains(userApps) {
+                    roots.append(userApps)
+                }
+            }
+        }
+        return roots
+    }
+
+    /// Scans `/Applications` and user `~/Applications` directories to build the initial trusted baseline when enabling New-App Guard.
+    public static func scanInstalledAppIdentifiers(
+        searchRoots: [URL] = AppBundleInspector.defaultApplicationSearchRoots()
     ) -> Set<String> {
         var identifiers = Set<String>()
         let fm = FileManager.default

@@ -383,13 +383,8 @@ struct FocusSchedulesView: View {
                                 let trimmed = newAllowanceTarget.trimmingCharacters(in: .whitespacesAndNewlines)
                                 guard !trimmed.isEmpty else { return }
                                 newAllowanceTarget = ""
-                                var targets = viewModel.configuration.appBlocker.dailyAllowance.eligibleAppIdentifiers
-                                targets.insert(trimmed)
-                                let next = DailyAllowanceConfig(
-                                    enabled: allowanceEnabled,
-                                    dailyBudgetMinutes: Int(allowanceBudgetMinutes),
-                                    eligibleAppIdentifiers: targets
-                                )
+                                var next = viewModel.configuration.appBlocker.dailyAllowance
+                                next.eligibleAppIdentifiers.insert(trimmed)
                                 Task { await viewModel.submit(.setDailyAllowance(next)) }
                             }
                             .buttonStyle(.bordered)
@@ -412,13 +407,8 @@ struct FocusSchedulesView: View {
                                     .font(.caption.monospaced())
                                 Spacer()
                                 Button("Remove Immediately", role: .destructive) {
-                                    var targets = viewModel.configuration.appBlocker.dailyAllowance.eligibleAppIdentifiers
-                                    targets.remove(item)
-                                    let next = DailyAllowanceConfig(
-                                        enabled: allowanceEnabled,
-                                        dailyBudgetMinutes: Int(allowanceBudgetMinutes),
-                                        eligibleAppIdentifiers: targets
-                                    )
+                                    var next = viewModel.configuration.appBlocker.dailyAllowance
+                                    next.eligibleAppIdentifiers.remove(item)
                                     Task { await viewModel.submit(.setDailyAllowance(next)) }
                                 }
                                 .buttonStyle(.borderless)
@@ -468,6 +458,9 @@ struct FocusSchedulesView: View {
             }
         }
         .onChange(of: viewModel.configuration.appBlocker.dailySchedule) { _, _ in
+            syncScheduleState()
+        }
+        .onChange(of: viewModel.configuration.appBlocker.dailyAllowance) { _, _ in
             syncScheduleState()
         }
     }

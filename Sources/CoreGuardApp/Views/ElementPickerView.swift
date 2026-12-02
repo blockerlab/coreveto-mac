@@ -10,6 +10,7 @@ struct ElementPickerView: View {
     @State private var detectedElement: DetectedSettingsElement?
     @State private var hoverCaptureCountdown: Int = 0
     @State private var isCapturingHover: Bool = false
+    @State private var hoverCaptureTask: Task<Void, Never>?
 
     var body: some View {
         ScrollView {
@@ -22,6 +23,12 @@ struct ElementPickerView: View {
                 customRulesCard
             }
             .padding()
+        }
+        .onDisappear {
+            hoverCaptureTask?.cancel()
+            hoverCaptureTask = nil
+            isCapturingHover = false
+            hoverCaptureCountdown = 0
         }
     }
 
@@ -292,6 +299,10 @@ struct ElementPickerView: View {
     }
 
     private func captureImmediatelyFromOpenSettings() {
+        guard viewModel.accessibilityGranted else {
+            viewModel.statusBannerMessage = "Accessibility permission is required to capture controls. Enable CoreGuard under Privacy & Security > Accessibility first."
+            return
+        }
         if let element = viewModel.detectHoveredOrFocusedSettingsElement() {
             detectedElement = element
             targetInput = element.name
@@ -310,13 +321,20 @@ struct ElementPickerView: View {
 
     private func startThreeSecondHoverCapture() {
         guard !isCapturingHover else { return }
+        guard viewModel.accessibilityGranted else {
+            viewModel.statusBannerMessage = "Accessibility permission is required to capture controls. Enable CoreGuard under Privacy & Security > Accessibility first."
+            return
+        }
         isCapturingHover = true
         hoverCaptureCountdown = 3
-        Task { @MainActor in
+        hoverCaptureTask?.cancel()
+        hoverCaptureTask = Task { @MainActor in
             for remaining in stride(from: 3, through: 1, by: -1) {
+                if Task.isCancelled { return }
                 hoverCaptureCountdown = remaining
                 try? await Task.sleep(for: .seconds(1))
             }
+            guard !Task.isCancelled else { return }
             isCapturingHover = false
             captureImmediatelyFromOpenSettings()
         }

@@ -194,6 +194,9 @@ public enum ReleaseSignatureVerifier {
         guard let manifest = try? JSONDecoder().decode(ReleaseManifest.self, from: manifestData) else {
             throw ReleaseSignatureError.malformedEnvelope
         }
+        guard manifest.gitlabProject == gitlabProject || manifest.gitlabProject == "blockerguy/coreguard-mac" else {
+            throw ReleaseSignatureError.malformedEnvelope
+        }
         guard let incomingVersion = SemanticVersion(manifest.version) else {
             throw ReleaseSignatureError.invalidVersion(manifest.version)
         }

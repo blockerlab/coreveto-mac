@@ -63,12 +63,49 @@ public struct LocalMachineSigner: Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !existingPass.isEmpty
         {
-            let check = try? runner.run(
+            _ = try? runner.run(
+                executable: Self.securityExecutable,
+                arguments: ["unlock-keychain", "-p", existingPass, keychainURL.path]
+            )
+            let verifiedCheck = try? runner.run(
                 executable: Self.securityExecutable,
                 arguments: ["find-identity", "-v", "-p", "codesigning", keychainURL.path]
             )
-            if check?.exitCode == 0, check?.stdout.contains(identityName) == true {
+            if verifiedCheck?.exitCode == 0, verifiedCheck?.stdout.contains(identityName) == true {
                 return existingPass
+            }
+            // If identity exists in the keychain without trust cache, re-trust existing cert instead of rotating keys.
+            let rawCheck = try? runner.run(
+                executable: Self.securityExecutable,
+                arguments: ["find-identity", "-p", "codesigning", keychainURL.path]
+            )
+            if rawCheck?.exitCode == 0,
+               rawCheck?.stdout.contains(identityName) == true,
+               let pemResult = try? runner.run(
+                   executable: Self.securityExecutable,
+                   arguments: ["find-certificate", "-c", identityName, "-p", keychainURL.path]
+               ),
+               pemResult.exitCode == 0,
+               pemResult.stdout.contains("BEGIN CERTIFICATE")
+            {
+                let certTmp = fm.temporaryDirectory.appendingPathComponent("cg-retrust-\(UUID().uuidString).cer")
+                defer { try? fm.removeItem(at: certTmp) }
+                if (try? Data(pemResult.stdout.utf8).write(to: certTmp, options: [.atomic])) != nil {
+                    _ = try? runner.run(
+                        executable: Self.securityExecutable,
+                        arguments: ["delete-certificate", "-c", identityName, systemKeychainPath]
+                    )
+                    let trustRes = try? runner.run(
+                        executable: Self.securityExecutable,
+                        arguments: [
+                            "add-trusted-cert", "-d", "-r", "trustAsRoot", "-p", "codeSign",
+                            "-k", systemKeychainPath, certTmp.path,
+                        ]
+                    )
+                    if trustRes?.exitCode == 0 {
+                        return existingPass
+                    }
+                }
             }
         }
 

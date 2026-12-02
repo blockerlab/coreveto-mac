@@ -945,10 +945,38 @@ struct WebFilterView: View {
         Task { await viewModel.submit(.addIgnoredKeywords(words)) }
     }
 
+    private func isDisallowedScannerExemption(bundleIdentifier: String, bundleURL: URL? = nil) -> Bool {
+        if WebFilterPolicy.isManagedBrowserBundleIdentifier(bundleIdentifier) {
+            return true
+        }
+        if installedAppsForScanner.first(where: { $0.bundleIdentifier.caseInsensitiveCompare(bundleIdentifier) == .orderedSame })?.isBrowserLike == true {
+            return true
+        }
+        let canon = PolicyConfiguration.canonicalAppToken(bundleIdentifier)
+        if !canon.isEmpty && BrowserHardeningPolicy.defaultUnmanagedBrowsers.contains(where: {
+            let b = PolicyConfiguration.canonicalAppToken($0)
+            return !b.isEmpty && (canon == b || canon.contains(b))
+        }) {
+            return true
+        }
+        if let bundleURL, let urlTypes = Bundle(url: bundleURL)?.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]] {
+            var schemes = Set<String>()
+            for entry in urlTypes {
+                if let list = entry["CFBundleURLSchemes"] as? [String] {
+                    schemes.formUnion(list.map { $0.lowercased() })
+                }
+            }
+            if schemes.contains("http") && schemes.contains("https") {
+                return true
+            }
+        }
+        return false
+    }
+
     private func addTrustedScannerApp() {
         let id = newTrustedAppInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else { return }
-        if WebFilterPolicy.isManagedBrowserBundleIdentifier(id) {
+        if isDisallowedScannerExemption(bundleIdentifier: id) {
             trustedAppRejectionNotice = "Web browsers cannot be exempted from keyword scanning."
             return
         }
@@ -1005,7 +1033,7 @@ struct WebFilterView: View {
         else {
             return
         }
-        if WebFilterPolicy.isManagedBrowserBundleIdentifier(bundleID) {
+        if isDisallowedScannerExemption(bundleIdentifier: bundleID, bundleURL: url) {
             trustedAppRejectionNotice = "Web browsers cannot be exempted from keyword scanning."
             return
         }

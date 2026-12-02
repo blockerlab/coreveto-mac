@@ -3,6 +3,13 @@ import Foundation
 /// Queries macOS device-level installed configuration profiles (`_computerlevel`).
 public protocol InstalledProfileChecking: Sendable {
     func installedProfileIdentifiers() -> Set<String>
+    func tryInstalledProfileIdentifiers() -> Set<String>?
+}
+
+extension InstalledProfileChecking {
+    public func tryInstalledProfileIdentifiers() -> Set<String>? {
+        installedProfileIdentifiers()
+    }
 }
 
 /// Inspects installed macOS system configuration profiles via `/usr/bin/profiles -C -o stdout-xml`.
@@ -15,7 +22,7 @@ public struct SystemProfileInspector: InstalledProfileChecking {
         self.runner = runner
     }
 
-    public func installedProfileIdentifiers() -> Set<String> {
+    public func tryInstalledProfileIdentifiers() -> Set<String>? {
         guard let result = try? runner.run(
             executable: Self.profilesExecutable,
             arguments: ["-C", "-o", "stdout-xml"]
@@ -25,10 +32,14 @@ public struct SystemProfileInspector: InstalledProfileChecking {
             let data = result.stdout.data(using: .utf8),
             let root = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         else {
-            return []
+            return nil
         }
 
         return Self.parseIdentifiers(from: root)
+    }
+
+    public func installedProfileIdentifiers() -> Set<String> {
+        tryInstalledProfileIdentifiers() ?? []
     }
 
     static func parseIdentifiers(from plist: [String: Any]) -> Set<String> {

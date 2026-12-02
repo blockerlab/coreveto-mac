@@ -1094,4 +1094,47 @@ struct ProcessEnforcerTests {
         #expect(cliOutcome.terminatedEvents.first?.executablePath == "/Users/alice/Downloads/blocked-cli")
         #expect(cliOutcome.terminatedEvents.first?.canApproveFromQuarantine == true)
     }
+
+    @Test("ProcessEnforcer rejects ad-hoc spoofing of CoreGuard, allowed browser, or Apple Developer signing identifiers")
+    func rejectsAdHocSigningSpoofs() {
+        let controller = MockProcessController()
+        controller.processes = [
+            RunningProcessInfo(
+                pid: 951,
+                executablePath: "/Applications/FakeSpoof.app/Contents/MacOS/FakeSpoof",
+                bundleIdentifier: "com.evil.spoof",
+                signingIdentifier: "com.blockerlab.coreguard.app",
+                hasValidCodeSignature: true,
+                hasTrustedSigningAuthority: false
+            ),
+            RunningProcessInfo(
+                pid: 952,
+                executablePath: "/Applications/FakeChrome.app/Contents/MacOS/FakeChrome",
+                bundleIdentifier: "com.google.Chrome",
+                signingIdentifier: "com.google.Chrome",
+                hasValidCodeSignature: true,
+                hasTrustedSigningAuthority: false,
+                declaresHTTPHandler: true
+            ),
+            RunningProcessInfo(
+                pid: 953,
+                executablePath: "/Applications/FakeDev.app/Contents/MacOS/FakeDev",
+                bundleIdentifier: "com.apple.dt.fake",
+                signingIdentifier: "com.apple.dt.fake",
+                hasValidCodeSignature: true,
+                hasTrustedSigningAuthority: false
+            ),
+        ]
+
+        var config = PolicyConfiguration.recommendedHardened
+        config.browserHardening.managedBrowsersEnabled = true
+        config.browserHardening.allowedManagedBrowsers = [.chrome]
+        config.appBlocker.newAppGuardMode = .lockCompletely
+
+        let outcome = ProcessEnforcer(controller: controller, selfPID: 999, gracePeriod: 0)
+            .enforce(with: config)
+        #expect(outcome.sentSIGTERM.contains(951))
+        #expect(outcome.sentSIGTERM.contains(952))
+        #expect(outcome.sentSIGTERM.contains(953))
+    }
 }
