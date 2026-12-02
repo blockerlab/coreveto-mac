@@ -135,6 +135,7 @@ struct SettingsRuleActionControls: View {
     let encodedRule: String
     let isLocked: Bool
     let unlockedButtonLabel: String
+    var autoApplyScreenTimeOnLock: Bool = false
 
     private static let customDelayPresets: [(label: String, seconds: TimeInterval?)] = [
         ("Critical Default", nil),
@@ -160,6 +161,9 @@ struct SettingsRuleActionControls: View {
                     }
                     let itemsToAdd = [encodedRule] + ShieldProtectionPolicy.requiredParentRules(forEncodedRule: encodedRule)
                     await viewModel.submit(.addBlockedSettingsItems(itemsToAdd))
+                    if autoApplyScreenTimeOnLock && viewModel.accessibilityGranted {
+                        await viewModel.applyLockedScreenTimeSettingsNow()
+                    }
                 }
             }
             .buttonStyle(.borderedProminent)

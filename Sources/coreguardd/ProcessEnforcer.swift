@@ -245,19 +245,53 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
     }
 }
 
+public struct TerminatedProcessEvent: Equatable, Sendable {
+    public let pid: pid_t
+    public let displayName: String
+    public let verifiedIdentifier: String?
+    public let executablePath: String
+    public let reasonTag: String
+    public let isTamperEvent: Bool
+    public let isBrowserOrWebEngine: Bool
+    public let canApproveFromQuarantine: Bool
+
+    public init(
+        pid: pid_t,
+        displayName: String,
+        verifiedIdentifier: String?,
+        executablePath: String,
+        reasonTag: String,
+        isTamperEvent: Bool,
+        isBrowserOrWebEngine: Bool,
+        canApproveFromQuarantine: Bool
+    ) {
+        self.pid = pid
+        self.displayName = displayName
+        self.verifiedIdentifier = verifiedIdentifier
+        self.executablePath = executablePath
+        self.reasonTag = reasonTag
+        self.isTamperEvent = isTamperEvent
+        self.isBrowserOrWebEngine = isBrowserOrWebEngine
+        self.canApproveFromQuarantine = canApproveFromQuarantine
+    }
+}
+
 public struct ProcessEnforcementOutcome: Equatable, Sendable {
     public let sentSIGTERM: [pid_t]
     public let sentSIGKILL: [pid_t]
     public let terminatedDescriptions: [String]
+    public let terminatedEvents: [TerminatedProcessEvent]
 
     public init(
         sentSIGTERM: [pid_t],
         sentSIGKILL: [pid_t],
-        terminatedDescriptions: [String] = []
+        terminatedDescriptions: [String] = [],
+        terminatedEvents: [TerminatedProcessEvent] = []
     ) {
         self.sentSIGTERM = sentSIGTERM
         self.sentSIGKILL = sentSIGKILL
         self.terminatedDescriptions = terminatedDescriptions
+        self.terminatedEvents = terminatedEvents
     }
 }
 
@@ -572,6 +606,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
         var sentSIGTERM: [pid_t] = []
         var sentSIGKILL: [pid_t] = []
         var terminatedDescriptions: [String] = []
+        var terminatedEvents: [TerminatedProcessEvent] = []
 
         for proc in running {
             guard !Self.isProtected(proc, compiledProtection: compiledProtection, selfPID: selfPID) else {
@@ -671,14 +706,43 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 reasonTag = "24/7 App Block"
             } else if hitFocusApp {
                 reasonTag = "Focus App Block"
+            } else if hitEmbeddedWeb {
+                reasonTag = "Unapproved Embedded Web Engine"
             } else if hitNewAppGuard {
                 reasonTag = "New-App Guard"
             } else {
                 reasonTag = "Process Keyword Filter"
             }
-            let effectiveGrace = (hitSettingsExtensionPane != nil || hitTamperTool || hitVPNOrProxy)
+            let displayName = proc.bundleDisplayName ?? proc.processName
+            let verifiedIdentifier = proc.hasValidCodeSignature
+                ? (proc.signingIdentifier ?? proc.bundleIdentifier)
+                : proc.bundleIdentifier
+            let isTamperEvent = hitSettingsExtensionPane != nil || hitTamperTool || hitVPNOrProxy
+            let isBrowserOrWebEngine = proc.declaresHTTPHandler || proc.hasEmbeddedWebEngine
+            let canApproveFromQuarantine = (hitNewAppGuard || hitEmbeddedWeb)
+                && !isTamperEvent
+                && !hitAlwaysApp
+                && !hitFocusApp
+                && !hitDisallowedManagedBrowser
+                && !hitSafariBlock
+                && !hitUnmanagedList
+                && !hitHeuristicBrowser
+            let effectiveGrace = isTamperEvent
                 ? tamperGracePeriod
                 : gracePeriod
+
+            let makeEvent = {
+                TerminatedProcessEvent(
+                    pid: proc.pid,
+                    displayName: displayName,
+                    verifiedIdentifier: verifiedIdentifier,
+                    executablePath: proc.executablePath,
+                    reasonTag: reasonTag,
+                    isTamperEvent: isTamperEvent,
+                    isBrowserOrWebEngine: isBrowserOrWebEngine,
+                    canApproveFromQuarantine: canApproveFromQuarantine
+                )
+            }
 
             if effectiveGrace <= 0 {
                 lock.lock()
@@ -693,7 +757,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
                     sentSIGKILL.append(proc.pid)
                 }
                 if termOK || killOK {
-                    terminatedDescriptions.append("\(proc.bundleDisplayName ?? proc.processName) (\(reasonTag))")
+                    terminatedDescriptions.append("\(displayName) (\(reasonTag))")
+                    terminatedEvents.append(makeEvent())
                 }
                 continue
             }
@@ -715,7 +780,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 lock.unlock()
                 if controller.sendSignal(SIGTERM, to: proc.pid) {
                     sentSIGTERM.append(proc.pid)
-                    terminatedDescriptions.append("\(proc.bundleDisplayName ?? proc.processName) (\(reasonTag))")
+                    terminatedDescriptions.append("\(displayName) (\(reasonTag))")
+                    terminatedEvents.append(makeEvent())
                 }
             }
         }
@@ -727,7 +793,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
         return ProcessEnforcementOutcome(
             sentSIGTERM: sentSIGTERM,
             sentSIGKILL: sentSIGKILL,
-            terminatedDescriptions: terminatedDescriptions
+            terminatedDescriptions: terminatedDescriptions,
+            terminatedEvents: terminatedEvents
         )
     }
 

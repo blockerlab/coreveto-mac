@@ -239,6 +239,42 @@ struct AuditLogView: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .disabled(alreadyIgnored || normalizedKW.isEmpty)
+                            } else if event.canApproveFromQuarantine == true,
+                                      let bundleID = event.bundleIdentifier,
+                                      !bundleID.isEmpty
+                            {
+                                if viewModel.isAppApproved(bundleID) {
+                                    Text("Allowed")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.green)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(.green.opacity(0.14), in: Capsule())
+                                } else if viewModel.isAppPendingApproval(bundleID) {
+                                    Text("Pending Cooldown")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.blue)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(.blue.opacity(0.14), in: Capsule())
+                                } else if viewModel.configuration.appBlocker.newAppGuardMode == .lockCompletely {
+                                    Text("New Apps Locked")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Button("Allow App") {
+                                        Task {
+                                            await viewModel.submit(
+                                                .approveNewApp(
+                                                    identifier: bundleID,
+                                                    isBrowserOrWebEngine: event.isBrowserOrWebEngine ?? false
+                                                )
+                                            )
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
                             }
                         }
                         .padding(.vertical, 2)

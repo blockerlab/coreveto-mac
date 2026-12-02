@@ -185,4 +185,58 @@ struct Phase2BrowserAndSafeAppTests {
             Issue.record("Expected managed browser trust attempt to be rejected as noOp")
         }
     }
+
+    @Test("NonBrowserKeywordAction enforces asymmetric cooldown, DTO round-trip, and legacy JSON backward compatibility")
+    func nonBrowserKeywordActionCooldownAndDecoding() throws {
+        let now = Date(timeIntervalSince1970: 1_760_300_000)
+        var engine = PolicyEngine(configuration: .default, cooldown: try CooldownSettings(standardDelay: 120), passcodeDigest: nil)
+        #expect(engine.configuration.webFilter.nonBrowserKeywordAction == .gracePeriodThenClose)
+
+        // Tightening (gracePeriodThenClose -> closeImmediately) applies immediately.
+        let tighten = try engine.submit(.setNonBrowserKeywordAction(.closeImmediately), at: now)
+        if case .appliedImmediately = tighten { } else {
+            Issue.record("Expected tightening to closeImmediately to apply immediately")
+        }
+        #expect(engine.configuration.webFilter.nonBrowserKeywordAction == .closeImmediately)
+
+        // Loosening (closeImmediately -> hideApp) waits out Standard Delay.
+        let loosen = try engine.submit(.setNonBrowserKeywordAction(.hideApp), at: now)
+        guard case let .queuedPending(change) = loosen else {
+            Issue.record("Expected loosening nonBrowserKeywordAction to queue cooldown")
+            return
+        }
+        #expect(change.tier == .standard)
+        #expect(engine.configuration.webFilter.nonBrowserKeywordAction == .closeImmediately)
+
+        // Confirming after Standard Delay applies hideApp.
+        _ = try engine.confirmPendingChange(id: change.id, at: now.addingTimeInterval(125))
+        #expect(engine.configuration.webFilter.nonBrowserKeywordAction == .hideApp)
+
+        // Queue loosening to warnOnly, then tighten to gracePeriodThenClose -> cancels pending loosening.
+        _ = try engine.submit(.setNonBrowserKeywordAction(.warnOnly), at: now.addingTimeInterval(130))
+        #expect(engine.pendingChanges.count == 1)
+        let reTighten = try engine.submit(.setNonBrowserKeywordAction(.gracePeriodThenClose), at: now.addingTimeInterval(135))
+        if case .appliedImmediately = reTighten { } else {
+            Issue.record("Expected tightening from hideApp to gracePeriodThenClose to apply immediately")
+        }
+        #expect(engine.configuration.webFilter.nonBrowserKeywordAction == .gracePeriodThenClose)
+        #expect(engine.pendingChanges.isEmpty)
+
+        let dto = PolicyActionDTO(.setNonBrowserKeywordAction(.hideApp))
+        #expect(dto.policyAction == .setNonBrowserKeywordAction(.hideApp))
+
+        // Legacy JSON missing `nonBrowserKeywordAction` decodes cleanly to `.gracePeriodThenClose`.
+        let legacyJSON = """
+        {
+          "blockedDomains": [],
+          "blockedKeywords": ["example"],
+          "safeSearchEnforced": false,
+          "hostsProtectionEnabled": false,
+          "enabledCategoryPacks": [],
+          "keywordScope": "browsersAndWindowContent"
+        }
+        """
+        let decoded = try CoreGuardCodec.makeDecoder().decode(WebFilterPolicy.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.nonBrowserKeywordAction == .gracePeriodThenClose)
+    }
 }

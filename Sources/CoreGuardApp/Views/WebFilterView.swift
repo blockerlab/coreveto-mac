@@ -404,6 +404,57 @@ struct WebFilterView: View {
                             .padding(8)
                             .background(Color.secondary.opacity(0.08))
                             .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Text("When a keyword appears in a non-browser app (AI tools, editors, chat):")
+                                        .font(.caption.weight(.semibold))
+                                    Spacer()
+                                    PolicyHelpButton(
+                                        content: PolicyHelpContent(
+                                            title: "Non-Browser Window Match Action",
+                                            summary: "Controls how CoreGuard reacts when a blocked keyword appears inside a non-browser app window. Browsers always use CoreGuard's graceful redirect/close-tab ladder first.",
+                                            howToUse: "• Warn Only: shows a floating warning and logs to Audit Log without closing.\n• Hide App: hides the app (⌘H) to protect unsaved work.\n• 5s Grace, Then Close (Recommended): shows a 5-second non-focus-stealing countdown so you can clear accidental text; closes the app if it stays on screen.\n• Close Immediately: strictest mode — closes the app on the first match.",
+                                            cooldownNote: "Tightening to a stricter mode applies immediately; loosening waits out Standard Delay."
+                                        )
+                                    )
+                                }
+                                Picker(
+                                    "Non-Browser Match Action",
+                                    selection: Binding(
+                                        get: { viewModel.configuration.webFilter.nonBrowserKeywordAction },
+                                        set: { action in
+                                            Task { await viewModel.submit(.setNonBrowserKeywordAction(action)) }
+                                        }
+                                    )
+                                ) {
+                                    ForEach(NonBrowserKeywordAction.allCases, id: \.self) { action in
+                                        Text(action.displayName).tag(action)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+
+                                Text(viewModel.configuration.webFilter.nonBrowserKeywordAction.summary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(8)
+                            .background(Color.accentColor.opacity(0.06))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                            Toggle(
+                                "Scan Live Text Fields While Typing",
+                                isOn: Binding(
+                                    get: { viewModel.configuration.webFilter.scanTypedTextFields },
+                                    set: { enabled in
+                                        Task { await viewModel.submit(.setScanTypedTextFields(enabled)) }
+                                    }
+                                )
+                            )
+                            Text("When on, CoreGuard inspects active text boxes (search bars, forms, chat fields) and immediately closes/clears the tab or window if a blocked keyword is typed. Turn off to avoid interrupting typing while still scanning committed window titles and URLs.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
 
                         HStack {

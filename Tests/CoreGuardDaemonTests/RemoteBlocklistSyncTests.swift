@@ -275,4 +275,30 @@ struct RemoteBlocklistSyncTests {
             Issue.record("Expected non-blocklisted keyword redirect report to be rejected")
         }
     }
+
+    @Test("RemoteBlocklistParser strips noisy brand/slang terms and <3-char remote keywords while keeping valid terms")
+    func remoteKeywordHygieneFilter() {
+        let raw = Data("""
+        # Comment
+        ab
+        ok
+        mofo
+        bikini bottom
+        la perla
+        LaPerla
+        pornography
+        adultkeyword1
+        xxx
+        """.utf8)
+        let parsed = RemoteBlocklistParser.parseEntries(from: raw, feed: .adultKeywords)
+        #expect(!parsed.contains("ab"))
+        #expect(!parsed.contains("ok"))
+        #expect(!parsed.contains("mofo"))
+        #expect(!parsed.contains("bikini bottom"))
+        #expect(!parsed.contains("la perla"))
+        #expect(!parsed.contains("laperla"))
+        #expect(parsed.contains("pornography"))
+        #expect(parsed.contains("adultkeyword1"))
+        #expect(parsed.contains("xxx"))
+    }
 }

@@ -123,4 +123,32 @@ struct MixedServiceTests {
             }
         }
     }
+
+    @Test("Disabling scanTypedTextFields waits out cooldown; enabling applies immediately; legacy JSON defaults true")
+    func scanTypedTextFieldsCooldownBehavior() throws {
+        var engine = PolicyEngine(configuration: .default)
+        #expect(engine.configuration.webFilter.scanTypedTextFields == true)
+
+        // Turning off scanTypedTextFields is loosening -> queued
+        guard case let .queuedPending(pending) = try engine.submit(.setScanTypedTextFields(false), at: baseTime) else {
+            Issue.record("Expected disabling scanTypedTextFields to queue")
+            return
+        }
+        #expect(pending.tier == .standard)
+        #expect(engine.configuration.webFilter.scanTypedTextFields == true)
+
+        _ = try engine.confirmPendingChange(id: pending.id, at: pending.readyAt.addingTimeInterval(1))
+        #expect(engine.configuration.webFilter.scanTypedTextFields == false)
+
+        // Turning back ON applies immediately
+        _ = try engine.submit(.setScanTypedTextFields(true), at: pending.readyAt.addingTimeInterval(2))
+        #expect(engine.configuration.webFilter.scanTypedTextFields == true)
+
+        // Legacy JSON without scanTypedTextFields defaults to true
+        let encoded = try CoreGuardCodec.makeEncoder().encode(WebFilterPolicy())
+        var object = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        object.removeValue(forKey: "scanTypedTextFields")
+        let decoded = try CoreGuardCodec.makeDecoder().decode(WebFilterPolicy.self, from: try JSONSerialization.data(withJSONObject: object))
+        #expect(decoded.scanTypedTextFields == true)
+    }
 }

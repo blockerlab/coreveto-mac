@@ -61,12 +61,42 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            Button("View in Audit Log") {
-                viewModel.selectedTab = .auditLog
-                viewModel.dismissTriggeredBlockNotification()
+            if event.canApproveFromQuarantine == true,
+               let bundleID = event.bundleIdentifier,
+               !bundleID.isEmpty
+            {
+                if viewModel.configuration.appBlocker.newAppGuardMode != .lockCompletely
+                    && !viewModel.isAppApproved(bundleID)
+                    && !viewModel.isAppPendingApproval(bundleID)
+                {
+                    Button("Allow App") {
+                        Task {
+                            await viewModel.submit(
+                                .approveNewApp(
+                                    identifier: bundleID,
+                                    isBrowserOrWebEngine: event.isBrowserOrWebEngine ?? false
+                                )
+                            )
+                        }
+                        viewModel.dismissTriggeredBlockNotification()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
+                Button("Open Quarantine") {
+                    viewModel.selectedTab = .appBlocker
+                    viewModel.dismissTriggeredBlockNotification()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            } else {
+                Button("View in Audit Log") {
+                    viewModel.selectedTab = .auditLog
+                    viewModel.dismissTriggeredBlockNotification()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
             Button {
                 viewModel.dismissTriggeredBlockNotification()
             } label: {

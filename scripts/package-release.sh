@@ -115,7 +115,7 @@ CoreGuard for macOS — Zero-Gatekeeper Install Options
 Option 1 (Recommended — No Gatekeeper Warning & Preserves Future Upgrades):
 Run this single command in Terminal:
 
-  curl -fsSL https://gitlab.com/blockerguy/coreguard-mac/-/raw/main/scripts/install-from-gitlab.sh | bash
+  curl -fsSL https://gitlab.com/blockerlab/coreguard-mac/-/raw/main/scripts/install-from-gitlab.sh | bash
 
 Option 2 (From this DMG):
 1. Drag CoreGuardApp.app to Applications.

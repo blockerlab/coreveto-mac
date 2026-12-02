@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-GITLAB_PROJECT="${COREGUARD_GITLAB_PROJECT:-blockerguy/coreguard-mac}"
+GITLAB_PROJECT="${COREGUARD_GITLAB_PROJECT:-blockerlab/coreguard-mac}"
 INSTALL_DEST="/Applications/CoreGuardApp.app"
 MODE="release-download"
 

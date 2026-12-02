@@ -52,13 +52,28 @@ public struct InputInterceptionDecision: Equatable, Sendable {
     }
 }
 
+public enum ScreenTimeControlVerificationState: String, Codable, Equatable, Sendable {
+    case verified
+    case needsApply
+    case passcodeOrManual
+}
+
 public struct ScreenTimeApplyResult: Equatable, Sendable {
     public let appliedItems: [String]
     public let summary: String
+    public let verifiedTargets: [String: ScreenTimeControlVerificationState]
+    public let verifiedAt: Date
 
-    public init(appliedItems: [String], summary: String) {
+    public init(
+        appliedItems: [String],
+        summary: String,
+        verifiedTargets: [String: ScreenTimeControlVerificationState] = [:],
+        verifiedAt: Date = Date()
+    ) {
         self.appliedItems = appliedItems
         self.summary = summary
+        self.verifiedTargets = verifiedTargets
+        self.verifiedAt = verifiedAt
     }
 }
 
@@ -3032,6 +3047,7 @@ public enum ContentKeywordScanner {
 
         let valueRules = activeRules.filter { $0.mode == .lockValue && $0.target == "web content" }
         var appliedItems: [String] = []
+        var verifiedTargets: [String: ScreenTimeControlVerificationState] = [:]
 
         @MainActor
         func currentSettingsSnapshot(invalidateAppexCache: Bool) -> (
@@ -3067,9 +3083,13 @@ public enum ContentKeywordScanner {
             snapshot = currentSettingsSnapshot(invalidateAppexCache: true)
         }
         guard let initial = snapshot else {
+            for rule in activeRules {
+                verifiedTargets[rule.target] = .needsApply
+            }
             return ScreenTimeApplyResult(
                 appliedItems: [],
-                summary: "Opened Screen Time settings; wait for the window to finish loading, then retry."
+                summary: "Opened Screen Time settings; wait for the window to finish loading, then retry.",
+                verifiedTargets: verifiedTargets
             )
         }
 
@@ -3081,7 +3101,18 @@ public enum ContentKeywordScanner {
             forceImmediate: true
         )
         appliedItems.append("Visible Screen Time switches")
-        try? await Task.sleep(for: .milliseconds(300))
+        try? await Task.sleep(for: .milliseconds(350))
+
+        let postOverviewSnap = currentSettingsSnapshot(invalidateAppexCache: true) ?? initial
+        for rule in activeRules where (rule.mode == .lockOn || rule.mode == .lockOff) && rule.target != "content & privacy" {
+            let desiredOn = (rule.mode == .lockOn)
+            let terms = ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: rule.target)
+            if let observed = matchingSwitchState(in: postOverviewSnap.roots, terms: terms) {
+                verifiedTargets[rule.target] = (observed == desiredOn) ? .verified : .passcodeOrManual
+            } else {
+                verifiedTargets[rule.target] = .needsApply
+            }
+        }
 
         let needsContentPrivacyOrWeb = activeRules.contains {
             $0.target == "content & privacy" || $0.target == "web content"
@@ -3102,12 +3133,26 @@ public enum ContentKeywordScanner {
                 parsedRules: activeRules,
                 forceImmediate: true
             )
-            if hasMatchingSwitch(in: snap.roots, terms: cpTerms) {
+            try? await Task.sleep(for: .milliseconds(350))
+            let postCPSnap = currentSettingsSnapshot(invalidateAppexCache: true) ?? snap
+            if let cpRule = activeRules.first(where: { $0.target == "content & privacy" && ($0.mode == .lockOn || $0.mode == .lockOff) }) {
+                let desiredOn = (cpRule.mode == .lockOn)
+                if let observed = matchingSwitchState(in: postCPSnap.roots, terms: cpTerms) {
+                    if observed == desiredOn {
+                        verifiedTargets["content & privacy"] = .verified
+                        appliedItems.append("Content & Privacy")
+                    } else {
+                        verifiedTargets["content & privacy"] = .passcodeOrManual
+                    }
+                } else {
+                    verifiedTargets["content & privacy"] = .needsApply
+                }
+            } else if hasMatchingSwitch(in: postCPSnap.roots, terms: cpTerms) {
                 appliedItems.append("Content & Privacy")
             }
-            try? await Task.sleep(for: .milliseconds(300))
         }
 
+        let desiredWebLabel = valueRules.first?.lockedValue?.capitalized ?? "Limit Adult Websites"
         var webContentVerified = valueRules.isEmpty
         if !valueRules.isEmpty, var snap = currentSettingsSnapshot(invalidateAppexCache: true) {
             let contentSubPaneTerms = ScreenTimeLocalizationCatalog.normalizedTerms(
@@ -3141,7 +3186,7 @@ public enum ContentKeywordScanner {
                         parsedRules: valueRules,
                         forceImmediate: true
                     )
-                    try? await Task.sleep(for: .milliseconds(300))
+                    try? await Task.sleep(for: .milliseconds(350))
                     if let refreshed = currentSettingsSnapshot(invalidateAppexCache: true) {
                         snap = refreshed
                     }
@@ -3153,29 +3198,73 @@ public enum ContentKeywordScanner {
                     parsedRules: valueRules
                 )
                 if webContentVerified {
-                    appliedItems.append("Web Content (Limit Adult Websites)")
+                    verifiedTargets["web content"] = .verified
+                    appliedItems.append("Web Content (\(desiredWebLabel))")
                     for sheet in ([snap.window] + snap.roots).flatMap(collectAXSheets(from:)) {
                         _ = pressButton(matchingTitles: ["done", "ok"], in: sheet)
                     }
+                } else {
+                    verifiedTargets["web content"] = .passcodeOrManual
                 }
+            } else {
+                verifiedTargets["web content"] = .passcodeOrManual
             }
         }
 
+        let unverifiedCount = verifiedTargets.values.filter { $0 != .verified }.count
         if webContentVerified && !valueRules.isEmpty {
+            let summary = unverifiedCount == 0
+                ? "Applied and verified Screen Time switches and Web Content (\(desiredWebLabel)) in System Settings."
+                : "Verified Web Content (\(desiredWebLabel)); \(unverifiedCount) other Screen Time switch(es) may need your Screen Time passcode or manual confirmation."
             return ScreenTimeApplyResult(
                 appliedItems: appliedItems,
-                summary: "Applied and verified Screen Time switches and Web Content (Limit Adult Websites) in System Settings."
+                summary: summary,
+                verifiedTargets: verifiedTargets
             )
         } else if !valueRules.isEmpty {
             return ScreenTimeApplyResult(
                 appliedItems: appliedItems,
-                summary: "Enforced visible switches. Open Store, Web, Siri & Game Center Content -> Web Content once so Limit Adult Websites can be selected cleanly."
+                summary: "Enforced visible switches. Open Store, Web, Siri & Game Center Content -> Web Content (or enter your Screen Time passcode if prompted) so \(desiredWebLabel) can be confirmed.",
+                verifiedTargets: verifiedTargets
             )
         }
+        let summary = unverifiedCount == 0
+            ? "Applied and verified active Screen Time switch locks in System Settings."
+            : "Applied visible Screen Time switches; \(unverifiedCount) item(s) still need manual confirmation or your Screen Time passcode."
         return ScreenTimeApplyResult(
             appliedItems: appliedItems,
-            summary: "Applied and verified active Screen Time switch locks in System Settings."
+            summary: summary,
+            verifiedTargets: verifiedTargets
         )
+    }
+
+    private static func matchingSwitchState(in roots: [AXUIElement], terms: [String]) -> Bool? {
+        var queue: [(element: AXUIElement, depth: Int)] = roots.map { ($0, 0) }
+        var visited = 0
+        while !queue.isEmpty && visited < 350 {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+            let (role, subrole) = axRoleAndSubrole(of: elem)
+            if role == "AXCheckBox" || subrole == "AXSwitch" {
+                if matchesNormalizedTerms(collectControlAndRowLabels(for: elem, maxHops: 4), terms: terms) {
+                    var valueRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(elem, kAXValueAttribute as CFString, &valueRef) == .success {
+                        if let number = valueRef as? NSNumber {
+                            return number.intValue != 0
+                        }
+                        if let boolVal = valueRef as? Bool {
+                            return boolVal
+                        }
+                    }
+                    return nil
+                }
+            }
+            guard depth < 16 else { continue }
+            for child in axVisibleOrDirectChildren(of: elem, maxCount: 32) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return nil
     }
 
     private static func hasMatchingSwitch(in roots: [AXUIElement], terms: [String]) -> Bool {
@@ -3743,7 +3832,8 @@ public enum ContentKeywordScanner {
         onlyFrontmostAndManagedBrowsers: Bool = false,
         maxNodesPerWindow: Int = 60,
         maxDepthPerWindow: Int = 4,
-        scanActiveBrowserWebContent: Bool = false
+        scanActiveBrowserWebContent: Bool = false,
+        scanTypedTextFields: Bool = true
     ) -> [KeywordWindowMatch] {
         guard !keywords.isEmpty else { return [] }
         let matcher = CompiledKeywordMatcher(
@@ -3760,7 +3850,8 @@ public enum ContentKeywordScanner {
             onlyFrontmostAndManagedBrowsers: onlyFrontmostAndManagedBrowsers,
             maxNodesPerWindow: maxNodesPerWindow,
             maxDepthPerWindow: maxDepthPerWindow,
-            scanActiveBrowserWebContent: scanActiveBrowserWebContent
+            scanActiveBrowserWebContent: scanActiveBrowserWebContent,
+            scanTypedTextFields: scanTypedTextFields
         )
     }
 
@@ -3773,7 +3864,8 @@ public enum ContentKeywordScanner {
         onlyFrontmostAndManagedBrowsers: Bool = false,
         maxNodesPerWindow: Int = 60,
         maxDepthPerWindow: Int = 4,
-        scanActiveBrowserWebContent: Bool = false
+        scanActiveBrowserWebContent: Bool = false,
+        scanTypedTextFields: Bool = true
     ) -> [KeywordWindowMatch] {
         guard isAccessibilityGranted(), !matcher.isEmpty else {
             return []
@@ -3868,7 +3960,8 @@ public enum ContentKeywordScanner {
                     focusedTexts.append(name)
                 }
                 var focusedElemRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedElemRef) == .success,
+                if scanTypedTextFields,
+                   AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedElemRef) == .success,
                    let focusedElem = focusedElemRef
                 {
                     collectElementStrings(from: focusedElem as! AXUIElement, into: &focusedTexts)
@@ -3896,7 +3989,13 @@ public enum ContentKeywordScanner {
                         : extractActiveBrowserTabURL(from: window, webArea: nil)
                     collectManagedBrowserWindowTexts(from: window, activeTabURL: windowTabURL, into: &windowTexts)
                 } else {
-                    collectTexts(from: window, into: &windowTexts, maxNodes: maxNodesPerWindow, maxDepth: maxDepthPerWindow)
+                    collectTexts(
+                        from: window,
+                        into: &windowTexts,
+                        maxNodes: maxNodesPerWindow,
+                        maxDepth: maxDepthPerWindow,
+                        includeTextInputValues: scanTypedTextFields
+                    )
                 }
                 if let matchedKeyword = matcher.findMatch(in: windowTexts) {
                     matches.append(
@@ -4066,9 +4165,25 @@ public enum ContentKeywordScanner {
     private static func collectElementStrings(
         from element: AXUIElement,
         into output: inout [String],
-        maxLength: Int = 2_048
+        maxLength: Int = 2_048,
+        includeTextInputValues: Bool = true
     ) {
-        for attr in [kAXTitleAttribute, kAXDocumentAttribute, kAXValueAttribute, kAXDescriptionAttribute, kAXHelpAttribute] {
+        var skipValueAttr = false
+        if !includeTextInputValues {
+            var roleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
+               let role = roleRef as? String,
+               role == (kAXTextFieldRole as String)
+                || role == (kAXComboBoxRole as String)
+                || role == (kAXTextAreaRole as String)
+            {
+                skipValueAttr = true
+            }
+        }
+        let attrs: [String] = skipValueAttr
+            ? [kAXTitleAttribute, kAXDocumentAttribute, kAXDescriptionAttribute, kAXHelpAttribute]
+            : [kAXTitleAttribute, kAXDocumentAttribute, kAXValueAttribute, kAXDescriptionAttribute, kAXHelpAttribute]
+        for attr in attrs {
             var valueRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(element, attr as CFString, &valueRef) == .success,
                let str = valueRef as? String,
@@ -4089,7 +4204,8 @@ public enum ContentKeywordScanner {
         from root: AXUIElement,
         into output: inout [String],
         maxNodes: Int,
-        maxDepth: Int
+        maxDepth: Int,
+        includeTextInputValues: Bool = true
     ) {
         var queue: [(element: AXUIElement, depth: Int)] = [(root, 0)]
         var visited = 0
@@ -4098,7 +4214,7 @@ public enum ContentKeywordScanner {
             let (element, depth) = queue.removeFirst()
             visited += 1
 
-            collectElementStrings(from: element, into: &output)
+            collectElementStrings(from: element, into: &output, includeTextInputValues: includeTextInputValues)
 
             guard depth < maxDepth else { continue }
             var childrenRef: CFTypeRef?

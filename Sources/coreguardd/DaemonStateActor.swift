@@ -75,6 +75,7 @@ public actor DaemonStateActor {
     private var recentKeywordTermPIDs: [pid_t: Date] = [:]
     private var latestCaptiveGraceActive: Bool = false
     private var latestCaptiveGraceRemainingSeconds: TimeInterval? = nil
+    private var latestNativeSystemSettingsStatus: [String: NativeSystemSettingStatus] = [:]
     private let updateManager: AppUpdateManager
     private let updateInstallHandler: (@Sendable () async throws -> ReleaseManifest)?
     private let uninstallHandler: (@Sendable () async -> Void)?
@@ -415,7 +416,34 @@ public actor DaemonStateActor {
             settingsGuardContext: settingsGuardContext(at: now),
             at: now
         )
-        if !outcome.terminatedDescriptions.isEmpty {
+        if !outcome.terminatedEvents.isEmpty {
+            for ev in outcome.terminatedEvents {
+                let reasonText: String
+                if ev.isTamperEvent {
+                    reasonText = "Anti-tamper shield terminated bypass or tamper tool"
+                } else if ev.reasonTag == "New-App Guard" {
+                    reasonText = "New-App Guard closed unapproved app '\(ev.displayName)' — open App Blocker to allow it."
+                } else if ev.reasonTag == "Unapproved Embedded Web Engine" {
+                    reasonText = "Blocked unapproved embedded web-engine app '\(ev.displayName)' — open App Blocker to allow it."
+                } else {
+                    reasonText = "Process enforcement terminated matching target"
+                }
+                engine.recordBlockedEvent(
+                    BlockedEventRecord(
+                        timestamp: now,
+                        kind: ev.isTamperEvent ? .tamperAttempt : .processTerminated,
+                        target: "\(ev.displayName) (\(ev.reasonTag))",
+                        reason: reasonText,
+                        bundleIdentifier: ev.verifiedIdentifier,
+                        displayName: ev.displayName,
+                        executablePath: ev.executablePath,
+                        isBrowserOrWebEngine: ev.isBrowserOrWebEngine,
+                        canApproveFromQuarantine: ev.canApproveFromQuarantine
+                    )
+                )
+            }
+            try? persistCurrentState()
+        } else if !outcome.terminatedDescriptions.isEmpty {
             for desc in outcome.terminatedDescriptions {
                 let isTamperEvent = desc.contains("(Anti-Tamper Shield)")
                     || desc.contains("(VPN & Proxy Bypass Shield)")
@@ -899,6 +927,9 @@ public actor DaemonStateActor {
     private func applyCaptivePortalReport(_ report: EnforcementReport) {
         latestCaptiveGraceActive = report.inCaptiveGrace
         latestCaptiveGraceRemainingSeconds = report.captiveGraceRemainingSeconds
+        if !report.skippedPrivilegedEnforcement || !report.nativeSystemSettingsStatus.isEmpty {
+            latestNativeSystemSettingsStatus = report.nativeSystemSettingsStatus
+        }
     }
 
     private func applyResourceProtectorSyncReport(_ syncResult: ResourceProtectorSyncResult, at now: Date = Date()) {
@@ -1058,7 +1089,8 @@ public actor DaemonStateActor {
             resourceProtectorErrors: latestResourceProtectorErrors,
             daemonHasFullDiskAccess: hasFDA,
             captivePortalGraceActive: latestCaptiveGraceActive,
-            captivePortalGraceRemainingSeconds: latestCaptiveGraceRemainingSeconds
+            captivePortalGraceRemainingSeconds: latestCaptiveGraceRemainingSeconds,
+            nativeSystemSettingsStatus: latestNativeSystemSettingsStatus
         )
     }
 

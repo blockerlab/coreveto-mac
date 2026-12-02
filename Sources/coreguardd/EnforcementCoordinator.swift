@@ -17,6 +17,7 @@ public struct EnforcementReport: Equatable, Sendable {
     public let sudoersHardeningActive: Bool
     public let adminPrivilegeSync: AdminPrivilegeSyncResult
     public let resourceProtectorSync: ResourceProtectorSyncResult
+    public let nativeSystemSettingsStatus: [String: NativeSystemSettingStatus]
     public let processOutcome: ProcessEnforcementOutcome
     public let skippedPrivilegedEnforcement: Bool
 
@@ -33,6 +34,7 @@ public struct EnforcementReport: Equatable, Sendable {
         sudoersHardeningActive: Bool,
         adminPrivilegeSync: AdminPrivilegeSyncResult = .empty,
         resourceProtectorSync: ResourceProtectorSyncResult = .empty,
+        nativeSystemSettingsStatus: [String: NativeSystemSettingStatus] = [:],
         processOutcome: ProcessEnforcementOutcome,
         skippedPrivilegedEnforcement: Bool
     ) {
@@ -48,6 +50,7 @@ public struct EnforcementReport: Equatable, Sendable {
         self.sudoersHardeningActive = sudoersHardeningActive
         self.adminPrivilegeSync = adminPrivilegeSync
         self.resourceProtectorSync = resourceProtectorSync
+        self.nativeSystemSettingsStatus = nativeSystemSettingsStatus
         self.processOutcome = processOutcome
         self.skippedPrivilegedEnforcement = skippedPrivilegedEnforcement
     }
@@ -64,6 +67,7 @@ public actor EnforcementCoordinator {
     private let browserWriter: BrowserPolicyWriter
     private let hostsManager: HostsFileManager
     private let systemHardening: SystemHardeningManager
+    private let systemSettingsEnforcer: SystemSettingsEnforcer
     private let adminPrivilegeManager: AdminPrivilegeManager
     private let resourceProtector: ResourceProtectorManager
     private let fileFlags: any FileFlagControlling
@@ -79,6 +83,9 @@ public actor EnforcementCoordinator {
     private var loggedNonRootNotice = false
     private var lastScreenLockAttemptAt: Date?
     private var captiveGraceTracker = CaptivePortalGraceTracker()
+    private var cachedNativeSettingsStatus: [String: NativeSystemSettingStatus] = [:]
+    private var lastNativeSettingsSyncKey: String?
+    private var lastNativeSettingsSyncAt: Date?
 
     public init(
         environment: EnforcementEnvironment,
@@ -106,6 +113,7 @@ public actor EnforcementCoordinator {
         self.browserWriter = BrowserPolicyWriter(runner: runner, fileFlags: flags)
         self.hostsManager = HostsFileManager(runner: runner, fileFlags: flags)
         self.systemHardening = SystemHardeningManager(runner: runner, fileFlags: flags)
+        self.systemSettingsEnforcer = SystemSettingsEnforcer(runner: runner)
         self.adminPrivilegeManager = AdminPrivilegeManager(runner: runner)
         self.resourceProtector = ResourceProtectorManager(
             runner: runner,
@@ -219,6 +227,7 @@ public actor EnforcementCoordinator {
                 scheduleActiveBlackout: scheduleBlackout,
                 dynamicDoHBypassIPs: dynamicDoHBypassIPs,
                 lockImmutable: lockImmutableFiles,
+                scopeActiveDoHToSystemResolver: config.dns.enforcementEnabled && !config.browserHardening.forceBrowserDoH,
                 in: environment
             )
         } catch {
@@ -302,6 +311,20 @@ public actor EnforcementCoordinator {
             Self.logger.error("Sudoers drop-in sync failed: \(error.localizedDescription, privacy: .public)")
         }
 
+        let nativeSettingsKey = "\(config.shields.protectSensitiveSettingsPanesWhenLocked)|"
+            + config.shields.parsedSettingsRules
+                .filter { ShieldProtectionPolicy.daemonEnforcedSwitchTargets.contains($0.target) }
+                .map(\.rawEntry)
+                .sorted()
+                .joined(separator: ",")
+        let nativeSettingsDue = (nativeSettingsKey != lastNativeSettingsSyncKey)
+            || lastNativeSettingsSyncAt.map { now.timeIntervalSince($0) >= 30 } ?? true
+        if nativeSettingsDue {
+            cachedNativeSettingsStatus = systemSettingsEnforcer.sync(config: config)
+            lastNativeSettingsSyncKey = nativeSettingsKey
+            lastNativeSettingsSyncAt = now
+        }
+
         let consoleSession = consoleUserProvider()
         let consoleHomeURL = environment.requiresRootForSystemPaths
             ? consoleSession.map { URL(fileURLWithPath: "/Users/\($0.username)", isDirectory: true) }
@@ -382,6 +405,7 @@ public actor EnforcementCoordinator {
             sudoersHardeningActive: config.shields.systemTimeAndAuthProtectionEnabled,
             adminPrivilegeSync: adminPrivilegeSync,
             resourceProtectorSync: resourceProtectorSync,
+            nativeSystemSettingsStatus: cachedNativeSettingsStatus,
             processOutcome: processOutcome,
             skippedPrivilegedEnforcement: false
         )

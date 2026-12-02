@@ -358,6 +358,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .setSafeSearchEnforced(target.webFilter.safeSearchEnforced),
             .setHostsProtectionEnabled(target.webFilter.hostsProtectionEnabled),
             .setKeywordScope(target.webFilter.keywordScope),
+            .setScanTypedTextFields(target.webFilter.scanTypedTextFields),
+            .setNonBrowserKeywordAction(target.webFilter.nonBrowserKeywordAction),
             .setSearchEngineMode(target.webFilter.searchEngineMode),
             .setApprovedSearchEngines(target.webFilter.approvedSearchEngineIDs),
             .setRemoteListsBaseURL(target.remoteLists.baseURL),
@@ -957,6 +959,29 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 }
             }
             return .loosening(tier: .standard, mutation: .setKeywordScope(scope))
+
+        case let .setScanTypedTextFields(enabled):
+            return evaluateBooleanShield(
+                current: configuration.webFilter.scanTypedTextFields,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .standard,
+                immediateSummary: "Enabled live text-field keyword scanning while typing",
+                mutation: .setScanTypedTextFields(enabled)
+            ) { $0.configuration.webFilter.scanTypedTextFields = enabled }
+
+        case let .setNonBrowserKeywordAction(action):
+            let current = configuration.webFilter.nonBrowserKeywordAction
+            if current == action {
+                return .noOp
+            }
+            if action.strictnessRank > current.strictnessRank {
+                return .immediate(summary: "Tightened non-browser keyword action to \(action.displayName)") {
+                    $0.configuration.webFilter.nonBrowserKeywordAction = action
+                    $0.cancelPendingChanges(matchingKey: "web.nonBrowserKeywordAction", at: now)
+                }
+            }
+            return .loosening(tier: .standard, mutation: .setNonBrowserKeywordAction(action))
 
         case let .setSearchEngineMode(mode):
             let current = configuration.webFilter.searchEngineMode
@@ -1979,6 +2004,10 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.webFilter.setMixedServiceScope(scope, for: service)
         case let .setKeywordScope(scope):
             configuration.webFilter.keywordScope = scope
+        case let .setScanTypedTextFields(enabled):
+            configuration.webFilter.scanTypedTextFields = enabled
+        case let .setNonBrowserKeywordAction(action):
+            configuration.webFilter.nonBrowserKeywordAction = action
         case let .setSearchEngineMode(mode):
             configuration.webFilter.searchEngineMode = mode
         case let .setApprovedSearchEngines(ids):

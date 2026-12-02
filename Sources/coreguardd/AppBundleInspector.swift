@@ -34,7 +34,7 @@ public enum AppBundleInspector {
         "/tmp/",
         "/var/tmp/",
         "/private/tmp/",
-        "/private/var/folders/",
+        "/AppTranslocation/",
     ]
 
     public struct BundleInspection: Equatable, Sendable {

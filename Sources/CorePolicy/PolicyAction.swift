@@ -42,6 +42,8 @@ public enum PolicyAction: Equatable, Sendable {
     case setCategoryPack(BlocklistCategoryPack, enabled: Bool)
     case setMixedServiceBlock(MixedService, scope: MixedServiceScope?)
     case setKeywordScope(KeywordBlockingScope)
+    case setScanTypedTextFields(Bool)
+    case setNonBrowserKeywordAction(NonBrowserKeywordAction)
     case setSearchEngineMode(SearchEngineEnforcementMode)
     case setApprovedSearchEngines(Set<String>)
 
@@ -148,6 +150,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setCategoryPack(BlocklistCategoryPack, enabled: Bool)
     case setMixedServiceBlock(MixedService, scope: MixedServiceScope?)
     case setKeywordScope(KeywordBlockingScope)
+    case setScanTypedTextFields(Bool)
+    case setNonBrowserKeywordAction(NonBrowserKeywordAction)
     case setSearchEngineMode(SearchEngineEnforcementMode)
     case setApprovedSearchEngines(Set<String>)
 
@@ -261,6 +265,10 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "web.mixedService:\(service.rawValue)"
         case .setKeywordScope:
             return "web.keywordScope"
+        case .setScanTypedTextFields:
+            return "web.scanTypedTextFields"
+        case .setNonBrowserKeywordAction:
+            return "web.nonBrowserKeywordAction"
         case .setSearchEngineMode:
             return "web.searchEngineMode"
         case .setApprovedSearchEngines:
@@ -430,6 +438,10 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Unblock \(service.displayName)"
         case let .setKeywordScope(scope):
             return "Set keyword scope to \(scope.displayName)"
+        case let .setScanTypedTextFields(enabled):
+            return enabled ? "Enable live text-field scanning while typing" : "Disable live text-field scanning while typing"
+        case let .setNonBrowserKeywordAction(action):
+            return "Set non-browser keyword action to \(action.displayName)"
         case let .setSearchEngineMode(mode):
             return "Set Search Engine policy to \(mode.displayName)"
         case let .setApprovedSearchEngines(ids):

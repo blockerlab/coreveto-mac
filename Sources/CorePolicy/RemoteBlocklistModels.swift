@@ -26,7 +26,7 @@ public enum RemoteBlocklistFeed: String, Codable, Equatable, Hashable, Sendable,
         case browserIdentifier
     }
 
-    public static let defaultBaseURL = "https://gitlab.com/blockerguy/coredpc/-/raw/main/lists"
+    public static let defaultBaseURL = "https://gitlab.com/blockerlab/coredpc/-/raw/main/lists"
 
     public var fileName: String { rawValue }
 
@@ -226,6 +226,17 @@ public struct RemoteBlocklistsPolicy: Codable, Equatable, Sendable {
         if trimmed.isEmpty {
             return RemoteBlocklistFeed.defaultBaseURL
         }
+        if let components = URLComponents(string: trimmed),
+           components.host?.lowercased() == "gitlab.com",
+           components.path.lowercased().hasPrefix("/blockerguy/coredpc")
+        {
+            var migrated = components
+            let suffix = components.path.dropFirst("/blockerguy/coredpc".count)
+            migrated.path = "/blockerlab/coredpc" + suffix
+            if let updated = migrated.string {
+                trimmed = updated
+            }
+        }
         return trimmed
     }
 
@@ -385,6 +396,17 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
 
 /// Parses plain-text line-delimited filter lists fetched from GitLab raw feeds.
 public enum RemoteBlocklistParser {
+    /// Overbroad, ambiguous, or short brand/cartoon terms from community feeds that cause false positives
+    /// (for example "la perla", "bikini bottom", or "mofo") without removing user-defined custom keywords.
+    public static let noisyRemoteKeywordExclusions: Set<String> = [
+        "mofo",
+        "bikini bottom",
+        "bikini",
+        "la perla",
+        "laperla",
+        "perla",
+    ]
+
     public static func parseEntries(from data: Data, feed: RemoteBlocklistFeed) -> [String] {
         let text = String(decoding: data, as: UTF8.self)
         var seen = Set<String>()
@@ -420,7 +442,7 @@ public enum RemoteBlocklistParser {
                 guard !line.isEmpty, !line.contains(" ") else { continue }
             } else {
                 line = line.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !line.isEmpty else { continue }
+                guard line.count >= 3, !noisyRemoteKeywordExclusions.contains(line) else { continue }
             }
 
             if seen.insert(line).inserted {

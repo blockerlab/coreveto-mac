@@ -524,4 +524,37 @@ struct PFAndNetworkEnforcementTests {
         #expect(writtenStrict.contains("/bin/zsh"))
         #expect(spyFlags.isSystemImmutable(at: env.sudoersDropInURL) == true)
     }
+
+    @Test("PFAnchorManager scopes active CleanBrowsing DoH IP to system resolver uids and blocks sibling CleanBrowsing filter IPs")
+    func sharedHostDohPathBypassScopingAndPfctlValidation() throws {
+        let manager = PFAnchorManager(runner: MockCommandRunner())
+        let policy = DNSPolicy(
+            enforcementEnabled: true,
+            provider: .cleanBrowsingFamily,
+            pfPortBlockEnabled: true,
+            firewallMode: .strictAntiBypass,
+            blockQUICAndDoHBypassIPs: true
+        )
+
+        let rules = try manager.generateAnchorRules(
+            dnsPolicy: policy,
+            scheduleActiveBlackout: false,
+            scopeActiveDoHToSystemResolver: true
+        )
+
+        #expect(rules.contains("185.228.168.9"))
+        #expect(rules.contains("185.228.168.10"))
+        #expect(rules.contains("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443 user root"))
+        #expect(rules.contains("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443 user _mdnsresponder"))
+        #expect(rules.contains("block return out quick proto { tcp, udp } from any to <coreguard_allowed_dns> port 443"))
+
+        if FileManager.default.isExecutableFile(atPath: "/sbin/pfctl") {
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cg-pf-check-\(UUID().uuidString.prefix(8)).conf")
+            try Data((rules + "\n").utf8).write(to: tmp)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let res = try ProcessCommandRunner().run(executable: "/sbin/pfctl", arguments: ["-n", "-f", tmp.path])
+            #expect(res.exitCode == 0)
+        }
+    }
 }

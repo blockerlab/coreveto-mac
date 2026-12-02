@@ -120,9 +120,15 @@ public enum ReleaseSignatureError: Error, LocalizedError, Equatable, Sendable {
 
 /// Cryptographic Ed25519 verifier allowing verified upgrades while CoreGuard shields remain locked.
 public enum ReleaseSignatureVerifier {
+    /// Kept as `"blockerguy-release-2026-v1"` for signed manifests so existing `v1.0.1` installs can verify
+    /// upgrades seamlessly; `"blockerlab-release-2026-v1"` is also accepted for future key rotation.
     public static let officialKeyID = "blockerguy-release-2026-v1"
+    public static let acceptedOfficialKeyIDs: Set<String> = [
+        "blockerguy-release-2026-v1",
+        "blockerlab-release-2026-v1",
+    ]
     public static let officialPublicKeyBase64 = "WsTJQlC4j1Hb8j+stvGFooK0AB3jOqNTgkAfV7LXxx0="
-    public static let gitlabProject = "blockerguy/coreguard-mac"
+    public static let gitlabProject = "blockerlab/coreguard-mac"
 
     /// Computes lowercase SHA-256 hex digest using streaming 64 KB reads.
     public static func sha256Hex(ofFileAt url: URL) throws -> String {
@@ -179,7 +185,7 @@ public enum ReleaseSignatureVerifier {
         else {
             throw ReleaseSignatureError.malformedEnvelope
         }
-        if publicKeyBase64 == officialPublicKeyBase64, envelope.keyID != officialKeyID {
+        if publicKeyBase64 == officialPublicKeyBase64, !acceptedOfficialKeyIDs.contains(envelope.keyID) {
             throw ReleaseSignatureError.malformedEnvelope
         }
         guard publicKey.isValidSignature(sigData, for: manifestData) else {

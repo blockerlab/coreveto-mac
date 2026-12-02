@@ -1,6 +1,29 @@
 import Foundation
 
 /// Wire snapshot returned by `coreguardd` over the Unix domain socket.
+/// Live OS state and native enforcement status for a macOS System Setting managed directly by `coreguardd`.
+public struct NativeSystemSettingStatus: Codable, Equatable, Sendable {
+    public let target: String
+    public let isCurrentlyOn: Bool?
+    public let desiredOn: Bool?
+    public let isEnforced: Bool
+    public let lastError: String?
+
+    public init(
+        target: String,
+        isCurrentlyOn: Bool?,
+        desiredOn: Bool? = nil,
+        isEnforced: Bool,
+        lastError: String? = nil
+    ) {
+        self.target = target
+        self.isCurrentlyOn = isCurrentlyOn
+        self.desiredOn = desiredOn
+        self.isEnforced = isEnforced
+        self.lastError = lastError
+    }
+}
+
 public struct DaemonSnapshot: Codable, Equatable, Sendable {
     public let daemonVersion: String
     public let pid: Int32
@@ -21,6 +44,7 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
     public let daemonHasFullDiskAccess: Bool
     public let captivePortalGraceActive: Bool
     public let captivePortalGraceRemainingSeconds: TimeInterval?
+    public let nativeSystemSettingsStatus: [String: NativeSystemSettingStatus]
     public let stats: EnforcementStats
     public let auditLog: [AuditEntry]
 
@@ -37,7 +61,8 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         resourceProtectorErrors: [String: String] = [:],
         daemonHasFullDiskAccess: Bool = false,
         captivePortalGraceActive: Bool = false,
-        captivePortalGraceRemainingSeconds: TimeInterval? = nil
+        captivePortalGraceRemainingSeconds: TimeInterval? = nil,
+        nativeSystemSettingsStatus: [String: NativeSystemSettingStatus] = [:]
     ) {
         self.daemonVersion = daemonVersion
         self.pid = pid
@@ -58,6 +83,7 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.daemonHasFullDiskAccess = daemonHasFullDiskAccess
         self.captivePortalGraceActive = captivePortalGraceActive
         self.captivePortalGraceRemainingSeconds = captivePortalGraceRemainingSeconds
+        self.nativeSystemSettingsStatus = nativeSystemSettingsStatus
         self.stats = engine.stats
         self.auditLog = engine.auditLog
     }
@@ -83,6 +109,7 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.daemonHasFullDiskAccess = try container.decodeIfPresent(Bool.self, forKey: .daemonHasFullDiskAccess) ?? false
         self.captivePortalGraceActive = try container.decodeIfPresent(Bool.self, forKey: .captivePortalGraceActive) ?? false
         self.captivePortalGraceRemainingSeconds = try container.decodeIfPresent(TimeInterval.self, forKey: .captivePortalGraceRemainingSeconds)
+        self.nativeSystemSettingsStatus = try container.decodeIfPresent([String: NativeSystemSettingStatus].self, forKey: .nativeSystemSettingsStatus) ?? [:]
         self.stats = try container.decodeIfPresent(EnforcementStats.self, forKey: .stats) ?? EnforcementStats()
         self.auditLog = try container.decode([AuditEntry].self, forKey: .auditLog)
     }
@@ -174,6 +201,8 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case setCategoryPack(BlocklistCategoryPack, enabled: Bool)
     case setMixedServiceBlock(MixedService, scope: MixedServiceScope?)
     case setKeywordScope(KeywordBlockingScope)
+    case setScanTypedTextFields(Bool)
+    case setNonBrowserKeywordAction(NonBrowserKeywordAction)
     case setSearchEngineMode(SearchEngineEnforcementMode)
     case setApprovedSearchEngines(Set<String>)
     case setRemoteListsEnabled(Bool)
@@ -275,6 +304,8 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .setCategoryPack(pack, enabled): self = .setCategoryPack(pack, enabled: enabled)
         case let .setMixedServiceBlock(service, scope): self = .setMixedServiceBlock(service, scope: scope)
         case let .setKeywordScope(value): self = .setKeywordScope(value)
+        case let .setScanTypedTextFields(value): self = .setScanTypedTextFields(value)
+        case let .setNonBrowserKeywordAction(value): self = .setNonBrowserKeywordAction(value)
         case let .setSearchEngineMode(value): self = .setSearchEngineMode(value)
         case let .setApprovedSearchEngines(value): self = .setApprovedSearchEngines(value)
         case let .setRemoteListsEnabled(value): self = .setRemoteListsEnabled(value)
@@ -396,6 +427,8 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .setCategoryPack(pack, enabled): return .setCategoryPack(pack, enabled: enabled)
         case let .setMixedServiceBlock(service, scope): return .setMixedServiceBlock(service, scope: scope)
         case let .setKeywordScope(value): return .setKeywordScope(value)
+        case let .setScanTypedTextFields(value): return .setScanTypedTextFields(value)
+        case let .setNonBrowserKeywordAction(value): return .setNonBrowserKeywordAction(value)
         case let .setSearchEngineMode(value): return .setSearchEngineMode(value)
         case let .setApprovedSearchEngines(value): return .setApprovedSearchEngines(value)
         case let .setRemoteListsEnabled(value): return .setRemoteListsEnabled(value)

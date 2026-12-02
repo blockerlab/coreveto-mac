@@ -64,6 +64,36 @@ public struct BrowserPolicyWriter: Sendable {
             firefoxID: nil,
             firefoxInstallURL: nil
         ),
+        "adguard adblocker": ExtensionMapping(
+            chromiumID: "bgnkhhnnamicmpeenaelnjfhikgbkllg",
+            edgeID: "bgnkhhnnamicmpeenaelnjfhikgbkllg",
+            firefoxID: "adguardadblocker@adguard.com",
+            firefoxInstallURL: "https://addons.mozilla.org/firefox/downloads/latest/adguard-adblocker/latest.xpi"
+        ),
+        "adguard": ExtensionMapping(
+            chromiumID: "bgnkhhnnamicmpeenaelnjfhikgbkllg",
+            edgeID: "bgnkhhnnamicmpeenaelnjfhikgbkllg",
+            firefoxID: "adguardadblocker@adguard.com",
+            firefoxInstallURL: "https://addons.mozilla.org/firefox/downloads/latest/adguard-adblocker/latest.xpi"
+        ),
+        "blocksite": ExtensionMapping(
+            chromiumID: "eiimnmioipafcokbfikbljfdeojpcgbh",
+            edgeID: "eiimnmioipafcokbfikbljfdeojpcgbh",
+            firefoxID: nil,
+            firefoxInstallURL: nil
+        ),
+        "blocksi": ExtensionMapping(
+            chromiumID: "celjchjgliegnlalhjegfcaacphgdkij",
+            edgeID: "celjchjgliegnlalhjegfcaacphgdkij",
+            firefoxID: nil,
+            firefoxInstallURL: nil
+        ),
+        "blocksi ai web filter": ExtensionMapping(
+            chromiumID: "celjchjgliegnlalhjegfcaacphgdkij",
+            edgeID: "celjchjgliegnlalhjegfcaacphgdkij",
+            firefoxID: nil,
+            firefoxInstallURL: nil
+        ),
     ]
 
     /// Separates static structural locks (placed in `.mobileconfig` when installed) from live dynamic rules
@@ -238,6 +268,8 @@ public struct BrowserPolicyWriter: Sendable {
             if config.browserHardening.forceBrowserDoH && config.dns.enforcementEnabled {
                 policy["DnsOverHttpsMode"] = "secure"
                 policy["DnsOverHttpsTemplates"] = config.dns.provider.serverURL
+            } else if config.dns.enforcementEnabled {
+                policy["DnsOverHttpsMode"] = "off"
             }
         }
 
@@ -288,10 +320,28 @@ public struct BrowserPolicyWriter: Sendable {
         }
     }
 
-    /// Returns `true` when pure host-only domains without sub-path exceptions are already enforced
-    /// at `/etc/hosts` and browser-internal secure DoH is NOT bypassing `/etc/hosts`, freeing all
-    /// 1,000 Chromium/Firefox policy slots for escape routes, SafeSearch locks, URL substrings,
-    /// keywords, path patterns, and sub-path allowlist exceptions.
+    /// Blocks known shared-host and third-party public DoH endpoints in browser `URLBlocklist` / `WebsiteFilter.Block`
+    /// whenever DNS enforcement is active. Chromium `DnsOverHttpsTemplates` and Firefox `DNSOverHTTPS` run in the
+    /// native DNS resolver below tab/navigation URL filters, and user dashboards live on separate domains
+    /// (`my.cleanbrowsing.org`, `my.nextdns.io`, `controld.com`), so blocking whole shared DoH hosts prevents custom or
+    /// paid profile-ID path bypasses (`doh.cleanbrowsing.org/doh/<custom-id>/`) without breaking DNS resolution or dashboards.
+    public static func sharedHostDoHBypassURLPatterns(for config: PolicyConfiguration) -> [String] {
+        guard config.dns.enforcementEnabled else {
+            return []
+        }
+
+        return [
+            "cloudflare-dns.com",
+            "dns-unfiltered.adguard-dns.com",
+            "dns.adguard.com",
+            "dns.google",
+            "dns.nextdns.io",
+            "dns.quad9.net",
+            "doh.cleanbrowsing.org",
+            "freedns.controld.com",
+        ]
+    }
+
     static func canReclaimPureHostsDomains(for config: PolicyConfiguration) -> Bool {
         let browserInternalDoHBypassesHosts = config.browserHardening.forceBrowserDoH && config.dns.enforcementEnabled
         return config.webFilter.hostsProtectionEnabled && !browserInternalDoHBypassesHosts
@@ -348,6 +398,7 @@ public struct BrowserPolicyWriter: Sendable {
         if config.webFilter.safeSearchEnforced && config.browserHardening.lockSafeSearchURLParameters {
             appendUnique(SearchEngineCatalog.safeSearchBypassURLPatterns, into: &blocks, seen: &seen)
         }
+        appendUnique(Self.sharedHostDoHBypassURLPatterns(for: config), into: &blocks, seen: &seen)
         // Telegram/Reddit/Discord/etc. web switches stay in the browser policy even when /etc/hosts also
         // blocks them: browser host rules cover every subdomain (e.g. blog.tumblr.com) while hosts cannot.
         appendUnique(config.webFilter.mixedServiceBlockedDomains.sorted(), into: &blocks, seen: &seen)
@@ -433,6 +484,11 @@ public struct BrowserPolicyWriter: Sendable {
                 "ProviderURL": config.dns.provider.serverURL,
                 "Locked": true,
             ]
+        } else if config.dns.enforcementEnabled {
+            policies["DNSOverHTTPS"] = [
+                "Enabled": false,
+                "Locked": true,
+            ]
         }
 
         var extensionSettings = resolveFirefoxExtensionSettings(extensions: config.browserHardening.forceExtensions)
@@ -462,6 +518,11 @@ public struct BrowserPolicyWriter: Sendable {
         if config.webFilter.safeSearchEnforced && config.browserHardening.lockSafeSearchURLParameters {
             appendUnique(SearchEngineCatalog.safeSearchBypassURLPatterns, into: &patterns, seen: &seen)
         }
+        appendUnique(
+            Self.sharedHostDoHBypassURLPatterns(for: config).map(toFirefoxPattern),
+            into: &patterns,
+            seen: &seen
+        )
         // `*.domain` match patterns cover the domain itself plus every subdomain in Firefox.
         appendUnique(
             config.webFilter.mixedServiceBlockedDomains.sorted().map { "*://*.\($0)/*" },

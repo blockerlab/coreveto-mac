@@ -953,4 +953,261 @@ struct ViewModelAndIPCTests {
         #expect(viewModel.configuration.browserHardening.forceExtensions.contains("Plucky Lite"))
         #expect(viewModel.configuration.shields.blockedSettingsItems.contains("lock_on:set time and date automatically"))
     }
+
+    @Test("CoreGuardViewModel quarantinedApps surfaces newly installed unapproved apps like CrystalFetch and tracks pending approvals")
+    @MainActor
+    func quarantinedAppsInboxSurfacesUnapprovedAndPendingApps() async {
+        let client = DaemonClient(socketPath: "/tmp/nonexistent-coreguard-\(UUID().uuidString).sock")
+        let viewModel = CoreGuardViewModel(client: client, startBackgroundSync: false)
+        viewModel.enableLocalSandbox()
+
+        await viewModel.submit(.setStandardDelay(60))
+        await viewModel.submit(.setNewAppGuardMode(.delayBeforeLaunch, baselineApprovedApps: ["com.example.Existing"]))
+        await viewModel.submit(.addAlwaysBlockedApps(["fr.handbrake.HandBrake"]))
+
+        let discovered: [InstalledApplicationInfo] = [
+            InstalledApplicationInfo(
+                name: "Existing",
+                bundleIdentifier: "com.example.Existing",
+                bundlePath: "/Applications/Existing.app"
+            ),
+            InstalledApplicationInfo(
+                name: "CrystalFetch",
+                bundleIdentifier: "llc.turing.CrystalFetch",
+                bundlePath: "/Applications/CrystalFetch.app"
+            ),
+            InstalledApplicationInfo(
+                name: "HandBrake",
+                bundleIdentifier: "fr.handbrake.HandBrake",
+                bundlePath: "/Applications/HandBrake.app"
+            ),
+            InstalledApplicationInfo(
+                name: "Notes",
+                bundleIdentifier: "com.apple.Notes",
+                bundlePath: "/System/Applications/Notes.app"
+            ),
+        ]
+
+        let initialQuarantined = viewModel.quarantinedApps(from: discovered)
+        #expect(initialQuarantined.count == 1)
+        #expect(initialQuarantined.first?.bundleIdentifier == "llc.turing.CrystalFetch")
+        #expect(initialQuarantined.first?.displayName == "CrystalFetch")
+        #expect(initialQuarantined.first?.isBrowserOrWebEngine == false)
+        #expect(initialQuarantined.first?.isPendingApproval == false)
+
+        // Submitting 1-click Allow App queues Standard Delay and marks CrystalFetch as pending approval
+        await viewModel.submit(.approveNewApp(identifier: "llc.turing.CrystalFetch", isBrowserOrWebEngine: false))
+        let afterQueue = viewModel.quarantinedApps(from: discovered)
+        #expect(afterQueue.first?.bundleIdentifier == "llc.turing.CrystalFetch")
+        #expect(afterQueue.first?.isPendingApproval == true)
+    }
+
+    @Test("CoreGuardViewModel installedAppStatus accurately reports Quarantined, Pending Approval, Blocked 24/7, Browser Blocked, Approved, and System statuses")
+    @MainActor
+    func installedAppStatusReflectsLiveEnforcementState() async {
+        let client = DaemonClient(socketPath: "/tmp/nonexistent-coreguard-\(UUID().uuidString).sock")
+        let viewModel = CoreGuardViewModel(client: client, startBackgroundSync: false)
+        viewModel.enableLocalSandbox()
+
+        await viewModel.submit(.setStandardDelay(60))
+        await viewModel.submit(.setNewAppGuardMode(.delayBeforeLaunch, baselineApprovedApps: ["com.example.Existing"]))
+        await viewModel.submit(.addAlwaysBlockedApps(["fr.handbrake.HandBrake"]))
+        await viewModel.submit(.setBlockUnmanagedBrowsers(true))
+
+        let existing = InstalledApplicationInfo(
+            name: "Existing",
+            bundleIdentifier: "com.example.Existing",
+            bundlePath: "/Applications/Existing.app"
+        )
+        let crystalFetch = InstalledApplicationInfo(
+            name: "CrystalFetch",
+            bundleIdentifier: "llc.turing.CrystalFetch",
+            bundlePath: "/Applications/CrystalFetch.app"
+        )
+        let handBrake = InstalledApplicationInfo(
+            name: "HandBrake",
+            bundleIdentifier: "fr.handbrake.HandBrake",
+            bundlePath: "/Applications/HandBrake.app"
+        )
+        let notes = InstalledApplicationInfo(
+            name: "Notes",
+            bundleIdentifier: "com.apple.Notes",
+            bundlePath: "/System/Applications/Notes.app"
+        )
+        let firefox = InstalledApplicationInfo(
+            name: "Firefox",
+            bundleIdentifier: "org.mozilla.firefox",
+            bundlePath: "/Applications/Firefox.app",
+            declaresHTTPHandler: true
+        )
+        let arc = InstalledApplicationInfo(
+            name: "Arc",
+            bundleIdentifier: "company.thebrowser.Browser",
+            bundlePath: "/Applications/Arc.app",
+            declaresHTTPHandler: true
+        )
+
+        #expect(viewModel.installedAppStatus(for: existing) == .approved)
+        #expect(viewModel.installedAppStatus(for: handBrake) == .alwaysBlocked(matchedIdentifier: "fr.handbrake.HandBrake"))
+        #expect(viewModel.installedAppStatus(for: notes) == .systemApp)
+        #expect(viewModel.installedAppStatus(for: firefox) == .allowedBrowser)
+
+        if case .browserBlocked = viewModel.installedAppStatus(for: arc) {
+            // expected
+        } else {
+            Issue.record("Expected Arc to report .browserBlocked when blockUnmanagedBrowsers is enabled")
+        }
+
+        if case let .quarantined(blockedAt, isBrowserOrWebEngine, _) = viewModel.installedAppStatus(for: crystalFetch) {
+            #expect(blockedAt == nil)
+            #expect(isBrowserOrWebEngine == false)
+        } else {
+            Issue.record("Expected CrystalFetch to report .quarantined before approval")
+        }
+
+        await viewModel.submit(.approveNewApp(identifier: "llc.turing.CrystalFetch", isBrowserOrWebEngine: false))
+        if case let .quarantinedPendingApproval(isBrowserOrWebEngine, _) = viewModel.installedAppStatus(for: crystalFetch) {
+            #expect(isBrowserOrWebEngine == false)
+        } else {
+            Issue.record("Expected CrystalFetch to report .quarantinedPendingApproval after clicking Allow App")
+        }
+    }
+
+    @Test("CoreGuardViewModel sets and locks Web Content option with parent toggles and tracks per-target verification state")
+    @MainActor
+    func screenTimeWebContentSetAndLockTracksVerificationState() async {
+        let client = DaemonClient(socketPath: "/tmp/nonexistent-coreguard-\(UUID().uuidString).sock")
+        let viewModel = CoreGuardViewModel(client: client, startBackgroundSync: false)
+        viewModel.enableLocalSandbox()
+
+        await viewModel.setAndLockWebContentOption("limit adult websites", autoApply: false)
+
+        #expect(viewModel.configuration.shields.protectSensitiveSettingsPanesWhenLocked == true)
+        #expect(viewModel.activeWebContentLockRule()?.lockedValue == "limit adult websites")
+        #expect(viewModel.configuration.shields.blockedSettingsItems.contains("lock_on:content & privacy"))
+        #expect(viewModel.configuration.shields.blockedSettingsItems.contains("lock_on:app & website activity"))
+
+        // Live control scan updates per-target verification badges accurately.
+        let controls: [DiscoveredScreenTimeControl] = [
+            DiscoveredScreenTimeControl(
+                id: "cp",
+                title: "Content & Privacy",
+                roleDescription: "Switch",
+                isSwitch: true,
+                isSwitchOn: true,
+                currentValue: nil,
+                suggestedMode: .lockOn,
+                suggestedLockedValue: nil,
+                isRecommended: true,
+                recommendationReason: nil,
+                encodedRule: "lock_on:content & privacy"
+            ),
+            DiscoveredScreenTimeControl(
+                id: "web",
+                title: "Web Content",
+                roleDescription: "Option",
+                isSwitch: false,
+                isSwitchOn: nil,
+                currentValue: "Unrestricted Access",
+                suggestedMode: .lockValue,
+                suggestedLockedValue: "limit adult websites",
+                isRecommended: true,
+                recommendationReason: nil,
+                encodedRule: "lock_value:web content=limit adult websites"
+            ),
+        ]
+
+        viewModel.updateScreenTimeVerificationFromDiscoveredControls(controls)
+        #expect(viewModel.screenTimeVerificationByTarget["content & privacy"] == .verified)
+        #expect(viewModel.screenTimeVerificationByTarget["web content"] == .needsApply)
+
+        let verifiedWebControls: [DiscoveredScreenTimeControl] = [
+            DiscoveredScreenTimeControl(
+                id: "web",
+                title: "Web Content",
+                roleDescription: "Option",
+                isSwitch: false,
+                isSwitchOn: nil,
+                currentValue: "Limit Adult Websites",
+                suggestedMode: .lockValue,
+                suggestedLockedValue: "limit adult websites",
+                isRecommended: true,
+                recommendationReason: nil,
+                encodedRule: "lock_value:web content=limit adult websites"
+            ),
+        ]
+        viewModel.updateScreenTimeVerificationFromDiscoveredControls(verifiedWebControls)
+        #expect(viewModel.screenTimeVerificationByTarget["web content"] == .verified)
+    }
+
+    @Test("NonBrowserKeywordMitigator enforces grace countdown, anti-flicker reset, hideApp, warnOnly, and immediate close")
+    func nonBrowserKeywordMitigatorModes() {
+        var mitigator = CoreGuardViewModel.NonBrowserKeywordMitigator(
+            graceDurationSeconds: 5.0,
+            cleanResetSeconds: 1.5,
+            hideThrottleSeconds: 3.0,
+            warnLogThrottleSeconds: 10.0
+        )
+        let t0 = Date(timeIntervalSince1970: 1_760_400_000)
+        let hit = KeywordWindowMatch(
+            pid: 4242,
+            processName: "Antigravity",
+            keyword: "exampleblocked",
+            bundleIdentifier: "com.google.antigravity",
+            isFrontmost: true
+        )
+
+        // 1. 5s Grace, Then Close: counts down without terminating early
+        let tick0 = mitigator.evaluate(nonBrowserHits: [hit], action: .gracePeriodThenClose, at: t0)
+        #expect(tick0.activeWarning?.remainingSeconds == 5)
+        #expect(tick0.directives.allSatisfy {
+            if case .warnCountdown = $0 { return true }
+            return false
+        })
+
+        let tick2 = mitigator.evaluate(nonBrowserHits: [hit], action: .gracePeriodThenClose, at: t0.addingTimeInterval(2.1))
+        #expect(tick2.activeWarning?.remainingSeconds == 3)
+
+        // Brief 0.5s clean gap does NOT reset the grace clock (anti-flicker), though HUD clears immediately while clean
+        let briefClear = mitigator.evaluate(nonBrowserHits: [], action: .gracePeriodThenClose, at: t0.addingTimeInterval(2.6))
+        #expect(briefClear.activeWarning == nil)
+        #expect(briefClear.directives.isEmpty)
+
+        // Returning at t=5.1s still crosses the 5s window and terminates
+        let tickExpired = mitigator.evaluate(nonBrowserHits: [hit], action: .gracePeriodThenClose, at: t0.addingTimeInterval(5.1))
+        #expect(tickExpired.directives == [.terminate(pid: 4242, processName: "Antigravity", keyword: "exampleblocked")])
+        #expect(tickExpired.activeWarning == nil)
+
+        // Full >=1.5s clean gap resets timer completely
+        _ = mitigator.evaluate(nonBrowserHits: [hit], action: .gracePeriodThenClose, at: t0.addingTimeInterval(10.0))
+        _ = mitigator.evaluate(nonBrowserHits: [], action: .gracePeriodThenClose, at: t0.addingTimeInterval(11.0))
+        _ = mitigator.evaluate(nonBrowserHits: [], action: .gracePeriodThenClose, at: t0.addingTimeInterval(12.6))
+        let freshStart = mitigator.evaluate(nonBrowserHits: [hit], action: .gracePeriodThenClose, at: t0.addingTimeInterval(13.0))
+        #expect(freshStart.activeWarning?.remainingSeconds == 5)
+
+        // 2. Close Immediately terminates on tick 1
+        let immediate = mitigator.evaluate(nonBrowserHits: [hit], action: .closeImmediately, at: t0.addingTimeInterval(20.0))
+        #expect(immediate.directives == [.terminate(pid: 4242, processName: "Antigravity", keyword: "exampleblocked")])
+
+        // 3. Hide App hides cleanly and throttles within 3s
+        let hide1 = mitigator.evaluate(nonBrowserHits: [hit], action: .hideApp, at: t0.addingTimeInterval(30.0))
+        #expect(hide1.directives == [.hideApp(pid: 4242, processName: "Antigravity", keyword: "exampleblocked", shouldLog: true)])
+        let hide2 = mitigator.evaluate(nonBrowserHits: [hit], action: .hideApp, at: t0.addingTimeInterval(31.0))
+        #expect(hide2.directives.isEmpty)
+
+        // 4. Warn Only never terminates and throttles audit logging to 10s
+        let warn1 = mitigator.evaluate(nonBrowserHits: [hit], action: .warnOnly, at: t0.addingTimeInterval(40.0))
+        if case let .warnOnly(_, pid, _, _, shouldLog) = warn1.directives.first {
+            #expect(pid == 4242)
+            #expect(shouldLog == true)
+        } else {
+            Issue.record("Expected warnOnly directive with shouldLog == true")
+        }
+        let warn2 = mitigator.evaluate(nonBrowserHits: [hit], action: .warnOnly, at: t0.addingTimeInterval(42.0))
+        if case let .warnOnly(_, _, _, _, shouldLog) = warn2.directives.first {
+            #expect(shouldLog == false)
+        } else {
+            Issue.record("Expected throttled warnOnly directive with shouldLog == false")
+        }
+    }
 }

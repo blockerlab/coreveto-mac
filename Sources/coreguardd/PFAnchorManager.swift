@@ -14,6 +14,37 @@ public struct PFAnchorManager: Sendable {
         "149.112.112.10",
         "208.67.222.222",
         "208.67.220.220",
+        "45.90.28.0",
+        "45.90.30.0",
+        "2a07:a8c0::",
+        "2a07:a8c1::",
+        "94.140.14.14",
+        "94.140.15.15",
+        "94.140.14.140",
+        "94.140.14.141",
+        "2a10:50c0::ad1:ff",
+        "2a10:50c0::ad2:ff",
+        "185.228.168.9",
+        "185.228.169.9",
+        "185.228.168.10",
+        "185.228.169.10",
+        "185.228.169.11",
+        "185.228.168.168",
+        "185.228.169.168",
+        "2a0d:2a00:1::",
+        "2a0d:2a00:2::",
+        "2a0d:2a00:1::1",
+        "2a0d:2a00:2::1",
+        "2a0d:2a00:1::2",
+        "2a0d:2a00:2::2",
+        "76.76.2.0",
+        "76.76.10.0",
+        "76.76.2.1",
+        "76.76.10.1",
+        "76.76.2.2",
+        "76.76.10.2",
+        "76.76.2.3",
+        "76.76.10.3",
     ]
 
     private static let beginMarker = "# BEGIN COREGUARD ANCHOR"
@@ -60,7 +91,8 @@ public struct PFAnchorManager: Sendable {
     public func generateAnchorRules(
         dnsPolicy: DNSPolicy,
         scheduleActiveBlackout: Bool = false,
-        dohBypassTableFilePath: String? = nil
+        dohBypassTableFilePath: String? = nil,
+        scopeActiveDoHToSystemResolver: Bool = false
     ) throws -> String {
         let cleaned = dnsPolicy.provider.serverAddresses.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         guard !cleaned.isEmpty else {
@@ -98,10 +130,21 @@ public struct PFAnchorManager: Sendable {
                 }
             }
             lines.append("block return out quick proto udp from any to any port 443")
+
+            if scopeActiveDoHToSystemResolver {
+                lines.append("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443 user root")
+                lines.append("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443 user _mdnsresponder")
+                lines.append("block return out quick proto { tcp, udp } from any to <coreguard_allowed_dns> port 443")
+            }
         }
 
         if dnsPolicy.firewallMode == .internetBlackout || scheduleActiveBlackout {
-            lines.append("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443")
+            if scopeActiveDoHToSystemResolver {
+                lines.append("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443 user root")
+                lines.append("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443 user _mdnsresponder")
+            } else {
+                lines.append("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443")
+            }
             lines.append("block return out quick proto { tcp, udp } from any to any port { 80, 443 }")
         } else if dnsPolicy.firewallMode == .allowlistOnly {
             let extraAllowedIPs = dnsPolicy.allowedDomains
@@ -139,6 +182,7 @@ public struct PFAnchorManager: Sendable {
         scheduleActiveBlackout: Bool = false,
         dynamicDoHBypassIPs: [String] = [],
         lockImmutable: Bool = false,
+        scopeActiveDoHToSystemResolver: Bool = false,
         in env: EnforcementEnvironment
     ) throws -> Bool {
         if active {
@@ -174,7 +218,8 @@ public struct PFAnchorManager: Sendable {
             let rules = try generateAnchorRules(
                 dnsPolicy: dnsPolicy,
                 scheduleActiveBlackout: scheduleActiveBlackout,
-                dohBypassTableFilePath: resolvedTablePath
+                dohBypassTableFilePath: resolvedTablePath,
+                scopeActiveDoHToSystemResolver: scopeActiveDoHToSystemResolver
             )
             let anchorDir = env.pfAnchorURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: anchorDir, withIntermediateDirectories: true)

@@ -53,19 +53,34 @@ public struct BlockedEventRecord: Codable, Equatable, Identifiable, Sendable {
     public let kind: Kind
     public let target: String
     public let reason: String
+    public let bundleIdentifier: String?
+    public let displayName: String?
+    public let executablePath: String?
+    public let isBrowserOrWebEngine: Bool?
+    public let canApproveFromQuarantine: Bool?
 
     public init(
         id: UUID = UUID(),
         timestamp: Date,
         kind: Kind,
         target: String,
-        reason: String
+        reason: String,
+        bundleIdentifier: String? = nil,
+        displayName: String? = nil,
+        executablePath: String? = nil,
+        isBrowserOrWebEngine: Bool? = nil,
+        canApproveFromQuarantine: Bool? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
         self.kind = kind
         self.target = target
         self.reason = reason
+        self.bundleIdentifier = bundleIdentifier
+        self.displayName = displayName
+        self.executablePath = executablePath
+        self.isBrowserOrWebEngine = isBrowserOrWebEngine
+        self.canApproveFromQuarantine = canApproveFromQuarantine
     }
 }
 

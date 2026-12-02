@@ -37,7 +37,7 @@ echo "[3/5] Auditing every hardcoded HTTP/HTTPS URL in Sources/..."
 URLS="$(grep -rhoE 'https?://[A-Za-z0-9._~:/?#@!$&*+,;=%-]+' Sources/ | grep -vE '^https?://(\.\.\.)?$' | sort -u)"
 echo "$URLS" | sed 's/^/    • /'
 
-UNEXPECTED_URLS="$(echo "$URLS" | grep -vE '^http://captive\.apple\.com/hotspot-detect\.html$|^https://(doh\.cleanbrowsing\.org|family\.cloudflare-dns\.com|family\.adguard-dns\.com|family\.dns\.mullvad\.net|freedns\.controld\.com|dns\.quad9\.net|dns\.nextdns\.io|dns\.example|captive\.apple\.com|cdn\.jsdelivr\.net/gh/hagezi/dns-blocklists|raw\.githubusercontent\.com/hagezi/dns-blocklists|gitlab\.com/blockerguy/|clients2\.google\.com/service/update2/crx|edge\.microsoft\.com/extensionwebstorebase/v1/crx|addons\.mozilla\.org/firefox/downloads|reddit\.com/r/swift|www\.apple\.com/DTDs)' || true)"
+UNEXPECTED_URLS="$(echo "$URLS" | grep -vE '^http://captive\.apple\.com/hotspot-detect\.html$|^https://(doh\.cleanbrowsing\.org|family\.cloudflare-dns\.com|family\.adguard-dns\.com|family\.dns\.mullvad\.net|freedns\.controld\.com|dns\.quad9\.net|dns\.nextdns\.io|dns\.example|captive\.apple\.com|cdn\.jsdelivr\.net/gh/hagezi/dns-blocklists|raw\.githubusercontent\.com/hagezi/dns-blocklists|gitlab\.com/blockerlab/|clients2\.google\.com/service/update2/crx|edge\.microsoft\.com/extensionwebstorebase/v1/crx|addons\.mozilla\.org/firefox/downloads|reddit\.com/r/swift|www\.apple\.com/DTDs)' || true)"
 if [[ -n "$UNEXPECTED_URLS" ]]; then
   echo "  [FAIL] Unrecognized outbound URL(s) found in Sources/:"
   echo "$UNEXPECTED_URLS"

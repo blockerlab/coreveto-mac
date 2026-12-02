@@ -369,6 +369,50 @@ public enum KeywordBlockingScope: String, Codable, Equatable, Hashable, Sendable
     }
 }
 
+/// Controls how CoreGuard responds when a blocked keyword appears inside a non-browser app window
+/// (such as AI assistants, editors, chat apps, or terminals) while Live Window Content scanning is active.
+public enum NonBrowserKeywordAction: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case warnOnly
+    case hideApp
+    case gracePeriodThenClose
+    case closeImmediately
+
+    public var displayName: String {
+        switch self {
+        case .warnOnly:
+            return "Warn Only"
+        case .hideApp:
+            return "Hide App"
+        case .gracePeriodThenClose:
+            return "5s Grace, Then Close"
+        case .closeImmediately:
+            return "Close Immediately"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .warnOnly:
+            return "Shows a floating warning banner and logs the match without hiding or closing the app."
+        case .hideApp:
+            return "Immediately hides the app (⌘H) and warns you while preserving unsaved work."
+        case .gracePeriodThenClose:
+            return "Shows a 5-second non-focus-stealing countdown so you can clear accidental text; closes the app if the keyword stays on screen."
+        case .closeImmediately:
+            return "Strict zero-tolerance mode — terminates the non-browser app immediately on the first match."
+        }
+    }
+
+    public var strictnessRank: Int {
+        switch self {
+        case .warnOnly: return 0
+        case .hideApp: return 1
+        case .gracePeriodThenClose: return 2
+        case .closeImmediately: return 3
+        }
+    }
+}
+
 /// Controls whether newly downloaded or unlisted third-party apps can launch.
 public enum NewAppGuardMode: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
     /// Any app not explicitly blocked may launch.
@@ -558,6 +602,8 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
     public var hostsProtectionEnabled: Bool
     public var enabledCategoryPacks: Set<BlocklistCategoryPack>
     public var keywordScope: KeywordBlockingScope
+    public var scanTypedTextFields: Bool
+    public var nonBrowserKeywordAction: NonBrowserKeywordAction
     public var searchEngineMode: SearchEngineEnforcementMode
     public var approvedSearchEngineIDs: Set<String>
     /// Per-service Telegram/Reddit/Discord/etc. switches. Empty by default (every service is OFF).
@@ -685,6 +731,8 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         hostsProtectionEnabled: Bool = false,
         enabledCategoryPacks: Set<BlocklistCategoryPack> = [],
         keywordScope: KeywordBlockingScope = .browsersAndApps,
+        scanTypedTextFields: Bool = true,
+        nonBrowserKeywordAction: NonBrowserKeywordAction = .gracePeriodThenClose,
         searchEngineMode: SearchEngineEnforcementMode = .unrestricted,
         approvedSearchEngineIDs: Set<String> = SearchEngineCatalog.defaultApprovedEngineIDs,
         mixedServiceBlocks: [MixedServiceBlock] = [],
@@ -701,6 +749,8 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         self.hostsProtectionEnabled = hostsProtectionEnabled
         self.enabledCategoryPacks = enabledCategoryPacks
         self.keywordScope = keywordScope
+        self.scanTypedTextFields = scanTypedTextFields
+        self.nonBrowserKeywordAction = nonBrowserKeywordAction
         self.searchEngineMode = searchEngineMode
         self.approvedSearchEngineIDs = approvedSearchEngineIDs
         self.mixedServiceBlocks = mixedServiceBlocks
@@ -719,6 +769,8 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         self.hostsProtectionEnabled = try c.decode(Bool.self, forKey: .hostsProtectionEnabled)
         self.enabledCategoryPacks = try c.decode(Set<BlocklistCategoryPack>.self, forKey: .enabledCategoryPacks)
         self.keywordScope = try c.decode(KeywordBlockingScope.self, forKey: .keywordScope)
+        self.scanTypedTextFields = try c.decodeIfPresent(Bool.self, forKey: .scanTypedTextFields) ?? true
+        self.nonBrowserKeywordAction = try c.decodeIfPresent(NonBrowserKeywordAction.self, forKey: .nonBrowserKeywordAction) ?? .gracePeriodThenClose
         self.searchEngineMode = try c.decodeIfPresent(SearchEngineEnforcementMode.self, forKey: .searchEngineMode) ?? .unrestricted
         self.approvedSearchEngineIDs = try c.decodeIfPresent(Set<String>.self, forKey: .approvedSearchEngineIDs) ?? SearchEngineCatalog.defaultApprovedEngineIDs
         self.mixedServiceBlocks = try c.decodeIfPresent([MixedServiceBlock].self, forKey: .mixedServiceBlocks) ?? []
@@ -1595,6 +1647,43 @@ public struct ShieldProtectionPolicy: Codable, Equatable, Sendable {
             title: "Internet Sharing Switch",
             subtitle: "Locks Internet Sharing to OFF",
             recommendedMode: .lockOff
+        ),
+    ]
+
+    /// System Settings switch targets that `coreguardd` actively sets and enforces natively via macOS CLI tools
+    /// (in addition to 0ms System Settings UI lock protection).
+    public static let daemonEnforcedSwitchTargets: Set<String> = [
+        "set time and date automatically",
+        "firewall",
+        "remote login",
+        "screen sharing",
+        "file sharing",
+    ]
+
+    /// Supported macOS Screen Time Web Content restriction modes selectable directly from CoreGuard.
+    public struct ScreenTimeWebContentOption: Identifiable, Equatable, Sendable {
+        public let value: String
+        public let title: String
+        public let subtitle: String
+        public var id: String { value }
+
+        public init(value: String, title: String, subtitle: String) {
+            self.value = value
+            self.title = title
+            self.subtitle = subtitle
+        }
+    }
+
+    public static let webContentLockValueOptions: [ScreenTimeWebContentOption] = [
+        ScreenTimeWebContentOption(
+            value: "limit adult websites",
+            title: "Limit Adult Websites",
+            subtitle: "Automatically filters adult sites in Safari & WebKit"
+        ),
+        ScreenTimeWebContentOption(
+            value: "allowed websites only",
+            title: "Allowed Websites Only",
+            subtitle: "Strictest mode — only explicitly allowed websites load in Safari & WebKit"
         ),
     ]
 

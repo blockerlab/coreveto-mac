@@ -103,7 +103,7 @@ private func run() throws {
                 "Usage: sign-release.swift --sign-bundle <app> --out <sig.json> --key-file <key> --version <ver> --build <num> [--project owner/repo]"
             )
         }
-        let project = value(after: "--project", in: args) ?? "blockerguy/coreguard-mac"
+        let project = value(after: "--project", in: args) ?? "blockerlab/coreguard-mac"
         let key = try loadOrGenerateKey(at: keyPath)
 
         let appURL = URL(fileURLWithPath: appPath)
@@ -131,6 +131,7 @@ private func run() throws {
         let signature = try key.signature(for: manifestData)
 
         let envelope = Envelope(
+            // Preserved as blockerguy-release-2026-v1 so v1.0.1 installs can verify upgrades cleanly.
             keyID: "blockerguy-release-2026-v1",
             manifestJSONBase64: manifestData.base64EncodedString(),
             signatureBase64: signature.base64EncodedString()

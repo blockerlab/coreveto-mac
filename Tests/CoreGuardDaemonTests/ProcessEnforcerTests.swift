@@ -967,4 +967,82 @@ struct ProcessEnforcerTests {
             .enforce(with: config)
         #expect(blockedOutcome.sentSIGTERM.contains(820))
     }
+
+    @Test("ProcessEnforcer emits structured TerminatedProcessEvent metadata for New-App Guard and Embedded Web Engine blocks")
+    func structuredTerminatedEventsForQuarantineInbox() {
+        let controller = MockProcessController()
+        controller.processes = [
+            RunningProcessInfo(
+                pid: 830,
+                executablePath: "/Applications/CrystalFetch.app/Contents/MacOS/CrystalFetch",
+                bundleName: "CrystalFetch",
+                bundleDisplayName: "CrystalFetch",
+                bundleIdentifier: "llc.turing.CrystalFetch",
+                signingIdentifier: "llc.turing.CrystalFetch",
+                hasValidCodeSignature: true,
+                declaresHTTPHandler: false,
+                hasEmbeddedWebEngine: false
+            ),
+            RunningProcessInfo(
+                pid: 831,
+                executablePath: "/Applications/WebWrapper.app/Contents/MacOS/WebWrapper",
+                bundleName: "WebWrapper",
+                bundleDisplayName: "WebWrapper",
+                bundleIdentifier: "com.example.WebWrapper",
+                signingIdentifier: "com.example.WebWrapper",
+                hasValidCodeSignature: true,
+                declaresHTTPHandler: false,
+                hasEmbeddedWebEngine: true
+            ),
+            RunningProcessInfo(
+                pid: 832,
+                executablePath: "/Applications/HandBrake.app/Contents/MacOS/HandBrake",
+                bundleName: "HandBrake",
+                bundleDisplayName: "HandBrake",
+                bundleIdentifier: "fr.handbrake.HandBrake",
+                signingIdentifier: "fr.handbrake.HandBrake",
+                hasValidCodeSignature: true,
+                declaresHTTPHandler: false,
+                hasEmbeddedWebEngine: false
+            ),
+        ]
+
+        var config = PolicyConfiguration.default
+        config.appBlocker.newAppGuardMode = .delayBeforeLaunch
+        config.appBlocker.approvedAppIdentifiers = ["com.example.ApprovedApp"]
+        config.appBlocker.alwaysBlockedAppIdentifiers = ["fr.handbrake.HandBrake"]
+        config.browserHardening.blockEmbeddedWebViewApps = true
+
+        let outcome = ProcessEnforcer(controller: controller, selfPID: 999, gracePeriod: 2.0)
+            .enforce(with: config)
+
+        let crystal = outcome.terminatedEvents.first { $0.pid == 830 }
+        #expect(crystal?.verifiedIdentifier == "llc.turing.CrystalFetch")
+        #expect(crystal?.displayName == "CrystalFetch")
+        #expect(crystal?.reasonTag == "New-App Guard")
+        #expect(crystal?.canApproveFromQuarantine == true)
+        #expect(crystal?.isBrowserOrWebEngine == false)
+
+        let webWrapper = outcome.terminatedEvents.first { $0.pid == 831 }
+        #expect(webWrapper?.verifiedIdentifier == "com.example.WebWrapper")
+        #expect(webWrapper?.reasonTag == "Unapproved Embedded Web Engine")
+        #expect(webWrapper?.canApproveFromQuarantine == true)
+        #expect(webWrapper?.isBrowserOrWebEngine == true)
+
+        let handbrake = outcome.terminatedEvents.first { $0.pid == 832 }
+        #expect(handbrake?.reasonTag == "24/7 App Block")
+        #expect(handbrake?.canApproveFromQuarantine == false)
+
+        // AppTranslocation quarantined bundles are transient downloads, while standard $TMPDIR compiler helpers are not
+        #expect(
+            AppBundleInspector.isTransientDownloadLocation(
+                "/private/var/folders/g3/abc/T/AppTranslocation/1234/d/BadBrowser.app/Contents/MacOS/BadBrowser"
+            ) == true
+        )
+        #expect(
+            AppBundleInspector.isTransientDownloadLocation(
+                "/private/var/folders/g3/abc/T/TemporaryDirectory.xyz/coreguard-mac-manifest"
+            ) == false
+        )
+    }
 }

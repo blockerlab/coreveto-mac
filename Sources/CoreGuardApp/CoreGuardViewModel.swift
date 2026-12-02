@@ -78,6 +78,91 @@ public struct InstalledApplicationInfo: Identifiable, Hashable, Sendable {
             PolicyConfiguration.canonicalAppToken($0) == canon
         }
     }
+}
+
+/// Newly downloaded or unapproved app surfaced in the App Blocker Quarantine Inbox for 1-click manual approval.
+public struct QuarantinedAppItem: Identifiable, Equatable, Sendable {
+    public var id: String { bundleIdentifier.lowercased() }
+    public let bundleIdentifier: String
+    public let displayName: String
+    public let bundlePath: String?
+    public let isBrowserOrWebEngine: Bool
+    public let blockedAt: Date?
+    public let blockReason: String?
+    public let isPendingApproval: Bool
+
+    public init(
+        bundleIdentifier: String,
+        displayName: String,
+        bundlePath: String?,
+        isBrowserOrWebEngine: Bool,
+        blockedAt: Date?,
+        blockReason: String?,
+        isPendingApproval: Bool
+    ) {
+        self.bundleIdentifier = bundleIdentifier
+        self.displayName = displayName
+        self.bundlePath = bundlePath
+        self.isBrowserOrWebEngine = isBrowserOrWebEngine
+        self.blockedAt = blockedAt
+        self.blockReason = blockReason
+        self.isPendingApproval = isPendingApproval
+    }
+}
+
+/// Effective policy status for an installed application shown in App Blocker search results.
+public enum InstalledAppEffectiveStatus: Equatable, Sendable {
+    case protected
+    case alwaysBlocked(matchedIdentifier: String)
+    case browserBlocked(reason: String)
+    case quarantinedPendingApproval(isBrowserOrWebEngine: Bool, reason: String)
+    case quarantined(blockedAt: Date?, isBrowserOrWebEngine: Bool, reason: String)
+    case focusOrScheduleBlocked(isFocusActiveNow: Bool)
+    case allowedBrowser
+    case systemApp
+    case approved
+    case allowed
+
+    public var badgeLabel: String {
+        switch self {
+        case .protected:
+            return "Protected"
+        case .alwaysBlocked:
+            return "Blocked 24/7"
+        case .browserBlocked:
+            return "Browser Blocked"
+        case .quarantinedPendingApproval:
+            return "Pending Approval"
+        case let .quarantined(blockedAt, _, _):
+            return blockedAt != nil ? "Blocked by Guard" : "Quarantined"
+        case let .focusOrScheduleBlocked(isFocusActiveNow):
+            return isFocusActiveNow ? "Blocked in Focus" : "Focus / Schedule"
+        case .allowedBrowser:
+            return "Allowed Browser"
+        case .systemApp:
+            return "System App"
+        case .approved:
+            return "Approved"
+        case .allowed:
+            return "Allowed"
+        }
+    }
+
+    public var detailText: String? {
+        switch self {
+        case let .browserBlocked(reason):
+            return reason
+        case let .quarantinedPendingApproval(_, reason):
+            return reason
+        case let .quarantined(_, _, reason):
+            return reason
+        default:
+            return nil
+        }
+    }
+}
+
+extension InstalledApplicationInfo {
 
     public var isSuggestedSafeForKeywordExemption: Bool {
         let lowerID = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -126,7 +211,11 @@ public final class CoreGuardViewModel {
     public private(set) var daemonHasFullDiskAccess: Bool = false
     public private(set) var captivePortalGraceActive: Bool = false
     public private(set) var captivePortalGraceRemainingSeconds: TimeInterval? = nil
+    public private(set) var nativeSystemSettingsStatus: [String: NativeSystemSettingStatus] = [:]
     public private(set) var discoveredScreenTimeControls: [DiscoveredScreenTimeControl] = []
+    public private(set) var screenTimeVerificationByTarget: [String: ScreenTimeControlVerificationState] = [:]
+    public private(set) var lastScreenTimeApplySummary: String? = nil
+    public private(set) var lastScreenTimeVerifiedAt: Date? = nil
     public private(set) var accessibilityGranted: Bool = ContentKeywordScanner.isAccessibilityGranted()
     public private(set) var isInstantClickGuardActive: Bool = false
     public private(set) var isApplyingScreenTimeSettings: Bool = false
@@ -180,6 +269,8 @@ public final class CoreGuardViewModel {
     private let fastKeywordGuardTaskBox = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
     private var recentSafariViolationAt: [String: Date] = [:]
     private var browserMitigationState: [String: (lastAttemptAt: Date, attempts: Int)] = [:]
+    private var nonBrowserMitigator = NonBrowserKeywordMitigator()
+    public private(set) var activeNonBrowserKeywordWarning: NonBrowserKeywordWarningState? = nil
     private var pauseSettingsPaneGuardUntil: Date?
     private var lastSettingsTamperReportAt: Date?
     private var lastReportedAXGranted: Bool?
@@ -1046,10 +1137,65 @@ public final class CoreGuardViewModel {
     public func scanOpenScreenTimeTree() {
         let found = ContentKeywordScanner.scanOpenScreenTimeControls()
         discoveredScreenTimeControls = found
+        updateScreenTimeVerificationFromDiscoveredControls(found)
         if found.isEmpty {
             statusBannerMessage = "Open System Settings -> Screen Time (with Accessibility permission granted), then click Scan Live Tree."
         } else {
             statusBannerMessage = "Discovered \(found.count) live control(s) from open System Settings."
+        }
+    }
+
+    /// Updates per-target Screen Time verification badges from live discovered controls in System Settings.
+    public func updateScreenTimeVerificationFromDiscoveredControls(
+        _ controls: [DiscoveredScreenTimeControl],
+        at now: Date = Date()
+    ) {
+        let activeRules = configuration.shields.parsedSettingsRules.filter {
+            ($0.mode == .lockOn || $0.mode == .lockOff || $0.mode == .lockValue)
+                && ShieldProtectionPolicy.screenTimePresetTargets.contains($0.target)
+        }
+        guard !activeRules.isEmpty else { return }
+
+        var matchedAny = false
+        for rule in activeRules {
+            let targetTerms = ScreenTimeLocalizationCatalog.normalizedTerms(forTarget: rule.target)
+            guard let control = controls.first(where: { candidate in
+                let normTitle = ShieldProtectionPolicy.normalizeMatchText(candidate.title)
+                let normTarget = ShieldProtectionPolicy.normalizeMatchText(
+                    ShieldProtectionPolicy.normalizeSettingsTarget(candidate.encodedRule)
+                )
+                return targetTerms.contains(where: { term in
+                    normTitle == term || normTarget == term || normTitle.contains(term)
+                })
+            }) else {
+                continue
+            }
+
+            matchedAny = true
+            switch rule.mode {
+            case .lockOn:
+                if let isOn = control.isSwitchOn {
+                    screenTimeVerificationByTarget[rule.target] = isOn ? .verified : .needsApply
+                }
+            case .lockOff:
+                if let isOn = control.isSwitchOn {
+                    screenTimeVerificationByTarget[rule.target] = !isOn ? .verified : .needsApply
+                }
+            case .lockValue:
+                if let lockedVal = rule.lockedValue, let observed = control.currentValue {
+                    let normObserved = ShieldProtectionPolicy.normalizeMatchText(observed)
+                    let valueTerms = ScreenTimeLocalizationCatalog.normalizedValueTerms(forValue: lockedVal)
+                    let matches = valueTerms.contains { term in
+                        normObserved == term || normObserved.contains(term)
+                    }
+                    screenTimeVerificationByTarget[rule.target] = matches ? .verified : .needsApply
+                }
+            case .block, .trapClose:
+                break
+            }
+        }
+        if matchedAny {
+            lastScreenTimeVerifiedAt = now
         }
     }
 
@@ -1123,7 +1269,9 @@ public final class CoreGuardViewModel {
         guard !isApplyingScreenTimeSettings else { return }
         accessibilityGranted = ContentKeywordScanner.isAccessibilityGranted()
         guard accessibilityGranted else {
-            statusBannerMessage = "Grant Accessibility permission so CoreGuard can apply and verify your Screen Time locks."
+            let msg = "Grant Accessibility permission so CoreGuard can set and verify your Screen Time options."
+            statusBannerMessage = msg
+            lastScreenTimeApplySummary = msg
             openAccessibilitySettings()
             return
         }
@@ -1134,7 +1282,63 @@ public final class CoreGuardViewModel {
             blockedSettingsItems: configuration.shields.blockedSettingsItems,
             openScreenTimeURL: { self.openScreenTimeSettings() }
         )
+        for (target, state) in result.verifiedTargets {
+            screenTimeVerificationByTarget[target] = state
+        }
+        lastScreenTimeApplySummary = result.summary
+        lastScreenTimeVerifiedAt = result.verifiedAt
         statusBannerMessage = result.summary
+    }
+
+    /// Locks a Screen Time preset rule (along with its parent master toggles) and optionally runs the
+    /// Accessibility applier immediately so macOS actually enables and verifies the setting in one click.
+    public func setAndLockScreenTimeRule(_ encodedRule: String, autoApply: Bool = true) async {
+        if !configuration.shields.protectSensitiveSettingsPanesWhenLocked {
+            await submit(.setProtectSensitiveSettingsPanes(true))
+        }
+        let itemsToAdd = [encodedRule] + ShieldProtectionPolicy.requiredParentRules(forEncodedRule: encodedRule)
+        await submit(.addBlockedSettingsItems(itemsToAdd))
+
+        let hasApplicableState = itemsToAdd.contains { raw in
+            guard let parsed = ShieldProtectionPolicy.parseSettingsRule(raw) else { return false }
+            return (parsed.mode == .lockOn || parsed.mode == .lockOff || parsed.mode == .lockValue)
+                && ShieldProtectionPolicy.screenTimePresetTargets.contains(parsed.target)
+        }
+        if autoApply && hasApplicableState {
+            accessibilityGranted = ContentKeywordScanner.isAccessibilityGranted()
+            if accessibilityGranted {
+                await applyLockedScreenTimeSettingsNow()
+            } else {
+                lastScreenTimeApplySummary = "Rule locked. Grant Accessibility permission and click Apply & Verify Now to turn it on in macOS Screen Time automatically."
+            }
+        }
+    }
+
+    /// Selects a macOS Screen Time Web Content option (e.g. `limit adult websites` or `allowed websites only`),
+    /// locks it along with Content & Privacy + App & Website Activity, and applies it automatically when possible.
+    public func setAndLockWebContentOption(_ optionValue: String, autoApply: Bool = true) async {
+        let encoded = ShieldProtectionPolicy.encodeSettingsRule(
+            target: "web content",
+            mode: .lockValue,
+            lockedValue: optionValue
+        )
+        guard !encoded.isEmpty else { return }
+
+        let existingOtherWebRules = configuration.shields.parsedSettingsRules
+            .filter { $0.target == "web content" && $0.mode == .lockValue && $0.rawEntry != encoded }
+            .map(\.rawEntry)
+
+        await setAndLockScreenTimeRule(encoded, autoApply: autoApply)
+        if !existingOtherWebRules.isEmpty {
+            await submit(.removeBlockedSettingsItems(existingOtherWebRules))
+        }
+    }
+
+    /// Returns the active Screen Time Web Content `lock_value` rule, if any.
+    public func activeWebContentLockRule() -> ShieldProtectionPolicy.ParsedSettingsRule? {
+        configuration.shields.parsedSettingsRules.first {
+            $0.target == "web content" && $0.mode == .lockValue
+        }
     }
 
     public func revealDaemonBinaryInFinder() {
@@ -1308,6 +1512,259 @@ public final class CoreGuardViewModel {
         checkAndAutoRelaunchIfBinaryUpdatedOnDisk(force: true)
     }
 
+    public func isAppApproved(_ bundleIdentifier: String) -> Bool {
+        let lower = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        return configuration.appBlocker.approvedAppIdentifiers.contains { $0.lowercased() == lower }
+    }
+
+    public func isAppPendingApproval(_ bundleIdentifier: String) -> Bool {
+        let lower = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        return pendingChanges.contains { change in
+            if case let .approveNewApp(identifier) = change.mutation {
+                return identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lower
+            }
+            return false
+        }
+    }
+
+    /// Combines recently terminated quarantined apps from `stats.recentBlockedEvents` and unapproved newly
+    /// installed apps discovered on disk so users can immediately see and allow new apps with 1 click.
+    public func quarantinedApps(from discoveredApps: [InstalledApplicationInfo]) -> [QuarantinedAppItem] {
+        let newAppGuardActive = configuration.appBlocker.newAppGuardMode != .off
+        let embeddedWebGuardActive = configuration.browserHardening.blockEmbeddedWebViewApps
+        guard newAppGuardActive || embeddedWebGuardActive else {
+            return []
+        }
+
+        let approvedLower = Set(configuration.appBlocker.approvedAppIdentifiers.map { $0.lowercased() })
+        let alwaysBlockedLower = Set(configuration.appBlocker.alwaysBlockedAppIdentifiers.map { $0.lowercased() })
+        let allowedBrowsersLower = Set(configuration.browserHardening.allowedManagedBrowserBundleIdentifiers.map { $0.lowercased() })
+        let safariLower = "com.apple.safari"
+
+        var discoveredByLowerID: [String: InstalledApplicationInfo] = [:]
+        for app in discoveredApps {
+            let key = app.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !key.isEmpty {
+                discoveredByLowerID[key] = app
+            }
+        }
+
+        var itemsByLowerID: [String: QuarantinedAppItem] = [:]
+
+        // 1. Actively terminated apps reported by coreguardd (newest first)
+        for event in stats.recentBlockedEvents.reversed() {
+            guard event.canApproveFromQuarantine == true,
+                  let rawID = event.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawID.isEmpty
+            else {
+                continue
+            }
+            let lower = rawID.lowercased()
+            guard itemsByLowerID[lower] == nil,
+                  !approvedLower.contains(lower),
+                  !alwaysBlockedLower.contains(lower),
+                  !allowedBrowsersLower.contains(lower),
+                  lower != safariLower,
+                  !configuration.isProtectedFromBlocking(rawID)
+            else {
+                continue
+            }
+
+            let matchedInstalled = discoveredByLowerID[lower]
+            let resolvedBundlePath = matchedInstalled?.bundlePath ?? Self.appBundlePath(fromExecutablePath: event.executablePath)
+            let displayName = matchedInstalled?.name
+                ?? event.displayName
+                ?? event.target
+            let isBrowserOrWeb = (event.isBrowserOrWebEngine == true)
+                || (matchedInstalled?.declaresHTTPHandler == true)
+                || (matchedInstalled?.hasEmbeddedWebEngine == true)
+                || (matchedInstalled?.isBrowserLike == true)
+            let reasonLabel: String
+            if event.target.contains("(Unapproved Embedded Web Engine)") {
+                reasonLabel = "Unapproved Embedded Web Engine"
+            } else {
+                reasonLabel = "New-App Guard"
+            }
+
+            itemsByLowerID[lower] = QuarantinedAppItem(
+                bundleIdentifier: matchedInstalled?.bundleIdentifier ?? rawID,
+                displayName: displayName,
+                bundlePath: resolvedBundlePath,
+                isBrowserOrWebEngine: isBrowserOrWeb,
+                blockedAt: event.timestamp,
+                blockReason: reasonLabel,
+                isPendingApproval: isAppPendingApproval(rawID)
+            )
+        }
+
+        // 2. Unapproved apps installed on disk (e.g., /Applications/CrystalFetch.app before or after launch)
+        for app in discoveredApps {
+            let cleanID = app.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = cleanID.lowercased()
+            guard !lower.isEmpty,
+                  itemsByLowerID[lower] == nil,
+                  !app.bundlePath.hasPrefix("/System/"),
+                  !approvedLower.contains(lower),
+                  !alwaysBlockedLower.contains(lower),
+                  !allowedBrowsersLower.contains(lower),
+                  lower != safariLower,
+                  !configuration.isProtectedFromBlocking(cleanID)
+            else {
+                continue
+            }
+            if !newAppGuardActive && !app.hasEmbeddedWebEngine {
+                continue
+            }
+
+            let isBrowserOrWeb = app.declaresHTTPHandler || app.hasEmbeddedWebEngine || app.isBrowserLike
+            let reasonLabel = app.hasEmbeddedWebEngine && !newAppGuardActive
+                ? "Unapproved Embedded Web Engine"
+                : "Not in approved baseline — auto-blocked on launch"
+
+            itemsByLowerID[lower] = QuarantinedAppItem(
+                bundleIdentifier: cleanID,
+                displayName: app.name,
+                bundlePath: app.bundlePath,
+                isBrowserOrWebEngine: isBrowserOrWeb,
+                blockedAt: nil,
+                blockReason: reasonLabel,
+                isPendingApproval: isAppPendingApproval(cleanID)
+            )
+        }
+
+        return itemsByLowerID.values.sorted { lhs, rhs in
+            switch (lhs.blockedAt, rhs.blockedAt) {
+            case let (lDate?, rDate?):
+                if lDate != rDate { return lDate > rDate }
+            case (.some, .none):
+                return true
+            case (.none, .some):
+                return false
+            case (.none, .none):
+                break
+            }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+    }
+
+    /// Computes the true current enforcement status for an installed application so the App Blocker search list
+    /// clearly surfaces Quarantined, Pending Approval, Blocked 24/7, Browser Guard, Focus, and Approved states.
+    public func installedAppStatus(
+        for app: InstalledApplicationInfo,
+        quarantinedByLowerID: [String: QuarantinedAppItem]? = nil
+    ) -> InstalledAppEffectiveStatus {
+        let cleanID = app.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = cleanID.lowercased()
+
+        if configuration.isProtectedFromBlocking(cleanID) {
+            return .protected
+        }
+
+        if let matchedAlways = matchingAppIdentifier(
+            in: configuration.appBlocker.alwaysBlockedAppIdentifiers,
+            for: app
+        ) {
+            return .alwaysBlocked(matchedIdentifier: matchedAlways)
+        }
+
+        let allowedBrowsersLower = Set(
+            configuration.browserHardening.allowedManagedBrowserBundleIdentifiers.map { $0.lowercased() }
+        )
+        let isSafari = lower == "com.apple.safari"
+        let isAllowedBrowser = (isSafari && configuration.browserHardening.allowSafari)
+            || (!lower.isEmpty && allowedBrowsersLower.contains(lower))
+
+        if isSafari && !configuration.browserHardening.allowSafari {
+            return .browserBlocked(reason: "Safari blocked in Browser Hardening")
+        }
+
+        if !isAllowedBrowser {
+            if configuration.browserHardening.blockUnmanagedBrowsers && app.isBrowserLike {
+                return .browserBlocked(reason: "Blocked by Browser Hardening (unmanaged/disallowed browser)")
+            }
+            if matchingAppIdentifier(in: configuration.browserHardening.blockedBrowserNames, for: app) != nil {
+                return .browserBlocked(reason: "Blocked by Browser Hardening list")
+            }
+        }
+
+        let quarantinedItem: QuarantinedAppItem?
+        if let lookup = quarantinedByLowerID {
+            quarantinedItem = lookup[lower]
+        } else {
+            quarantinedItem = quarantinedApps(from: [app]).first { $0.bundleIdentifier.lowercased() == lower }
+        }
+
+        if let item = quarantinedItem {
+            let reason = item.blockReason ?? "Not in approved baseline — auto-blocked on launch"
+            if item.isPendingApproval {
+                return .quarantinedPendingApproval(
+                    isBrowserOrWebEngine: item.isBrowserOrWebEngine,
+                    reason: reason
+                )
+            }
+            return .quarantined(
+                blockedAt: item.blockedAt,
+                isBrowserOrWebEngine: item.isBrowserOrWebEngine,
+                reason: reason
+            )
+        }
+
+        if matchingAppIdentifier(in: configuration.appBlocker.blockedAppIdentifiers, for: app) != nil {
+            return .focusOrScheduleBlocked(isFocusActiveNow: configuration.appBlocker.focusModeEnabled)
+        }
+
+        if isAllowedBrowser {
+            return .allowedBrowser
+        }
+
+        if app.bundlePath.hasPrefix("/System/") {
+            return .systemApp
+        }
+
+        if isAppApproved(cleanID) {
+            return .approved
+        }
+
+        return .allowed
+    }
+
+    private func matchingAppIdentifier(in identifiers: Set<String>, for app: InstalledApplicationInfo) -> String? {
+        let lowerID = app.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !lowerID.isEmpty,
+           let exactBundle = identifiers.first(where: {
+               $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lowerID
+           })
+        {
+            return exactBundle
+        }
+        let lowerName = app.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !lowerName.isEmpty,
+           let exactName = identifiers.first(where: {
+               $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lowerName
+           })
+        {
+            return exactName
+        }
+        let canonName = PolicyConfiguration.canonicalAppToken(app.name)
+        if !canonName.isEmpty,
+           let canonMatch = identifiers.first(where: {
+               PolicyConfiguration.canonicalAppToken($0) == canonName
+           })
+        {
+            return canonMatch
+        }
+        return nil
+    }
+
+    private static func appBundlePath(fromExecutablePath path: String?) -> String? {
+        guard let path, !path.isEmpty else { return nil }
+        if path.hasSuffix(".app") { return path }
+        guard let range = path.range(of: ".app/") else { return nil }
+        return String(path[..<range.lowerBound]) + ".app"
+    }
+
     private func cleanupAllTemporaryExports() {
         for (_, url) in temporaryExportURLs {
             try? FileManager.default.removeItem(at: url)
@@ -1443,6 +1900,7 @@ public final class CoreGuardViewModel {
         daemonHasFullDiskAccess = snapshot.daemonHasFullDiskAccess
         captivePortalGraceActive = snapshot.captivePortalGraceActive
         captivePortalGraceRemainingSeconds = snapshot.captivePortalGraceRemainingSeconds
+        nativeSystemSettingsStatus = snapshot.nativeSystemSettingsStatus
         accessibilityGranted = ContentKeywordScanner.isAccessibilityGranted()
         stats = snapshot.stats
         auditLog = snapshot.auditLog
@@ -1628,9 +2086,13 @@ public final class CoreGuardViewModel {
                         onlyFrontmostAndManagedBrowsers: true,
                         maxNodesPerWindow: 24,
                         maxDepthPerWindow: 4,
-                        scanActiveBrowserWebContent: (fastTick % 2 == 0)
+                        scanActiveBrowserWebContent: (fastTick % 2 == 0),
+                        scanTypedTextFields: self.configuration.webFilter.scanTypedTextFields
                     )
                     await self.handleKeywordMatches(hits)
+                } else if self.activeNonBrowserKeywordWarning != nil {
+                    self.activeNonBrowserKeywordWarning = nil
+                    KeywordWarningHUDController.shared.update(warning: nil)
                 }
 
                 let frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() ?? ""
@@ -1700,6 +2162,144 @@ public final class CoreGuardViewModel {
         case terminateProcessFallback
     }
 
+    /// Pure, deterministic state machine governing non-browser keyword enforcement across all 4 user-selectable modes.
+    public struct NonBrowserKeywordMitigator: Sendable {
+        public enum Directive: Equatable, Sendable {
+            case terminate(pid: pid_t, processName: String, keyword: String)
+            case hideApp(pid: pid_t, processName: String, keyword: String, shouldLog: Bool)
+            case warnCountdown(NonBrowserKeywordWarningState)
+            case warnOnly(warning: NonBrowserKeywordWarningState, pid: pid_t, processName: String, keyword: String, shouldLog: Bool)
+        }
+
+        private struct GraceEntry {
+            let firstDetectedAt: Date
+            var lastSeenAt: Date
+            var cleanSince: Date?
+        }
+
+        public let graceDurationSeconds: TimeInterval
+        public let cleanResetSeconds: TimeInterval
+        public let hideThrottleSeconds: TimeInterval
+        public let warnLogThrottleSeconds: TimeInterval
+
+        private var graceByPID: [pid_t: GraceEntry] = [:]
+        private var lastHideAtByPID: [pid_t: Date] = [:]
+        private var lastWarnLogAtByPID: [pid_t: Date] = [:]
+
+        public init(
+            graceDurationSeconds: TimeInterval = 5.0,
+            cleanResetSeconds: TimeInterval = 1.5,
+            hideThrottleSeconds: TimeInterval = 3.0,
+            warnLogThrottleSeconds: TimeInterval = 10.0
+        ) {
+            self.graceDurationSeconds = graceDurationSeconds
+            self.cleanResetSeconds = cleanResetSeconds
+            self.hideThrottleSeconds = hideThrottleSeconds
+            self.warnLogThrottleSeconds = warnLogThrottleSeconds
+        }
+
+        public mutating func evaluate(
+            nonBrowserHits: [KeywordWindowMatch],
+            action: NonBrowserKeywordAction,
+            at now: Date
+        ) -> (directives: [Directive], activeWarning: NonBrowserKeywordWarningState?) {
+            // Deduplicate per PID so multiple text elements in one window share one grace timer.
+            var firstHitByPID: [pid_t: KeywordWindowMatch] = [:]
+            var orderedHits: [KeywordWindowMatch] = []
+            for hit in nonBrowserHits where firstHitByPID[hit.pid] == nil {
+                firstHitByPID[hit.pid] = hit
+                orderedHits.append(hit)
+            }
+            let activePIDs = Set(firstHitByPID.keys)
+
+            // Update/expire grace timers for PIDs where the keyword is no longer present.
+            for (pid, var entry) in graceByPID where !activePIDs.contains(pid) {
+                if let cleanSince = entry.cleanSince {
+                    if now.timeIntervalSince(cleanSince) >= cleanResetSeconds {
+                        graceByPID.removeValue(forKey: pid)
+                    }
+                } else {
+                    entry.cleanSince = now
+                    graceByPID[pid] = entry
+                }
+            }
+
+            // Prune stale throttle stamps.
+            lastHideAtByPID = lastHideAtByPID.filter { now.timeIntervalSince($0.value) <= 60 }
+            lastWarnLogAtByPID = lastWarnLogAtByPID.filter { now.timeIntervalSince($0.value) <= 60 }
+
+            guard !orderedHits.isEmpty else {
+                return ([], nil)
+            }
+
+            var directives: [Directive] = []
+            var displayedWarning: NonBrowserKeywordWarningState?
+
+            for hit in orderedHits {
+                switch action {
+                case .closeImmediately:
+                    graceByPID.removeValue(forKey: hit.pid)
+                    directives.append(.terminate(pid: hit.pid, processName: hit.processName, keyword: hit.keyword))
+
+                case .gracePeriodThenClose:
+                    var entry = graceByPID[hit.pid] ?? GraceEntry(firstDetectedAt: now, lastSeenAt: now, cleanSince: nil)
+                    entry.lastSeenAt = now
+                    entry.cleanSince = nil
+                    let elapsed = now.timeIntervalSince(entry.firstDetectedAt)
+                    if elapsed >= graceDurationSeconds {
+                        graceByPID.removeValue(forKey: hit.pid)
+                        directives.append(.terminate(pid: hit.pid, processName: hit.processName, keyword: hit.keyword))
+                    } else {
+                        graceByPID[hit.pid] = entry
+                        let remainingExact = max(0, graceDurationSeconds - elapsed)
+                        let warning = NonBrowserKeywordWarningState(
+                            pid: hit.pid,
+                            processName: hit.processName,
+                            action: .gracePeriodThenClose,
+                            remainingSeconds: max(1, Int(ceil(remainingExact))),
+                            totalGraceSeconds: graceDurationSeconds,
+                            fractionRemaining: remainingExact / max(0.1, graceDurationSeconds)
+                        )
+                        displayedWarning = displayedWarning ?? warning
+                        directives.append(.warnCountdown(warning))
+                    }
+
+                case .hideApp:
+                    graceByPID.removeValue(forKey: hit.pid)
+                    let shouldAct = lastHideAtByPID[hit.pid].map { now.timeIntervalSince($0) >= hideThrottleSeconds } ?? true
+                    if shouldAct {
+                        lastHideAtByPID[hit.pid] = now
+                        let warning = NonBrowserKeywordWarningState(
+                            pid: hit.pid,
+                            processName: hit.processName,
+                            action: .hideApp,
+                            remainingSeconds: nil
+                        )
+                        displayedWarning = displayedWarning ?? warning
+                        directives.append(.hideApp(pid: hit.pid, processName: hit.processName, keyword: hit.keyword, shouldLog: true))
+                    }
+
+                case .warnOnly:
+                    graceByPID.removeValue(forKey: hit.pid)
+                    let shouldLog = lastWarnLogAtByPID[hit.pid].map { now.timeIntervalSince($0) >= warnLogThrottleSeconds } ?? true
+                    if shouldLog {
+                        lastWarnLogAtByPID[hit.pid] = now
+                    }
+                    let warning = NonBrowserKeywordWarningState(
+                        pid: hit.pid,
+                        processName: hit.processName,
+                        action: .warnOnly,
+                        remainingSeconds: nil
+                    )
+                    displayedWarning = displayedWarning ?? warning
+                    directives.append(.warnOnly(warning: warning, pid: hit.pid, processName: hit.processName, keyword: hit.keyword, shouldLog: shouldLog))
+                }
+            }
+
+            return (directives, displayedWarning)
+        }
+    }
+
     public nonisolated static func browserMitigationStep(
         attempt: Int,
         isFrontmost: Bool
@@ -1720,9 +2320,10 @@ public final class CoreGuardViewModel {
     }
 
     private func handleKeywordMatches(_ hits: [KeywordWindowMatch]) async {
-        guard !hits.isEmpty else { return }
         let now = Date()
         browserMitigationState = browserMitigationState.filter { now.timeIntervalSince($0.value.lastAttemptAt) <= 12.0 }
+
+        var nonBrowserHits: [KeywordWindowMatch] = []
 
         for hit in hits {
             if ContentKeywordScanner.isManagedBrowserBundleID(hit.bundleIdentifier) {
@@ -1843,9 +2444,56 @@ public final class CoreGuardViewModel {
                     )
                 }
             } else {
+                nonBrowserHits.append(hit)
+            }
+        }
+
+        let action = configuration.webFilter.nonBrowserKeywordAction
+        let outcome = nonBrowserMitigator.evaluate(nonBrowserHits: nonBrowserHits, action: action, at: now)
+        activeNonBrowserKeywordWarning = outcome.activeWarning
+
+        if let warning = outcome.activeWarning {
+            let autoDismiss: TimeInterval? = (warning.action == .hideApp || warning.action == .warnOnly) ? 3.5 : nil
+            KeywordWarningHUDController.shared.update(warning: warning, autoDismissAfter: autoDismiss)
+        } else if nonBrowserHits.isEmpty {
+            KeywordWarningHUDController.shared.update(warning: nil)
+        }
+
+        for directive in outcome.directives {
+            switch directive {
+            case let .terminate(pid, processName, keyword):
+                KeywordWarningHUDController.shared.update(warning: nil)
                 _ = try? await client.send(
-                    .reportKeywordViolation(pid: hit.pid, processName: hit.processName, keyword: hit.keyword)
+                    .reportKeywordViolation(pid: pid, processName: processName, keyword: keyword)
                 )
+
+            case let .hideApp(pid, processName, keyword, shouldLog):
+                _ = NSRunningApplication(processIdentifier: pid)?.hide()
+                if shouldLog {
+                    _ = try? await client.send(
+                        .reportBrowserKeywordRedirected(
+                            pid: pid,
+                            processName: processName,
+                            keyword: keyword,
+                            actionDescription: "Hid app (non-browser keyword match)"
+                        )
+                    )
+                }
+
+            case .warnCountdown:
+                break
+
+            case let .warnOnly(_, pid, processName, keyword, shouldLog):
+                if shouldLog {
+                    _ = try? await client.send(
+                        .reportBrowserKeywordRedirected(
+                            pid: pid,
+                            processName: processName,
+                            keyword: keyword,
+                            actionDescription: "Warned only (non-browser keyword match)"
+                        )
+                    )
+                }
             }
         }
     }

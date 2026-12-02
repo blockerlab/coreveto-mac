@@ -12,6 +12,7 @@ struct ScreenTimeLocksView: View {
     @State private var expandedRecommendedSettings: Bool = true
     @State private var expandedSettingsSecurity: Bool = false
     @State private var expandedSettingsSharing: Bool = false
+    @State private var selectedWebContentOption: String = "limit adult websites"
 
     private static let keyRecommendedScreenTimeIDs: Set<String> = [
         "app & website activity",
@@ -89,8 +90,11 @@ struct ScreenTimeLocksView: View {
         let recommendedEncoded = ShieldProtectionPolicy.screenTimePresetItems
             .filter { $0.id != "apple account sign out" && $0.id != "store, web, siri & game center content" }
             .map(\.encodedRule)
-        let allRecommendedLocked = recommendedEncoded.allSatisfy {
-            viewModel.configuration.shields.blockedSettingsItems.contains($0)
+        let allRecommendedLocked = recommendedEncoded.allSatisfy { rule in
+            if rule.hasPrefix("lock_value:web content=") {
+                return viewModel.activeWebContentLockRule() != nil
+            }
+            return viewModel.configuration.shields.blockedSettingsItems.contains(rule)
         }
         let knownIDs: Set<String> = [
             "app & website activity",
@@ -147,17 +151,38 @@ struct ScreenTimeLocksView: View {
                     .controlSize(.small)
                     .disabled(!viewModel.accessibilityGranted)
 
-                    Button(allRecommendedLocked ? "Recommended Locked ✓" : "Lock All Recommended") {
+                    Button(allRecommendedLocked ? "Recommended Locked ✓" : "Set & Lock Recommended") {
                         Task {
                             if !viewModel.configuration.shields.protectSensitiveSettingsPanesWhenLocked {
                                 await viewModel.submit(.setProtectSensitiveSettingsPanes(true))
                             }
                             await viewModel.submit(.addBlockedSettingsItems(recommendedEncoded))
+                            if viewModel.accessibilityGranted {
+                                await viewModel.applyLockedScreenTimeSettingsNow()
+                            }
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(allRecommendedLocked && viewModel.configuration.shields.protectSensitiveSettingsPanesWhenLocked)
+                }
+
+                if let summary = viewModel.lastScreenTimeApplySummary {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.blue)
+                        Text(summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if let verifiedAt = viewModel.lastScreenTimeVerifiedAt {
+                            Text(verifiedAt.formatted(date: .omitted, time: .shortened))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(8)
+                    .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                 }
 
                 HStack(spacing: 10) {
@@ -435,8 +460,11 @@ struct ScreenTimeLocksView: View {
         ids: [String]
     ) -> some View {
         let items = ids.compactMap { screenTimePresetItem(id: $0) }
-        let lockedCount = items.filter {
-            viewModel.configuration.shields.blockedSettingsItems.contains($0.encodedRule)
+        let lockedCount = items.filter { item in
+            if item.id == "web content" {
+                return viewModel.activeWebContentLockRule() != nil
+            }
+            return viewModel.configuration.shields.blockedSettingsItems.contains(item.encodedRule)
         }.count
         DisclosureGroup(isExpanded: isExpanded) {
             VStack(alignment: .leading, spacing: 8) {
@@ -462,20 +490,39 @@ struct ScreenTimeLocksView: View {
 
     @ViewBuilder
     private func screenTimePresetRow(_ item: ShieldProtectionPolicy.ScreenTimeGuardPresetItem) -> some View {
+        if item.id == "web content" {
+            webContentPresetRow(item)
+        } else {
+            standardScreenTimePresetRow(item)
+        }
+    }
+
+    private func standardScreenTimePresetRow(_ item: ShieldProtectionPolicy.ScreenTimeGuardPresetItem) -> some View {
         let encoded = item.encodedRule
         let isLocked = viewModel.configuration.shields.blockedSettingsItems.contains(encoded)
         let pendingRemoval = SettingsRuleDisplayHelpers.pendingRemovalChange(
             forEncodedRule: encoded,
             in: viewModel
         )
+        let canAutoApply = item.defaultMode == .lockOn || item.defaultMode == .lockOff
+        let verificationState = viewModel.screenTimeVerificationByTarget[item.id]
+        let unlockedLabel: String = item.defaultMode == .lockOn
+            ? "Turn ON & Lock"
+            : SettingsRuleDisplayHelpers.unlockActionLabel(for: item.defaultMode)
 
-        HStack(alignment: .center, spacing: 12) {
+        return HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text(item.title)
                         .font(.subheadline.weight(.medium))
                     if isLocked {
                         SettingsRuleDisplayHelpers.presetRuleBadge(for: item)
+                        if canAutoApply {
+                            screenTimeVerificationBadge(
+                                for: verificationState,
+                                targetLabel: item.defaultMode == .lockOn ? "ON" : "OFF"
+                            )
+                        }
                     } else if Self.keyRecommendedScreenTimeIDs.contains(item.id) {
                         SettingsBadgePill(text: "Recommended", color: .indigo)
                     }
@@ -490,12 +537,125 @@ struct ScreenTimeLocksView: View {
 
             Spacer()
 
-            SettingsRuleActionControls(
-                viewModel: viewModel,
-                encodedRule: encoded,
-                isLocked: isLocked,
-                unlockedButtonLabel: SettingsRuleDisplayHelpers.unlockActionLabel(for: item.defaultMode)
-            )
+            HStack(spacing: 6) {
+                if isLocked && canAutoApply && verificationState != .verified {
+                    Button(viewModel.isApplyingScreenTimeSettings ? "Applying..." : "Apply Now") {
+                        Task { await viewModel.applyLockedScreenTimeSettingsNow() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(viewModel.isApplyingScreenTimeSettings || !viewModel.accessibilityGranted)
+                }
+
+                SettingsRuleActionControls(
+                    viewModel: viewModel,
+                    encodedRule: encoded,
+                    isLocked: isLocked,
+                    unlockedButtonLabel: unlockedLabel,
+                    autoApplyScreenTimeOnLock: canAutoApply
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func webContentPresetRow(_ item: ShieldProtectionPolicy.ScreenTimeGuardPresetItem) -> some View {
+        let activeRule = viewModel.activeWebContentLockRule()
+        let isLocked = activeRule != nil
+        let encoded = activeRule?.rawEntry ?? ShieldProtectionPolicy.encodeSettingsRule(
+            target: "web content",
+            mode: .lockValue,
+            lockedValue: selectedWebContentOption
+        )
+        let pendingRemoval = SettingsRuleDisplayHelpers.pendingRemovalChange(
+            forEncodedRule: encoded,
+            in: viewModel
+        )
+        let verificationState = viewModel.screenTimeVerificationByTarget["web content"]
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text("Safari & Web Content Filter")
+                            .font(.subheadline.weight(.medium))
+                        if let activeRule {
+                            SettingsRuleDisplayHelpers.ruleBadge(for: activeRule)
+                            screenTimeVerificationBadge(for: verificationState, targetLabel: "Active")
+                        } else {
+                            SettingsBadgePill(text: "Recommended", color: .indigo)
+                        }
+                        if let pending = pendingRemoval {
+                            SettingsRuleDisplayHelpers.pendingStatusBadge(for: pending, now: viewModel.now)
+                        }
+                    }
+                    Text("Set macOS Screen Time Web Content directly from CoreGuard and lock it against changes (also locks Content & Privacy + App & Website Activity).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                HStack(spacing: 6) {
+                    if isLocked && verificationState != .verified {
+                        Button(viewModel.isApplyingScreenTimeSettings ? "Applying..." : "Apply Now") {
+                            Task { await viewModel.applyLockedScreenTimeSettingsNow() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(viewModel.isApplyingScreenTimeSettings || !viewModel.accessibilityGranted)
+                    }
+
+                    if isLocked {
+                        SettingsRuleActionControls(
+                            viewModel: viewModel,
+                            encodedRule: encoded,
+                            isLocked: true,
+                            unlockedButtonLabel: "Set & Lock"
+                        )
+                    } else {
+                        Button(viewModel.isApplyingScreenTimeSettings ? "Applying..." : "Set & Lock") {
+                            Task {
+                                await viewModel.setAndLockWebContentOption(selectedWebContentOption, autoApply: true)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(viewModel.isApplyingScreenTimeSettings)
+                    }
+                }
+            }
+
+            if !isLocked {
+                HStack(spacing: 10) {
+                    Text("Mode to set in macOS Screen Time:")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("Web Content Mode", selection: $selectedWebContentOption) {
+                        ForEach(ShieldProtectionPolicy.webContentLockValueOptions) { option in
+                            Text(option.title).tag(option.value)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 360)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func screenTimeVerificationBadge(
+        for state: ScreenTimeControlVerificationState?,
+        targetLabel: String
+    ) -> some View {
+        switch state {
+        case .verified:
+            SettingsBadgePill(text: "Verified \(targetLabel)", color: .green)
+        case .passcodeOrManual:
+            SettingsBadgePill(text: "Needs Passcode / Confirm", color: .orange)
+        case .needsApply, .none:
+            SettingsBadgePill(text: "Not Verified Yet", color: .orange)
         }
     }
 
@@ -506,23 +666,47 @@ struct ScreenTimeLocksView: View {
         }
         ForEach(items) { item in
             let activeRule = currentSwitchRule(forTarget: item.id)
+            let isDaemonEnforced = ShieldProtectionPolicy.daemonEnforcedSwitchTargets.contains(item.id)
+            let nativeStatus = viewModel.nativeSystemSettingsStatus[item.id]
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
                         Text(item.title)
                             .font(.subheadline.weight(.medium))
+                        if let isCurrentlyOn = nativeStatus?.isCurrentlyOn {
+                            SettingsBadgePill(
+                                text: isCurrentlyOn ? "macOS: ON" : "macOS: OFF",
+                                color: isCurrentlyOn ? .teal : .secondary
+                            )
+                        }
                         if let activeRule {
                             SettingsRuleDisplayHelpers.ruleBadge(for: activeRule)
                         }
+                        if nativeStatus?.isEnforced == true {
+                            SettingsBadgePill(text: "Daemon Applied", color: .green)
+                        }
                     }
-                    Text(item.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(
+                        isDaemonEnforced
+                            ? "\(item.subtitle) • Set & enforced directly by CoreGuard daemon"
+                            : item.subtitle
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    if let error = nativeStatus?.lastError, !error.isEmpty {
+                        Text("Native apply warning: \(error)")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
                 }
                 Spacer()
 
                 HStack(spacing: 6) {
-                    Button(activeRule?.mode == .lockOn ? "Locked ON ✓" : "Lock ON") {
+                    Button(
+                        activeRule?.mode == .lockOn
+                            ? (isDaemonEnforced ? "Active ON ✓" : "Locked ON ✓")
+                            : (isDaemonEnforced ? "Set ON & Lock" : "Lock ON")
+                    ) {
                         Task { await setSwitchPresetMode(target: item.id, mode: .lockOn, existing: activeRule) }
                     }
                     .buttonStyle(.bordered)
@@ -530,7 +714,11 @@ struct ScreenTimeLocksView: View {
                     .controlSize(.small)
                     .disabled(activeRule?.mode == .lockOn)
 
-                    Button(activeRule?.mode == .lockOff ? "Locked OFF ✓" : "Lock OFF") {
+                    Button(
+                        activeRule?.mode == .lockOff
+                            ? (isDaemonEnforced ? "Active OFF ✓" : "Locked OFF ✓")
+                            : (isDaemonEnforced ? "Set OFF & Lock" : "Lock OFF")
+                    ) {
                         Task { await setSwitchPresetMode(target: item.id, mode: .lockOff, existing: activeRule) }
                     }
                     .buttonStyle(.bordered)

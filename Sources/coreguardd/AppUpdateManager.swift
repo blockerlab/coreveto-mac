@@ -30,7 +30,7 @@ public enum AppUpdateError: Error, LocalizedError, Equatable, Sendable {
 public struct AppUpdateManager: Sendable {
     private static let logger = Logger(subsystem: "com.blockerlab.coreguard", category: "app-updater")
     public static let defaultBaseDownloadsURL = URL(
-        string: "https://gitlab.com/blockerguy/coreguard-mac/-/releases/permalink/latest/downloads"
+        string: "https://gitlab.com/blockerlab/coreguard-mac/-/releases/permalink/latest/downloads"
     )!
 
     private let fetcher: any RemoteURLFetching
@@ -101,7 +101,7 @@ public struct AppUpdateManager: Sendable {
                 latestVersion: manifest.version,
                 updateAvailable: isNewer,
                 publishedAtISO8601: manifest.publishedAtISO8601,
-                releasePageURL: "https://gitlab.com/blockerguy/coreguard-mac/-/releases/v" + manifest.version,
+                releasePageURL: "https://gitlab.com/blockerlab/coreguard-mac/-/releases/v" + manifest.version,
                 checkedAt: now,
                 errorMessage: nil
             )

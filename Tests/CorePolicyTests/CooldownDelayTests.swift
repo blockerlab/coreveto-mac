@@ -284,13 +284,17 @@ struct CooldownDelayTests {
     func remoteBlocklistsPolicyAndCompiledMatcher() throws {
         // URL normalization & fallback candidates for both `.../raw/main` and `.../raw/main/lists`
         let defaultCandidates = RemoteBlocklistFeed.adultDomains.candidateURLs(baseURL: RemoteBlocklistFeed.defaultBaseURL)
-        #expect(defaultCandidates.first?.absoluteString == "https://gitlab.com/blockerguy/coredpc/-/raw/main/lists/adult_domains.txt")
+        #expect(defaultCandidates.first?.absoluteString == "https://gitlab.com/blockerlab/coredpc/-/raw/main/lists/adult_domains.txt")
 
-        let rootCandidates = RemoteBlocklistFeed.proxyDomains.candidateURLs(baseURL: "https://gitlab.com/blockerguy/coredpc/-/raw/main/")
+        let rootCandidates = RemoteBlocklistFeed.proxyDomains.candidateURLs(baseURL: "https://gitlab.com/blockerlab/coredpc/-/raw/main/")
         #expect(rootCandidates.map(\.absoluteString) == [
-            "https://gitlab.com/blockerguy/coredpc/-/raw/main/lists/proxy_domains.txt",
-            "https://gitlab.com/blockerguy/coredpc/-/raw/main/proxy_domains.txt",
+            "https://gitlab.com/blockerlab/coredpc/-/raw/main/lists/proxy_domains.txt",
+            "https://gitlab.com/blockerlab/coredpc/-/raw/main/proxy_domains.txt",
         ])
+
+        // Legacy saved blockerguy/coredpc URL migrates seamlessly to blockerlab/coredpc
+        let migrated = RemoteBlocklistsPolicy.sanitizeBaseURL("https://gitlab.com/blockerguy/coredpc/-/raw/main/lists")
+        #expect(migrated == "https://gitlab.com/blockerlab/coredpc/-/raw/main/lists")
 
         // Parser & macOS proxy-browser mapper (spares org.mozilla.firefox, maps Vivaldi & Tor Browser)
         let parsedDomains = RemoteBlocklistParser.parseEntries(

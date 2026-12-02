@@ -36,7 +36,12 @@ struct BrowserPolicyWriterTests {
         #expect(chromePlist["ForceBingSafeSearch"] == nil)
         #expect(chromePlist["DnsOverHttpsMode"] as? String == "secure")
         #expect(chromePlist["DnsOverHttpsTemplates"] as? String == DNSProvider.cleanBrowsingFamily.serverURL)
-        #expect(chromePlist["URLBlocklist"] as? [String] == ["distraction.example", "*://*/*nsfwterm*"])
+        let chromeBlocks = try #require(chromePlist["URLBlocklist"] as? [String])
+        #expect(chromeBlocks.contains("distraction.example"))
+        #expect(chromeBlocks.contains("*://*/*nsfwterm*"))
+        #expect(chromeBlocks.contains("doh.cleanbrowsing.org"))
+        #expect(chromeBlocks.contains("freedns.controld.com"))
+        #expect(chromeBlocks.contains("dns.nextdns.io"))
         let chromeExts = try #require(chromePlist["ExtensionInstallForcelist"] as? [String])
         #expect(chromeExts.contains { $0.hasPrefix("cjpalhdlnbpafiamejdnhcphjbkeiagm;") })
 
@@ -63,7 +68,12 @@ struct BrowserPolicyWriterTests {
         #expect(doh["Locked"] as? Bool == true)
         #expect(doh["ProviderURL"] as? String == DNSProvider.cleanBrowsingFamily.serverURL)
         let websiteFilter = try #require(policies["WebsiteFilter"] as? [String: Any])
-        #expect(websiteFilter["Block"] as? [String] == ["*://distraction.example/*", "*://*/*nsfwterm*"])
+        let ffBlocks = try #require(websiteFilter["Block"] as? [String])
+        #expect(ffBlocks.contains("*://distraction.example/*"))
+        #expect(ffBlocks.contains("*://*/*nsfwterm*"))
+        #expect(ffBlocks.contains("*://doh.cleanbrowsing.org/*"))
+        #expect(ffBlocks.contains("*://freedns.controld.com/*"))
+        #expect(ffBlocks.contains("*://dns.nextdns.io/*"))
 
         // Disable removes all written policy files
         config.browserHardening.managedBrowsersEnabled = false
@@ -400,5 +410,168 @@ struct BrowserPolicyWriterTests {
             format: nil
         ) as? [String: Any]
         #expect(chromeStrict?["ForceYouTubeRestrict"] as? Int == 2)
+    }
+
+    @Test("SystemSettingsEnforcer reads live OS states, applies drifted locked settings natively, and skips setters when unlocked or already compliant")
+    func systemSettingsEnforcerAppliesAndTracksNativeMacOSSettings() {
+        final class NativeSettingsMockRunner: CommandExecuting, @unchecked Sendable {
+            var networkTimeOn = false
+            var firewallOn = false
+            var remoteLoginOn = true
+            var screenSharingOn = true
+            var fileSharingOn = false
+            var recordedCommands: [String] = []
+
+            func run(executable: String, arguments: [String]) throws -> CommandResult {
+                let cmd = ([executable] + arguments).joined(separator: " ")
+                recordedCommands.append(cmd)
+
+                if executable == "/usr/sbin/systemsetup" {
+                    if arguments == ["-getusingnetworktime"] {
+                        return CommandResult(exitCode: 0, stdout: "Network Time: \(networkTimeOn ? "On" : "Off")\n", stderr: "")
+                    }
+                    if arguments == ["-setusingnetworktime", "on"] {
+                        networkTimeOn = true
+                        return CommandResult(exitCode: 0, stdout: "setUsingNetworkTime: on\n", stderr: "")
+                    }
+                    if arguments == ["-getremotelogin"] {
+                        return CommandResult(exitCode: 0, stdout: "Remote Login: \(remoteLoginOn ? "On" : "Off")\n", stderr: "")
+                    }
+                    if arguments == ["-f", "-setremotelogin", "off"] {
+                        remoteLoginOn = false
+                        return CommandResult(exitCode: 0, stdout: "", stderr: "")
+                    }
+                } else if executable == "/usr/libexec/ApplicationFirewall/socketfilterfw" {
+                    if arguments == ["--getglobalstate"] {
+                        return CommandResult(
+                            exitCode: 0,
+                            stdout: firewallOn ? "Firewall is enabled. (State = 1)\n" : "Firewall is disabled. (State = 0)\n",
+                            stderr: ""
+                        )
+                    }
+                    if arguments == ["--setglobalstate", "on"] {
+                        firewallOn = true
+                        return CommandResult(exitCode: 0, stdout: "Firewall is enabled. (State = 1)\n", stderr: "")
+                    }
+                } else if executable == "/bin/launchctl" {
+                    if arguments == ["print", "system/com.apple.screensharing"] {
+                        return screenSharingOn
+                            ? CommandResult(exitCode: 0, stdout: "system/com.apple.screensharing = { state = running }\n", stderr: "")
+                            : CommandResult(exitCode: 113, stdout: "", stderr: "Could not find service")
+                    }
+                    if arguments == ["disable", "system/com.apple.screensharing"] {
+                        return CommandResult(exitCode: 0, stdout: "", stderr: "")
+                    }
+                    if arguments == ["bootout", "system/com.apple.screensharing"] {
+                        screenSharingOn = false
+                        return CommandResult(exitCode: 0, stdout: "", stderr: "")
+                    }
+                    if arguments == ["print", "system/com.apple.smbd"] {
+                        return fileSharingOn
+                            ? CommandResult(exitCode: 0, stdout: "system/com.apple.smbd = { state = running }\n", stderr: "")
+                            : CommandResult(exitCode: 113, stdout: "", stderr: "Could not find service")
+                    }
+                }
+                return CommandResult(exitCode: 0, stdout: "", stderr: "")
+            }
+        }
+
+        let runner = NativeSettingsMockRunner()
+        let enforcer = SystemSettingsEnforcer(runner: runner)
+
+        // When master settings guard is OFF, read live OS state without mutating anything.
+        var config = PolicyConfiguration.default
+        config.shields.protectSensitiveSettingsPanesWhenLocked = false
+        config.shields.blockedSettingsItems = [
+            "lock_on:set time and date automatically",
+            "lock_on:firewall",
+            "lock_off:remote login",
+            "lock_off:screen sharing",
+            "lock_off:file sharing",
+        ]
+        let readOnlyReport = enforcer.sync(config: config)
+        #expect(readOnlyReport["firewall"]?.isCurrentlyOn == false)
+        #expect(readOnlyReport["firewall"]?.isEnforced == false)
+        #expect(runner.firewallOn == false)
+        #expect(runner.remoteLoginOn == true)
+
+        // Enable master settings guard: drifted settings are natively applied; already-OFF file sharing is not re-written.
+        runner.recordedCommands.removeAll()
+        config.shields.protectSensitiveSettingsPanesWhenLocked = true
+        let enforcedReport = enforcer.sync(config: config)
+
+        #expect(runner.networkTimeOn == true)
+        #expect(runner.firewallOn == true)
+        #expect(runner.remoteLoginOn == false)
+        #expect(runner.screenSharingOn == false)
+        #expect(runner.fileSharingOn == false)
+
+        #expect(enforcedReport["set time and date automatically"]?.isEnforced == true)
+        #expect(enforcedReport["set time and date automatically"]?.isCurrentlyOn == true)
+        #expect(enforcedReport["firewall"]?.isEnforced == true)
+        #expect(enforcedReport["firewall"]?.isCurrentlyOn == true)
+        #expect(enforcedReport["remote login"]?.isEnforced == true)
+        #expect(enforcedReport["remote login"]?.isCurrentlyOn == false)
+        #expect(enforcedReport["screen sharing"]?.isEnforced == true)
+        #expect(enforcedReport["screen sharing"]?.isCurrentlyOn == false)
+        #expect(enforcedReport["file sharing"]?.isEnforced == true)
+        #expect(enforcedReport["file sharing"]?.isCurrentlyOn == false)
+
+        // File sharing was already OFF so disable/bootout should not have been called.
+        #expect(!runner.recordedCommands.contains { $0.contains("disable system/com.apple.smbd") })
+        // Remote login off must always pass -f so systemsetup never blocks on stdin.
+        #expect(runner.recordedCommands.contains("/usr/sbin/systemsetup -f -setremotelogin off"))
+    }
+
+    @Test("BrowserPolicyWriter disables browser DoH when forceBrowserDoH is off and blocks looser CleanBrowsing/DoH endpoints")
+    func locksDownBrowserDohAndBlocksSharedHostPaths() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-doh-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = EnforcementEnvironment.testing(rootURL: root)
+        var config = PolicyConfiguration.recommendedHardened
+        config.dns.enforcementEnabled = true
+        config.dns.provider = .cleanBrowsingFamily
+        config.browserHardening.forceBrowserDoH = false
+
+        try BrowserPolicyWriter().sync(config: config, in: env, writeFirefoxIfMissingBundle: true)
+
+        let chromeData = try Data(contentsOf: env.managedPreferencesDirectory.appendingPathComponent("com.google.Chrome.plist"))
+        let chromePlist = try #require(PropertyListSerialization.propertyList(from: chromeData, format: nil) as? [String: Any])
+        #expect(chromePlist["DnsOverHttpsMode"] as? String == "off")
+        let chromeBlocks = try #require(chromePlist["URLBlocklist"] as? [String])
+        #expect(chromeBlocks.contains("doh.cleanbrowsing.org"))
+        #expect(chromeBlocks.contains("dns.google"))
+
+        let ffData = try Data(contentsOf: env.firefoxPoliciesURL)
+        let ffJSON = try #require(JSONSerialization.jsonObject(with: ffData) as? [String: Any])
+        let policies = try #require(ffJSON["policies"] as? [String: Any])
+        let doh = try #require(policies["DNSOverHTTPS"] as? [String: Any])
+        #expect(doh["Enabled"] as? Bool == false)
+        #expect(doh["Locked"] as? Bool == true)
+        let websiteFilter = try #require(policies["WebsiteFilter"] as? [String: Any])
+        let ffBlocks = try #require(websiteFilter["Block"] as? [String])
+        #expect(ffBlocks.contains("*://doh.cleanbrowsing.org/*"))
+
+        // Even when forceBrowserDoH is true (including custom CleanBrowsing profile URLs), the entire
+        // shared DoH host is blocked in URLBlocklist so custom profile IDs cannot be abused in tabs.
+        config.browserHardening.forceBrowserDoH = true
+        config.dns.provider = .customDoH(
+            displayName: "CleanBrowsing Custom",
+            serverURL: "https://doh.cleanbrowsing.org/doh/my-custom-profile/",
+            serverAddresses: ["185.228.168.168", "185.228.169.168"]
+        )
+        try BrowserPolicyWriter().sync(config: config, in: env, writeFirefoxIfMissingBundle: true)
+
+        let customChromeData = try Data(contentsOf: env.managedPreferencesDirectory.appendingPathComponent("com.google.Chrome.plist"))
+        let customChromePlist = try #require(PropertyListSerialization.propertyList(from: customChromeData, format: nil) as? [String: Any])
+        #expect(customChromePlist["DnsOverHttpsMode"] as? String == "secure")
+        #expect(customChromePlist["DnsOverHttpsTemplates"] as? String == "https://doh.cleanbrowsing.org/doh/my-custom-profile/")
+        let customChromeBlocks = try #require(customChromePlist["URLBlocklist"] as? [String])
+        #expect(customChromeBlocks.contains("doh.cleanbrowsing.org"))
+        #expect(customChromeBlocks.contains("dns.nextdns.io"))
+        #expect(customChromeBlocks.contains("freedns.controld.com"))
     }
 }
