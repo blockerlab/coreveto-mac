@@ -164,6 +164,20 @@ struct UpdaterAndSignerTests {
         signer.removeAllLocalSignerArtifacts()
         #expect(!FileManager.default.fileExists(atPath: signer.passwordFileURL.path))
         #expect(mockRunner.recorded.contains { $0.executable == "/usr/bin/security" && $0.arguments.first == "delete-certificate" })
+
+        // Verify SHA-1 fingerprint parser for security find-identity output
+        let sampleFindOut = """
+          1) 0C958C30B7A6D7C06AFA5951058E7FBF025FC7D4 "CoreGuard Local Machine Signer"
+             1 valid identities found
+        """
+        #expect(
+            LocalMachineSigner.parseIdentitySHA1(from: sampleFindOut, matching: "CoreGuard Local Machine Signer")
+                == "0C958C30B7A6D7C06AFA5951058E7FBF025FC7D4"
+        )
+        #expect(
+            LocalMachineSigner.parseIdentitySHA1(from: "0 valid identities found", matching: "CoreGuard Local Machine Signer")
+                == nil
+        )
     }
 
     @Test("DaemonLifecycleManager allows Ed25519-verified upgrade while shields are locked and rejects unverified bundles")

@@ -657,7 +657,8 @@ public struct DaemonLifecycleManager: Sendable {
 
         try fm.copyItem(at: stagedAppBundleURL, to: stagingURL)
         if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
-            _ = try makeLocalMachineSigner().signAppBundleIfAdHoc(at: stagingURL)
+            // Fall back cleanly to the Ed25519-verified Hardened-Runtime bundle if local TCC keychain signing fails.
+            _ = try? makeLocalMachineSigner().signAppBundleIfAdHoc(at: stagingURL)
         }
 
         let hadExistingTarget = fm.fileExists(atPath: targetAppBundleURL.path)

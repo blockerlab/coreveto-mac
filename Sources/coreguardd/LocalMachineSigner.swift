@@ -103,6 +103,7 @@ public struct LocalMachineSigner: Sendable {
         basicConstraints = critical,CA:FALSE
         keyUsage = critical,digitalSignature
         extendedKeyUsage = critical,codeSigning
+        subjectKeyIdentifier = hash
         """
         try Data(opensslConfig.utf8).write(to: configURL, options: [.atomic])
 
@@ -156,10 +157,14 @@ public struct LocalMachineSigner: Sendable {
                 "-s", "-k", keychainPassword, keychainURL.path,
             ]
         )
+        _ = try? runner.run(
+            executable: Self.securityExecutable,
+            arguments: ["delete-certificate", "-c", identityName, systemKeychainPath]
+        )
         try runChecked(
             executable: Self.securityExecutable,
             arguments: [
-                "add-trusted-cert", "-d", "-r", "trustRoot", "-p", "codeSign",
+                "add-trusted-cert", "-d", "-r", "trustAsRoot", "-p", "codeSign",
                 "-k", systemKeychainPath, certURL.path,
             ]
         )
@@ -171,6 +176,35 @@ public struct LocalMachineSigner: Sendable {
 
         Self.logger.notice("Provisioned per-machine CoreGuard local signing identity at \(keychainURL.path, privacy: .public)")
         return keychainPassword
+    }
+
+    /// Extracts the 40-character uppercase hex SHA-1 fingerprint for `name` from `security find-identity` output.
+    public static func parseIdentitySHA1(from findIdentityOutput: String, matching name: String) -> String? {
+        for rawLine in findIdentityOutput.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.contains("\"\(name)\"") else { continue }
+            for token in line.split(whereSeparator: \.isWhitespace) {
+                let s = String(token)
+                if s.count == 40, s.allSatisfy(\.isHexDigit) {
+                    return s.uppercased()
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parseKeychainSearchList(from output: String) -> [String] {
+        var paths: [String] = []
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("\""), trimmed.hasSuffix("\""), trimmed.count >= 2 {
+                let path = String(trimmed.dropFirst().dropLast())
+                if !path.isEmpty {
+                    paths.append(path)
+                }
+            }
+        }
+        return paths
     }
 
     /// Re-signs an ad-hoc `CoreGuardApp.app` bundle (and its embedded `coreguardd`) with the per-machine
@@ -187,13 +221,48 @@ public struct LocalMachineSigner: Sendable {
             executable: Self.securityExecutable,
             arguments: ["unlock-keychain", "-p", password, keychainURL.path]
         )
+
+        let originalKeychains: [String]
+        if let listOut = try? runner.run(executable: Self.securityExecutable, arguments: ["list-keychains"]) {
+            originalKeychains = Self.parseKeychainSearchList(from: listOut.stdout)
+        } else {
+            originalKeychains = []
+        }
+
+        var updatedSearchList = [keychainURL.path] + originalKeychains.filter { $0 != keychainURL.path }
+        if !updatedSearchList.contains(systemKeychainPath) {
+            updatedSearchList.append(systemKeychainPath)
+        }
+        _ = try? runner.run(
+            executable: Self.securityExecutable,
+            arguments: ["list-keychains", "-s"] + updatedSearchList
+        )
+
         defer {
+            if !originalKeychains.isEmpty {
+                _ = try? runner.run(
+                    executable: Self.securityExecutable,
+                    arguments: ["list-keychains", "-s"] + originalKeychains
+                )
+            }
             if lockKeychainAfter {
                 _ = try? runner.run(
                     executable: Self.securityExecutable,
                     arguments: ["lock-keychain", keychainURL.path]
                 )
             }
+        }
+
+        let resolvedSignTarget: String
+        if let findOut = try? runner.run(
+            executable: Self.securityExecutable,
+            arguments: ["find-identity", "-v", "-p", "codesigning", keychainURL.path]
+        ),
+           let sha1 = Self.parseIdentitySHA1(from: findOut.stdout, matching: identityName)
+        {
+            resolvedSignTarget = sha1
+        } else {
+            resolvedSignTarget = identityName
         }
 
         let daemonBinaryURL = appBundleURL.appendingPathComponent("Contents/Helpers/coreguardd", isDirectory: false)
@@ -203,7 +272,7 @@ public struct LocalMachineSigner: Sendable {
                 arguments: [
                     "--force", "--options", "runtime",
                     "--keychain", keychainURL.path,
-                    "--sign", identityName,
+                    "--sign", resolvedSignTarget,
                     daemonBinaryURL.path,
                 ]
             )
@@ -214,7 +283,7 @@ public struct LocalMachineSigner: Sendable {
             arguments: [
                 "--force", "--options", "runtime",
                 "--keychain", keychainURL.path,
-                "--sign", identityName,
+                "--sign", resolvedSignTarget,
                 appBundleURL.path,
             ]
         )
