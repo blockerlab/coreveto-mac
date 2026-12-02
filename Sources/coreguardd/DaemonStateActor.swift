@@ -325,7 +325,10 @@ public actor DaemonStateActor {
         }
         let needsAXContinuity = engine.configuration.hasActiveRestrictions
             && (engine.configuration.webFilter.keywordScope == .browsersAndWindowContent
-                || engine.configuration.shields.protectSensitiveSettingsPanesWhenLocked)
+                || engine.configuration.shields.protectSensitiveSettingsPanesWhenLocked
+                || engine.configuration.shields.hasActiveScreenTimeLocks
+                || (engine.configuration.browserHardening.allowSafari
+                    && (engine.configuration.webFilter.hasActiveRestrictions || engine.configuration.remoteLists.hasActiveRestrictions)))
         guard needsAXContinuity,
               let consoleUser = consoleUserProvider(),
               FileManager.default.fileExists(atPath: launchAgentPlistURL.path)
@@ -333,8 +336,8 @@ public actor DaemonStateActor {
             return
         }
 
-        let heartbeatMissingOrStale = lastAXHeartbeatAt.map { now.timeIntervalSince($0) > 30 } ?? true
-        let throttleOK = lastAgentKickstartAt.map { now.timeIntervalSince($0) >= 30 } ?? true
+        let heartbeatMissingOrStale = lastAXHeartbeatAt.map { now.timeIntervalSince($0) > 6 } ?? true
+        let throttleOK = lastAgentKickstartAt.map { now.timeIntervalSince($0) >= 6 } ?? true
         guard heartbeatMissingOrStale && throttleOK else {
             return
         }

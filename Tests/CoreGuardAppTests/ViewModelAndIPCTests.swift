@@ -1210,4 +1210,64 @@ struct ViewModelAndIPCTests {
             Issue.record("Expected throttled warnOnly directive with shouldLog == false")
         }
     }
+
+    @Test("QuitProtectionPolicy blocks Dock/Cmd+Q quits while locked and allows shutdown, update, and uninstall")
+    func quitProtectionPolicyCases() {
+        #expect(QuitProtectionPolicy.shouldBlockUserQuit(
+            hasActiveRestrictions: true,
+            isConnectedToDaemon: true,
+            isUninstallAuthorized: false,
+            isExecutingUninstall: false,
+            isRelaunchingUpdatedApp: false
+        ) == true)
+
+        #expect(QuitProtectionPolicy.shouldBlockUserQuit(
+            hasActiveRestrictions: false,
+            isConnectedToDaemon: true,
+            isUninstallAuthorized: false,
+            isExecutingUninstall: false,
+            isRelaunchingUpdatedApp: false
+        ) == false)
+
+        #expect(QuitProtectionPolicy.shouldBlockUserQuit(
+            hasActiveRestrictions: true,
+            isConnectedToDaemon: false,
+            isUninstallAuthorized: false,
+            isExecutingUninstall: false,
+            isRelaunchingUpdatedApp: false
+        ) == false)
+
+        #expect(QuitProtectionPolicy.shouldBlockUserQuit(
+            hasActiveRestrictions: true,
+            isConnectedToDaemon: true,
+            isUninstallAuthorized: true,
+            isExecutingUninstall: false,
+            isRelaunchingUpdatedApp: false
+        ) == false)
+
+        #expect(QuitProtectionPolicy.shouldBlockUserQuit(
+            hasActiveRestrictions: true,
+            isConnectedToDaemon: true,
+            isUninstallAuthorized: false,
+            isExecutingUninstall: true,
+            isRelaunchingUpdatedApp: false
+        ) == false)
+
+        #expect(QuitProtectionPolicy.shouldBlockUserQuit(
+            hasActiveRestrictions: true,
+            isConnectedToDaemon: true,
+            isUninstallAuthorized: false,
+            isExecutingUninstall: false,
+            isRelaunchingUpdatedApp: true
+        ) == false)
+
+        #expect(QuitProtectionPolicy.shouldBlockUserQuit(
+            hasActiveRestrictions: true,
+            isConnectedToDaemon: true,
+            isUninstallAuthorized: false,
+            isExecutingUninstall: false,
+            isRelaunchingUpdatedApp: false,
+            isSystemShuttingDown: true
+        ) == false)
+    }
 }

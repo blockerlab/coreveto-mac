@@ -280,6 +280,16 @@ public final class CoreGuardViewModel {
     private let inputInterceptor = SettingsInputInterceptor()
     private var hasAutoTriggeredHelperUpdate = false
     private var isRelaunchingUpdatedApp = false
+
+    var shouldBlockUserQuit: Bool {
+        QuitProtectionPolicy.shouldBlockUserQuit(
+            hasActiveRestrictions: configuration.hasActiveRestrictions,
+            isConnectedToDaemon: isConnectedToDaemon,
+            isUninstallAuthorized: uninstallAuthorizedAt != nil,
+            isExecutingUninstall: isExecutingUninstall,
+            isRelaunchingUpdatedApp: isRelaunchingUpdatedApp
+        )
+    }
     private var lastSeenBlockedEventID: UUID?
     private var hasInitializedBlockedEventBaseline = false
     private var lastSystemBannerPostedAt: Date?

@@ -78,12 +78,32 @@ enum SingleInstanceGuard {
     }
 }
 
+enum QuitProtectionPolicy {
+    static func shouldBlockUserQuit(
+        hasActiveRestrictions: Bool,
+        isConnectedToDaemon: Bool,
+        isUninstallAuthorized: Bool,
+        isExecutingUninstall: Bool,
+        isRelaunchingUpdatedApp: Bool,
+        isSystemShuttingDown: Bool = false
+    ) -> Bool {
+        if isSystemShuttingDown || isRelaunchingUpdatedApp || isExecutingUninstall || isUninstallAuthorized {
+            return false
+        }
+        return isConnectedToDaemon && hasActiveRestrictions
+    }
+}
+
 @MainActor
 final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate {
     var openMainWindowHandler: (() -> Void)?
+    var shouldBlockUserQuitHandler: (() -> Bool)?
     let launchedAsBackgroundAgent = CommandLine.arguments.contains("--background-agent")
     var didSuppressInitialBackgroundWindow = false
+    private var isSystemShuttingDown = false
     private var activationObserver: NSObjectProtocol?
+    private var powerOffObserver: NSObjectProtocol?
+    private var windowCloseObserver: NSObjectProtocol?
 
     func showMainWindow() {
         didSuppressInitialBackgroundWindow = true
@@ -96,6 +116,13 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func hideToMenuBar() {
+        for window in NSApplication.shared.windows where window.canBecomeMain {
+            window.close()
+        }
+        NSApplication.shared.setActivationPolicy(.accessory)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         activationObserver = DistributedNotificationCenter.default().addObserver(
             forName: SingleInstanceGuard.activateMainWindowNotification,
@@ -104,6 +131,41 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.showMainWindow()
+            }
+        }
+
+        powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isSystemShuttingDown = true
+            }
+        }
+
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let closingWindowID = note.object.map { ObjectIdentifier($0 as AnyObject) }
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let closingWindowID,
+                      let closingWindow = NSApplication.shared.windows.first(where: { ObjectIdentifier($0) == closingWindowID }),
+                      closingWindow.title == "CoreGuard",
+                      self.shouldBlockUserQuitHandler?() == true
+                else {
+                    return
+                }
+                await Task.yield()
+                let hasVisibleMain = NSApplication.shared.windows.contains {
+                    $0 !== closingWindow && $0.canBecomeMain && $0.isVisible
+                }
+                if !hasVisibleMain {
+                    NSApplication.shared.setActivationPolicy(.accessory)
+                }
             }
         }
 
@@ -123,10 +185,26 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if !isSystemShuttingDown && (shouldBlockUserQuitHandler?() == true) {
+            hideToMenuBar()
+            return .terminateCancel
+        }
+        return .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         if let activationObserver {
             DistributedNotificationCenter.default().removeObserver(activationObserver)
             self.activationObserver = nil
+        }
+        if let powerOffObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(powerOffObserver)
+            self.powerOffObserver = nil
+        }
+        if let windowCloseObserver {
+            NotificationCenter.default.removeObserver(windowCloseObserver)
+            self.windowCloseObserver = nil
         }
     }
 
@@ -165,6 +243,9 @@ struct CoreGuardApp: App {
                     appDelegate.openMainWindowHandler = { [openWindow] in
                         openWindow(id: "main")
                     }
+                    appDelegate.shouldBlockUserQuitHandler = { [viewModel] in
+                        viewModel.shouldBlockUserQuit
+                    }
                     if appDelegate.launchedAsBackgroundAgent && !appDelegate.didSuppressInitialBackgroundWindow {
                         for window in NSApplication.shared.windows where window.title == "CoreGuard" {
                             window.close()
@@ -179,6 +260,9 @@ struct CoreGuardApp: App {
                 appDelegate.openMainWindowHandler = { [openWindow] in
                     openWindow(id: "main")
                 }
+                appDelegate.shouldBlockUserQuitHandler = { [viewModel] in
+                    viewModel.shouldBlockUserQuit
+                }
                 appDelegate.showMainWindow()
             }
         } label: {
@@ -187,6 +271,11 @@ struct CoreGuardApp: App {
                     if appDelegate.openMainWindowHandler == nil {
                         appDelegate.openMainWindowHandler = { [openWindow] in
                             openWindow(id: "main")
+                        }
+                    }
+                    if appDelegate.shouldBlockUserQuitHandler == nil {
+                        appDelegate.shouldBlockUserQuitHandler = { [viewModel] in
+                            viewModel.shouldBlockUserQuit
                         }
                     }
                 }

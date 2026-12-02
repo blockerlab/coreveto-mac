@@ -130,6 +130,7 @@ struct MenuBarPopoverView: View {
                 for window in NSApplication.shared.windows where window.canBecomeMain {
                     window.close()
                 }
+                NSApplication.shared.setActivationPolicy(.accessory)
             } label: {
                 Text("Hide Dashboard Window (Protection Stays Active)")
                     .font(.caption)

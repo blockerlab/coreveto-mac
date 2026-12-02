@@ -1585,6 +1585,54 @@ struct DaemonLifecycleTests {
             try manager.install(from: bin2)
         }
     }
+
+    @Test("AX LaunchAgent watchdog kickstarts after 6s stale heartbeat for Screen Time, Element Picker, and Safari locks")
+    func axWatchdogKickstartsOn6SecondStaleHeartbeatAcrossAllAXFeatures() async throws {
+        let shortID = String(UUID().uuidString.prefix(8))
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-ax-watchdog-\(shortID)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = InstallEnvironment.testing(rootURL: root)
+        try FileManager.default.createDirectory(at: env.launchAgentPlistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("<plist/>".utf8).write(to: env.launchAgentPlistURL)
+
+        let agentRunner = MockCommandRunner()
+        let coordinator = EnforcementCoordinator(
+            environment: env.enforcementEnvironment,
+            runner: MockCommandRunner(),
+            captivePortalChecker: MockCaptivePortalChecker(),
+            profileInspector: EmptyLifecycleProfileInspector(),
+            processController: MockProcessController()
+        )
+        let actor = try DaemonStateActor(
+            stateDirectoryPath: env.stateDirectoryURL.path,
+            coordinator: coordinator,
+            profileInspector: EmptyLifecycleProfileInspector(),
+            consoleUserProvider: { ConsoleUserSession(uid: 501, username: "alice") },
+            agentRunner: agentRunner,
+            launchAgentPlistURL: env.launchAgentPlistURL,
+            enableAgentWatchdog: true,
+            enableFileTamperWatcher: false
+        )
+
+        // Enable domain filtering with Safari allowed (and keywordScope left at default, without Settings pane lock)
+        _ = await actor.handle(.submitAction(.setKeywordScope(.browsersOnly)))
+        _ = await actor.handle(.submitAction(.addBlockedDomains(["safari-ax-watchdog.example"])))
+        _ = await actor.handle(.reportAXHeartbeat(accessibilityGranted: true))
+
+        // Fresh heartbeat (<= 6s) does NOT kickstart
+        await actor.checkLaunchAgentWatchdogIfNeeded(at: Date().addingTimeInterval(4))
+        #expect(!agentRunner.recordedInvocations.contains { $0.arguments.contains("kickstart") })
+
+        // Stale heartbeat (> 6s) kickstarts the GUI LaunchAgent immediately
+        await actor.checkLaunchAgentWatchdogIfNeeded(at: Date().addingTimeInterval(7))
+        #expect(agentRunner.recordedInvocations.contains {
+            $0.executable == "/bin/launchctl"
+                && $0.arguments == ["kickstart", "gui/501/\(CoreGuardPaths.launchAgentLabel)"]
+        })
+    }
 }
 
 private final class RetryingBootstrapCommandRunner: CommandExecuting, Sendable {
