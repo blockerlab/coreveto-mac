@@ -266,7 +266,7 @@ struct OnboardingView: View {
                         Text(
                             viewModel.accessibilityGranted
                                 ? "CoreGuard can inspect Safari URLs, window titles for keyword matches, and sensitive System Settings tamper attempts."
-                                : "Click below to register CoreGuard in Accessibility and flip the toggle ON. (System Settings pane guard is automatically paused during this setup step.)"
+                                : "Click below to register CoreGuard in Accessibility and flip the toggle ON. If it is already toggled ON from an older build, select CoreGuard, click − to remove the stale entry, then click + to re-add /Applications/CoreGuardApp.app. (System Settings pane guard is automatically paused during this setup step.)"
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)

@@ -1,6 +1,7 @@
 import CorePolicy
 import Darwin
 import Foundation
+import OSLog
 
 public protocol FileFlagControlling: Sendable {
     func setSystemImmutable(_ immutable: Bool, at url: URL) throws
@@ -170,7 +171,9 @@ public struct InstallEnvironment: Sendable {
 
 /// Pure-Swift LaunchDaemon installer and cooldown-enforced self-uninstaller (zero `.sh` scripts).
 public struct DaemonLifecycleManager: Sendable {
+    private static let logger = Logger(subsystem: "com.blockerlab.coreguard", category: "lifecycle")
     private static let launchctlExecutable = "/bin/launchctl"
+    private static let tccutilExecutable = "/usr/bin/tccutil"
 
     private let environment: InstallEnvironment
     private let runner: any CommandExecuting
@@ -674,13 +677,18 @@ public struct DaemonLifecycleManager: Sendable {
         let previousURL = targetParent.appendingPathComponent(".\(targetAppBundleURL.lastPathComponent).previous.\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: stagingURL) }
 
+        let hadExistingTarget = fm.fileExists(atPath: targetAppBundleURL.path)
+        let previousAppSignature: AppBundleInspector.CodeSignatureDetails? = hadExistingTarget
+            ? AppBundleInspector.inspectCodeSignatureDetails(at: targetAppBundleURL)
+            : nil
+
         try fm.copyItem(at: stagedAppBundleURL, to: stagingURL)
         if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
             // Fall back cleanly to the Ed25519-verified Hardened-Runtime bundle if local TCC keychain signing fails.
             _ = try? makeLocalMachineSigner().signAppBundleIfAdHoc(at: stagingURL)
         }
+        let newAppSignature = AppBundleInspector.inspectCodeSignatureDetails(at: stagingURL)
 
-        let hadExistingTarget = fm.fileExists(atPath: targetAppBundleURL.path)
         if hadExistingTarget {
             try fm.moveItem(at: targetAppBundleURL, to: previousURL)
         }
@@ -694,6 +702,18 @@ public struct DaemonLifecycleManager: Sendable {
                 try? fm.moveItem(at: previousURL, to: targetAppBundleURL)
             }
             throw error
+        }
+
+        if environment.requiresRootForOwnershipAndFlags,
+           Darwin.geteuid() == 0,
+           let previousAppSignature,
+           previousAppSignature.requiresTCCResetOnUpgrade(to: newAppSignature)
+        {
+            _ = try? runner.run(
+                executable: Self.tccutilExecutable,
+                arguments: ["reset", "Accessibility", "com.blockerlab.coreguard.app"]
+            )
+            Self.logger.notice("Reset stale Accessibility TCC entry because CoreGuard signing identity changed during upgrade.")
         }
 
         let updatedDaemonURL = targetAppBundleURL.appendingPathComponent("Contents/Helpers/coreguardd", isDirectory: false)

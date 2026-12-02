@@ -313,9 +313,14 @@ struct DashboardView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.circle.fill")
                             .foregroundStyle(.orange)
-                        Text("Accessibility is off for `CoreGuard` — required for Safari URL guard, window keyword scanning, and Settings pane tamper guard.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Accessibility is off for `CoreGuard` — required for Safari URL guard, window keyword scanning, and Settings pane tamper guard.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text("If CoreGuard is already toggled ON, select it in Accessibility, click − to remove the stale entry, then click + to re-add /Applications/CoreGuardApp.app.")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
                         Spacer()
                         Button("Open Accessibility") {
                             viewModel.openAccessibilitySettings()

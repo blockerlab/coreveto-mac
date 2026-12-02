@@ -36,7 +36,7 @@ struct MenuBarPopoverView: View {
                     Label("Keyword Blocker Paused", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.orange)
-                    Text("Re-enable Accessibility for CoreGuard in Privacy & Security (if already listed, toggle it OFF then ON).")
+                    Text("Enable Accessibility for CoreGuard in Privacy & Security. If it is already listed and turning it ON doesn't work, select CoreGuard, click − to remove it, then click + to re-add /Applications/CoreGuardApp.app.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

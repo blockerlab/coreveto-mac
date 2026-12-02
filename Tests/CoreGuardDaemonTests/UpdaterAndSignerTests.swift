@@ -307,4 +307,70 @@ struct UpdaterAndSignerTests {
         #expect(AppUpdateManager.parseSHA256(forFileName: "CoreGuard-macOS.zip", in: sumsText) == String(repeating: "f", count: 64))
         #expect(AppUpdateManager.parseSHA256(forFileName: "missing.zip", in: sumsText) == nil)
     }
+
+    @Test("CodeSignatureDetails.requiresTCCResetOnUpgrade only triggers when signing identity changes")
+    func codeSignatureTCCResetOnUpgrade() {
+        let localDev = AppBundleInspector.CodeSignatureDetails(
+            isValid: true,
+            signingIdentifier: "com.blockerlab.coreguard.app",
+            teamIdentifier: nil,
+            cdHashHex: "1111",
+            leafCertificateSHA256Hex: "0c958c30b7a6d7c06afa5951058e7fbf025fc7d4",
+            isAdHocSignature: false
+        )
+        let machineSigner = AppBundleInspector.CodeSignatureDetails(
+            isValid: true,
+            signingIdentifier: "com.blockerlab.coreguard.app",
+            teamIdentifier: nil,
+            cdHashHex: "2222",
+            leafCertificateSHA256Hex: "836a98e6ec454c92313e45e93e979667cfca830b",
+            isAdHocSignature: false
+        )
+        let machineSignerNextVersion = AppBundleInspector.CodeSignatureDetails(
+            isValid: true,
+            signingIdentifier: "com.blockerlab.coreguard.app",
+            teamIdentifier: nil,
+            cdHashHex: "3333",
+            leafCertificateSHA256Hex: "836a98e6ec454c92313e45e93e979667cfca830b",
+            isAdHocSignature: false
+        )
+        let adHocOld = AppBundleInspector.CodeSignatureDetails(
+            isValid: true,
+            signingIdentifier: "com.blockerlab.coreguard.app",
+            teamIdentifier: nil,
+            cdHashHex: "aaaa",
+            leafCertificateSHA256Hex: nil,
+            isAdHocSignature: true
+        )
+        let adHocNew = AppBundleInspector.CodeSignatureDetails(
+            isValid: true,
+            signingIdentifier: "com.blockerlab.coreguard.app",
+            teamIdentifier: nil,
+            cdHashHex: "bbbb",
+            leafCertificateSHA256Hex: nil,
+            isAdHocSignature: true
+        )
+        let invalidSig = AppBundleInspector.CodeSignatureDetails(
+            isValid: false,
+            signingIdentifier: nil,
+            teamIdentifier: nil,
+            cdHashHex: nil,
+            leafCertificateSHA256Hex: nil,
+            isAdHocSignature: false
+        )
+
+        // Normal upgrade with same Local Machine Signer cert preserves TCC permissions
+        #expect(machineSigner.requiresTCCResetOnUpgrade(to: machineSignerNextVersion) == false)
+        // Cross-certificate upgrade (e.g. Local Dev -> Local Machine Signer) resets stale TCC entry
+        #expect(localDev.requiresTCCResetOnUpgrade(to: machineSigner) == true)
+        // Ad-hoc <-> cert-signed transition resets stale TCC entry
+        #expect(adHocOld.requiresTCCResetOnUpgrade(to: machineSigner) == true)
+        #expect(machineSigner.requiresTCCResetOnUpgrade(to: adHocOld) == true)
+        // Ad-hoc -> ad-hoc resets only if cdHash changed
+        #expect(adHocOld.requiresTCCResetOnUpgrade(to: adHocNew) == true)
+        #expect(adHocOld.requiresTCCResetOnUpgrade(to: adHocOld) == false)
+        // Invalid signatures never trigger reset
+        #expect(invalidSig.requiresTCCResetOnUpgrade(to: machineSigner) == false)
+        #expect(machineSigner.requiresTCCResetOnUpgrade(to: invalidSig) == false)
+    }
 }

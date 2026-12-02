@@ -300,6 +300,25 @@ public enum AppBundleInspector {
             self.leafCertificateSHA256Hex = leafCertificateSHA256Hex
             self.isAdHocSignature = isAdHocSignature
         }
+
+        /// Returns `true` when upgrading from `self` to `newDetails` crosses a code-signing
+        /// identity boundary (for example, dev/ad-hoc cert -> local machine signer, or cert rotation),
+        /// which causes macOS TCC to reject existing Accessibility rows until the stale entry is removed.
+        /// Returns `false` when both bundles share the same non-ad-hoc signing certificate/team so
+        /// normal upgrades preserve TCC permissions untouched.
+        public func requiresTCCResetOnUpgrade(to newDetails: CodeSignatureDetails) -> Bool {
+            guard self.isValid, newDetails.isValid else {
+                return false
+            }
+            if self.isAdHocSignature != newDetails.isAdHocSignature {
+                return true
+            }
+            if self.isAdHocSignature && newDetails.isAdHocSignature {
+                return self.cdHashHex != newDetails.cdHashHex
+            }
+            return self.leafCertificateSHA256Hex != newDetails.leafCertificateSHA256Hex
+                || self.teamIdentifier != newDetails.teamIdentifier
+        }
     }
 
     public static func inspectCodeSignature(
