@@ -187,6 +187,7 @@ struct InstallerAndOnboardingTests {
     @MainActor
     func onboardingPermissionsStepAndURLOpeners() {
         var openedURLs: [String] = []
+        var accessibilityPromptCount = 0
         let viewModel = CoreGuardViewModel(
             client: DaemonClient(socketPath: "/tmp/nonexistent-perm.sock"),
             installer: MockPrivilegedInstaller(initiallyInstalled: true),
@@ -194,6 +195,9 @@ struct InstallerAndOnboardingTests {
             urlOpener: { url in
                 openedURLs.append(url.absoluteString)
                 return true
+            },
+            accessibilityPromptRequester: {
+                accessibilityPromptCount += 1
             }
         )
 
@@ -203,6 +207,7 @@ struct InstallerAndOnboardingTests {
         viewModel.openFullDiskAccessSettings()
         viewModel.openAppManagementSettings()
         viewModel.openAccessibilitySettings()
+        #expect(accessibilityPromptCount == 1)
         #expect(openedURLs.contains("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"))
         #expect(openedURLs.contains("x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles"))
         #expect(openedURLs.contains("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"))

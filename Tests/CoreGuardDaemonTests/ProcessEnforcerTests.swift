@@ -1254,4 +1254,161 @@ struct ProcessEnforcerTests {
         )
         #expect(pass4.sentSIGTERM == [972])
     }
+
+    @Test("ProcessEnforcer evaluates Tier 5 AppTrustRules, respects anti-bypass EmbeddedWeb flag, and never overrides Tier 2/3 blocks")
+    func tier5AppTrustRulesAndTierPrecedence() {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let controller = MockProcessController()
+        controller.processes = [
+            // 1. Covered by .installFolder rule (JetBrains GoLand)
+            RunningProcessInfo(
+                pid: 1001,
+                executablePath: "/Users/alice/Library/Application Support/JetBrains/Toolbox/apps/GoLand/GoLand.app/Contents/MacOS/goland",
+                bundleIdentifier: "com.jetbrains.goland",
+                signingIdentifier: "com.jetbrains.goland",
+                hasValidCodeSignature: true,
+                hasTrustedSigningAuthority: true
+            ),
+            // 2. Covered by .developerTeamID rule (trusted Team ID)
+            RunningProcessInfo(
+                pid: 1002,
+                executablePath: "/Applications/IndieTool.app/Contents/MacOS/IndieTool",
+                bundleIdentifier: "com.indie.tool",
+                signingIdentifier: "com.indie.tool",
+                teamIdentifier: "INDIE12345",
+                hasValidCodeSignature: true,
+                hasTrustedSigningAuthority: true
+            ),
+            // 3. Ad-hoc spoof claiming the same Team ID -> MUST be blocked
+            RunningProcessInfo(
+                pid: 1003,
+                executablePath: "/Applications/SpoofIndie.app/Contents/MacOS/SpoofIndie",
+                bundleIdentifier: "com.evil.spoof",
+                signingIdentifier: "com.evil.spoof",
+                teamIdentifier: "INDIE12345",
+                hasValidCodeSignature: true,
+                hasTrustedSigningAuthority: false,
+                isAdHocSignature: true
+            ),
+            // 4. Covered by .exactBinary rule (CLI in Downloads)
+            RunningProcessInfo(
+                pid: 1004,
+                executablePath: "/Users/alice/Downloads/approved-cli",
+                hasValidCodeSignature: false
+            ),
+            // 5. Unapproved binary in Downloads -> MUST be blocked
+            RunningProcessInfo(
+                pid: 1005,
+                executablePath: "/Users/alice/Downloads/unapproved-cli",
+                hasValidCodeSignature: false
+            ),
+            // 6. Covered by .bundleOrSigningID with overridesEmbeddedWebEngine == false -> still blocked by Embedded Web guard!
+            RunningProcessInfo(
+                pid: 1006,
+                executablePath: "/Applications/LearningWebApp.app/Contents/MacOS/LearningWebApp",
+                bundleIdentifier: "com.test.learningweb",
+                signingIdentifier: "com.test.learningweb",
+                hasValidCodeSignature: true,
+                hasTrustedSigningAuthority: true,
+                hasEmbeddedWebEngine: true
+            ),
+            // 7. Explicitly 24/7 always-blocked app inside a trusted folder -> Tier 3 STILL blocks it!
+            RunningProcessInfo(
+                pid: 1007,
+                executablePath: "/Users/alice/Library/Application Support/JetBrains/BlockedHelper.app/Contents/MacOS/BlockedHelper",
+                bundleIdentifier: "com.explicit.blocked",
+                signingIdentifier: "com.explicit.blocked",
+                hasValidCodeSignature: true,
+                hasTrustedSigningAuthority: true
+            ),
+        ]
+
+        var config = PolicyConfiguration.default
+        config.appBlocker.newAppGuardMode = .delayBeforeLaunch
+        config.browserHardening.blockEmbeddedWebViewApps = true
+        config.appBlocker.alwaysBlockedAppIdentifiers = ["com.explicit.blocked"]
+        config.appBlocker.appTrustRules = [
+            AppTrustRule(
+                scope: .installFolder,
+                value: "/Users/alice/Library/Application Support/JetBrains",
+                displayName: "JetBrains"
+            ),
+            AppTrustRule(
+                scope: .developerTeamID,
+                value: "INDIE12345",
+                displayName: "Indie Studio"
+            ),
+            AppTrustRule(
+                scope: .exactBinary,
+                value: "/Users/alice/Downloads/approved-cli",
+                displayName: "approved-cli"
+            ),
+            AppTrustRule(
+                scope: .bundleOrSigningID,
+                value: "com.test.learningweb",
+                displayName: "LearningWebApp",
+                overridesEmbeddedWebEngine: false,
+                overridesNewAppGuard: true
+            ),
+        ]
+
+        let enforcer = ProcessEnforcer(controller: controller, selfPID: 999, gracePeriod: 0)
+        let outcome = enforcer.enforce(with: config, at: now)
+        #expect(Set(outcome.sentSIGTERM) == Set([1003, 1005, 1006, 1007]))
+    }
+
+    @Test("ProcessEnforcer Audit Learning logs dry-run events with parent attribution without killing or duplicating across ticks")
+    func auditLearningDryRunParentAttributionAndDeduplication() {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let controller = MockProcessController()
+        controller.processes = [
+            RunningProcessInfo(
+                pid: 1100,
+                ppid: 1,
+                executablePath: "/Applications/Cursor.app/Contents/MacOS/Cursor",
+                bundleName: "Cursor",
+                bundleIdentifier: "com.todesktop.230313mzl4w4u92",
+                signingIdentifier: "com.todesktop.230313mzl4w4u92",
+                hasValidCodeSignature: true,
+                hasTrustedSigningAuthority: true
+            ),
+            RunningProcessInfo(
+                pid: 1101,
+                ppid: 1100,
+                executablePath: "/bin/zsh",
+                processName: "zsh",
+                hasValidCodeSignature: true,
+                hasTrustedSigningAuthority: true
+            ),
+            RunningProcessInfo(
+                pid: 1102,
+                ppid: 1101,
+                executablePath: "/Users/alice/Downloads/bazel-helper",
+                hasValidCodeSignature: false
+            ),
+        ]
+
+        var config = PolicyConfiguration.default
+        config.appBlocker.newAppGuardMode = .auditLearning
+        config.appBlocker.approvedAppIdentifiers = ["com.todesktop.230313mzl4w4u92"]
+
+        let enforcer = ProcessEnforcer(controller: controller, selfPID: 999, gracePeriod: 0)
+
+        let tick1 = enforcer.enforce(with: config, at: now)
+        #expect(tick1.sentSIGTERM.isEmpty)
+        #expect(tick1.sentSIGKILL.isEmpty)
+        #expect(tick1.terminatedEvents.isEmpty)
+        let dryEvent = tick1.dryRunAuditEvents.first
+        #expect(tick1.dryRunAuditEvents.count == 1)
+        #expect(dryEvent?.pid == 1102)
+        #expect(dryEvent?.wasDryRunAudit == true)
+        #expect(dryEvent?.canApproveFromQuarantine == true)
+        #expect(dryEvent?.parentDisplayName == "Cursor")
+        #expect(dryEvent?.parentAppGroupKey == "bundle:com.todesktop.230313mzl4w4u92")
+
+        // Second tick on same running PID emits 0 duplicate dry-run events
+        let tick2 = enforcer.enforce(with: config, at: now.addingTimeInterval(1))
+        #expect(tick2.sentSIGTERM.isEmpty)
+        #expect(tick2.dryRunAuditEvents.isEmpty)
+    }
 }

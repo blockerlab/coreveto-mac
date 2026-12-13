@@ -230,6 +230,7 @@ public actor DaemonStateActor {
         applyAdminPrivilegeSyncReport(report.adminPrivilegeSync, at: now)
         applyResourceProtectorSyncReport(report.resourceProtectorSync, at: now)
         applyCaptivePortalReport(report)
+        recordProcessEnforcementOutcome(report.processOutcome, at: now)
         if !engine.isUninstallAuthorized {
             let watchedURLs = await coordinator.watchedSystemFileURLs(for: engine.configuration, at: now)
             fileTamperWatcher?.updateWatchedPaths(watchedURLs)
@@ -421,6 +422,7 @@ public actor DaemonStateActor {
         applyAdminPrivilegeSyncReport(report.adminPrivilegeSync, at: now)
         applyResourceProtectorSyncReport(report.resourceProtectorSync, at: now)
         applyCaptivePortalReport(report)
+        recordProcessEnforcementOutcome(report.processOutcome, at: now)
         return result
     }
 
@@ -473,7 +475,13 @@ public actor DaemonStateActor {
             settingsGuardContext: settingsGuardContext(at: now),
             at: now
         )
-        if !outcome.terminatedEvents.isEmpty {
+        recordProcessEnforcementOutcome(outcome, at: now)
+        checkLaunchAgentWatchdogIfNeeded(at: now)
+        ensureBackgroundServicesEnabledIfNeeded(at: now)
+    }
+
+    private func recordProcessEnforcementOutcome(_ outcome: ProcessEnforcementOutcome, at now: Date) {
+        if !outcome.terminatedEvents.isEmpty || !outcome.dryRunAuditEvents.isEmpty {
             for ev in outcome.terminatedEvents {
                 let reasonText: String
                 if ev.isTamperEvent {
@@ -498,6 +506,11 @@ public actor DaemonStateActor {
                         canApproveFromQuarantine: ev.canApproveFromQuarantine
                     )
                 )
+                engine.recordInboxEntry(buildInboxEntry(from: ev, reasonText: reasonText, at: now), at: now)
+            }
+            for ev in outcome.dryRunAuditEvents {
+                let reasonText = "Would block '\(ev.displayName)' under Smart Quarantine (currently in Audit Learning)."
+                engine.recordInboxEntry(buildInboxEntry(from: ev, reasonText: reasonText, at: now), at: now)
             }
             try? persistCurrentState()
         } else if !outcome.terminatedDescriptions.isEmpty {
@@ -518,8 +531,6 @@ public actor DaemonStateActor {
             }
             try? persistCurrentState()
         }
-        checkLaunchAgentWatchdogIfNeeded(at: now)
-        ensureBackgroundServicesEnabledIfNeeded(at: now)
     }
 
     private func checkClockTamperAndPrune() -> Date {
@@ -1082,6 +1093,7 @@ public actor DaemonStateActor {
             self.applyAdminPrivilegeSyncReport(report.adminPrivilegeSync, at: reconcileAt)
             self.applyResourceProtectorSyncReport(report.resourceProtectorSync, at: reconcileAt)
             self.applyCaptivePortalReport(report)
+            self.recordProcessEnforcementOutcome(report.processOutcome, at: reconcileAt)
             if !uninstallAuthorized {
                 let watchedURLs = await coordinator.watchedSystemFileURLs(for: config, at: reconcileAt)
                 watcher?.updateWatchedPaths(watchedURLs)
@@ -1128,6 +1140,92 @@ public actor DaemonStateActor {
             try? persistCurrentState()
         }
         return granted
+    }
+
+    private func buildInboxEntry(
+        from ev: TerminatedProcessEvent,
+        reasonText: String,
+        at now: Date
+    ) -> BlockedOrQuarantinedAppEntry {
+        var effectiveSigningID = ev.verifiedIdentifier
+        var effectiveTeamID = ev.teamIdentifier
+        var effectiveCDHash = ev.cdHashHex
+        var effectiveValidSig = ev.isValidCodeSignature
+        var effectiveTrustedSig = ev.isTrustedSigningAuthority
+        var effectiveAdHoc = ev.isAdHocSignature
+
+        let resolvedPath: String
+        if FileManager.default.fileExists(atPath: ev.executablePath) {
+            let resolved = URL(fileURLWithPath: ev.executablePath, isDirectory: false).resolvingSymlinksInPath().path
+            resolvedPath = resolved.isEmpty ? ev.executablePath : resolved
+            if !ev.executablePath.contains(".app/") && !effectiveValidSig {
+                let details = AppBundleInspector.inspectCodeSignatureDetails(at: URL(fileURLWithPath: resolvedPath, isDirectory: false))
+                if details.isValid {
+                    effectiveValidSig = true
+                    effectiveTrustedSig = !details.isAdHocSignature
+                    effectiveAdHoc = details.isAdHocSignature
+                    effectiveSigningID = details.signingIdentifier ?? effectiveSigningID
+                    effectiveTeamID = details.teamIdentifier ?? effectiveTeamID
+                    effectiveCDHash = details.cdHashHex ?? effectiveCDHash
+                }
+            }
+        } else {
+            resolvedPath = ev.executablePath
+        }
+
+        let installFolderRoot = AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: resolvedPath)
+        let canTrustFolder = installFolderRoot != nil
+        let groupKey = AppGroupKeyBuilder.computeGroupKey(
+            executablePath: resolvedPath,
+            signingIdentifier: effectiveSigningID,
+            bundleIdentifier: ev.verifiedIdentifier,
+            isValidCodeSignature: effectiveValidSig,
+            isTrustedSigningAuthority: effectiveTrustedSig
+        )
+        let requiresMegaWarning = AppGroupKeyBuilder.isMegaPublisher(
+            teamIdentifier: effectiveTeamID,
+            signingIdentifier: effectiveSigningID
+        )
+        let badge: String
+        if ev.wasDryRunAudit {
+            badge = "Would Block · Learning"
+        } else if ev.canApproveFromQuarantine {
+            badge = "Quarantined"
+        } else if ev.isTamperEvent {
+            badge = "Anti-Tamper Block"
+        } else {
+            badge = ev.reasonTag
+        }
+
+        return BlockedOrQuarantinedAppEntry(
+            groupKey: groupKey,
+            displayName: ev.displayName,
+            reasonTag: ev.reasonTag,
+            ruleBadge: badge,
+            ruleExplanation: reasonText,
+            wasDryRunAudit: ev.wasDryRunAudit,
+            isReversibleViaAllow: ev.canApproveFromQuarantine,
+            isBrowserOrWebEngine: ev.isBrowserOrWebEngine,
+            deepLinkTab: ev.deepLinkTab,
+            sampleExecutablePath: resolvedPath,
+            helperExecutablePaths: resolvedPath != ev.executablePath ? [ev.executablePath] : [],
+            parentAppGroupKey: ev.parentAppGroupKey,
+            parentDisplayName: ev.parentDisplayName,
+            bundleIdentifier: ev.verifiedIdentifier,
+            signingIdentifier: effectiveSigningID,
+            teamIdentifier: effectiveTeamID,
+            cdHashHex: effectiveCDHash,
+            isValidCodeSignature: effectiveValidSig,
+            isTrustedSigningAuthority: effectiveTrustedSig,
+            isAdHocSignature: effectiveAdHoc,
+            hitCount: 1,
+            firstSeenAt: now,
+            lastSeenAt: now,
+            readyToAllowAt: now,
+            canTrustInstallFolder: canTrustFolder,
+            installFolderRoot: installFolderRoot,
+            requiresMegaPublisherWarning: requiresMegaWarning
+        )
     }
 
     private func makeSnapshot(

@@ -17,6 +17,30 @@ struct DashboardView: View {
                     permissionsChecklistCard
                 }
 
+                if let learningStatus = viewModel.auditLearningStatusText() {
+                    GroupBox {
+                        HStack(spacing: 12) {
+                            Image(systemName: "sparkles.rectangle.stack")
+                                .font(.title3)
+                                .foregroundStyle(.blue)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(learningStatus)
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Unapproved apps and developer tools are logged cleanly in the Unified App Inbox for 1-click review.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Review Inbox") {
+                                viewModel.selectedTab = .appBlocker
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
                     StatusCard(
                         title: "Cooldown & Anti-Tampering",

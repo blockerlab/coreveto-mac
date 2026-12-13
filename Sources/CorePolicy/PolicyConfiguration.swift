@@ -417,6 +417,8 @@ public enum NonBrowserKeywordAction: String, Codable, Equatable, Hashable, Senda
 public enum NewAppGuardMode: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
     /// Any app not explicitly blocked may launch.
     case off
+    /// Dry-run learning mode: logs unapproved apps & dev tools to the Inbox without terminating them.
+    case auditLearning
     /// Blocks new/unlisted apps until explicitly approved after waiting out the Cooldown Delay.
     case delayBeforeLaunch
     /// Completely locks out all new/unlisted apps until New App Guard is stepped down via cooldown.
@@ -426,6 +428,8 @@ public enum NewAppGuardMode: String, Codable, Equatable, Hashable, Sendable, Cas
         switch self {
         case .off:
             return "Off"
+        case .auditLearning:
+            return "Audit Learning (Dry-Run Inbox)"
         case .delayBeforeLaunch:
             return "Smart Quarantine (Cooldown Before Launch)"
         case .lockCompletely:
@@ -437,6 +441,8 @@ public enum NewAppGuardMode: String, Codable, Equatable, Hashable, Sendable, Cas
         switch self {
         case .off:
             return "Newly installed apps can launch immediately unless blocked by name or browser rules."
+        case .auditLearning:
+            return "Logs unapproved apps and developer tools to the Unified Inbox without killing them. Zero-delay approval while learning."
         case .delayBeforeLaunch:
             return "Unapproved apps and DMGs are blocked until approved after waiting out your Cooldown Delay."
         case .lockCompletely:
@@ -447,8 +453,9 @@ public enum NewAppGuardMode: String, Codable, Equatable, Hashable, Sendable, Cas
     public var strictnessRank: Int {
         switch self {
         case .off: return 0
-        case .delayBeforeLaunch: return 1
-        case .lockCompletely: return 2
+        case .auditLearning: return 1
+        case .delayBeforeLaunch: return 2
+        case .lockCompletely: return 3
         }
     }
 }
@@ -1157,6 +1164,9 @@ public struct AppBlockerPolicy: Codable, Equatable, Sendable {
     public var dailySchedule: DailyScheduleWindow
     public var newAppGuardMode: NewAppGuardMode
     public var approvedAppIdentifiers: Set<String>
+    public var appTrustRules: [AppTrustRule]
+    public var auditLearningWindowPreset: AuditLearningWindowPreset
+    public var auditLearningEndsAt: Date?
     public var dailyAllowance: DailyAllowanceConfig
     public var activeAllowanceLease: TemporaryAllowanceLease
 
@@ -1168,6 +1178,9 @@ public struct AppBlockerPolicy: Codable, Equatable, Sendable {
         dailySchedule: DailyScheduleWindow = DailyScheduleWindow(),
         newAppGuardMode: NewAppGuardMode = .off,
         approvedAppIdentifiers: Set<String> = [],
+        appTrustRules: [AppTrustRule] = [],
+        auditLearningWindowPreset: AuditLearningWindowPreset = .hours72,
+        auditLearningEndsAt: Date? = nil,
         dailyAllowance: DailyAllowanceConfig = DailyAllowanceConfig(),
         activeAllowanceLease: TemporaryAllowanceLease = TemporaryAllowanceLease()
     ) {
@@ -1178,6 +1191,9 @@ public struct AppBlockerPolicy: Codable, Equatable, Sendable {
         self.dailySchedule = dailySchedule
         self.newAppGuardMode = newAppGuardMode
         self.approvedAppIdentifiers = approvedAppIdentifiers
+        self.appTrustRules = appTrustRules
+        self.auditLearningWindowPreset = auditLearningWindowPreset
+        self.auditLearningEndsAt = auditLearningEndsAt
         self.dailyAllowance = dailyAllowance
         self.activeAllowanceLease = activeAllowanceLease
     }
@@ -1191,6 +1207,9 @@ public struct AppBlockerPolicy: Codable, Equatable, Sendable {
         self.dailySchedule = try c.decode(DailyScheduleWindow.self, forKey: .dailySchedule)
         self.newAppGuardMode = try c.decode(NewAppGuardMode.self, forKey: .newAppGuardMode)
         self.approvedAppIdentifiers = try c.decode(Set<String>.self, forKey: .approvedAppIdentifiers)
+        self.appTrustRules = try c.decodeIfPresent([AppTrustRule].self, forKey: .appTrustRules) ?? []
+        self.auditLearningWindowPreset = try c.decodeIfPresent(AuditLearningWindowPreset.self, forKey: .auditLearningWindowPreset) ?? .hours72
+        self.auditLearningEndsAt = try c.decodeIfPresent(Date.self, forKey: .auditLearningEndsAt)
         self.dailyAllowance = try c.decodeIfPresent(DailyAllowanceConfig.self, forKey: .dailyAllowance) ?? DailyAllowanceConfig()
         self.activeAllowanceLease = try c.decodeIfPresent(TemporaryAllowanceLease.self, forKey: .activeAllowanceLease) ?? TemporaryAllowanceLease()
     }

@@ -4,6 +4,7 @@ import Foundation
 
 public struct RunningProcessInfo: Equatable, Sendable {
     public let pid: pid_t
+    public let ppid: pid_t
     public let executablePath: String
     public let normalizedExecutablePathLower: String
     public let processName: String
@@ -11,8 +12,11 @@ public struct RunningProcessInfo: Equatable, Sendable {
     public let bundleDisplayName: String?
     public let bundleIdentifier: String?
     public let signingIdentifier: String?
+    public let teamIdentifier: String?
+    public let cdHashHex: String?
     public let hasValidCodeSignature: Bool
     public let hasTrustedSigningAuthority: Bool?
+    public let isAdHocSignature: Bool
     public let declaresHTTPHandler: Bool
     public let hasEmbeddedWebEngine: Bool
     public let isIOSAppWrapper: Bool
@@ -23,19 +27,24 @@ public struct RunningProcessInfo: Equatable, Sendable {
 
     public init(
         pid: pid_t,
+        ppid: pid_t = 0,
         executablePath: String,
         processName: String? = nil,
         bundleName: String? = nil,
         bundleDisplayName: String? = nil,
         bundleIdentifier: String? = nil,
         signingIdentifier: String? = nil,
+        teamIdentifier: String? = nil,
+        cdHashHex: String? = nil,
         hasValidCodeSignature: Bool = true,
         hasTrustedSigningAuthority: Bool? = nil,
+        isAdHocSignature: Bool = false,
         declaresHTTPHandler: Bool = false,
         hasEmbeddedWebEngine: Bool = false,
         isIOSAppWrapper: Bool = false
     ) {
         self.pid = pid
+        self.ppid = ppid
         self.executablePath = executablePath
         self.normalizedExecutablePathLower = AppBundleInspector.normalizeLexicalPath(executablePath).lowercased()
         self.processName = processName ?? (executablePath.split(separator: "/").last.map(String.init) ?? executablePath)
@@ -43,8 +52,11 @@ public struct RunningProcessInfo: Equatable, Sendable {
         self.bundleDisplayName = bundleDisplayName
         self.bundleIdentifier = bundleIdentifier
         self.signingIdentifier = signingIdentifier
+        self.teamIdentifier = teamIdentifier
+        self.cdHashHex = cdHashHex
         self.hasValidCodeSignature = hasValidCodeSignature
         self.hasTrustedSigningAuthority = hasTrustedSigningAuthority
+        self.isAdHocSignature = isAdHocSignature
         self.declaresHTTPHandler = declaresHTTPHandler
         self.hasEmbeddedWebEngine = hasEmbeddedWebEngine
         self.isIOSAppWrapper = isIOSAppWrapper
@@ -70,6 +82,7 @@ public protocol ProcessControlling: Sendable {
 public final class DarwinProcessController: ProcessControlling, @unchecked Sendable {
     private struct KernelProcessKey: Hashable {
         let pid: pid_t
+        let ppid: pid_t
         let startSec: UInt64
         let startUsec: UInt64
         let comm: String
@@ -162,7 +175,12 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                         passBundleCache: &passBundleCache,
                         activeBundleStamps: &activeBundleStamps
                     )
-                    let updatedInfo = Self.makeProcessInfo(pid: kernelKey.pid, path: currentPath, inspection: inspection)
+                    let updatedInfo = Self.makeProcessInfo(
+                        pid: kernelKey.pid,
+                        ppid: kernelKey.ppid,
+                        path: currentPath,
+                        inspection: inspection
+                    )
                     lock.lock()
                     cachedProcesses[kernelKey] = CachedProcessEntry(info: updatedInfo, lastPathVerifiedUptime: uptimeNow)
                     lock.unlock()
@@ -189,7 +207,12 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                 passBundleCache: &passBundleCache,
                 activeBundleStamps: &activeBundleStamps
             )
-            let info = Self.makeProcessInfo(pid: kernelKey.pid, path: path, inspection: inspection)
+            let info = Self.makeProcessInfo(
+                pid: kernelKey.pid,
+                ppid: kernelKey.ppid,
+                path: path,
+                inspection: inspection
+            )
             lock.lock()
             cachedProcesses[kernelKey] = CachedProcessEntry(info: info, lastPathVerifiedUptime: uptimeNow)
             lock.unlock()
@@ -250,6 +273,7 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                     keys.append(
                         KernelProcessKey(
                             pid: pid,
+                            ppid: kp.kp_eproc.e_ppid,
                             startSec: UInt64(kp.kp_proc.p_starttime.tv_sec),
                             startUsec: UInt64(kp.kp_proc.p_starttime.tv_usec),
                             comm: comm,
@@ -278,18 +302,23 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
 
     private static func makeProcessInfo(
         pid: pid_t,
+        ppid: pid_t = 0,
         path: String,
         inspection: AppBundleInspector.BundleInspection?
     ) -> RunningProcessInfo {
         RunningProcessInfo(
             pid: pid,
+            ppid: ppid,
             executablePath: path,
             bundleName: inspection?.bundleName,
             bundleDisplayName: inspection?.bundleDisplayName,
             bundleIdentifier: inspection?.bundleIdentifier,
             signingIdentifier: inspection?.signingIdentifier,
+            teamIdentifier: inspection?.teamIdentifier,
+            cdHashHex: inspection?.cdHashHex,
             hasValidCodeSignature: inspection?.hasValidCodeSignature ?? false,
             hasTrustedSigningAuthority: inspection?.hasTrustedSigningAuthority ?? false,
+            isAdHocSignature: inspection?.isAdHocSignature ?? false,
             declaresHTTPHandler: inspection?.declaresHTTPHandler ?? false,
             hasEmbeddedWebEngine: inspection?.hasEmbeddedWebEngine ?? false,
             isIOSAppWrapper: inspection?.isIOSAppWrapper ?? false
@@ -327,6 +356,7 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
             )
             let startSec = bsdLen > 0 ? bsdInfo.pbi_start_tvsec : 0
             let startUsec = bsdLen > 0 ? bsdInfo.pbi_start_tvusec : 0
+            let ppid = bsdLen > 0 ? pid_t(bsdInfo.pbi_ppid) : 0
 
             guard let path = Self.readProcessPath(pid: pid, buffer: &pathBuffer) else { continue }
             let cacheKey = ProcessLifetimeKey(
@@ -342,7 +372,7 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                 passBundleCache: &passBundleCache,
                 activeBundleStamps: &activeBundleStamps
             )
-            results.append(Self.makeProcessInfo(pid: pid, path: path, inspection: inspection))
+            results.append(Self.makeProcessInfo(pid: pid, ppid: ppid, path: path, inspection: inspection))
         }
 
         lock.lock()
@@ -461,6 +491,15 @@ public struct TerminatedProcessEvent: Equatable, Sendable {
     public let isTamperEvent: Bool
     public let isBrowserOrWebEngine: Bool
     public let canApproveFromQuarantine: Bool
+    public let wasDryRunAudit: Bool
+    public let teamIdentifier: String?
+    public let cdHashHex: String?
+    public let isValidCodeSignature: Bool
+    public let isTrustedSigningAuthority: Bool
+    public let isAdHocSignature: Bool
+    public let parentDisplayName: String?
+    public let parentAppGroupKey: String?
+    public let deepLinkTab: String?
 
     public init(
         pid: pid_t,
@@ -470,7 +509,16 @@ public struct TerminatedProcessEvent: Equatable, Sendable {
         reasonTag: String,
         isTamperEvent: Bool,
         isBrowserOrWebEngine: Bool,
-        canApproveFromQuarantine: Bool
+        canApproveFromQuarantine: Bool,
+        wasDryRunAudit: Bool = false,
+        teamIdentifier: String? = nil,
+        cdHashHex: String? = nil,
+        isValidCodeSignature: Bool = false,
+        isTrustedSigningAuthority: Bool = false,
+        isAdHocSignature: Bool = false,
+        parentDisplayName: String? = nil,
+        parentAppGroupKey: String? = nil,
+        deepLinkTab: String? = nil
     ) {
         self.pid = pid
         self.displayName = displayName
@@ -480,6 +528,15 @@ public struct TerminatedProcessEvent: Equatable, Sendable {
         self.isTamperEvent = isTamperEvent
         self.isBrowserOrWebEngine = isBrowserOrWebEngine
         self.canApproveFromQuarantine = canApproveFromQuarantine
+        self.wasDryRunAudit = wasDryRunAudit
+        self.teamIdentifier = teamIdentifier
+        self.cdHashHex = cdHashHex
+        self.isValidCodeSignature = isValidCodeSignature
+        self.isTrustedSigningAuthority = isTrustedSigningAuthority
+        self.isAdHocSignature = isAdHocSignature
+        self.parentDisplayName = parentDisplayName
+        self.parentAppGroupKey = parentAppGroupKey
+        self.deepLinkTab = deepLinkTab
     }
 }
 
@@ -488,17 +545,20 @@ public struct ProcessEnforcementOutcome: Equatable, Sendable {
     public let sentSIGKILL: [pid_t]
     public let terminatedDescriptions: [String]
     public let terminatedEvents: [TerminatedProcessEvent]
+    public let dryRunAuditEvents: [TerminatedProcessEvent]
 
     public init(
         sentSIGTERM: [pid_t],
         sentSIGKILL: [pid_t],
         terminatedDescriptions: [String] = [],
-        terminatedEvents: [TerminatedProcessEvent] = []
+        terminatedEvents: [TerminatedProcessEvent] = [],
+        dryRunAuditEvents: [TerminatedProcessEvent] = []
     ) {
         self.sentSIGTERM = sentSIGTERM
         self.sentSIGKILL = sentSIGKILL
         self.terminatedDescriptions = terminatedDescriptions
         self.terminatedEvents = terminatedEvents
+        self.dryRunAuditEvents = dryRunAuditEvents
     }
 }
 
@@ -669,6 +729,15 @@ public final class ProcessEnforcer: @unchecked Sendable {
     private static let compiledAntiTamperTargets = CompiledTargetSet(targets: antiTamperAppTargets)
     private static let compiledVPNAndProxyTargets = CompiledTargetSet(targets: vpnAndProxyAppTargets)
 
+    private struct CompiledTrustRule: Sendable {
+        let scope: AppTrustScope
+        let valueLower: String
+        let valueUpper: String
+        let isSafeInstallFolder: Bool
+        let overridesEmbeddedWebEngine: Bool
+        let overridesNewAppGuard: Bool
+    }
+
     private struct CompiledRuleCacheKey: Equatable {
         let remoteRevisionID: String
         let blockedBrowserNames: Set<String>
@@ -679,6 +748,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let blockEmbeddedWebViewApps: Bool
         let newAppGuardMode: NewAppGuardMode
         let approvedAppIdentifiers: Set<String>
+        let appTrustRules: [AppTrustRule]
         let alwaysBlockedAppIdentifiers: Set<String>
         let mixedServiceBlockedAppTokens: Set<String>
         let focusActive: Bool
@@ -703,10 +773,16 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let alwaysApps: CompiledTargetSet
         let focusApps: CompiledTargetSet
         let normalizedApproved: Set<String>
+        let trustRules: [CompiledTrustRule]
         let normalizedTrustedScannerApps: Set<String>
         let allowedManagedBrowserIDs: Set<String>
         let normalizedBlockedSettingsItems: Set<String>
         let keywordMatcher: CompiledKeywordMatcher?
+    }
+
+    private struct DryRunProcessKey: Hashable {
+        let pid: pid_t
+        let executablePath: String
     }
 
     private struct EvaluationContextKey: Equatable {
@@ -724,6 +800,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let bundleDisplayName: String?
         let bundleIdentifier: String?
         let signingIdentifier: String?
+        let teamIdentifier: String?
+        let cdHashHex: String?
         let hasValidCodeSignature: Bool
         let hasTrustedSigningAuthorityEffective: Bool
         let declaresHTTPHandler: Bool
@@ -738,6 +816,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
             self.bundleDisplayName = proc.bundleDisplayName
             self.bundleIdentifier = proc.bundleIdentifier
             self.signingIdentifier = proc.signingIdentifier
+            self.teamIdentifier = proc.teamIdentifier
+            self.cdHashHex = proc.cdHashHex
             self.hasValidCodeSignature = proc.hasValidCodeSignature
             self.hasTrustedSigningAuthorityEffective = proc.hasTrustedSigningAuthorityEffective
             self.declaresHTTPHandler = proc.declaresHTTPHandler
@@ -752,6 +832,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
     private let tamperGracePeriod: TimeInterval
     private let lock = NSLock()
     private var pendingGraceSince: [pid_t: Date] = [:]
+    private var auditedDryRunKeys: Set<DryRunProcessKey> = []
     private var cachedCompiledRuleKey: CompiledRuleCacheKey?
     private var cachedCompiledRuleSet: CompiledRuleSet?
     private var cachedEvalContextKey: EvaluationContextKey?
@@ -837,6 +918,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
         else {
             lock.lock()
             pendingGraceSince.removeAll()
+            auditedDryRunKeys.removeAll()
             cachedEvalContextKey = nil
             cleanProcessCache.removeAll()
             lock.unlock()
@@ -855,6 +937,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
             blockEmbeddedWebViewApps: config.browserHardening.blockEmbeddedWebViewApps,
             newAppGuardMode: config.appBlocker.newAppGuardMode,
             approvedAppIdentifiers: config.appBlocker.approvedAppIdentifiers,
+            appTrustRules: config.appBlocker.appTrustRules,
             alwaysBlockedAppIdentifiers: config.appBlocker.alwaysBlockedAppIdentifiers,
             mixedServiceBlockedAppTokens: config.webFilter.mixedServiceBlockedAppTokens,
             focusActive: focusActive,
@@ -885,6 +968,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
 
         let compiledRules: CompiledRuleSet
         var localCleanCache: Set<CleanProcessKey>
+        var localDryRunKeys: Set<DryRunProcessKey>
         let pendingGracePIDs: Set<pid_t>
         lock.lock()
         let existingCompiled = (cachedCompiledRuleKey == ruleKey) ? cachedCompiledRuleSet : nil
@@ -892,6 +976,11 @@ public final class ProcessEnforcer: @unchecked Sendable {
             localCleanCache = cleanProcessCache
         } else {
             localCleanCache = []
+        }
+        if config.appBlocker.newAppGuardMode == .auditLearning && existingCompiled != nil {
+            localDryRunKeys = auditedDryRunKeys
+        } else {
+            localDryRunKeys = []
         }
         pendingGracePIDs = Set(pendingGraceSince.keys)
         lock.unlock()
@@ -911,12 +1000,28 @@ public final class ProcessEnforcer: @unchecked Sendable {
             } else {
                 keywordMatcher = nil
             }
+            let sortedTrustRules: [CompiledTrustRule] = config.appBlocker.appTrustRules
+                .sorted { $0.scope.precedenceRank < $1.scope.precedenceRank }
+                .map { rule in
+                    let normalized = rule.scope == .installFolder || rule.scope == .exactBinary
+                        ? AppGroupKeyBuilder.normalizeLexicalPath(rule.value)
+                        : rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return CompiledTrustRule(
+                        scope: rule.scope,
+                        valueLower: normalized.lowercased(),
+                        valueUpper: normalized.uppercased(),
+                        isSafeInstallFolder: rule.scope == .installFolder && AppGroupKeyBuilder.isSafeInstallFolderRuleValue(normalized),
+                        overridesEmbeddedWebEngine: rule.overridesEmbeddedWebEngine,
+                        overridesNewAppGuard: rule.overridesNewAppGuard
+                    )
+                }
             compiledRules = CompiledRuleSet(
                 protection: CompiledProtectionSet(config: config),
                 browsers: blockBrowsers ? CompiledTargetSet(targets: Set(combinedBrowserTargets)) : CompiledTargetSet(targets: []),
                 alwaysApps: blockAlwaysApps ? CompiledTargetSet(targets: alwaysApps) : CompiledTargetSet(targets: []),
                 focusApps: blockFocusApps ? CompiledTargetSet(targets: effectiveApps) : CompiledTargetSet(targets: []),
                 normalizedApproved: Set(config.appBlocker.approvedAppIdentifiers.map { $0.lowercased() }),
+                trustRules: sortedTrustRules,
                 normalizedTrustedScannerApps: Set(config.webFilter.trustedScannerAppBundleIdentifiers.map { $0.lowercased() }),
                 allowedManagedBrowserIDs: Set(config.browserHardening.allowedManagedBrowserBundleIdentifiers.map { $0.lowercased() }),
                 normalizedBlockedSettingsItems: Set(config.shields.blockedSettingsItems.map(ShieldProtectionPolicy.normalizeSettingsItem)),
@@ -933,26 +1038,37 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let compiledAlwaysApps = compiledRules.alwaysApps
         let compiledApps = compiledRules.focusApps
         let normalizedApproved = compiledRules.normalizedApproved
+        let compiledTrustRules = compiledRules.trustRules
         let normalizedTrustedScannerApps = compiledRules.normalizedTrustedScannerApps
         let safeAppleAppIDs = WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers
         let allManagedBrowserIDs = Self.allManagedBrowserIDsLower
         let allowedManagedBrowserIDs = compiledRules.allowedManagedBrowserIDs
         let normalizedBlockedSettingsItems = compiledRules.normalizedBlockedSettingsItems
         let compiledKeywordMatcher = compiledRules.keywordMatcher
+        let isAuditLearningMode = config.appBlocker.newAppGuardMode == .auditLearning
 
         var matchedPIDs = Set<pid_t>()
         var activeCleanKeys = Set<CleanProcessKey>()
+        var activeDryRunKeys = Set<DryRunProcessKey>()
         activeCleanKeys.reserveCapacity(running.count)
         var sentSIGTERM: [pid_t] = []
         var sentSIGKILL: [pid_t] = []
         var terminatedDescriptions: [String] = []
         var terminatedEvents: [TerminatedProcessEvent] = []
+        var dryRunAuditEvents: [TerminatedProcessEvent] = []
+        var lazyProcByPID: [pid_t: RunningProcessInfo]?
 
         for proc in running {
             let cleanKey = CleanProcessKey(proc)
             let hasPendingGrace = pendingGracePIDs.contains(proc.pid)
             if !hasPendingGrace && localCleanCache.contains(cleanKey) {
                 activeCleanKeys.insert(cleanKey)
+                if isAuditLearningMode {
+                    let dryKey = DryRunProcessKey(pid: proc.pid, executablePath: proc.executablePath)
+                    if localDryRunKeys.contains(dryKey) {
+                        activeDryRunKeys.insert(dryKey)
+                    }
+                }
                 continue
             }
 
@@ -980,8 +1096,14 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 && !proc.hasEmbeddedWebEngine
                 && !normalizedExecutablePath.isEmpty
                 && normalizedApproved.contains(normalizedExecutablePath)
-            let isApprovedApp = (proc.hasValidCodeSignature && hasTrustedSig && Self.matchesVerifiedIdentity(process: proc, targets: normalizedApproved))
+            let isApprovedLegacyApp = (proc.hasValidCodeSignature && hasTrustedSig && Self.matchesVerifiedIdentity(process: proc, targets: normalizedApproved))
                 || isApprovedStandaloneBinary
+            let trustEval = Self.evaluateTrustRules(
+                for: proc,
+                rules: compiledTrustRules,
+                hasTrustedSig: hasTrustedSig,
+                legacyApproved: isApprovedLegacyApp
+            )
             let isTrustedScannerApp = proc.hasValidCodeSignature && hasTrustedSig && Self.matchesVerifiedIdentity(process: proc, targets: normalizedTrustedScannerApps)
             let isSafeAppleApp = config.webFilter.autoTrustSafeAppleApps
                 && proc.hasValidCodeSignature
@@ -1021,14 +1143,14 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 && proc.hasEmbeddedWebEngine
                 && !isAllowedManagedBrowser
                 && !isSystemLocation
-                && !isApprovedApp
+                && !trustEval.allowsEmbeddedWebEngine
                 && !underAllowanceBreak
             let hitNewAppGuard = newAppGuard
                 && (proc.isInsideAppBundle || isTransientLocation)
                 && !isSystemLocation
                 && !isAllowedManagedBrowser
                 && !isSafari
-                && !isApprovedApp
+                && !trustEval.allowsNewAppGuard
             let hitAlwaysApp = blockAlwaysApps && !underAllowanceBreak && Self.matches(process: proc, compiled: compiledAlwaysApps)
             let hitFocusApp = blockFocusApps && !underAllowanceBreak && Self.matches(process: proc, compiled: compiledApps)
             let hitTamperTool = blockAntiTamperTools && Self.matches(process: proc, compiled: Self.compiledAntiTamperTargets)
@@ -1045,19 +1167,20 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 !isTrustedScannerApp && !isSafeAppleApp && !isSystemLocation && Self.matchesCompiledKeyword(matcher, process: proc)
             } ?? false
 
-            guard hitUnmanagedList
+            let anyHardOrEnforcedBlock = hitUnmanagedList
                 || hitDisallowedManagedBrowser
                 || hitSafariBlock
                 || hitHeuristicBrowser
                 || hitEmbeddedWeb
-                || hitNewAppGuard
                 || hitAlwaysApp
                 || hitFocusApp
                 || hitTamperTool
                 || hitVPNOrProxy
                 || hitSettingsExtensionPane != nil
                 || hitKeyword
-            else {
+            let isPureLearningAuditHit = isAuditLearningMode && hitNewAppGuard && !anyHardOrEnforcedBlock
+
+            guard anyHardOrEnforcedBlock || hitNewAppGuard else {
                 if !hasPendingGrace {
                     localCleanCache.insert(cleanKey)
                     activeCleanKeys.insert(cleanKey)
@@ -1065,29 +1188,38 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 continue
             }
 
-            matchedPIDs.insert(proc.pid)
-
             let reasonTag: String
+            let deepLinkTab: String
             if let lockedPane = hitSettingsExtensionPane {
                 reasonTag = "Locked Settings Extension: \(lockedPane)"
+                deepLinkTab = "screenTimeLocks"
             } else if hitDisallowedManagedBrowser {
                 reasonTag = "Disallowed Managed Browser (Single-Browser / Allowed Browsers policy)"
+                deepLinkTab = "browserHardening"
             } else if hitUnmanagedList || hitHeuristicBrowser || hitSafariBlock {
                 reasonTag = "Unmanaged Browser Watchdog"
+                deepLinkTab = "browserHardening"
             } else if hitTamperTool {
                 reasonTag = "Anti-Tamper Shield"
+                deepLinkTab = "cooldownShield"
             } else if hitVPNOrProxy {
                 reasonTag = "VPN & Proxy Bypass Shield"
+                deepLinkTab = "cooldownShield"
             } else if hitAlwaysApp {
                 reasonTag = "24/7 App Block"
+                deepLinkTab = "appBlocker"
             } else if hitFocusApp {
                 reasonTag = "Focus App Block"
+                deepLinkTab = "focusSchedules"
             } else if hitEmbeddedWeb {
                 reasonTag = "Unapproved Embedded Web Engine"
+                deepLinkTab = "browserHardening"
             } else if hitNewAppGuard {
-                reasonTag = "New-App Guard"
+                reasonTag = isPureLearningAuditHit ? "New-App Guard (Learning)" : "New-App Guard"
+                deepLinkTab = "appBlocker"
             } else {
                 reasonTag = "Process Keyword Filter"
+                deepLinkTab = "webFilter"
             }
             let displayName = proc.bundleDisplayName ?? proc.processName
             let verifiedIdentifier = proc.hasValidCodeSignature
@@ -1103,12 +1235,18 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 && !hitSafariBlock
                 && !hitUnmanagedList
                 && !hitHeuristicBrowser
-            let effectiveGrace = isTamperEvent
-                ? tamperGracePeriod
-                : gracePeriod
 
-            let makeEvent = {
-                TerminatedProcessEvent(
+            let makeEvent: () -> TerminatedProcessEvent = {
+                if lazyProcByPID == nil {
+                    var map: [pid_t: RunningProcessInfo] = [:]
+                    map.reserveCapacity(running.count)
+                    for item in running {
+                        map[item.pid] = item
+                    }
+                    lazyProcByPID = map
+                }
+                let parent = Self.resolveParentAttribution(for: proc, procByPID: lazyProcByPID ?? [:])
+                return TerminatedProcessEvent(
                     pid: proc.pid,
                     displayName: displayName,
                     verifiedIdentifier: verifiedIdentifier,
@@ -1116,9 +1254,35 @@ public final class ProcessEnforcer: @unchecked Sendable {
                     reasonTag: reasonTag,
                     isTamperEvent: isTamperEvent,
                     isBrowserOrWebEngine: isBrowserOrWebEngine,
-                    canApproveFromQuarantine: canApproveFromQuarantine
+                    canApproveFromQuarantine: canApproveFromQuarantine,
+                    wasDryRunAudit: isPureLearningAuditHit,
+                    teamIdentifier: proc.teamIdentifier,
+                    cdHashHex: proc.cdHashHex,
+                    isValidCodeSignature: proc.hasValidCodeSignature,
+                    isTrustedSigningAuthority: hasTrustedSig,
+                    isAdHocSignature: proc.isAdHocSignature,
+                    parentDisplayName: parent.name,
+                    parentAppGroupKey: parent.groupKey,
+                    deepLinkTab: deepLinkTab
                 )
             }
+
+            if isPureLearningAuditHit {
+                let dryKey = DryRunProcessKey(pid: proc.pid, executablePath: proc.executablePath)
+                activeDryRunKeys.insert(dryKey)
+                if !localDryRunKeys.contains(dryKey) {
+                    localDryRunKeys.insert(dryKey)
+                    dryRunAuditEvents.append(makeEvent())
+                }
+                localCleanCache.insert(cleanKey)
+                activeCleanKeys.insert(cleanKey)
+                continue
+            }
+
+            matchedPIDs.insert(proc.pid)
+            let effectiveGrace = isTamperEvent
+                ? tamperGracePeriod
+                : gracePeriod
 
             if effectiveGrace <= 0 {
                 lock.lock()
@@ -1164,6 +1328,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
 
         lock.lock()
         pendingGraceSince = pendingGraceSince.filter { matchedPIDs.contains($0.key) }
+        auditedDryRunKeys = isAuditLearningMode ? activeDryRunKeys : []
         cachedEvalContextKey = evalContextKey
         if localCleanCache.count > running.count * 2 + 64 {
             cleanProcessCache = activeCleanKeys
@@ -1176,8 +1341,78 @@ public final class ProcessEnforcer: @unchecked Sendable {
             sentSIGTERM: sentSIGTERM,
             sentSIGKILL: sentSIGKILL,
             terminatedDescriptions: terminatedDescriptions,
-            terminatedEvents: terminatedEvents
+            terminatedEvents: terminatedEvents,
+            dryRunAuditEvents: dryRunAuditEvents
         )
+    }
+
+    private static let shellProcessNamesLower: Set<String> = [
+        "zsh", "bash", "sh", "dash", "fish", "tcsh", "csh", "env", "sudo",
+    ]
+
+    private static func resolveParentAttribution(
+        for proc: RunningProcessInfo,
+        procByPID: [pid_t: RunningProcessInfo]
+    ) -> (name: String?, groupKey: String?) {
+        guard proc.ppid > 1, let directParent = procByPID[proc.ppid] else {
+            return (nil, nil)
+        }
+        var chosen = directParent
+        if shellProcessNamesLower.contains(directParent.processName.lowercased()),
+           directParent.ppid > 1,
+           let grandParent = procByPID[directParent.ppid],
+           grandParent.pid != proc.pid
+        {
+            chosen = grandParent
+        }
+        let name = chosen.bundleDisplayName ?? chosen.bundleName ?? chosen.processName
+        let groupKey = AppGroupKeyBuilder.computeGroupKey(
+            executablePath: chosen.executablePath,
+            signingIdentifier: chosen.signingIdentifier,
+            bundleIdentifier: chosen.bundleIdentifier,
+            isValidCodeSignature: chosen.hasValidCodeSignature,
+            isTrustedSigningAuthority: chosen.hasTrustedSigningAuthorityEffective
+        )
+        return (name, groupKey)
+    }
+
+    private static func evaluateTrustRules(
+        for proc: RunningProcessInfo,
+        rules: [CompiledTrustRule],
+        hasTrustedSig: Bool,
+        legacyApproved: Bool
+    ) -> (allowsNewAppGuard: Bool, allowsEmbeddedWebEngine: Bool) {
+        var allowsNewApp = legacyApproved
+        var allowsEmbeddedWeb = legacyApproved
+        for rule in rules {
+            let matched: Bool
+            switch rule.scope {
+            case .bundleOrSigningID:
+                guard proc.hasValidCodeSignature && hasTrustedSig else { continue }
+                let sidMatch = proc.signingIdentifier?.lowercased() == rule.valueLower
+                let bidMatch = proc.bundleIdentifier?.lowercased() == rule.valueLower
+                matched = sidMatch || bidMatch
+            case .installFolder:
+                guard rule.isSafeInstallFolder else { continue }
+                matched = proc.normalizedExecutablePathLower == rule.valueLower
+                    || proc.normalizedExecutablePathLower.hasPrefix(rule.valueLower + "/")
+            case .developerTeamID:
+                guard proc.hasValidCodeSignature && hasTrustedSig else { continue }
+                matched = proc.teamIdentifier?.uppercased() == rule.valueUpper
+            case .exactBinary:
+                if rule.valueLower.hasPrefix("cdhash:") {
+                    let expectedHash = String(rule.valueLower.dropFirst(7))
+                    matched = proc.hasValidCodeSignature && proc.cdHashHex?.lowercased() == expectedHash
+                } else {
+                    matched = proc.normalizedExecutablePathLower == rule.valueLower
+                }
+            }
+            if matched {
+                if rule.overridesNewAppGuard { allowsNewApp = true }
+                if rule.overridesEmbeddedWebEngine { allowsEmbeddedWeb = true }
+            }
+        }
+        return (allowsNewApp, allowsEmbeddedWeb)
     }
 
     private static let allManagedBrowserIDsLower = Set(

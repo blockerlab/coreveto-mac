@@ -125,6 +125,11 @@ public enum PolicyError: Error, Equatable, Sendable, LocalizedError {
     case invalidRemoteFeedURL(String)
     case protectedTargetCannotBeBlocked(String)
     case unsafeProtectedFolderPath(String)
+    case inboxEntryNotFound(String)
+    case inboxEntryNotReversible(String)
+    case unsafeInstallFolder(String)
+    case megaPublisherConfirmationRequired(String)
+    case invalidTrustScope(String)
 
     public var errorDescription: String? {
         switch self {
@@ -164,6 +169,16 @@ public enum PolicyError: Error, Equatable, Sendable, LocalizedError {
             return "'\(target)' is protected by CoreGuard or macOS (App Protector / core system service) and cannot be added to app blocklists."
         case let .unsafeProtectedFolderPath(path):
             return "'\(path)' cannot be locked directly because protecting system roots or an entire user home directory would break macOS. Choose a specific subfolder or .app bundle instead."
+        case let .inboxEntryNotFound(groupKey):
+            return "App Inbox entry '\(groupKey)' was not found."
+        case let .inboxEntryNotReversible(reason):
+            return "This block cannot be approved from the App Inbox: \(reason)"
+        case let .unsafeInstallFolder(path):
+            return "'\(path)' is a broad or shared location and cannot be trusted as an Install Folder rule."
+        case let .megaPublisherConfirmationRequired(publisher):
+            return "Confirm mega-publisher trust for '\(publisher)' before allowing all apps signed by this Team ID."
+        case let .invalidTrustScope(reason):
+            return reason
         }
     }
 }

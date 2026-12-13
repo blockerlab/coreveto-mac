@@ -33,8 +33,10 @@ public enum AppBundleInspector {
         public let bundleDisplayName: String?
         public let bundleIdentifier: String?
         public let signingIdentifier: String?
+        public let teamIdentifier: String?
         public let hasValidCodeSignature: Bool
         public let hasTrustedSigningAuthority: Bool
+        public let isAdHocSignature: Bool
         public let cdHashHex: String?
         public let declaresHTTPHandler: Bool
         public let hasEmbeddedWebEngine: Bool
@@ -45,8 +47,10 @@ public enum AppBundleInspector {
             bundleDisplayName: String?,
             bundleIdentifier: String?,
             signingIdentifier: String?,
+            teamIdentifier: String? = nil,
             hasValidCodeSignature: Bool,
             hasTrustedSigningAuthority: Bool? = nil,
+            isAdHocSignature: Bool = false,
             cdHashHex: String?,
             declaresHTTPHandler: Bool,
             hasEmbeddedWebEngine: Bool,
@@ -56,8 +60,10 @@ public enum AppBundleInspector {
             self.bundleDisplayName = bundleDisplayName
             self.bundleIdentifier = bundleIdentifier
             self.signingIdentifier = signingIdentifier
+            self.teamIdentifier = teamIdentifier
             self.hasValidCodeSignature = hasValidCodeSignature
             self.hasTrustedSigningAuthority = hasTrustedSigningAuthority ?? hasValidCodeSignature
+            self.isAdHocSignature = isAdHocSignature
             self.cdHashHex = cdHashHex
             self.declaresHTTPHandler = declaresHTTPHandler
             self.hasEmbeddedWebEngine = hasEmbeddedWebEngine
@@ -166,8 +172,10 @@ public enum AppBundleInspector {
             bundleDisplayName: displayName,
             bundleIdentifier: bundleID,
             signingIdentifier: signatureInfo.signingIdentifier,
+            teamIdentifier: signatureInfo.teamIdentifier,
             hasValidCodeSignature: signatureInfo.isValid,
             hasTrustedSigningAuthority: signatureInfo.isValid && !signatureInfo.isAdHocSignature,
+            isAdHocSignature: signatureInfo.isAdHocSignature,
             cdHashHex: signatureInfo.cdHashHex,
             declaresHTTPHandler: declaresHTTP,
             hasEmbeddedWebEngine: hasEmbeddedEngine,
@@ -413,27 +421,7 @@ public enum AppBundleInspector {
 
     /// Normalizes `.` and `..` segments and redundant slashes lexically without touching the filesystem (`stat`).
     public static func normalizeLexicalPath(_ path: String) -> String {
-        guard !path.isEmpty else { return "" }
-        let isAbsolute = path.hasPrefix("/")
-        var segments: [Substring] = []
-        for segment in path.split(separator: "/", omittingEmptySubsequences: true) {
-            if segment == "." {
-                continue
-            }
-            if segment == ".." {
-                if !segments.isEmpty && (isAbsolute || segments.last != "..") {
-                    segments.removeLast()
-                } else if !isAbsolute {
-                    segments.append(segment)
-                }
-                continue
-            }
-            segments.append(segment)
-        }
-        if isAbsolute {
-            return "/" + segments.joined(separator: "/")
-        }
-        return segments.isEmpty ? "." : segments.joined(separator: "/")
+        AppGroupKeyBuilder.normalizeLexicalPath(path)
     }
 
     public static func isTransientDownloadLocation(_ executablePath: String) -> Bool {

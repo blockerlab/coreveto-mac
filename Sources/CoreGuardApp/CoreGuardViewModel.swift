@@ -220,6 +220,8 @@ public final class CoreGuardViewModel {
     public private(set) var isInstantClickGuardActive: Bool = false
     public private(set) var isApplyingScreenTimeSettings: Bool = false
     public private(set) var stats: EnforcementStats = EnforcementStats()
+    public private(set) var appInbox: [BlockedOrQuarantinedAppEntry] = []
+    public var highlightedInboxGroupKey: String? = nil
     public var revealedProfilePasscodes: RevealedProfilePasscodes?
     public var showUninstallProfileHandoff: Bool = false
     public private(set) var auditLog: [AuditEntry] = []
@@ -257,6 +259,7 @@ public final class CoreGuardViewModel {
     private let client: any DaemonServicing
     private let installer: any PrivilegedInstalling
     private let urlOpener: @MainActor (URL) -> Bool
+    private let accessibilityPromptRequester: @MainActor () -> Void
     private var sandboxEngine = PolicyEngine()
     private var sandboxLockbox: [MobileConfigProfileKind: String] = [:]
     private var temporaryExportURLs: [MobileConfigProfileKind: URL] = [:]
@@ -299,11 +302,13 @@ public final class CoreGuardViewModel {
         client: any DaemonServicing = DaemonClient(),
         installer: any PrivilegedInstalling = AppleScriptPrivilegeInstaller(),
         startBackgroundSync: Bool = true,
-        urlOpener: (@MainActor (URL) -> Bool)? = nil
+        urlOpener: (@MainActor (URL) -> Bool)? = nil,
+        accessibilityPromptRequester: (@MainActor () -> Void)? = nil
     ) {
         self.client = client
         self.installer = installer
         self.urlOpener = urlOpener ?? { NSWorkspace.shared.open($0) }
+        self.accessibilityPromptRequester = accessibilityPromptRequester ?? { ContentKeywordScanner.promptAccessibilityRegistration() }
         self.startBackgroundSyncEnabled = startBackgroundSync
         if UserDefaults.standard.object(forKey: Self.autoSyncICloudDefaultsKey) != nil {
             self.autoSyncICloudBackupEnabled = UserDefaults.standard.bool(forKey: Self.autoSyncICloudDefaultsKey)
@@ -1248,7 +1253,7 @@ public final class CoreGuardViewModel {
             pauseSettingsPaneGuardUntil = Date().addingTimeInterval(20)
         }
         syncInputInterceptorState()
-        ContentKeywordScanner.promptAccessibilityRegistration()
+        accessibilityPromptRequester()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             _ = urlOpener(url)
         }
@@ -1527,20 +1532,181 @@ public final class CoreGuardViewModel {
         checkAndAutoRelaunchIfBinaryUpdatedOnDisk(force: true)
     }
 
+    public var appTrustRules: [AppTrustRule] {
+        configuration.appBlocker.appTrustRules
+    }
+
+    public func openDeepLinkTab(_ key: String?) {
+        switch key {
+        case "cooldownShield": selectedTab = .cooldownShield
+        case "screenTimeLocks": selectedTab = .screenTimeLocks
+        case "elementPicker": selectedTab = .elementPicker
+        case "systemProfiles": selectedTab = .systemProfiles
+        case "dnsPresets": selectedTab = .dnsPresets
+        case "webFilter": selectedTab = .webFilter
+        case "browserHardening": selectedTab = .browserHardening
+        case "appBlocker": selectedTab = .appBlocker
+        case "focusSchedules": selectedTab = .focusSchedules
+        case "protector": selectedTab = .protector
+        case "auditLog": selectedTab = .auditLog
+        default: selectedTab = .appBlocker
+        }
+    }
+
+    public func inspectBlockedEventInInbox(_ event: BlockedEventRecord) {
+        let lowerPath = event.executablePath.map { AppGroupKeyBuilder.normalizeLexicalPath($0).lowercased() }
+        let lowerID = event.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let matched = appInbox.first(where: { entry in
+            if let lowerPath, !lowerPath.isEmpty {
+                let sampleLower = AppGroupKeyBuilder.normalizeLexicalPath(entry.sampleExecutablePath).lowercased()
+                if sampleLower == lowerPath
+                    || entry.helperExecutablePaths.contains(where: { AppGroupKeyBuilder.normalizeLexicalPath($0).lowercased() == lowerPath })
+                {
+                    return true
+                }
+            }
+            if let lowerID, !lowerID.isEmpty {
+                if entry.signingIdentifier?.lowercased() == lowerID || entry.bundleIdentifier?.lowercased() == lowerID {
+                    return true
+                }
+            }
+            if let dname = event.displayName?.lowercased(), !dname.isEmpty {
+                return entry.displayName.lowercased() == dname
+            }
+            return false
+        }) {
+            highlightedInboxGroupKey = matched.groupKey
+        } else {
+            highlightedInboxGroupKey = nil
+        }
+        selectedTab = .appBlocker
+    }
+
+    public func approveInboxApp(
+        _ entry: BlockedOrQuarantinedAppEntry,
+        scope: AppTrustScope,
+        confirmedMegaPublisher: Bool = false
+    ) async {
+        await submit(.approveInboxApp(
+            groupKey: entry.groupKey,
+            scope: scope,
+            confirmedMegaPublisher: confirmedMegaPublisher
+        ))
+    }
+
+    public func dismissInboxApp(_ entry: BlockedOrQuarantinedAppEntry) async {
+        await submit(.dismissInboxApp(groupKey: entry.groupKey))
+    }
+
+    public func applyLearningInboxBatch(
+        groupKeys: [String],
+        promoteToMode: NewAppGuardMode? = nil
+    ) async {
+        await submit(.applyLearningInboxBatch(groupKeys: groupKeys, promoteToMode: promoteToMode))
+    }
+
+    public func removeAppTrustRule(id: UUID) async {
+        await submit(.removeAppTrustRule(id: id))
+    }
+
+    public func setAuditLearningWindowPreset(_ preset: AuditLearningWindowPreset) async {
+        await submit(.setAuditLearningWindowPreset(preset))
+    }
+
+    public func auditLearningStatusText(at currentDate: Date? = nil) -> String? {
+        guard configuration.appBlocker.newAppGuardMode == .auditLearning else {
+            return nil
+        }
+        let ref = currentDate ?? now
+        if let endsAt = configuration.appBlocker.auditLearningEndsAt {
+            let remaining = endsAt.timeIntervalSince(ref)
+            if remaining <= 0 {
+                return "Learning window complete — review Inbox and switch to Smart Quarantine when ready."
+            }
+            let hours = Int(remaining) / 3_600
+            let mins = (Int(remaining) % 3_600) / 60
+            return "Audit Learning active: \(hours)h \(mins)m remaining in discovery window."
+        }
+        return "Audit Learning active (Manual window — switch to Smart Quarantine when ready)."
+    }
+
+    public func isAppCoveredByTrustRules(
+        bundleID: String,
+        bundlePath: String?,
+        teamID: String? = nil
+    ) -> Bool {
+        let lowerID = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerPath = bundlePath.map { AppGroupKeyBuilder.normalizeLexicalPath($0).lowercased() }
+        let upperTeam = teamID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return configuration.appBlocker.appTrustRules.contains { rule in
+            switch rule.scope {
+            case .bundleOrSigningID:
+                return !lowerID.isEmpty && rule.value.lowercased() == lowerID
+            case .installFolder:
+                guard let lowerPath, !lowerPath.isEmpty else { return false }
+                let folderLower = AppGroupKeyBuilder.normalizeLexicalPath(rule.value).lowercased()
+                return lowerPath == folderLower || lowerPath.hasPrefix(folderLower + "/")
+            case .developerTeamID:
+                return upperTeam != nil && upperTeam == rule.value.uppercased()
+            case .exactBinary:
+                guard let lowerPath, !lowerPath.isEmpty else { return false }
+                let binLower = AppGroupKeyBuilder.normalizeLexicalPath(rule.value).lowercased()
+                return lowerPath == binLower || lowerPath.hasPrefix(binLower + "/")
+            }
+        }
+    }
+
+    public func isInboxEntryPendingApproval(_ entry: BlockedOrQuarantinedAppEntry) -> Bool {
+        let entryGroupLower = entry.groupKey.lowercased()
+        let entrySampleLower = AppGroupKeyBuilder.normalizeLexicalPath(entry.sampleExecutablePath).lowercased()
+        let entryIDLower = (entry.signingIdentifier ?? entry.bundleIdentifier)?.lowercased()
+        let entryFolderLower = entry.installFolderRoot.map { AppGroupKeyBuilder.normalizeLexicalPath($0).lowercased() }
+        let entryTeamUpper = entry.teamIdentifier?.uppercased()
+
+        return pendingChanges.contains { change in
+            switch change.mutation {
+            case let .addAppTrustRule(rule):
+                if rule.canonicalKey == entryGroupLower { return true }
+                switch rule.scope {
+                case .bundleOrSigningID:
+                    return entryIDLower == rule.value.lowercased()
+                case .installFolder:
+                    return entryFolderLower == AppGroupKeyBuilder.normalizeLexicalPath(rule.value).lowercased()
+                case .developerTeamID:
+                    return entryTeamUpper == rule.value.uppercased()
+                case .exactBinary:
+                    return entrySampleLower == AppGroupKeyBuilder.normalizeLexicalPath(rule.value).lowercased()
+                }
+            case let .approveNewApp(identifier):
+                let lower = identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return lower == entryIDLower || lower == entrySampleLower
+            default:
+                return false
+            }
+        }
+    }
+
     public func isAppApproved(_ bundleIdentifier: String) -> Bool {
         let lower = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
-        return configuration.appBlocker.approvedAppIdentifiers.contains { $0.lowercased() == lower }
+        if configuration.appBlocker.approvedAppIdentifiers.contains(where: { $0.lowercased() == lower }) {
+            return true
+        }
+        return isAppCoveredByTrustRules(bundleID: lower, bundlePath: nil)
     }
 
     public func isAppPendingApproval(_ bundleIdentifier: String) -> Bool {
         let lower = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
         return pendingChanges.contains { change in
-            if case let .approveNewApp(identifier) = change.mutation {
+            switch change.mutation {
+            case let .approveNewApp(identifier):
                 return identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lower
+            case let .addAppTrustRule(rule):
+                return rule.scope == .bundleOrSigningID && rule.value.lowercased() == lower
+            default:
+                return false
             }
-            return false
         }
     }
 
@@ -1593,8 +1759,11 @@ public final class CoreGuardViewModel {
                 continue
             }
             let lower = rawID.lowercased()
+            let matchedInstalled = discoveredByLowerID[lower]
+            let resolvedBundlePath = matchedInstalled?.bundlePath ?? Self.appBundlePath(fromExecutablePath: event.executablePath)
             guard itemsByLowerID[lower] == nil,
                   !approvedLower.contains(lower),
+                  !isAppCoveredByTrustRules(bundleID: rawID, bundlePath: resolvedBundlePath ?? event.executablePath),
                   !alwaysBlockedLower.contains(lower),
                   !allowedBrowsersLower.contains(lower),
                   lower != safariLower,
@@ -1603,8 +1772,6 @@ public final class CoreGuardViewModel {
                 continue
             }
 
-            let matchedInstalled = discoveredByLowerID[lower]
-            let resolvedBundlePath = matchedInstalled?.bundlePath ?? Self.appBundlePath(fromExecutablePath: event.executablePath)
             let displayName = matchedInstalled?.name
                 ?? event.displayName
                 ?? event.target
@@ -1638,6 +1805,7 @@ public final class CoreGuardViewModel {
                   itemsByLowerID[lower] == nil,
                   !app.bundlePath.hasPrefix("/System/"),
                   !approvedLower.contains(lower),
+                  !isAppCoveredByTrustRules(bundleID: cleanID, bundlePath: app.bundlePath),
                   !alwaysBlockedLower.contains(lower),
                   !allowedBrowsersLower.contains(lower),
                   lower != safariLower,
@@ -1754,7 +1922,7 @@ public final class CoreGuardViewModel {
             return .systemApp
         }
 
-        if isAppApproved(cleanID) {
+        if isAppApproved(cleanID) || isAppCoveredByTrustRules(bundleID: cleanID, bundlePath: app.bundlePath) {
             return .approved
         }
 
@@ -1949,6 +2117,7 @@ public final class CoreGuardViewModel {
             pauseSettingsPaneGuardUntil = nil
         }
         stats = snapshot.stats
+        appInbox = snapshot.appInbox
         auditLog = snapshot.auditLog
         handleBlockedEventNotifications(events: snapshot.stats.recentBlockedEvents)
 
@@ -1984,6 +2153,7 @@ public final class CoreGuardViewModel {
         daemonHasFullDiskAccess = false
         accessibilityGranted = ContentKeywordScanner.isAccessibilityGranted()
         stats = sandboxEngine.stats
+        appInbox = sandboxEngine.appInbox
         auditLog = sandboxEngine.auditLog
         handleBlockedEventNotifications(events: sandboxEngine.stats.recentBlockedEvents)
         syncInputInterceptorState()

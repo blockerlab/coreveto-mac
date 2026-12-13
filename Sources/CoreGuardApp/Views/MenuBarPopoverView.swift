@@ -99,6 +99,25 @@ struct MenuBarPopoverView: View {
             }
             .font(.caption)
 
+            let actionableInboxCount = viewModel.appInbox.filter(\.isReversibleViaAllow).count
+            if actionableInboxCount > 0 {
+                HStack(spacing: 8) {
+                    Image(systemName: "tray.full.fill")
+                        .foregroundStyle(.orange)
+                    Text("\(actionableInboxCount) app(s) waiting in App Inbox")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    Button("Review") {
+                        viewModel.selectedTab = .appBlocker
+                        openDashboard()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            }
+
             if !viewModel.pendingChanges.isEmpty {
                 Divider()
                 VStack(alignment: .leading, spacing: 8) {

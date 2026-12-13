@@ -187,14 +187,29 @@ public enum ContentKeywordScanner {
         "com.blockerlab.coreguard.app",
     ]
 
+    private static var isRunningUnderUnitTests: Bool {
+        guard Bundle.main.bundleURL.pathExtension != "app" else { return false }
+        let env = ProcessInfo.processInfo.environment
+        let procName = ProcessInfo.processInfo.processName
+        return env["XCTestConfigurationFilePath"] != nil
+            || procName == "swiftpm-testing-helper"
+            || procName == "xctest"
+    }
+
     public static func isAccessibilityGranted() -> Bool {
-        AXIsProcessTrusted()
+        if isRunningUnderUnitTests {
+            return false
+        }
+        return AXIsProcessTrusted()
     }
 
     /// Prompts macOS to register `CoreGuard` in System Settings -> Privacy & Security -> Accessibility
     /// (without blocking) and opens the Accessibility pane directly.
     @MainActor
     public static func promptAccessibilityRegistration() {
+        if isRunningUnderUnitTests {
+            return
+        }
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
     }

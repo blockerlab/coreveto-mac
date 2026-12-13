@@ -3,12 +3,22 @@ import CorePolicy
 import SwiftUI
 
 struct AppBlockerView: View {
+    private enum InboxFilter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case actionable = "Actionable"
+        case learning = "Learning"
+        case activeBlocks = "Active Blocks"
+        var id: Self { self }
+    }
+
     @Bindable var viewModel: CoreGuardViewModel
     @State private var newAlwaysAppIdentifier: String = ""
     @State private var discoveredApps: [InstalledApplicationInfo] = []
     @State private var appSearchText: String = ""
     @State private var newApprovedIdentifier: String = ""
     @State private var approveIsBrowserOrEngine: Bool = false
+    @State private var inboxFilter: InboxFilter = .all
+    @State private var megaPublisherConfirmationEntry: BlockedOrQuarantinedAppEntry? = nil
 
     private var quarantinedApps: [QuarantinedAppItem] {
         viewModel.quarantinedApps(from: discoveredApps)
@@ -81,16 +91,60 @@ struct AppBlockerView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 6))
                         }
 
-                        if viewModel.configuration.appBlocker.newAppGuardMode != .off || !currentQuarantined.isEmpty {
+                        if viewModel.configuration.appBlocker.newAppGuardMode == .auditLearning {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "sparkles.rectangle.stack")
+                                        .foregroundStyle(.blue)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(viewModel.auditLearningStatusText() ?? "Audit Learning Mode Active")
+                                            .font(.caption.weight(.semibold))
+                                        Text("Launches are logged to the Unified App Inbox without interrupting your workflow or builds.")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Picker("Learning Window", selection: Binding(
+                                        get: { viewModel.configuration.appBlocker.auditLearningWindowPreset },
+                                        set: { preset in Task { await viewModel.setAuditLearningWindowPreset(preset) } }
+                                    )) {
+                                        ForEach(AuditLearningWindowPreset.allCases, id: \.self) { preset in
+                                            Text(preset.displayName).tag(preset)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 190)
+                                }
+                            }
+                            .padding(10)
+                            .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                        }
+
+                        if viewModel.configuration.appBlocker.newAppGuardMode != .off || !viewModel.appInbox.isEmpty || !currentQuarantined.isEmpty {
                             Divider()
-                            HStack {
+                            let filteredInbox = filteredInboxEntries()
+                            let learningEntries = viewModel.appInbox.filter { $0.wasDryRunAudit && $0.isReversibleViaAllow }
+                            let totalInboxBadgeCount = viewModel.appInbox.count + unloggedOnDiskQuarantined(currentQuarantined).count
+
+                            HStack(spacing: 8) {
                                 Label(
-                                    "Quarantined & Newly Installed Apps (\(currentQuarantined.count))",
-                                    systemImage: "exclamationmark.shield.fill"
+                                    "Unified App Inbox (\(totalInboxBadgeCount))",
+                                    systemImage: "tray.full.fill"
                                 )
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(currentQuarantined.isEmpty ? Color.primary : Color.orange)
+                                .foregroundStyle(totalInboxBadgeCount == 0 ? Color.primary : Color.orange)
+
                                 Spacer()
+
+                                Picker("Filter", selection: $inboxFilter) {
+                                    ForEach(InboxFilter.allCases) { filter in
+                                        Text(filter.rawValue).tag(filter)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(maxWidth: 320)
+
                                 Button("Rescan") {
                                     loadInstalledApps()
                                 }
@@ -98,11 +152,42 @@ struct AppBlockerView: View {
                                 .controlSize(.small)
                             }
 
+                            if viewModel.configuration.appBlocker.newAppGuardMode == .auditLearning && !learningEntries.isEmpty {
+                                HStack(spacing: 8) {
+                                    Text("\(learningEntries.count) learning app(s)/tool(s) ready for zero-delay approval:")
+                                        .font(.caption.weight(.medium))
+                                    Spacer()
+                                    Button("Approve All Learning (\(learningEntries.count))") {
+                                        Task {
+                                            await viewModel.applyLearningInboxBatch(
+                                                groupKeys: learningEntries.map(\.groupKey),
+                                                promoteToMode: nil
+                                            )
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+
+                                    Button("Approve All & Switch to Quarantine") {
+                                        Task {
+                                            await viewModel.applyLearningInboxBatch(
+                                                groupKeys: learningEntries.map(\.groupKey),
+                                                promoteToMode: .delayBeforeLaunch
+                                            )
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+                                .padding(8)
+                                .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                            }
+
                             if viewModel.configuration.appBlocker.newAppGuardMode == .lockCompletely {
                                 HStack(spacing: 10) {
                                     Image(systemName: "lock.fill")
                                         .foregroundStyle(.orange)
-                                    Text("Approvals are frozen while New-App Guard is set to Lock New Apps Completely. Switch to Quarantine New Apps (Delay) to allow apps below.")
+                                    Text("Approvals are frozen while New-App Guard is set to Lock All New Apps Completely. Switch to Smart Quarantine (Delay) to allow apps below.")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                     Spacer()
@@ -121,100 +206,62 @@ struct AppBlockerView: View {
                                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
                             }
 
-                            if currentQuarantined.isEmpty {
-                                Text("No unapproved new apps detected. Newly downloaded apps automatically appear here when installed or blocked so you can allow them manually.")
+                            let diskOnlyQuarantined = (inboxFilter == .all || inboxFilter == .actionable)
+                                ? unloggedOnDiskQuarantined(currentQuarantined)
+                                : []
+
+                            if filteredInbox.isEmpty && diskOnlyQuarantined.isEmpty {
+                                Text("No apps waiting in the Unified App Inbox. Blocked or Audit Learning apps and dev tools appear here with 1-click Signed App, Tool Folder, and Publisher approvals.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else {
                                 VStack(alignment: .leading, spacing: 8) {
-                                    ForEach(currentQuarantined) { item in
-                                        HStack(spacing: 10) {
-                                            if let path = item.bundlePath, FileManager.default.fileExists(atPath: path) {
-                                                Image(nsImage: NSWorkspace.shared.icon(forFile: path))
-                                                    .resizable()
-                                                    .frame(width: 28, height: 28)
-                                            } else {
-                                                Image(systemName: "app.badge.fill")
-                                                    .font(.title3)
-                                                    .foregroundStyle(.orange)
-                                                    .frame(width: 28, height: 28)
-                                            }
-
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                HStack(spacing: 6) {
-                                                    Text(item.displayName)
-                                                        .font(.subheadline.weight(.semibold))
-                                                    if let blockedAt = item.blockedAt {
-                                                        Text("Blocked \(blockedAt.formatted(.relative(presentation: .named)))")
-                                                            .font(.caption2.weight(.semibold))
-                                                            .foregroundStyle(.red)
-                                                            .padding(.horizontal, 6)
-                                                            .padding(.vertical, 2)
-                                                            .background(.red.opacity(0.14), in: Capsule())
-                                                    } else {
-                                                        Text("Quarantined")
-                                                            .font(.caption2.weight(.semibold))
-                                                            .foregroundStyle(.orange)
-                                                            .padding(.horizontal, 6)
-                                                            .padding(.vertical, 2)
-                                                            .background(.orange.opacity(0.14), in: Capsule())
-                                                    }
-                                                    Text(item.isBrowserOrWebEngine ? "Critical Delay • Web/Browser" : "Standard Delay")
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                        .padding(.horizontal, 6)
-                                                        .padding(.vertical, 2)
-                                                        .background(Color.secondary.opacity(0.12), in: Capsule())
-                                                }
-                                                Text(item.bundleIdentifier)
-                                                    .font(.caption.monospaced())
-                                                    .foregroundStyle(.secondary)
-                                                if let reason = item.blockReason {
-                                                    Text(reason)
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                }
-                                            }
-
-                                            Spacer()
-
-                                            if item.isPendingApproval {
-                                                HStack(spacing: 6) {
-                                                    Text("Pending Cooldown")
-                                                        .font(.caption.weight(.semibold))
-                                                        .foregroundStyle(.blue)
-                                                        .padding(.horizontal, 8)
-                                                        .padding(.vertical, 3)
-                                                        .background(.blue.opacity(0.14), in: Capsule())
-                                                    Button("View") {
-                                                        viewModel.selectedTab = .cooldownShield
-                                                    }
-                                                    .buttonStyle(.bordered)
-                                                    .controlSize(.small)
-                                                }
-                                            } else {
-                                                Button("Allow App") {
-                                                    Task {
-                                                        await viewModel.submit(
-                                                            .approveNewApp(
-                                                                identifier: item.bundleIdentifier,
-                                                                isBrowserOrWebEngine: item.isBrowserOrWebEngine
-                                                            )
-                                                        )
-                                                    }
-                                                }
-                                                .buttonStyle(.borderedProminent)
-                                                .controlSize(.small)
-                                                .disabled(viewModel.configuration.appBlocker.newAppGuardMode == .lockCompletely)
-                                            }
-                                        }
-                                        .padding(8)
-                                        .background(
-                                            (item.blockedAt != nil ? Color.red.opacity(0.06) : Color.orange.opacity(0.06)),
-                                            in: RoundedRectangle(cornerRadius: 8)
-                                        )
+                                    ForEach(filteredInbox) { entry in
+                                        unifiedInboxCard(entry)
+                                    }
+                                    ForEach(diskOnlyQuarantined) { item in
+                                        onDiskQuarantineRow(item)
                                     }
                                 }
+                            }
+
+                            if !viewModel.appTrustRules.isEmpty {
+                                Divider()
+                                DisclosureGroup("Structured Trust Rules (\(viewModel.appTrustRules.count))") {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        ForEach(viewModel.appTrustRules) { rule in
+                                            HStack(spacing: 8) {
+                                                Text(rule.scope.displayName)
+                                                    .font(.caption2.weight(.semibold))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.green.opacity(0.14), in: Capsule())
+                                                VStack(alignment: .leading, spacing: 1) {
+                                                    Text(rule.displayName)
+                                                        .font(.caption.weight(.semibold))
+                                                    Text(rule.value)
+                                                        .font(.caption2.monospaced())
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                                Spacer()
+                                                if viewModel.configuration.isProtectedFromBlocking(rule.value) {
+                                                    Text("Protected")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                } else {
+                                                    Button("Revoke", role: .destructive) {
+                                                        Task { await viewModel.removeAppTrustRule(id: rule.id) }
+                                                    }
+                                                    .buttonStyle(.borderless)
+                                                    .controlSize(.small)
+                                                }
+                                            }
+                                            .padding(.vertical, 2)
+                                        }
+                                    }
+                                    .padding(.top, 4)
+                                }
+                                .font(.subheadline.weight(.semibold))
                             }
 
                             Divider()
@@ -419,6 +466,26 @@ struct AppBlockerView: View {
         .onAppear {
             loadInstalledApps()
         }
+        .alert(
+            "Trust Mega-Publisher Team ID?",
+            isPresented: Binding(
+                get: { megaPublisherConfirmationEntry != nil },
+                set: { shown in if !shown { megaPublisherConfirmationEntry = nil } }
+            ),
+            presenting: megaPublisherConfirmationEntry
+        ) { entry in
+            Button("Trust Entire Publisher", role: .destructive) {
+                megaPublisherConfirmationEntry = nil
+                Task {
+                    await viewModel.approveInboxApp(entry, scope: .developerTeamID, confirmedMegaPublisher: true)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                megaPublisherConfirmationEntry = nil
+            }
+        } message: { entry in
+            Text("Team ID \(entry.teamIdentifier ?? "unknown") belongs to a major publisher whose certificate signs many different apps and tools. Prefer 'Allow App (Signed)' or 'Trust Folder' unless you want to trust every app from this publisher.")
+        }
     }
 
     private func statusBadgeColor(for status: InstalledAppEffectiveStatus) -> Color {
@@ -577,6 +644,295 @@ struct AppBlockerView: View {
         }
     }
 
+    private func filteredInboxEntries() -> [BlockedOrQuarantinedAppEntry] {
+        switch inboxFilter {
+        case .all:
+            return viewModel.appInbox
+        case .actionable:
+            return viewModel.appInbox.filter(\.isReversibleViaAllow)
+        case .learning:
+            return viewModel.appInbox.filter(\.wasDryRunAudit)
+        case .activeBlocks:
+            return viewModel.appInbox.filter { !$0.wasDryRunAudit }
+        }
+    }
+
+    private func unloggedOnDiskQuarantined(_ items: [QuarantinedAppItem]) -> [QuarantinedAppItem] {
+        let inboxIDs = Set(viewModel.appInbox.compactMap { ($0.signingIdentifier ?? $0.bundleIdentifier)?.lowercased() })
+        let inboxNames = Set(viewModel.appInbox.map { $0.displayName.lowercased() })
+        return items.filter { item in
+            let idLower = item.bundleIdentifier.lowercased()
+            return !inboxIDs.contains(idLower) && !inboxNames.contains(item.displayName.lowercased())
+        }
+    }
+
+    @ViewBuilder
+    private func unifiedInboxCard(_ entry: BlockedOrQuarantinedAppEntry) -> some View {
+        let isHighlighted = viewModel.highlightedInboxGroupKey?.lowercased() == entry.groupKey.lowercased()
+        let isPending = viewModel.isInboxEntryPendingApproval(entry)
+        let isLockedCompletely = viewModel.configuration.appBlocker.newAppGuardMode == .lockCompletely
+        let isReadyNow = entry.wasDryRunAudit
+            || (entry.readyToAllowAt <= viewModel.now && !viewModel.configuration.appBlocker.isLocked(at: viewModel.now))
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                if FileManager.default.fileExists(atPath: entry.sampleExecutablePath) {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: entry.sampleExecutablePath))
+                        .resizable()
+                        .frame(width: 30, height: 30)
+                } else {
+                    Image(systemName: entry.wasDryRunAudit ? "eye.circle.fill" : "exclamationmark.shield.fill")
+                        .font(.title2)
+                        .foregroundStyle(entry.wasDryRunAudit ? .blue : .orange)
+                        .frame(width: 30, height: 30)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(entry.displayName)
+                            .font(.subheadline.weight(.semibold))
+                        Text(entry.ruleBadge)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(entry.wasDryRunAudit ? .blue : (entry.isReversibleViaAllow ? .orange : .red))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                (entry.wasDryRunAudit ? Color.blue : (entry.isReversibleViaAllow ? Color.orange : Color.red)).opacity(0.14),
+                                in: Capsule()
+                            )
+                        if entry.hitCount > 1 {
+                            Text("×\(entry.hitCount)")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.14), in: Capsule())
+                        }
+                        Text(signaturePillLabel(for: entry))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.12), in: Capsule())
+                        Text(entry.lastSeenAt.formatted(.relative(presentation: .named)))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Text(entry.sampleExecutablePath)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+
+                    if let parentName = entry.parentDisplayName, !parentName.isEmpty {
+                        Text("Launched by: \(parentName)")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Text(entry.ruleExplanation)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    if let shadowWarning = entry.shadowedByExplicitRuleWarning {
+                        Text(shadowWarning)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.orange)
+                    }
+
+                    if !entry.helperExecutablePaths.isEmpty {
+                        DisclosureGroup("Observed Helper Binaries (\(entry.helperExecutablePaths.count))") {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(entry.helperExecutablePaths, id: \.self) { helper in
+                                    Text(helper)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
+                        .font(.caption2.weight(.medium))
+                    }
+                }
+
+                Spacer()
+            }
+
+            HStack(spacing: 8) {
+                if entry.isReversibleViaAllow {
+                    if isPending {
+                        Text("Pending Cooldown")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.blue)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.blue.opacity(0.14), in: Capsule())
+                        Button("View") {
+                            viewModel.selectedTab = .cooldownShield
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Text(readinessLabel(for: entry, isReadyNow: isReadyNow))
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(isReadyNow ? .green : .secondary)
+
+                        Spacer()
+
+                        Button(entry.recommendedAllowScope == .bundleOrSigningID ? "Allow App (Signed)" : "Allow Exact Binary") {
+                            Task {
+                                await viewModel.approveInboxApp(entry, scope: entry.recommendedAllowScope)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isLockedCompletely)
+
+                        if entry.canTrustInstallFolder, let root = entry.installFolderRoot {
+                            Button("Trust Folder") {
+                                Task {
+                                    await viewModel.approveInboxApp(entry, scope: .installFolder)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isLockedCompletely)
+                            .help("Allow executables inside dedicated folder: \(root)")
+                        }
+
+                        if entry.isTrustedSigningAuthority, let teamID = entry.teamIdentifier, !teamID.isEmpty {
+                            Button("Trust Publisher") {
+                                if entry.requiresMegaPublisherWarning {
+                                    megaPublisherConfirmationEntry = entry
+                                } else {
+                                    Task {
+                                        await viewModel.approveInboxApp(entry, scope: .developerTeamID, confirmedMegaPublisher: false)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isLockedCompletely)
+                            .help("Trust all signed apps by Team ID \(teamID)")
+                        }
+                    }
+                } else {
+                    Spacer()
+                    if let tabKey = entry.deepLinkTab {
+                        Button("Open Rule Settings") {
+                            viewModel.openDeepLinkTab(tabKey)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                Button("Dismiss") {
+                    Task { await viewModel.dismissInboxApp(entry) }
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .background(
+            (entry.wasDryRunAudit ? Color.blue.opacity(0.06) : (entry.isReversibleViaAllow ? Color.orange.opacity(0.06) : Color.red.opacity(0.06))),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(isHighlighted ? Color.accentColor : Color.clear, lineWidth: 1.5)
+        )
+    }
+
+    @ViewBuilder
+    private func onDiskQuarantineRow(_ item: QuarantinedAppItem) -> some View {
+        HStack(spacing: 10) {
+            if let path = item.bundlePath, FileManager.default.fileExists(atPath: path) {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                    .resizable()
+                    .frame(width: 28, height: 28)
+            } else {
+                Image(systemName: "app.badge.fill")
+                    .font(.title3)
+                    .foregroundStyle(.orange)
+                    .frame(width: 28, height: 28)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(item.displayName)
+                        .font(.subheadline.weight(.semibold))
+                    Text("Installed · Unapproved")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.orange.opacity(0.14), in: Capsule())
+                    Text(item.isBrowserOrWebEngine ? "Critical Delay • Web/Browser" : "Standard Delay")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                }
+                Text(item.bundleIdentifier)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if item.isPendingApproval {
+                Button("View Cooldown") {
+                    viewModel.selectedTab = .cooldownShield
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else {
+                Button("Allow App") {
+                    Task {
+                        await viewModel.submit(
+                            .approveNewApp(
+                                identifier: item.bundleIdentifier,
+                                isBrowserOrWebEngine: item.isBrowserOrWebEngine
+                            )
+                        )
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(viewModel.configuration.appBlocker.newAppGuardMode == .lockCompletely)
+            }
+        }
+        .padding(8)
+        .background(Color.orange.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func signaturePillLabel(for entry: BlockedOrQuarantinedAppEntry) -> String {
+        if entry.isValidCodeSignature && entry.isTrustedSigningAuthority {
+            if let team = entry.teamIdentifier, !team.isEmpty {
+                return "Signed • Team \(team)"
+            }
+            return "Signed (Trusted)"
+        }
+        if entry.isAdHocSignature {
+            return "Ad-hoc Signed"
+        }
+        return "Unsigned"
+    }
+
+    private func readinessLabel(for entry: BlockedOrQuarantinedAppEntry, isReadyNow: Bool) -> String {
+        if entry.wasDryRunAudit {
+            return "Zero-delay approval (Learning)"
+        }
+        if isReadyNow {
+            return "Ready to allow now"
+        }
+        let remaining = max(1, Int(ceil(entry.readyToAllowAt.timeIntervalSince(viewModel.now) / 60.0)))
+        return "Cooldown ready in ~\(remaining)m"
+    }
+
     private func newAppGuardHelp(_ mode: NewAppGuardMode) -> PolicyHelpContent {
         switch mode {
         case .off:
@@ -584,6 +940,13 @@ struct AppBlockerView: View {
                 title: "New-App Guard: Off",
                 summary: "Allows newly installed or downloaded apps to launch unless matched by browser watchdog, Focus Mode, or keyword filters.",
                 howToUse: "Use when you frequently install new tools and rely primarily on DNS, Web Filter, and Heuristic Browser Watchdog.",
+                cooldownNote: "Stepping down to Off waits out Critical Minimum Delay."
+            )
+        case .auditLearning:
+            return PolicyHelpContent(
+                title: "New-App Guard: Audit Learning",
+                summary: "Logs unapproved apps and developer CLI tools to the Unified App Inbox without terminating them.",
+                howToUse: "Run for 24h–72h on a new setup to review and 1-click approve tools (by Signed App, Tool Folder, or Publisher) before promoting to Smart Quarantine.",
                 cooldownNote: "Stepping down to Off waits out Critical Minimum Delay."
             )
         case .delayBeforeLaunch:

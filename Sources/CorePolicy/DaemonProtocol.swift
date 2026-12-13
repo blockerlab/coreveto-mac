@@ -47,6 +47,7 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
     public let nativeSystemSettingsStatus: [String: NativeSystemSettingStatus]
     public let stats: EnforcementStats
     public let auditLog: [AuditEntry]
+    public let appInbox: [BlockedOrQuarantinedAppEntry]
 
     public init(
         daemonVersion: String,
@@ -62,7 +63,8 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         daemonHasFullDiskAccess: Bool = false,
         captivePortalGraceActive: Bool = false,
         captivePortalGraceRemainingSeconds: TimeInterval? = nil,
-        nativeSystemSettingsStatus: [String: NativeSystemSettingStatus] = [:]
+        nativeSystemSettingsStatus: [String: NativeSystemSettingStatus] = [:],
+        appInbox: [BlockedOrQuarantinedAppEntry]? = nil
     ) {
         self.daemonVersion = daemonVersion
         self.pid = pid
@@ -86,6 +88,7 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.nativeSystemSettingsStatus = nativeSystemSettingsStatus
         self.stats = engine.stats
         self.auditLog = engine.auditLog
+        self.appInbox = appInbox ?? engine.appInbox
     }
 
     public init(from decoder: Decoder) throws {
@@ -112,6 +115,7 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.nativeSystemSettingsStatus = try container.decodeIfPresent([String: NativeSystemSettingStatus].self, forKey: .nativeSystemSettingsStatus) ?? [:]
         self.stats = try container.decodeIfPresent(EnforcementStats.self, forKey: .stats) ?? EnforcementStats()
         self.auditLog = try container.decode([AuditEntry].self, forKey: .auditLog)
+        self.appInbox = try container.decodeIfPresent([BlockedOrQuarantinedAppEntry].self, forKey: .appInbox) ?? []
     }
 }
 
@@ -245,7 +249,13 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case startAllowanceBreak(minutes: Int)
     case endAllowanceBreakEarly
     case setNewAppGuardMode(NewAppGuardMode, baselineApprovedApps: Set<String>)
+    case setAuditLearningWindowPreset(AuditLearningWindowPreset)
     case approveNewApp(identifier: String, isBrowserOrWebEngine: Bool)
+    case approveInboxApp(groupKey: String, scope: AppTrustScope, confirmedMegaPublisher: Bool)
+    case dismissInboxApp(groupKey: String)
+    case applyLearningInboxBatch(groupKeys: [String], promoteToMode: NewAppGuardMode?)
+    case addAppTrustRule(AppTrustRule)
+    case removeAppTrustRule(id: UUID)
     case revokeApprovedApp(identifier: String)
     case protectApp(ProtectedAppEntry)
     case unprotectApp(id: String)
@@ -349,8 +359,20 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case .endAllowanceBreakEarly: self = .endAllowanceBreakEarly
         case let .setNewAppGuardMode(mode, baseline):
             self = .setNewAppGuardMode(mode, baselineApprovedApps: baseline)
+        case let .setAuditLearningWindowPreset(preset):
+            self = .setAuditLearningWindowPreset(preset)
         case let .approveNewApp(identifier, isBrowser):
             self = .approveNewApp(identifier: identifier, isBrowserOrWebEngine: isBrowser)
+        case let .approveInboxApp(groupKey, scope, confirmed):
+            self = .approveInboxApp(groupKey: groupKey, scope: scope, confirmedMegaPublisher: confirmed)
+        case let .dismissInboxApp(groupKey):
+            self = .dismissInboxApp(groupKey: groupKey)
+        case let .applyLearningInboxBatch(groupKeys, promoteToMode):
+            self = .applyLearningInboxBatch(groupKeys: groupKeys, promoteToMode: promoteToMode)
+        case let .addAppTrustRule(rule):
+            self = .addAppTrustRule(rule)
+        case let .removeAppTrustRule(id):
+            self = .removeAppTrustRule(id: id)
         case let .revokeApprovedApp(identifier):
             self = .revokeApprovedApp(identifier: identifier)
         case let .protectApp(entry): self = .protectApp(entry)
@@ -472,8 +494,20 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case .endAllowanceBreakEarly: return .endAllowanceBreakEarly
         case let .setNewAppGuardMode(mode, baseline):
             return .setNewAppGuardMode(mode, baselineApprovedApps: baseline)
+        case let .setAuditLearningWindowPreset(preset):
+            return .setAuditLearningWindowPreset(preset)
         case let .approveNewApp(identifier, isBrowser):
             return .approveNewApp(identifier: identifier, isBrowserOrWebEngine: isBrowser)
+        case let .approveInboxApp(groupKey, scope, confirmed):
+            return .approveInboxApp(groupKey: groupKey, scope: scope, confirmedMegaPublisher: confirmed)
+        case let .dismissInboxApp(groupKey):
+            return .dismissInboxApp(groupKey: groupKey)
+        case let .applyLearningInboxBatch(groupKeys, promoteToMode):
+            return .applyLearningInboxBatch(groupKeys: groupKeys, promoteToMode: promoteToMode)
+        case let .addAppTrustRule(rule):
+            return .addAppTrustRule(rule)
+        case let .removeAppTrustRule(id):
+            return .removeAppTrustRule(id: id)
         case let .revokeApprovedApp(identifier):
             return .revokeApprovedApp(identifier: identifier)
         case let .protectApp(entry): return .protectApp(entry)

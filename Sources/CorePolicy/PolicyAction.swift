@@ -92,7 +92,13 @@ public enum PolicyAction: Equatable, Sendable {
     case startAllowanceBreak(minutes: Int)
     case endAllowanceBreakEarly
     case setNewAppGuardMode(NewAppGuardMode, baselineApprovedApps: Set<String>)
+    case setAuditLearningWindowPreset(AuditLearningWindowPreset)
     case approveNewApp(identifier: String, isBrowserOrWebEngine: Bool)
+    case approveInboxApp(groupKey: String, scope: AppTrustScope, confirmedMegaPublisher: Bool)
+    case dismissInboxApp(groupKey: String)
+    case applyLearningInboxBatch(groupKeys: [String], promoteToMode: NewAppGuardMode?)
+    case addAppTrustRule(AppTrustRule)
+    case removeAppTrustRule(id: UUID)
     case revokeApprovedApp(identifier: String)
 
     // App & Folder Protector
@@ -192,6 +198,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setDailyAllowance(DailyAllowanceConfig)
     case setNewAppGuardMode(NewAppGuardMode)
     case approveNewApp(identifier: String)
+    case addAppTrustRule(AppTrustRule)
     case setProtectedAppImmutable(id: String, immutable: Bool)
     case openProtectedAppUpdateWindow(id: String, durationMinutes: Int)
     case unprotectApp(id: String)
@@ -341,6 +348,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "app.newAppGuard"
         case let .approveNewApp(identifier):
             return "app.approveNew:\(identifier.lowercased())"
+        case let .addAppTrustRule(rule):
+            return "app.trustRule:\(rule.canonicalKey)"
         case let .setProtectedAppImmutable(id, immutable):
             return "protector.appImmutable:\(id):\(immutable)"
         case let .openProtectedAppUpdateWindow(id, _):
@@ -518,6 +527,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Change New-App Guard mode to \(mode.displayName)"
         case let .approveNewApp(identifier):
             return "Approve quarantined app: \(identifier)"
+        case let .addAppTrustRule(rule):
+            return "Trust \(rule.scope.displayName): \(rule.displayName)"
         case let .setProtectedAppImmutable(id, immutable):
             return immutable ? "Lock app bundle immutable: \(id)" : "Allow app bundle updates for: \(id)"
         case let .openProtectedAppUpdateWindow(id, durationMinutes):
@@ -586,7 +597,9 @@ public extension PolicyAction {
         case .setStandardDelay, .setCriticalMinimumDelay, .setPermitDirectTightening,
              .setPasscode, .clearPasscode,
              .startAllowanceBreak, .endAllowanceBreakEarly,
-             .requestProfileRemovalPasscode, .requestUninstall:
+             .requestProfileRemovalPasscode, .requestUninstall,
+             .approveInboxApp, .dismissInboxApp, .applyLearningInboxBatch,
+             .setAuditLearningWindowPreset, .addAppTrustRule:
             return false
         default:
             return true

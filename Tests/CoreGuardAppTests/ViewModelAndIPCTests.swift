@@ -1270,4 +1270,84 @@ struct ViewModelAndIPCTests {
             isSystemShuttingDown: true
         ) == false)
     }
+
+    @Test("CoreGuardViewModel Unified App Inbox round-trips Audit Learning, Install Folder approval, and rule revocation over Unix socket")
+    @MainActor
+    func unifiedAppInboxEndToEndRoundTrip() async throws {
+        final class MutableProcessController: ProcessControlling, @unchecked Sendable {
+            private let lock = NSLock()
+            var processes: [RunningProcessInfo] = []
+            func setProcesses(_ next: [RunningProcessInfo]) { lock.withLock { processes = next } }
+            func listRunningProcesses() -> [RunningProcessInfo] { lock.withLock { processes } }
+            func sendSignal(_ signal: Int32, to pid: pid_t) -> Bool { true }
+        }
+
+        let shortID = String(UUID().uuidString.prefix(8))
+        let tempRoot = URL(fileURLWithPath: "/tmp/cg-inbox-\(shortID)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let socketPath = tempRoot.appendingPathComponent("cg.sock").path
+        let stateDir = tempRoot.appendingPathComponent("state", isDirectory: true).path
+        let processController = MutableProcessController()
+
+        let coordinator = EnforcementCoordinator(
+            environment: .testing(rootURL: tempRoot),
+            runner: HermeticCommandRunner(),
+            captivePortalChecker: HermeticPortalChecker(),
+            profileInspector: HermeticProfileInspector(),
+            processController: processController
+        )
+        let stateActor = try DaemonStateActor(
+            stateDirectoryPath: stateDir,
+            coordinator: coordinator,
+            profileInspector: HermeticProfileInspector(),
+            enableFileTamperWatcher: false
+        )
+        let server = UnixSocketServer(socketPath: socketPath, stateActor: stateActor)
+        try server.start()
+        defer { server.stop() }
+
+        let client = DaemonClient(socketPath: socketPath)
+        let viewModel = CoreGuardViewModel(client: client, startBackgroundSync: false)
+        await viewModel.refresh()
+        #expect(viewModel.isConnectedToDaemon == true)
+
+        // 1. Switch to Audit Learning
+        await viewModel.submit(.setNewAppGuardMode(.auditLearning, baselineApprovedApps: ["com.example.Existing"]))
+        #expect(viewModel.configuration.appBlocker.newAppGuardMode == .auditLearning)
+
+        // 2. Simulate JetBrains Toolbox IDE launching -> daemon logs dry-run hit to Unified App Inbox
+        processController.setProcesses([
+            RunningProcessInfo(
+                pid: 4545,
+                ppid: 1,
+                executablePath: "/Users/alice/Library/Application Support/JetBrains/Toolbox/apps/GoLand/GoLand.app/Contents/MacOS/goland",
+                hasValidCodeSignature: false
+            ),
+        ])
+        await stateActor.enforceProcessesNow()
+        await viewModel.refresh()
+
+        let inboxEntry = try #require(viewModel.appInbox.first)
+        #expect(inboxEntry.wasDryRunAudit == true)
+        #expect(inboxEntry.canTrustInstallFolder == true)
+        #expect(inboxEntry.installFolderRoot == "/Users/alice/Library/Application Support/JetBrains")
+
+        // 3. Approve via Install Folder with zero delay -> rule added and Inbox cleared
+        await viewModel.approveInboxApp(inboxEntry, scope: .installFolder)
+        #expect(viewModel.appInbox.isEmpty)
+        #expect(viewModel.appTrustRules.count == 1)
+        let trustRule = try #require(viewModel.appTrustRules.first)
+        #expect(trustRule.scope == .installFolder)
+        #expect(trustRule.value == "/Users/alice/Library/Application Support/JetBrains")
+
+        // 4. Subsequent process scan spares the trusted folder, and revoke removes the rule immediately
+        await stateActor.enforceProcessesNow()
+        await viewModel.refresh()
+        #expect(viewModel.appInbox.isEmpty)
+
+        await viewModel.removeAppTrustRule(id: trustRule.id)
+        #expect(viewModel.appTrustRules.isEmpty)
+    }
 }

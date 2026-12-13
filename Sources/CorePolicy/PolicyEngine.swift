@@ -29,6 +29,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
     public private(set) var demotedAdminUsers: Set<String>
     public private(set) var protectedResourceOwnerships: [String: ProtectedResourceOwnership]
     public private(set) var auditLog: [AuditEntry]
+    public private(set) var appInbox: [BlockedOrQuarantinedAppEntry]
 
     public var isUninstallAuthorized: Bool {
         uninstallAuthorizedAt != nil
@@ -55,7 +56,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         stats: EnforcementStats = EnforcementStats(),
         demotedAdminUsers: Set<String> = [],
         protectedResourceOwnerships: [String: ProtectedResourceOwnership] = [:],
-        auditLog: [AuditEntry] = []
+        auditLog: [AuditEntry] = [],
+        appInbox: [BlockedOrQuarantinedAppEntry] = []
     ) {
         self.configuration = configuration
         self.cooldown = cooldown
@@ -68,6 +70,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         self.demotedAdminUsers = demotedAdminUsers
         self.protectedResourceOwnerships = protectedResourceOwnerships
         self.auditLog = auditLog
+        self.appInbox = appInbox
     }
 
     public init(from decoder: Decoder) throws {
@@ -83,6 +86,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         self.demotedAdminUsers = try c.decodeIfPresent(Set<String>.self, forKey: .demotedAdminUsers) ?? []
         self.protectedResourceOwnerships = try c.decodeIfPresent([String: ProtectedResourceOwnership].self, forKey: .protectedResourceOwnerships) ?? [:]
         self.auditLog = try c.decode([AuditEntry].self, forKey: .auditLog)
+        self.appInbox = try c.decodeIfPresent([BlockedOrQuarantinedAppEntry].self, forKey: .appInbox) ?? []
     }
 
     /// Convenience initializer accepting an optional plaintext override passcode during setup.
@@ -139,12 +143,17 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             let entry = recordAudit(kind: .appliedImmediately, tier: nil, summary: summary, at: now)
             return .appliedImmediately(entry)
 
-        case let .loosening(tier, mutation, minimumDelay):
+        case let .loosening(tier, mutation, minimumDelay, exactDelayOverride):
             if let existing = pendingChanges.first(where: { $0.mutation.deduplicationKey == mutation.deduplicationKey }) {
                 throw PolicyError.duplicatePendingChange(existingID: existing.id)
             }
             let lockRemaining = max(0, (configuration.appBlocker.lockedUntil ?? now).timeIntervalSince(now))
-            let baseDelay = min(CooldownConstants.maximumDelay, max(cooldown.effectiveDelay(for: tier), minimumDelay ?? 0))
+            let baseDelay: TimeInterval
+            if let exactDelayOverride {
+                baseDelay = min(CooldownConstants.maximumDelay, max(0, exactDelayOverride))
+            } else {
+                baseDelay = min(CooldownConstants.maximumDelay, max(cooldown.effectiveDelay(for: tier), minimumDelay ?? 0))
+            }
             let delay = max(baseDelay, lockRemaining)
             let change = PendingChange(
                 tier: tier,
@@ -237,6 +246,139 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         stats.record(event)
     }
 
+    /// Deduplicates and records a runtime block or `Audit Learning` dry-run event into the Unified App Inbox
+    /// without resetting an active entry's `readyToAllowAt` cooldown on repeat background retries.
+    public mutating func recordInboxEntry(_ incoming: BlockedOrQuarantinedAppEntry, at now: Date = Date()) {
+        let allowZeroDelay = incoming.wasDryRunAudit
+            && configuration.appBlocker.newAppGuardMode == .auditLearning
+            && incoming.isReversibleViaAllow
+        let tier: DelayTier = incoming.isBrowserOrWebEngine ? .critical : .standard
+        let tierDelay = cooldown.effectiveDelay(for: tier)
+        let lockRemaining = configuration.appBlocker.lockedUntil.map { max(0, $0.timeIntervalSince(now)) } ?? 0
+        let candidateReadyAt = now.addingTimeInterval(max(tierDelay, lockRemaining))
+
+        let normalizedKey = incoming.groupKey.lowercased()
+        let normalizedSample = AppGroupKeyBuilder.normalizeLexicalPath(incoming.sampleExecutablePath)
+
+        if let idx = appInbox.firstIndex(where: { $0.groupKey.lowercased() == normalizedKey }) {
+            var existing = appInbox[idx]
+            existing.hitCount += max(1, incoming.hitCount)
+            existing.lastSeenAt = max(existing.lastSeenAt, now)
+            if incoming.firstSeenAt < existing.firstSeenAt {
+                existing.firstSeenAt = incoming.firstSeenAt
+            }
+
+            // Aggregate primary + helper paths up to 16 unique entries (excluding existing sample path).
+            var seenLower = Set(existing.helperExecutablePaths.map { AppGroupKeyBuilder.normalizeLexicalPath($0).lowercased() })
+            let existingSampleLower = AppGroupKeyBuilder.normalizeLexicalPath(existing.sampleExecutablePath).lowercased()
+            seenLower.insert(existingSampleLower)
+            for candidatePath in [normalizedSample] + incoming.helperExecutablePaths {
+                guard existing.helperExecutablePaths.count < BlockedOrQuarantinedAppEntry.maxHelperPaths else { break }
+                let clean = AppGroupKeyBuilder.normalizeLexicalPath(candidatePath)
+                let cleanLower = clean.lowercased()
+                guard !clean.isEmpty, seenLower.insert(cleanLower).inserted else { continue }
+                existing.helperExecutablePaths.append(clean)
+            }
+
+            // Never reset readyToAllowAt on repeat hits; only initialize cooldown when promoted from zero-delay learning.
+            if existing.wasDryRunAudit && existing.readyToAllowAt <= existing.firstSeenAt && !allowZeroDelay {
+                existing.readyToAllowAt = candidateReadyAt
+            } else if !allowZeroDelay, let lockUntil = configuration.appBlocker.lockedUntil, lockUntil > existing.readyToAllowAt {
+                existing.readyToAllowAt = lockUntil
+            }
+
+            existing.wasDryRunAudit = existing.wasDryRunAudit && allowZeroDelay
+            existing.isReversibleViaAllow = incoming.isReversibleViaAllow
+            existing.isBrowserOrWebEngine = existing.isBrowserOrWebEngine || incoming.isBrowserOrWebEngine
+            existing.reasonTag = incoming.reasonTag
+            existing.ruleBadge = incoming.ruleBadge
+            existing.ruleExplanation = incoming.ruleExplanation
+            existing.deepLinkTab = incoming.deepLinkTab
+            if let parentName = incoming.parentDisplayName, !parentName.isEmpty {
+                existing.parentDisplayName = parentName
+                existing.parentAppGroupKey = incoming.parentAppGroupKey
+            }
+            if incoming.isValidCodeSignature && (!existing.isValidCodeSignature || (incoming.isTrustedSigningAuthority && !existing.isTrustedSigningAuthority)) {
+                existing.bundleIdentifier = incoming.bundleIdentifier ?? existing.bundleIdentifier
+                existing.signingIdentifier = incoming.signingIdentifier ?? existing.signingIdentifier
+                existing.teamIdentifier = incoming.teamIdentifier ?? existing.teamIdentifier
+                existing.cdHashHex = incoming.cdHashHex ?? existing.cdHashHex
+                existing.isValidCodeSignature = incoming.isValidCodeSignature
+                existing.isTrustedSigningAuthority = incoming.isTrustedSigningAuthority
+                existing.isAdHocSignature = incoming.isAdHocSignature
+                existing.requiresMegaPublisherWarning = incoming.requiresMegaPublisherWarning
+            }
+            existing.canTrustInstallFolder = existing.canTrustInstallFolder || incoming.canTrustInstallFolder
+            existing.installFolderRoot = existing.installFolderRoot ?? incoming.installFolderRoot
+            existing.shadowedByExplicitRuleWarning = detectExplicitRuleShadowingWarning(for: existing, at: now)
+            appInbox[idx] = existing
+        } else {
+            var entry = incoming
+            entry.sampleExecutablePath = normalizedSample
+            var dedupedHelpers: [String] = []
+            var seenLower: Set<String> = [normalizedSample.lowercased()]
+            for helper in incoming.helperExecutablePaths {
+                guard dedupedHelpers.count < BlockedOrQuarantinedAppEntry.maxHelperPaths else { break }
+                let clean = AppGroupKeyBuilder.normalizeLexicalPath(helper)
+                if !clean.isEmpty, seenLower.insert(clean.lowercased()).inserted {
+                    dedupedHelpers.append(clean)
+                }
+            }
+            entry.helperExecutablePaths = dedupedHelpers
+            entry.readyToAllowAt = allowZeroDelay ? now : candidateReadyAt
+            entry.wasDryRunAudit = allowZeroDelay
+            entry.shadowedByExplicitRuleWarning = detectExplicitRuleShadowingWarning(for: entry, at: now)
+            appInbox.append(entry)
+        }
+
+        appInbox.sort { $0.lastSeenAt > $1.lastSeenAt }
+        if appInbox.count > 128 {
+            appInbox.removeLast(appInbox.count - 128)
+        }
+    }
+
+    private func detectExplicitRuleShadowingWarning(for entry: BlockedOrQuarantinedAppEntry, at now: Date) -> String? {
+        guard entry.isReversibleViaAllow else { return nil }
+        var explicitTargets = Set(configuration.appBlocker.alwaysBlockedAppIdentifiers.map { $0.lowercased() })
+        let focusActive = configuration.appBlocker.focusModeEnabled
+            || configuration.appBlocker.isLocked(at: now)
+            || (configuration.appBlocker.dailySchedule.isActive(at: now) && configuration.appBlocker.dailySchedule.enforcesFocusAppsAndWeb)
+        if focusActive {
+            explicitTargets.formUnion(configuration.appBlocker.blockedAppIdentifiers.map { $0.lowercased() })
+        }
+        if configuration.browserHardening.blockUnmanagedBrowsers {
+            explicitTargets.formUnion(configuration.browserHardening.blockedBrowserNames.map { $0.lowercased() })
+        }
+        let candidates = [entry.displayName, entry.bundleIdentifier, entry.signingIdentifier]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        if candidates.contains(where: { explicitTargets.contains($0) }) {
+            return "An explicit block rule also targets '\(entry.displayName)'. Allowing here will not override 24/7, Focus, or Browser rules."
+        }
+        return nil
+    }
+
+    private mutating func rebaseInboxEntriesOnEnforcePromotion(at now: Date) {
+        let lockUntil = configuration.appBlocker.lockedUntil ?? now
+        for idx in appInbox.indices where appInbox[idx].wasDryRunAudit && appInbox[idx].isReversibleViaAllow {
+            appInbox[idx].wasDryRunAudit = false
+            appInbox[idx].ruleBadge = "Quarantined"
+            appInbox[idx].ruleExplanation = "Blocked by New-App Guard after Audit Learning promotion."
+            let tier: DelayTier = appInbox[idx].isBrowserOrWebEngine ? .critical : .standard
+            let delay = cooldown.effectiveDelay(for: tier)
+            appInbox[idx].readyToAllowAt = max(
+                appInbox[idx].readyToAllowAt,
+                max(now.addingTimeInterval(delay), lockUntil)
+            )
+        }
+    }
+
+    private mutating func upsertAppTrustRule(_ rule: AppTrustRule) {
+        let key = rule.canonicalKey
+        configuration.appBlocker.appTrustRules.removeAll { $0.canonicalKey == key }
+        configuration.appBlocker.appTrustRules.append(rule)
+    }
+
     /// Detects abnormal wall-clock jumps within the same macOS boot session using continuous monotonic time
     /// and shifts active cooldown/lock deadlines so setting the system date forward or backward cannot
     /// bypass delays or extend allowances. Returns the detected skew in seconds when tamper defense fired.
@@ -272,6 +414,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
 
         let hasActiveTimers = !pendingChanges.isEmpty
             || configuration.appBlocker.lockedUntil != nil
+            || configuration.appBlocker.auditLearningEndsAt != nil
+            || appInbox.contains(where: { !$0.wasDryRunAudit && $0.isReversibleViaAllow })
             || profileRemovalAuthorizedUntil != nil
             || (skew < 0 && configuration.appBlocker.activeAllowanceLease.activeUntil != nil)
 
@@ -279,6 +423,12 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             pendingChanges = pendingChanges.map { $0.shifted(by: skew) }
             if let lockedUntil = configuration.appBlocker.lockedUntil {
                 configuration.appBlocker.lockedUntil = lockedUntil.addingTimeInterval(skew)
+            }
+            if let learningEndsAt = configuration.appBlocker.auditLearningEndsAt {
+                configuration.appBlocker.auditLearningEndsAt = learningEndsAt.addingTimeInterval(skew)
+            }
+            for idx in appInbox.indices where !appInbox[idx].wasDryRunAudit && appInbox[idx].isReversibleViaAllow {
+                appInbox[idx].readyToAllowAt = appInbox[idx].readyToAllowAt.addingTimeInterval(skew)
             }
             if let removalUntil = profileRemovalAuthorizedUntil {
                 profileRemovalAuthorizedUntil = removalUntil.addingTimeInterval(skew)
@@ -397,6 +547,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .setDailySchedule(target.appBlocker.dailySchedule),
             .setDailyAllowance(target.appBlocker.dailyAllowance),
             .setNewAppGuardMode(target.appBlocker.newAppGuardMode, baselineApprovedApps: baselineApps),
+            .setAuditLearningWindowPreset(target.appBlocker.auditLearningWindowPreset),
             .setDaemonProtectionEnabled(target.shields.daemonProtectionEnabled),
             .setSystemTimeAndAuthProtectionEnabled(target.shields.systemTimeAndAuthProtectionEnabled),
             .setCLISelfProtectionLevel(target.shields.cliSelfProtectionLevel),
@@ -423,6 +574,9 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         for var appEntry in target.resourceProtection.protectedApps {
             appEntry.updateWindowUntil = nil
             allActions.append(.protectApp(appEntry))
+        }
+        for rule in target.appBlocker.appTrustRules {
+            allActions.append(.addAppTrustRule(rule))
         }
         for folderEntry in target.resourceProtection.protectedFolders {
             allActions.append(.protectFolder(folderEntry))
@@ -586,7 +740,12 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
     private enum EvaluatedAction {
         case noOp
         case immediate(summary: String, apply: (inout PolicyEngine) -> Void)
-        case loosening(tier: DelayTier, mutation: QueuedPolicyMutation, minimumDelay: TimeInterval? = nil)
+        case loosening(
+            tier: DelayTier,
+            mutation: QueuedPolicyMutation,
+            minimumDelay: TimeInterval? = nil,
+            exactDelayOverride: TimeInterval? = nil
+        )
     }
 
     private mutating func evaluateAction(_ action: PolicyAction, at now: Date) throws -> EvaluatedAction {
@@ -1517,10 +1676,33 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                         $0.configuration.appBlocker.approvedAppIdentifiers.formUnion(filtered)
                     }
                     $0.configuration.appBlocker.newAppGuardMode = mode
+                    if mode == .auditLearning {
+                        $0.configuration.appBlocker.auditLearningEndsAt = $0.configuration.appBlocker.auditLearningWindowPreset.durationSeconds.map {
+                            now.addingTimeInterval($0)
+                        }
+                    } else {
+                        $0.configuration.appBlocker.auditLearningEndsAt = nil
+                        if current == .auditLearning {
+                            $0.rebaseInboxEntriesOnEnforcePromotion(at: now)
+                        }
+                    }
                     $0.cancelPendingChanges(matchingKey: "app.newAppGuard", at: now)
                 }
             }
             return .loosening(tier: .critical, mutation: .setNewAppGuardMode(mode))
+
+        case let .setAuditLearningWindowPreset(preset):
+            if configuration.appBlocker.auditLearningWindowPreset == preset {
+                return .noOp
+            }
+            return .immediate(summary: "Updated Audit Learning window to \(preset.displayName)") {
+                $0.configuration.appBlocker.auditLearningWindowPreset = preset
+                if $0.configuration.appBlocker.newAppGuardMode == .auditLearning {
+                    $0.configuration.appBlocker.auditLearningEndsAt = preset.durationSeconds.map {
+                        now.addingTimeInterval($0)
+                    }
+                }
+            }
 
         case let .approveNewApp(identifier, isBrowserOrWebEngine):
             let cleaned = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1531,13 +1713,186 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             if configuration.appBlocker.newAppGuardMode == .lockCompletely {
                 throw PolicyError.newAppsLockedCompletely
             }
-            if configuration.appBlocker.newAppGuardMode == .off {
+            if configuration.appBlocker.newAppGuardMode == .off || configuration.appBlocker.newAppGuardMode == .auditLearning {
                 return .immediate(summary: "Approved app \(cleaned)") {
                     $0.configuration.appBlocker.approvedAppIdentifiers.insert(cleaned)
                 }
             }
             let tier: DelayTier = isBrowserOrWebEngine ? .critical : .standard
             return .loosening(tier: tier, mutation: .approveNewApp(identifier: cleaned))
+
+        case let .approveInboxApp(groupKey, scope, confirmedMegaPublisher):
+            let normalizedGroupKey = groupKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let entry = appInbox.first(where: { $0.groupKey.lowercased() == normalizedGroupKey }) else {
+                throw PolicyError.inboxEntryNotFound(groupKey)
+            }
+            guard entry.isReversibleViaAllow else {
+                throw PolicyError.inboxEntryNotReversible(entry.ruleExplanation)
+            }
+            if configuration.appBlocker.newAppGuardMode == .lockCompletely {
+                throw PolicyError.newAppsLockedCompletely
+            }
+
+            let ruleValue: String
+            switch scope {
+            case .bundleOrSigningID:
+                guard entry.isValidCodeSignature && entry.isTrustedSigningAuthority,
+                      let sid = (entry.signingIdentifier ?? entry.bundleIdentifier)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !sid.isEmpty
+                else {
+                    throw PolicyError.invalidTrustScope("A valid trusted code signature is required to trust by Signed App / Bundle ID.")
+                }
+                ruleValue = sid
+            case .installFolder:
+                guard entry.canTrustInstallFolder,
+                      let root = entry.installFolderRoot,
+                      AppGroupKeyBuilder.isSafeInstallFolderRuleValue(root)
+                else {
+                    throw PolicyError.unsafeInstallFolder(entry.installFolderRoot ?? entry.sampleExecutablePath)
+                }
+                ruleValue = root
+            case .developerTeamID:
+                guard entry.isValidCodeSignature && entry.isTrustedSigningAuthority,
+                      let team = entry.teamIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !team.isEmpty
+                else {
+                    throw PolicyError.invalidTrustScope("A valid Developer Team ID is required to trust by Publisher.")
+                }
+                if entry.requiresMegaPublisherWarning && !confirmedMegaPublisher {
+                    throw PolicyError.megaPublisherConfirmationRequired(team)
+                }
+                ruleValue = team.uppercased()
+            case .exactBinary:
+                let normalizedPath = AppGroupKeyBuilder.normalizeLexicalPath(entry.sampleExecutablePath)
+                guard !normalizedPath.isEmpty else {
+                    throw PolicyError.invalidTrustScope("Executable path is missing for Exact Binary rule.")
+                }
+                ruleValue = normalizedPath
+            }
+
+            let isZeroCooldownLearning = entry.wasDryRunAudit && configuration.appBlocker.newAppGuardMode == .auditLearning
+            let rule = AppTrustRule(
+                scope: scope,
+                value: ruleValue,
+                displayName: entry.displayName,
+                approvedAt: now,
+                overridesEmbeddedWebEngine: isZeroCooldownLearning ? !configuration.browserHardening.blockEmbeddedWebViewApps : true,
+                overridesNewAppGuard: true
+            )
+
+            let canApplyImmediately = isZeroCooldownLearning
+                || configuration.appBlocker.newAppGuardMode == .off
+                || (entry.readyToAllowAt <= now && !configuration.appBlocker.isLocked(at: now))
+
+            if canApplyImmediately {
+                return .immediate(summary: "Approved '\(entry.displayName)' (\(scope.displayName)) from App Inbox") {
+                    $0.upsertAppTrustRule(rule)
+                    $0.appInbox.removeAll { $0.groupKey.lowercased() == normalizedGroupKey }
+                    $0.cancelPendingChanges(matchingKey: "app.trustRule:\(rule.canonicalKey)", at: now)
+                }
+            }
+
+            let remainingDelay = max(0, entry.readyToAllowAt.timeIntervalSince(now))
+            let tier: DelayTier = entry.isBrowserOrWebEngine ? .critical : .standard
+            return .loosening(
+                tier: tier,
+                mutation: .addAppTrustRule(rule),
+                exactDelayOverride: remainingDelay
+            )
+
+        case let .dismissInboxApp(groupKey):
+            let normalizedGroupKey = groupKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let entry = appInbox.first(where: { $0.groupKey.lowercased() == normalizedGroupKey }) else {
+                return .noOp
+            }
+            return .immediate(summary: "Dismissed '\(entry.displayName)' from App Inbox") {
+                $0.appInbox.removeAll { $0.groupKey.lowercased() == normalizedGroupKey }
+            }
+
+        case let .applyLearningInboxBatch(groupKeys, promoteToMode):
+            let requestedKeys = Set(groupKeys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            let current = configuration.appBlocker.newAppGuardMode
+            let eligible = appInbox.filter { entry in
+                guard entry.isReversibleViaAllow else { return false }
+                if !requestedKeys.isEmpty && !requestedKeys.contains(entry.groupKey.lowercased()) {
+                    return false
+                }
+                if entry.wasDryRunAudit && current == .auditLearning {
+                    return true
+                }
+                return current != .lockCompletely && entry.readyToAllowAt <= now && !configuration.appBlocker.isLocked(at: now)
+            }
+            let shouldPromote = promoteToMode.map { $0.strictnessRank > current.strictnessRank } ?? false
+            guard !eligible.isEmpty || shouldPromote else {
+                return .noOp
+            }
+
+            return .immediate(
+                summary: shouldPromote
+                    ? "Approved \(eligible.count) learning app(s) and switched to \(promoteToMode!.displayName)"
+                    : "Approved \(eligible.count) learning app(s) from Inbox"
+            ) {
+                let approvedKeys = Set(eligible.map { $0.groupKey.lowercased() })
+                for entry in eligible {
+                    let scope = entry.recommendedAllowScope
+                    let value: String
+                    if scope == .bundleOrSigningID,
+                       let sid = (entry.signingIdentifier ?? entry.bundleIdentifier)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !sid.isEmpty
+                    {
+                        value = sid
+                    } else {
+                        value = AppGroupKeyBuilder.normalizeLexicalPath(entry.sampleExecutablePath)
+                    }
+                    let isLearning = entry.wasDryRunAudit && current == .auditLearning
+                    let rule = AppTrustRule(
+                        scope: scope,
+                        value: value,
+                        displayName: entry.displayName,
+                        approvedAt: now,
+                        overridesEmbeddedWebEngine: isLearning ? !$0.configuration.browserHardening.blockEmbeddedWebViewApps : true,
+                        overridesNewAppGuard: true
+                    )
+                    $0.upsertAppTrustRule(rule)
+                }
+                $0.appInbox.removeAll { approvedKeys.contains($0.groupKey.lowercased()) }
+                if let promoteToMode, promoteToMode.strictnessRank > current.strictnessRank {
+                    $0.configuration.appBlocker.newAppGuardMode = promoteToMode
+                    $0.configuration.appBlocker.auditLearningEndsAt = nil
+                    if current == .auditLearning {
+                        $0.rebaseInboxEntriesOnEnforcePromotion(at: now)
+                    }
+                    $0.cancelPendingChanges(matchingKey: "app.newAppGuard", at: now)
+                }
+            }
+
+        case let .addAppTrustRule(rule):
+            if rule.scope == .installFolder && !AppGroupKeyBuilder.isSafeInstallFolderRuleValue(rule.value) {
+                throw PolicyError.unsafeInstallFolder(rule.value)
+            }
+            if configuration.appBlocker.appTrustRules.contains(where: { $0.canonicalKey == rule.canonicalKey }) {
+                return .noOp
+            }
+            if configuration.appBlocker.newAppGuardMode == .lockCompletely {
+                throw PolicyError.newAppsLockedCompletely
+            }
+            if configuration.appBlocker.newAppGuardMode == .off || configuration.appBlocker.newAppGuardMode == .auditLearning {
+                return .immediate(summary: "Added trust rule for '\(rule.displayName)' (\(rule.scope.displayName))") {
+                    $0.upsertAppTrustRule(rule)
+                }
+            }
+            return .loosening(tier: .standard, mutation: .addAppTrustRule(rule))
+
+        case let .removeAppTrustRule(id):
+            guard let existing = configuration.appBlocker.appTrustRules.first(where: { $0.id == id }) else {
+                return .noOp
+            }
+            if configuration.isProtectedFromBlocking(existing.value) {
+                throw PolicyError.protectedTargetCannotBeBlocked(existing.displayName)
+            }
+            return .immediate(summary: "Revoked trust rule for '\(existing.displayName)' (\(existing.scope.displayName))") {
+                $0.configuration.appBlocker.appTrustRules.removeAll { $0.id == id }
+            }
 
         case let .revokeApprovedApp(identifier):
             let cleaned = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2089,8 +2444,43 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.appBlocker.dailyAllowance = allowance
         case let .setNewAppGuardMode(mode):
             configuration.appBlocker.newAppGuardMode = mode
+            if mode == .auditLearning {
+                configuration.appBlocker.auditLearningEndsAt = configuration.appBlocker.auditLearningWindowPreset.durationSeconds.map {
+                    now.addingTimeInterval($0)
+                }
+            } else {
+                configuration.appBlocker.auditLearningEndsAt = nil
+            }
         case let .approveNewApp(identifier):
             configuration.appBlocker.approvedAppIdentifiers.insert(identifier)
+            let lower = identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            appInbox.removeAll { entry in
+                entry.bundleIdentifier?.lowercased() == lower
+                    || entry.signingIdentifier?.lowercased() == lower
+                    || AppGroupKeyBuilder.normalizeLexicalPath(entry.sampleExecutablePath).lowercased() == lower
+            }
+        case let .addAppTrustRule(rule):
+            upsertAppTrustRule(rule)
+            let ruleCanonical = rule.canonicalKey
+            appInbox.removeAll { entry in
+                let candidateKey = AppGroupKeyBuilder.computeGroupKey(
+                    executablePath: entry.sampleExecutablePath,
+                    signingIdentifier: entry.signingIdentifier,
+                    bundleIdentifier: entry.bundleIdentifier,
+                    isValidCodeSignature: entry.isValidCodeSignature,
+                    isTrustedSigningAuthority: entry.isTrustedSigningAuthority
+                )
+                if candidateKey == ruleCanonical || entry.groupKey.lowercased() == ruleCanonical {
+                    return true
+                }
+                if rule.scope == .installFolder, let root = entry.installFolderRoot?.lowercased() {
+                    return root == AppGroupKeyBuilder.normalizeLexicalPath(rule.value).lowercased()
+                }
+                if rule.scope == .developerTeamID, let team = entry.teamIdentifier?.uppercased() {
+                    return entry.isTrustedSigningAuthority && team == rule.value.uppercased()
+                }
+                return false
+            }
         case let .setProtectedAppImmutable(id, immutable):
             if let idx = configuration.resourceProtection.protectedApps.firstIndex(where: { $0.id == id }) {
                 configuration.resourceProtection.protectedApps[idx].protectBundleImmutable = immutable

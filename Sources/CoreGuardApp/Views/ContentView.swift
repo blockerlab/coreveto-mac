@@ -83,15 +83,15 @@ struct ContentView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
                 }
-                Button("Open Quarantine") {
-                    viewModel.selectedTab = .appBlocker
+                Button("Inspect / Allow in Inbox") {
+                    viewModel.inspectBlockedEventInInbox(event)
                     viewModel.dismissTriggeredBlockNotification()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
             } else {
-                Button("View in Audit Log") {
-                    viewModel.selectedTab = .auditLog
+                Button("Inspect in Inbox") {
+                    viewModel.inspectBlockedEventInInbox(event)
                     viewModel.dismissTriggeredBlockNotification()
                 }
                 .buttonStyle(.bordered)
