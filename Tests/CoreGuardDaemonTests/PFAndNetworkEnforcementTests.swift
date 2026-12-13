@@ -557,4 +557,117 @@ struct PFAndNetworkEnforcementTests {
             #expect(res.exitCode == 0)
         }
     }
+
+    @Test("CaptivePortalDetector caches .clear while interface fingerprint is unchanged and re-probes on change or portal")
+    func captivePortalDetectorClearCacheAndInvalidation() async {
+        final class StateBox: @unchecked Sendable {
+            let lock = NSLock()
+            var fingerprint = "en0=192.168.1.10"
+            var uptime: TimeInterval = 100.0
+            var nextStatus: CaptivePortalStatus = .clear
+            var probeCount = 0
+        }
+        let box = StateBox()
+        let detector = CaptivePortalDetector(
+            clearCacheTTLSeconds: 180,
+            interfaceFingerprintProvider: { box.lock.withLock { box.fingerprint } },
+            uptimeProvider: { box.lock.withLock { box.uptime } },
+            probeTransport: {
+                box.lock.withLock {
+                    box.probeCount += 1
+                    return box.nextStatus
+                }
+            }
+        )
+
+        #expect(await detector.checkStatus() == .clear)
+        #expect(box.lock.withLock { box.probeCount } == 1)
+
+        // Within 180s with unchanged fingerprint -> cache hit, 0 network probes
+        box.lock.withLock { box.uptime = 200.0 }
+        #expect(await detector.checkStatus() == .clear)
+        #expect(box.lock.withLock { box.probeCount } == 1)
+
+        // Fingerprint changes -> immediate re-probe
+        box.lock.withLock {
+            box.fingerprint = "en0=10.0.0.42"
+            box.nextStatus = .captivePortalDetected
+        }
+        #expect(await detector.checkStatus() == .captivePortalDetected)
+        #expect(box.lock.withLock { box.probeCount } == 2)
+
+        // Non-.clear status is never cached -> immediate re-probe on next call
+        box.lock.withLock { box.nextStatus = .clear }
+        #expect(await detector.checkStatus() == .clear)
+        #expect(box.lock.withLock { box.probeCount } == 3)
+    }
+
+    @Test("EnforcementCoordinator steady-state reconcile skips redundant PF reloads while still healing Status: Disabled drift")
+    func coordinatorSteadyStateReconcileCachingAndDriftHealing() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-reconcile-cache-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = EnforcementEnvironment.testing(rootURL: root)
+        let runner = MockCommandRunner()
+        let pfInfoStatus = OSAllocatedUnfairLock(initialState: "Status: Enabled\n")
+        runner.stubbedHandler = { executable, args in
+            if executable == "/sbin/pfctl", args == ["-s", "info"] {
+                return CommandResult(exitCode: 0, stdout: pfInfoStatus.withLock { $0 })
+            }
+            if executable == "/sbin/pfctl", args == ["-s", "rules"] {
+                return CommandResult(exitCode: 0, stdout: "anchor \"coreguard\"\n")
+            }
+            if args == ["-listallnetworkservices"] {
+                return CommandResult(exitCode: 0, stdout: "Wi-Fi\n")
+            }
+            return CommandResult(exitCode: 0)
+        }
+
+        let coordinator = EnforcementCoordinator(
+            environment: env,
+            runner: runner,
+            captivePortalChecker: MockCaptivePortalChecker(),
+            processController: MockProcessController(),
+            writeFirefoxIfMissingBundle: true
+        )
+
+        let config = PolicyConfiguration.recommendedHardened
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+
+        // 1. First reconcile performs full PF anchor load
+        let r1 = await coordinator.reconcile(with: config, uninstallAuthorized: false, at: t0)
+        #expect(r1.pfLockActive == true)
+        #expect(r1.pfDriftSelfHealed == false)
+        let loadCountAfter1 = runner.recordedInvocations.filter {
+            $0.executable == "/sbin/pfctl" && $0.arguments == ["-a", env.pfAnchorName, "-f", env.pfAnchorURL.path]
+        }.count
+        #expect(loadCountAfter1 == 1)
+
+        // 2. Second identical reconcile skips redundant pfctl -a coreguard -f reload
+        let r2 = await coordinator.reconcile(with: config, uninstallAuthorized: false, at: t0.addingTimeInterval(15))
+        #expect(r2.pfDriftSelfHealed == false)
+        let loadCountAfter2 = runner.recordedInvocations.filter {
+            $0.executable == "/sbin/pfctl" && $0.arguments == ["-a", env.pfAnchorName, "-f", env.pfAnchorURL.path]
+        }.count
+        #expect(loadCountAfter2 == 1)
+
+        // 3. External PF disable drift is still detected and healed immediately
+        pfInfoStatus.withLock { $0 = "Status: Disabled\n" }
+        let r3 = await coordinator.reconcile(with: config, uninstallAuthorized: false, at: t0.addingTimeInterval(30))
+        #expect(r3.pfDriftSelfHealed == true)
+        let loadCountAfter3 = runner.recordedInvocations.filter {
+            $0.executable == "/sbin/pfctl" && $0.arguments == ["-a", env.pfAnchorName, "-f", env.pfAnchorURL.path]
+        }.count
+        #expect(loadCountAfter3 == 2)
+
+        // 4. forceProtectorReapply forces full reload even when Status: Enabled
+        pfInfoStatus.withLock { $0 = "Status: Enabled\n" }
+        _ = await coordinator.reconcile(with: config, uninstallAuthorized: false, forceProtectorReapply: true, at: t0.addingTimeInterval(35))
+        let loadCountAfter4 = runner.recordedInvocations.filter {
+            $0.executable == "/sbin/pfctl" && $0.arguments == ["-a", env.pfAnchorName, "-f", env.pfAnchorURL.path]
+        }.count
+        #expect(loadCountAfter4 == 3)
+    }
 }

@@ -411,8 +411,33 @@ public enum AppBundleInspector {
         systemPathPrefixes.contains { executablePath.hasPrefix($0) }
     }
 
+    /// Normalizes `.` and `..` segments and redundant slashes lexically without touching the filesystem (`stat`).
+    public static func normalizeLexicalPath(_ path: String) -> String {
+        guard !path.isEmpty else { return "" }
+        let isAbsolute = path.hasPrefix("/")
+        var segments: [Substring] = []
+        for segment in path.split(separator: "/", omittingEmptySubsequences: true) {
+            if segment == "." {
+                continue
+            }
+            if segment == ".." {
+                if !segments.isEmpty && (isAbsolute || segments.last != "..") {
+                    segments.removeLast()
+                } else if !isAbsolute {
+                    segments.append(segment)
+                }
+                continue
+            }
+            segments.append(segment)
+        }
+        if isAbsolute {
+            return "/" + segments.joined(separator: "/")
+        }
+        return segments.isEmpty ? "." : segments.joined(separator: "/")
+    }
+
     public static func isTransientDownloadLocation(_ executablePath: String) -> Bool {
-        let lower = URL(fileURLWithPath: executablePath.lowercased()).standardizedFileURL.path
+        let lower = normalizeLexicalPath(executablePath.lowercased())
         // Exempt Bazel's per-user build cache (`/private/var/tmp/_bazel_<user>/...`) just like `$TMPDIR` compiler helpers.
         if lower.contains("/var/tmp/_bazel_") {
             return false
@@ -428,11 +453,11 @@ public enum AppBundleInspector {
         }
         // Only treat real user Downloads directories (`/Users/<user>/Downloads/...` or top-level `/Downloads/...`)
         // as transient downloads—never developer package caches like `~/Library/Caches/bazelisk/downloads/...`.
-        let components = URL(fileURLWithPath: lower).pathComponents
-        if components.count >= 4 && components[1] == "users" && components[3] == "downloads" {
+        let parts = lower.split(separator: "/")
+        if parts.count >= 3 && parts[0] == "users" && parts[2] == "downloads" {
             return true
         }
-        if components.count >= 2 && components[1] == "downloads" {
+        if parts.count >= 1 && parts[0] == "downloads" {
             return true
         }
         return false

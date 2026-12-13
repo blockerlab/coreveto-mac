@@ -57,12 +57,91 @@ public protocol CaptivePortalChecking: Sendable {
 }
 
 /// Probes Apple's captive-portal detection endpoint without following redirects.
+/// Caches `.clear` status briefly while the active network interface fingerprint is unchanged.
 public struct CaptivePortalDetector: CaptivePortalChecking {
     private static let probeURL = URL(string: "http://captive.apple.com/hotspot-detect.html")!
+    public static let defaultClearCacheTTLSeconds: TimeInterval = 180
 
-    public init() {}
+    private final class CacheBox: @unchecked Sendable {
+        struct Entry {
+            let status: CaptivePortalStatus
+            let fingerprint: String
+            let uptime: TimeInterval
+        }
+
+        private let lock = NSLock()
+        private var lastClearEntry: Entry?
+
+        func cachedClearIfValid(
+            fingerprint: String,
+            uptime: TimeInterval,
+            ttl: TimeInterval
+        ) -> CaptivePortalStatus? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = lastClearEntry,
+                  entry.status == .clear,
+                  entry.fingerprint == fingerprint,
+                  (uptime - entry.uptime) < ttl
+            else {
+                return nil
+            }
+            return .clear
+        }
+
+        func record(status: CaptivePortalStatus, fingerprint: String, uptime: TimeInterval) {
+            lock.lock()
+            defer { lock.unlock() }
+            if status == .clear {
+                lastClearEntry = Entry(status: .clear, fingerprint: fingerprint, uptime: uptime)
+            } else {
+                lastClearEntry = nil
+            }
+        }
+    }
+
+    private let cache = CacheBox()
+    private let clearCacheTTLSeconds: TimeInterval
+    private let interfaceFingerprintProvider: @Sendable () -> String
+    private let uptimeProvider: @Sendable () -> TimeInterval
+    private let probeTransport: @Sendable () async -> CaptivePortalStatus
+
+    public init() {
+        self.clearCacheTTLSeconds = Self.defaultClearCacheTTLSeconds
+        self.interfaceFingerprintProvider = NetworkStateProbe.currentInterfaceFingerprint
+        self.uptimeProvider = { ProcessInfo.processInfo.systemUptime }
+        self.probeTransport = { await Self.performNetworkProbe() }
+    }
+
+    init(
+        clearCacheTTLSeconds: TimeInterval = CaptivePortalDetector.defaultClearCacheTTLSeconds,
+        interfaceFingerprintProvider: @escaping @Sendable () -> String = NetworkStateProbe.currentInterfaceFingerprint,
+        uptimeProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        probeTransport: @escaping @Sendable () async -> CaptivePortalStatus
+    ) {
+        self.clearCacheTTLSeconds = clearCacheTTLSeconds
+        self.interfaceFingerprintProvider = interfaceFingerprintProvider
+        self.uptimeProvider = uptimeProvider
+        self.probeTransport = probeTransport
+    }
 
     public func checkStatus() async -> CaptivePortalStatus {
+        let fingerprint = interfaceFingerprintProvider()
+        let nowUptime = uptimeProvider()
+        if let cached = cache.cachedClearIfValid(
+            fingerprint: fingerprint,
+            uptime: nowUptime,
+            ttl: clearCacheTTLSeconds
+        ) {
+            return cached
+        }
+
+        let status = await probeTransport()
+        cache.record(status: status, fingerprint: fingerprint, uptime: uptimeProvider())
+        return status
+    }
+
+    private static func performNetworkProbe() async -> CaptivePortalStatus {
         let delegate = NoRedirectDelegate()
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 2.0

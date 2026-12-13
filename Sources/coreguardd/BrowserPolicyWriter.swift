@@ -98,10 +98,16 @@ public struct BrowserPolicyWriter: Sendable {
 
     /// Separates static structural locks (placed in `.mobileconfig` when installed) from live dynamic rules
     /// (written to `/Library/Managed Preferences/` so `cfprefsd` merges both without key conflict).
-    public enum ChromiumPolicyScope: Sendable {
+    public enum ChromiumPolicyScope: Equatable, Sendable {
         case staticStructuralLocks
         case dynamicLiveRules
         case all
+    }
+
+    public static func managedOutputFileURLs(in env: EnforcementEnvironment) -> [URL] {
+        chromiumTargets.map {
+            env.managedPreferencesDirectory.appendingPathComponent($0.plistFileName, isDirectory: false)
+        } + [env.firefoxPoliciesURL]
     }
 
     private let runner: any CommandExecuting
@@ -160,7 +166,6 @@ public struct BrowserPolicyWriter: Sendable {
         var anyChromiumChanged = false
         for target in Self.chromiumTargets {
             let plistURL = env.managedPreferencesDirectory.appendingPathComponent(target.plistFileName, isDirectory: false)
-            try? fileFlags.setSystemImmutable(false, at: plistURL)
             if managed {
                 let dict = buildChromiumPolicyDictionary(
                     target: target,
@@ -169,21 +174,29 @@ public struct BrowserPolicyWriter: Sendable {
                     scope: chromiumScope
                 )
                 if dict.isEmpty {
-                    if try removeIfExists(plistURL) {
-                        anyChromiumChanged = true
+                    if FileManager.default.fileExists(atPath: plistURL.path) {
+                        try? fileFlags.setSystemImmutable(false, at: plistURL)
+                        if try removeIfExists(plistURL) {
+                            anyChromiumChanged = true
+                        }
                     }
                 } else {
                     let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
-                    if try writeIfChanged(data: data, to: plistURL, permissions: 0o644) {
+                    if try writeIfChanged(data: data, to: plistURL, permissions: 0o644, unlockImmutable: true) {
                         anyChromiumChanged = true
                     }
                     if lockImmutable {
                         try? fileFlags.setSystemImmutable(true, at: plistURL)
+                    } else {
+                        try? fileFlags.setSystemImmutable(false, at: plistURL)
                     }
                 }
             } else {
-                if try removeIfExists(plistURL) {
-                    anyChromiumChanged = true
+                if FileManager.default.fileExists(atPath: plistURL.path) {
+                    try? fileFlags.setSystemImmutable(false, at: plistURL)
+                    if try removeIfExists(plistURL) {
+                        anyChromiumChanged = true
+                    }
                 }
             }
         }
@@ -192,7 +205,6 @@ public struct BrowserPolicyWriter: Sendable {
         }
 
         let firefoxBundleExists = FileManager.default.fileExists(atPath: env.firefoxAppBundleURL.path)
-        try? fileFlags.setSystemImmutable(false, at: env.firefoxPoliciesURL)
         if managed && (firefoxBundleExists || writeFirefoxIfMissingBundle) {
             let policiesObject = buildFirefoxPoliciesJSON(config: config, remoteBundle: remoteBundle)
             let data = try JSONSerialization.data(
@@ -203,11 +215,14 @@ public struct BrowserPolicyWriter: Sendable {
                 at: env.firefoxPoliciesURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            try writeIfChanged(data: data, to: env.firefoxPoliciesURL, permissions: 0o644)
+            try writeIfChanged(data: data, to: env.firefoxPoliciesURL, permissions: 0o644, unlockImmutable: true)
             if lockImmutable {
                 try? fileFlags.setSystemImmutable(true, at: env.firefoxPoliciesURL)
+            } else {
+                try? fileFlags.setSystemImmutable(false, at: env.firefoxPoliciesURL)
             }
-        } else {
+        } else if FileManager.default.fileExists(atPath: env.firefoxPoliciesURL.path) {
+            try? fileFlags.setSystemImmutable(false, at: env.firefoxPoliciesURL)
             try removeIfExists(env.firefoxPoliciesURL)
         }
     }
@@ -667,9 +682,12 @@ public struct BrowserPolicyWriter: Sendable {
     }
 
     @discardableResult
-    private func writeIfChanged(data: Data, to url: URL, permissions: mode_t) throws -> Bool {
+    private func writeIfChanged(data: Data, to url: URL, permissions: mode_t, unlockImmutable: Bool = false) throws -> Bool {
         if let existing = try? Data(contentsOf: url), existing == data {
             return false
+        }
+        if unlockImmutable {
+            try? fileFlags.setSystemImmutable(false, at: url)
         }
         try data.write(to: url, options: [.atomic])
         _ = Darwin.chmod(url.path, permissions)

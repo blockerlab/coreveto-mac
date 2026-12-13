@@ -2191,7 +2191,11 @@ public final class CoreGuardViewModel {
                                 )
                             }
                         }
-                    } else if !isSettingsOrAuthFrontmost {
+                    } else if !isSettingsOrAuthFrontmost,
+                              self.configuration.shields.parsedSettingsRules.contains(where: {
+                                  $0.target.count >= 3 && !ShieldProtectionPolicy.systemSettingsOnlyTargets.contains($0.target)
+                              })
+                    {
                         ContentKeywordScanner.scanFrontmostAppCustomElements(
                             blockedSettingsItems: self.configuration.shields.blockedSettingsItems
                         )

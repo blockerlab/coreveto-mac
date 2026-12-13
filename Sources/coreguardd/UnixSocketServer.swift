@@ -38,7 +38,7 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
         let recordMtime: TimeInterval
     }
 
-    private static let authCacheTTLSeconds: TimeInterval = 15
+    private static let authCacheTTLSeconds: TimeInterval = 300
 
     private let selfPID: pid_t
     private let installedAppRecordURL: URL?
@@ -64,13 +64,12 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
     }
 
     private static func fileStamp(atPath path: String) -> (inode: UInt64, mtime: TimeInterval)? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
-        else {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else {
             return nil
         }
-        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        return (inode, mtime)
+        let mtime = TimeInterval(st.st_mtimespec.tv_sec) + (TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0)
+        return (UInt64(st.st_ino), mtime)
     }
 
     private func recordMtime() -> TimeInterval {

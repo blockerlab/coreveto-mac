@@ -220,7 +220,8 @@ enum ManagedMarkerFile {
         beginMarker: String,
         endMarker: String,
         body: String?,
-        permissions: Int = 0o644
+        permissions: Int = 0o644,
+        beforeWrite: (() -> Void)? = nil
     ) throws -> Bool {
         let existing = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
         let stripped = stripSection(from: existing, beginMarker: beginMarker, endMarker: endMarker)
@@ -239,6 +240,7 @@ enum ManagedMarkerFile {
             return false
         }
 
+        beforeWrite?()
         let parent = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         try Data(desired.utf8).write(to: fileURL, options: [.atomic])

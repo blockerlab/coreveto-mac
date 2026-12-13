@@ -5,6 +5,7 @@ import Foundation
 public struct RunningProcessInfo: Equatable, Sendable {
     public let pid: pid_t
     public let executablePath: String
+    public let normalizedExecutablePathLower: String
     public let processName: String
     public let bundleName: String?
     public let bundleDisplayName: String?
@@ -36,7 +37,8 @@ public struct RunningProcessInfo: Equatable, Sendable {
     ) {
         self.pid = pid
         self.executablePath = executablePath
-        self.processName = processName ?? URL(fileURLWithPath: executablePath).lastPathComponent
+        self.normalizedExecutablePathLower = AppBundleInspector.normalizeLexicalPath(executablePath).lowercased()
+        self.processName = processName ?? (executablePath.split(separator: "/").last.map(String.init) ?? executablePath)
         self.bundleName = bundleName
         self.bundleDisplayName = bundleDisplayName
         self.bundleIdentifier = bundleIdentifier
@@ -62,10 +64,23 @@ public protocol ProcessControlling: Sendable {
     func sendSignal(_ signal: Int32, to pid: pid_t) -> Bool
 }
 
-/// Enumerates and signals macOS processes via Darwin `libproc` and `kill(2)`.
-/// Caches `SecStaticCode` & bundle inspections per `(pid, startTime)` so signatures
-/// are verified once per process lifetime rather than on every watchdog poll.
+/// Enumerates and signals macOS processes via Darwin `sysctl(KERN_PROC_ALL)`, `libproc`, and `kill(2)`.
+/// Caches process metadata by `(pid, startTime, comm, P_EXEC)` and `SecStaticCode` & bundle inspections
+/// per `(pid, startTime)` so steady-state watchdog polls require zero per-PID syscalls or Mach IPC.
 public final class DarwinProcessController: ProcessControlling, @unchecked Sendable {
+    private struct KernelProcessKey: Hashable {
+        let pid: pid_t
+        let startSec: UInt64
+        let startUsec: UInt64
+        let comm: String
+        let hasExecFlag: Bool
+    }
+
+    private struct CachedProcessEntry {
+        let info: RunningProcessInfo
+        var lastPathVerifiedUptime: TimeInterval
+    }
+
     private struct ProcessLifetimeKey: Hashable {
         let pid: pid_t
         let startSec: UInt64
@@ -83,13 +98,205 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         let sigMTimeNSec: Int
     }
 
+    private static let staggeredReverifyIntervalSeconds: TimeInterval = 60.0
+    private static let maxStaggeredReverificationsPerScan = 8
+
     private let lock = NSLock()
+    private var cachedProcesses: [KernelProcessKey: CachedProcessEntry] = [:]
     private var processInspectionCache: [ProcessLifetimeKey: AppBundleInspector.BundleInspection?] = [:]
     private var bundleStampCache: [BundleStampKey: AppBundleInspector.BundleInspection?] = [:]
 
     public init() {}
 
     public func listRunningProcesses() -> [RunningProcessInfo] {
+        guard let kernelProcs = Self.enumerateKernelProcesses() else {
+            return listRunningProcessesViaLibprocFallback()
+        }
+
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        var results: [RunningProcessInfo] = []
+        results.reserveCapacity(kernelProcs.count)
+        var liveKernelKeys = Set<KernelProcessKey>()
+        liveKernelKeys.reserveCapacity(kernelProcs.count)
+        var liveLifetimeKeys = Set<ProcessLifetimeKey>()
+        var passBundleCache: [String: AppBundleInspector.BundleInspection?] = [:]
+        var activeBundleStamps = Set<BundleStampKey>()
+        var pathBuffer = [CChar](repeating: 0, count: 4096)
+        var reverifiesRemaining = Self.maxStaggeredReverificationsPerScan
+
+        for kernelKey in kernelProcs {
+            liveKernelKeys.insert(kernelKey)
+
+            lock.lock()
+            let existingEntry = cachedProcesses[kernelKey]
+            lock.unlock()
+
+            if var entry = existingEntry {
+                let dueForReverify = (uptimeNow - entry.lastPathVerifiedUptime) >= Self.staggeredReverifyIntervalSeconds
+                    && reverifiesRemaining > 0
+                if !dueForReverify {
+                    results.append(entry.info)
+                    continue
+                }
+                reverifiesRemaining -= 1
+                if let currentPath = Self.readProcessPath(pid: kernelKey.pid, buffer: &pathBuffer) {
+                    if currentPath == entry.info.executablePath {
+                        entry.lastPathVerifiedUptime = uptimeNow
+                        lock.lock()
+                        cachedProcesses[kernelKey] = entry
+                        lock.unlock()
+                        results.append(entry.info)
+                        continue
+                    }
+                    // Path changed under the same PID/startTime/comm (edge case): re-inspect.
+                    let lifetimeKey = ProcessLifetimeKey(
+                        pid: kernelKey.pid,
+                        startSec: kernelKey.startSec,
+                        startUsec: kernelKey.startUsec,
+                        path: currentPath
+                    )
+                    liveLifetimeKeys.insert(lifetimeKey)
+                    let inspection = resolveInspection(
+                        forExecutablePath: currentPath,
+                        cacheKey: lifetimeKey,
+                        passBundleCache: &passBundleCache,
+                        activeBundleStamps: &activeBundleStamps
+                    )
+                    let updatedInfo = Self.makeProcessInfo(pid: kernelKey.pid, path: currentPath, inspection: inspection)
+                    lock.lock()
+                    cachedProcesses[kernelKey] = CachedProcessEntry(info: updatedInfo, lastPathVerifiedUptime: uptimeNow)
+                    lock.unlock()
+                    results.append(updatedInfo)
+                    continue
+                }
+                // Process disappeared right as we tried proc_pidpath.
+                continue
+            }
+
+            guard let path = Self.readProcessPath(pid: kernelKey.pid, buffer: &pathBuffer) else {
+                continue
+            }
+            let lifetimeKey = ProcessLifetimeKey(
+                pid: kernelKey.pid,
+                startSec: kernelKey.startSec,
+                startUsec: kernelKey.startUsec,
+                path: path
+            )
+            liveLifetimeKeys.insert(lifetimeKey)
+            let inspection = resolveInspection(
+                forExecutablePath: path,
+                cacheKey: lifetimeKey,
+                passBundleCache: &passBundleCache,
+                activeBundleStamps: &activeBundleStamps
+            )
+            let info = Self.makeProcessInfo(pid: kernelKey.pid, path: path, inspection: inspection)
+            lock.lock()
+            cachedProcesses[kernelKey] = CachedProcessEntry(info: info, lastPathVerifiedUptime: uptimeNow)
+            lock.unlock()
+            results.append(info)
+        }
+
+        lock.lock()
+        if cachedProcesses.count > liveKernelKeys.count + 64 {
+            cachedProcesses = cachedProcesses.filter { liveKernelKeys.contains($0.key) }
+        }
+        if processInspectionCache.count > max(liveKernelKeys.count * 2, 512) && !liveLifetimeKeys.isEmpty {
+            let livePIDs = Set(liveKernelKeys.map(\.pid))
+            processInspectionCache = processInspectionCache.filter { livePIDs.contains($0.key.pid) }
+        }
+        if bundleStampCache.count > 512 {
+            let liveBundlePrefixes = Set(cachedProcesses.values.compactMap { entry -> String? in
+                let path = entry.info.executablePath
+                if let range = path.range(of: ".app/Contents/") {
+                    return String(path[..<range.lowerBound]) + ".app"
+                }
+                if let range = path.range(of: ".app/") {
+                    return String(path[..<range.lowerBound]) + ".app"
+                }
+                return nil
+            })
+            bundleStampCache = bundleStampCache.filter {
+                activeBundleStamps.contains($0.key) || liveBundlePrefixes.contains($0.key.bundlePath)
+            }
+        }
+        lock.unlock()
+
+        return results
+    }
+
+    private static func enumerateKernelProcesses() -> [KernelProcessKey]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        for _ in 0..<3 {
+            var byteSize = 0
+            guard Darwin.sysctl(&mib, 3, nil, &byteSize, nil, 0) == 0, byteSize > 0 else {
+                return nil
+            }
+            let stride = MemoryLayout<kinfo_proc>.stride
+            let capacity = (byteSize / stride) + 64
+            var buffer = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
+            var actualSize = capacity * stride
+            if Darwin.sysctl(&mib, 3, &buffer, &actualSize, nil, 0) == 0 {
+                let count = max(0, min(actualSize / stride, buffer.count))
+                var keys: [KernelProcessKey] = []
+                keys.reserveCapacity(count)
+                for index in 0..<count {
+                    let kp = buffer[index]
+                    let pid = kp.kp_proc.p_pid
+                    guard pid > 1 else { continue }
+                    let comm: String = withUnsafeBytes(of: kp.kp_proc.p_comm) { raw in
+                        let bytes = raw.prefix { $0 != 0 }
+                        return String(decoding: bytes, as: UTF8.self)
+                    }
+                    keys.append(
+                        KernelProcessKey(
+                            pid: pid,
+                            startSec: UInt64(kp.kp_proc.p_starttime.tv_sec),
+                            startUsec: UInt64(kp.kp_proc.p_starttime.tv_usec),
+                            comm: comm,
+                            hasExecFlag: (kp.kp_proc.p_flag & P_EXEC) != 0
+                        )
+                    )
+                }
+                return keys
+            }
+            if errno != ENOMEM {
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private static func readProcessPath(pid: pid_t, buffer: inout [CChar]) -> String? {
+        buffer.withUnsafeMutableBufferPointer { buf in
+            guard let base = buf.baseAddress else { return nil }
+            let len = proc_pidpath(pid, base, UInt32(buf.count))
+            guard len > 0 else { return nil }
+            let bytes = buf.prefix(Int(len)).map { UInt8(bitPattern: $0) }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+    }
+
+    private static func makeProcessInfo(
+        pid: pid_t,
+        path: String,
+        inspection: AppBundleInspector.BundleInspection?
+    ) -> RunningProcessInfo {
+        RunningProcessInfo(
+            pid: pid,
+            executablePath: path,
+            bundleName: inspection?.bundleName,
+            bundleDisplayName: inspection?.bundleDisplayName,
+            bundleIdentifier: inspection?.bundleIdentifier,
+            signingIdentifier: inspection?.signingIdentifier,
+            hasValidCodeSignature: inspection?.hasValidCodeSignature ?? false,
+            hasTrustedSigningAuthority: inspection?.hasTrustedSigningAuthority ?? false,
+            declaresHTTPHandler: inspection?.declaresHTTPHandler ?? false,
+            hasEmbeddedWebEngine: inspection?.hasEmbeddedWebEngine ?? false,
+            isIOSAppWrapper: inspection?.isIOSAppWrapper ?? false
+        )
+    }
+
+    private func listRunningProcessesViaLibprocFallback() -> [RunningProcessInfo] {
         let estimatedCount = Int(proc_listallpids(nil, 0))
         var capacity = max(1024, estimatedCount > 0 ? estimatedCount + 128 : 1024)
         var pids = [pid_t](repeating: 0, count: capacity)
@@ -121,49 +328,41 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
             let startSec = bsdLen > 0 ? bsdInfo.pbi_start_tvsec : 0
             let startUsec = bsdLen > 0 ? bsdInfo.pbi_start_tvusec : 0
 
-            pathBuffer.withUnsafeMutableBufferPointer { buf in
-                guard let base = buf.baseAddress else { return }
-                let len = proc_pidpath(pid, base, UInt32(buf.count))
-                guard len > 0 else { return }
-                let bytes = buf.prefix(Int(len)).map { UInt8(bitPattern: $0) }
-                let path = String(decoding: bytes, as: UTF8.self)
-                let cacheKey = ProcessLifetimeKey(
-                    pid: pid,
-                    startSec: startSec,
-                    startUsec: startUsec,
-                    path: path
-                )
-                liveKeys.insert(cacheKey)
-                let inspection = resolveInspection(
-                    forExecutablePath: path,
-                    cacheKey: cacheKey,
-                    passBundleCache: &passBundleCache,
-                    activeBundleStamps: &activeBundleStamps
-                )
-                results.append(
-                    RunningProcessInfo(
-                        pid: pid,
-                        executablePath: path,
-                        bundleName: inspection?.bundleName,
-                        bundleDisplayName: inspection?.bundleDisplayName,
-                        bundleIdentifier: inspection?.bundleIdentifier,
-                        signingIdentifier: inspection?.signingIdentifier,
-                        hasValidCodeSignature: inspection?.hasValidCodeSignature ?? false,
-                        hasTrustedSigningAuthority: inspection?.hasTrustedSigningAuthority ?? false,
-                        declaresHTTPHandler: inspection?.declaresHTTPHandler ?? false,
-                        hasEmbeddedWebEngine: inspection?.hasEmbeddedWebEngine ?? false,
-                        isIOSAppWrapper: inspection?.isIOSAppWrapper ?? false
-                    )
-                )
-            }
+            guard let path = Self.readProcessPath(pid: pid, buffer: &pathBuffer) else { continue }
+            let cacheKey = ProcessLifetimeKey(
+                pid: pid,
+                startSec: startSec,
+                startUsec: startUsec,
+                path: path
+            )
+            liveKeys.insert(cacheKey)
+            let inspection = resolveInspection(
+                forExecutablePath: path,
+                cacheKey: cacheKey,
+                passBundleCache: &passBundleCache,
+                activeBundleStamps: &activeBundleStamps
+            )
+            results.append(Self.makeProcessInfo(pid: pid, path: path, inspection: inspection))
         }
 
         lock.lock()
         if processInspectionCache.count > liveKeys.count * 2 {
             processInspectionCache = processInspectionCache.filter { liveKeys.contains($0.key) }
         }
-        if bundleStampCache.count > max(activeBundleStamps.count * 2, 256) {
-            bundleStampCache = bundleStampCache.filter { activeBundleStamps.contains($0.key) }
+        if bundleStampCache.count > 512 {
+            let liveBundlePrefixes = Set(cachedProcesses.values.compactMap { entry -> String? in
+                let path = entry.info.executablePath
+                if let range = path.range(of: ".app/Contents/") {
+                    return String(path[..<range.lowerBound]) + ".app"
+                }
+                if let range = path.range(of: ".app/") {
+                    return String(path[..<range.lowerBound]) + ".app"
+                }
+                return nil
+            })
+            bundleStampCache = bundleStampCache.filter {
+                activeBundleStamps.contains($0.key) || liveBundlePrefixes.contains($0.key.bundlePath)
+            }
         }
         lock.unlock()
 
@@ -470,10 +669,81 @@ public final class ProcessEnforcer: @unchecked Sendable {
     private static let compiledAntiTamperTargets = CompiledTargetSet(targets: antiTamperAppTargets)
     private static let compiledVPNAndProxyTargets = CompiledTargetSet(targets: vpnAndProxyAppTargets)
 
-    private struct MatcherCacheKey: Equatable {
+    private struct CompiledRuleCacheKey: Equatable {
         let remoteRevisionID: String
+        let blockedBrowserNames: Set<String>
+        let blockUnmanagedBrowsers: Bool
+        let allowedManagedBrowsers: Set<ManagedBrowserKind>
+        let autoDetectHeuristicBrowsers: Bool
+        let allowSafari: Bool
+        let blockEmbeddedWebViewApps: Bool
+        let newAppGuardMode: NewAppGuardMode
+        let approvedAppIdentifiers: Set<String>
+        let alwaysBlockedAppIdentifiers: Set<String>
+        let mixedServiceBlockedAppTokens: Set<String>
+        let focusActive: Bool
+        let blockedAppIdentifiers: Set<String>
+        let enabledCategoryPacks: Set<BlocklistCategoryPack>
+        let blockTerminalAndActivityMonitorWhenLocked: Bool
+        let blockVPNAndProxyAppsWhenLocked: Bool
+        let protectSensitiveSettingsPanesWhenLocked: Bool
+        let hasActiveRestrictions: Bool
+        let blockedSettingsItems: Set<String>
+        let protectedApps: [ProtectedAppEntry]
+        let trustedScannerAppBundleIdentifiers: Set<String>
+        let autoTrustSafeAppleApps: Bool
+        let keywordScope: KeywordBlockingScope
         let localKeywords: Set<String>
         let ignoredKeywords: Set<String>
+    }
+
+    private struct CompiledRuleSet: Sendable {
+        let protection: CompiledProtectionSet
+        let browsers: CompiledTargetSet
+        let alwaysApps: CompiledTargetSet
+        let focusApps: CompiledTargetSet
+        let normalizedApproved: Set<String>
+        let normalizedTrustedScannerApps: Set<String>
+        let allowedManagedBrowserIDs: Set<String>
+        let normalizedBlockedSettingsItems: Set<String>
+        let keywordMatcher: CompiledKeywordMatcher?
+    }
+
+    private struct EvaluationContextKey: Equatable {
+        let ruleKey: CompiledRuleCacheKey
+        let settingsGuardContext: SettingsExtensionGuardContext
+        let allowanceActive: Bool
+        let allowanceEligibleApps: Set<String>
+    }
+
+    private struct CleanProcessKey: Hashable {
+        let pid: pid_t
+        let executablePath: String
+        let processName: String
+        let bundleName: String?
+        let bundleDisplayName: String?
+        let bundleIdentifier: String?
+        let signingIdentifier: String?
+        let hasValidCodeSignature: Bool
+        let hasTrustedSigningAuthorityEffective: Bool
+        let declaresHTTPHandler: Bool
+        let hasEmbeddedWebEngine: Bool
+        let isIOSAppWrapper: Bool
+
+        init(_ proc: RunningProcessInfo) {
+            self.pid = proc.pid
+            self.executablePath = proc.executablePath
+            self.processName = proc.processName
+            self.bundleName = proc.bundleName
+            self.bundleDisplayName = proc.bundleDisplayName
+            self.bundleIdentifier = proc.bundleIdentifier
+            self.signingIdentifier = proc.signingIdentifier
+            self.hasValidCodeSignature = proc.hasValidCodeSignature
+            self.hasTrustedSigningAuthorityEffective = proc.hasTrustedSigningAuthorityEffective
+            self.declaresHTTPHandler = proc.declaresHTTPHandler
+            self.hasEmbeddedWebEngine = proc.hasEmbeddedWebEngine
+            self.isIOSAppWrapper = proc.isIOSAppWrapper
+        }
     }
 
     private let controller: any ProcessControlling
@@ -482,8 +752,10 @@ public final class ProcessEnforcer: @unchecked Sendable {
     private let tamperGracePeriod: TimeInterval
     private let lock = NSLock()
     private var pendingGraceSince: [pid_t: Date] = [:]
-    private var cachedKeywordMatcherKey: MatcherCacheKey?
-    private var cachedKeywordMatcher: CompiledKeywordMatcher?
+    private var cachedCompiledRuleKey: CompiledRuleCacheKey?
+    private var cachedCompiledRuleSet: CompiledRuleSet?
+    private var cachedEvalContextKey: EvaluationContextKey?
+    private var cleanProcessCache: Set<CleanProcessKey> = []
 
     public init(
         controller: any ProcessControlling = DarwinProcessController(),
@@ -565,59 +837,130 @@ public final class ProcessEnforcer: @unchecked Sendable {
         else {
             lock.lock()
             pendingGraceSince.removeAll()
+            cachedEvalContextKey = nil
+            cleanProcessCache.removeAll()
             lock.unlock()
             return ProcessEnforcementOutcome(sentSIGTERM: [], sentSIGKILL: [])
         }
 
         let running = controller.listRunningProcesses()
-        let compiledProtection = CompiledProtectionSet(config: config)
-        let compiledBrowsers = blockBrowsers ? CompiledTargetSet(targets: Set(combinedBrowserTargets)) : CompiledTargetSet(targets: [])
-        let compiledAlwaysApps = blockAlwaysApps ? CompiledTargetSet(targets: alwaysApps) : CompiledTargetSet(targets: [])
-        let compiledApps = blockFocusApps ? CompiledTargetSet(targets: effectiveApps) : CompiledTargetSet(targets: [])
-        let normalizedApproved = Set(config.appBlocker.approvedAppIdentifiers.map { $0.lowercased() })
-        let normalizedTrustedScannerApps = Set(config.webFilter.trustedScannerAppBundleIdentifiers.map { $0.lowercased() })
-        let safeAppleAppIDs = WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers
-        let allManagedBrowserIDs = Set(BrowserHardeningPolicy.managedBrowserBundleIdentifiers.map { $0.lowercased() })
-        let allowedManagedBrowserIDs = Set(config.browserHardening.allowedManagedBrowserBundleIdentifiers.map { $0.lowercased() })
 
-        let compiledKeywordMatcher: CompiledKeywordMatcher?
-        if blockKeywordsAcrossApps {
-            let key = MatcherCacheKey(
-                remoteRevisionID: remoteBundle.revisionID,
-                localKeywords: config.webFilter.blockedKeywords,
-                ignoredKeywords: config.webFilter.ignoredKeywords
-            )
-            lock.lock()
-            if cachedKeywordMatcherKey == key, let existing = cachedKeywordMatcher {
-                compiledKeywordMatcher = existing
-                lock.unlock()
-            } else {
-                lock.unlock()
+        let ruleKey = CompiledRuleCacheKey(
+            remoteRevisionID: remoteBundle.revisionID,
+            blockedBrowserNames: config.browserHardening.blockedBrowserNames,
+            blockUnmanagedBrowsers: config.browserHardening.blockUnmanagedBrowsers,
+            allowedManagedBrowsers: config.browserHardening.allowedManagedBrowsers,
+            autoDetectHeuristicBrowsers: config.browserHardening.autoDetectHeuristicBrowsers,
+            allowSafari: config.browserHardening.allowSafari,
+            blockEmbeddedWebViewApps: config.browserHardening.blockEmbeddedWebViewApps,
+            newAppGuardMode: config.appBlocker.newAppGuardMode,
+            approvedAppIdentifiers: config.appBlocker.approvedAppIdentifiers,
+            alwaysBlockedAppIdentifiers: config.appBlocker.alwaysBlockedAppIdentifiers,
+            mixedServiceBlockedAppTokens: config.webFilter.mixedServiceBlockedAppTokens,
+            focusActive: focusActive,
+            blockedAppIdentifiers: config.appBlocker.blockedAppIdentifiers,
+            enabledCategoryPacks: config.webFilter.enabledCategoryPacks,
+            blockTerminalAndActivityMonitorWhenLocked: config.shields.blockTerminalAndActivityMonitorWhenLocked,
+            blockVPNAndProxyAppsWhenLocked: config.shields.blockVPNAndProxyAppsWhenLocked,
+            protectSensitiveSettingsPanesWhenLocked: config.shields.protectSensitiveSettingsPanesWhenLocked,
+            hasActiveRestrictions: config.hasActiveRestrictions,
+            blockedSettingsItems: config.shields.blockedSettingsItems,
+            protectedApps: config.resourceProtection.protectedApps,
+            trustedScannerAppBundleIdentifiers: config.webFilter.trustedScannerAppBundleIdentifiers,
+            autoTrustSafeAppleApps: config.webFilter.autoTrustSafeAppleApps,
+            keywordScope: config.webFilter.keywordScope,
+            localKeywords: config.webFilter.blockedKeywords,
+            ignoredKeywords: config.webFilter.ignoredKeywords
+        )
+
+        let allowanceActive = config.appBlocker.dailyAllowance.enabled
+            && config.appBlocker.activeAllowanceLease.isActive(at: now)
+            && !config.appBlocker.isLocked(at: now)
+        let evalContextKey = EvaluationContextKey(
+            ruleKey: ruleKey,
+            settingsGuardContext: settingsGuardContext,
+            allowanceActive: allowanceActive,
+            allowanceEligibleApps: allowanceActive ? config.appBlocker.dailyAllowance.eligibleAppIdentifiers : []
+        )
+
+        let compiledRules: CompiledRuleSet
+        var localCleanCache: Set<CleanProcessKey>
+        let pendingGracePIDs: Set<pid_t>
+        lock.lock()
+        let existingCompiled = (cachedCompiledRuleKey == ruleKey) ? cachedCompiledRuleSet : nil
+        if cachedEvalContextKey == evalContextKey {
+            localCleanCache = cleanProcessCache
+        } else {
+            localCleanCache = []
+        }
+        pendingGracePIDs = Set(pendingGraceSince.keys)
+        lock.unlock()
+
+        if let existingCompiled {
+            compiledRules = existingCompiled
+        } else {
+            let keywordMatcher: CompiledKeywordMatcher?
+            if blockKeywordsAcrossApps {
                 var allKeywords = config.webFilter.blockedKeywords
                 allKeywords.formUnion(remoteBundle.keywords)
-                let built = CompiledKeywordMatcher(
+                keywordMatcher = CompiledKeywordMatcher(
                     blockedKeywords: allKeywords,
                     ignoredKeywords: config.webFilter.ignoredKeywords,
                     allowlistExemptsKeywords: false
                 )
-                lock.lock()
-                cachedKeywordMatcherKey = key
-                cachedKeywordMatcher = built
-                lock.unlock()
-                compiledKeywordMatcher = built
+            } else {
+                keywordMatcher = nil
             }
-        } else {
-            compiledKeywordMatcher = nil
+            compiledRules = CompiledRuleSet(
+                protection: CompiledProtectionSet(config: config),
+                browsers: blockBrowsers ? CompiledTargetSet(targets: Set(combinedBrowserTargets)) : CompiledTargetSet(targets: []),
+                alwaysApps: blockAlwaysApps ? CompiledTargetSet(targets: alwaysApps) : CompiledTargetSet(targets: []),
+                focusApps: blockFocusApps ? CompiledTargetSet(targets: effectiveApps) : CompiledTargetSet(targets: []),
+                normalizedApproved: Set(config.appBlocker.approvedAppIdentifiers.map { $0.lowercased() }),
+                normalizedTrustedScannerApps: Set(config.webFilter.trustedScannerAppBundleIdentifiers.map { $0.lowercased() }),
+                allowedManagedBrowserIDs: Set(config.browserHardening.allowedManagedBrowserBundleIdentifiers.map { $0.lowercased() }),
+                normalizedBlockedSettingsItems: Set(config.shields.blockedSettingsItems.map(ShieldProtectionPolicy.normalizeSettingsItem)),
+                keywordMatcher: keywordMatcher
+            )
+            lock.lock()
+            cachedCompiledRuleKey = ruleKey
+            cachedCompiledRuleSet = compiledRules
+            lock.unlock()
         }
 
+        let compiledProtection = compiledRules.protection
+        let compiledBrowsers = compiledRules.browsers
+        let compiledAlwaysApps = compiledRules.alwaysApps
+        let compiledApps = compiledRules.focusApps
+        let normalizedApproved = compiledRules.normalizedApproved
+        let normalizedTrustedScannerApps = compiledRules.normalizedTrustedScannerApps
+        let safeAppleAppIDs = WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers
+        let allManagedBrowserIDs = Self.allManagedBrowserIDsLower
+        let allowedManagedBrowserIDs = compiledRules.allowedManagedBrowserIDs
+        let normalizedBlockedSettingsItems = compiledRules.normalizedBlockedSettingsItems
+        let compiledKeywordMatcher = compiledRules.keywordMatcher
+
         var matchedPIDs = Set<pid_t>()
+        var activeCleanKeys = Set<CleanProcessKey>()
+        activeCleanKeys.reserveCapacity(running.count)
         var sentSIGTERM: [pid_t] = []
         var sentSIGKILL: [pid_t] = []
         var terminatedDescriptions: [String] = []
         var terminatedEvents: [TerminatedProcessEvent] = []
 
         for proc in running {
+            let cleanKey = CleanProcessKey(proc)
+            let hasPendingGrace = pendingGracePIDs.contains(proc.pid)
+            if !hasPendingGrace && localCleanCache.contains(cleanKey) {
+                activeCleanKeys.insert(cleanKey)
+                continue
+            }
+
             guard !Self.isProtected(proc, compiledProtection: compiledProtection, selfPID: selfPID) else {
+                if !hasPendingGrace {
+                    localCleanCache.insert(cleanKey)
+                    activeCleanKeys.insert(cleanKey)
+                }
                 continue
             }
 
@@ -632,7 +975,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
             let hitDisallowedManagedBrowser = blockDisallowedManagedBrowsers && isKnownManagedBrowser && !isAllowedManagedBrowser
             let isSafari = verifiedIDLower == Self.safariBundleID.lowercased()
                 || (proc.bundleIdentifier?.lowercased() == Self.safariBundleID.lowercased() && AppBundleInspector.isSystemLocation(proc.executablePath))
-            let normalizedExecutablePath = URL(fileURLWithPath: proc.executablePath).standardizedFileURL.path.lowercased()
+            let normalizedExecutablePath = proc.normalizedExecutablePathLower
             let isApprovedStandaloneBinary = !proc.declaresHTTPHandler
                 && !proc.hasEmbeddedWebEngine
                 && !normalizedExecutablePath.isEmpty
@@ -654,14 +997,19 @@ public final class ProcessEnforcer: @unchecked Sendable {
             let isSystemLocation = AppBundleInspector.isSystemLocation(proc.executablePath) || isAppleDeveloperTool
             let isTransientLocation = AppBundleInspector.isTransientDownloadLocation(proc.executablePath)
 
-            let processCandidates = [
-                proc.signingIdentifier,
-                proc.bundleIdentifier,
-                proc.processName,
-                proc.bundleName,
-                proc.bundleDisplayName,
-            ].compactMap { $0 }
-            let underAllowanceBreak = config.appBlocker.isAllowanceTemporarilyActive(forCandidates: processCandidates, at: now)
+            let underAllowanceBreak: Bool
+            if allowanceActive {
+                let processCandidates = [
+                    proc.signingIdentifier,
+                    proc.bundleIdentifier,
+                    proc.processName,
+                    proc.bundleName,
+                    proc.bundleDisplayName,
+                ].compactMap { $0 }
+                underAllowanceBreak = config.appBlocker.isAllowanceTemporarilyActive(forCandidates: processCandidates, at: now)
+            } else {
+                underAllowanceBreak = false
+            }
 
             let hitUnmanagedList = blockBrowsers && !isAllowedManagedBrowser && Self.matches(process: proc, compiled: compiledBrowsers)
             let hitSafariBlock = blockSafari && isSafari
@@ -686,7 +1034,12 @@ public final class ProcessEnforcer: @unchecked Sendable {
             let hitTamperTool = blockAntiTamperTools && Self.matches(process: proc, compiled: Self.compiledAntiTamperTargets)
             let hitVPNOrProxy = blockVPNAndProxyApps && Self.matches(process: proc, compiled: Self.compiledVPNAndProxyTargets)
             let hitSettingsExtensionPane = blockSettingsExtensions
-                ? Self.matchingProtectedSettingsExtension(for: proc, config: config, context: settingsGuardContext)
+                ? Self.matchingProtectedSettingsExtension(
+                    for: proc,
+                    config: config,
+                    normalizedBlockedSettingsItems: normalizedBlockedSettingsItems,
+                    context: settingsGuardContext
+                )
                 : nil
             let hitKeyword = compiledKeywordMatcher.map { matcher in
                 !isTrustedScannerApp && !isSafeAppleApp && !isSystemLocation && Self.matchesCompiledKeyword(matcher, process: proc)
@@ -705,6 +1058,10 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 || hitSettingsExtensionPane != nil
                 || hitKeyword
             else {
+                if !hasPendingGrace {
+                    localCleanCache.insert(cleanKey)
+                    activeCleanKeys.insert(cleanKey)
+                }
                 continue
             }
 
@@ -807,6 +1164,12 @@ public final class ProcessEnforcer: @unchecked Sendable {
 
         lock.lock()
         pendingGraceSince = pendingGraceSince.filter { matchedPIDs.contains($0.key) }
+        cachedEvalContextKey = evalContextKey
+        if localCleanCache.count > running.count * 2 + 64 {
+            cleanProcessCache = activeCleanKeys
+        } else {
+            cleanProcessCache = localCleanCache
+        }
         lock.unlock()
 
         return ProcessEnforcementOutcome(
@@ -817,9 +1180,14 @@ public final class ProcessEnforcer: @unchecked Sendable {
         )
     }
 
+    private static let allManagedBrowserIDsLower = Set(
+        BrowserHardeningPolicy.managedBrowserBundleIdentifiers.map { $0.lowercased() }
+    )
+
     private static func matchingProtectedSettingsExtension(
         for proc: RunningProcessInfo,
         config: PolicyConfiguration,
+        normalizedBlockedSettingsItems blocked: Set<String>,
         context: SettingsExtensionGuardContext
     ) -> String? {
         guard config.shields.protectSensitiveSettingsPanesWhenLocked && config.hasActiveRestrictions else {
@@ -836,8 +1204,6 @@ public final class ProcessEnforcer: @unchecked Sendable {
             }
             return lowerPath.contains("/system/library/extensionkit/extensions/\(extensionDirectoryName.lowercased())/")
         }
-
-        let blocked = Set(config.shields.blockedSettingsItems.map(ShieldProtectionPolicy.normalizeSettingsItem))
 
         if blocked.contains("privacy & security"),
            !context.allowPrivacySecurityExtension,

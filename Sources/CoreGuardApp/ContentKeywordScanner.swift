@@ -718,7 +718,12 @@ public enum ContentKeywordScanner {
     public static func scanFrontmostAppCustomElements(
         blockedSettingsItems: Set<String>
     ) {
-        guard isAccessibilityGranted(),
+        let hasCustomNonSettingsRule = blockedSettingsItems.contains { raw in
+            guard let parsed = ShieldProtectionPolicy.parseSettingsRule(raw) else { return false }
+            return parsed.target.count >= 3 && !ShieldProtectionPolicy.systemSettingsOnlyTargets.contains(parsed.target)
+        }
+        guard hasCustomNonSettingsRule,
+              isAccessibilityGranted(),
               let frontApp = NSWorkspace.shared.frontmostApplication
         else {
             return

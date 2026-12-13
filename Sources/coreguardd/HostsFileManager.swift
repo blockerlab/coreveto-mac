@@ -47,16 +47,20 @@ public struct HostsFileManager: Sendable {
             body = nil
         }
 
-        try? fileFlags.setSystemImmutable(false, at: env.hostsURL)
         let changed = try ManagedMarkerFile.upsert(
             in: env.hostsURL,
             beginMarker: Self.beginMarker,
             endMarker: Self.endMarker,
             body: body,
-            permissions: 0o644
+            permissions: 0o644,
+            beforeWrite: {
+                try? fileFlags.setSystemImmutable(false, at: env.hostsURL)
+            }
         )
         if lockImmutable && body != nil {
             try? fileFlags.setSystemImmutable(true, at: env.hostsURL)
+        } else if !lockImmutable || body == nil {
+            try? fileFlags.setSystemImmutable(false, at: env.hostsURL)
         }
 
         if changed {

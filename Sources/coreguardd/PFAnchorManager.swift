@@ -196,18 +196,19 @@ public struct PFAnchorManager: Sendable {
         dynamicDoHBypassIPs: [String] = [],
         lockImmutable: Bool = false,
         scopeActiveDoHToSystemResolver: Bool = false,
+        skipReloadIfUnchangedAndEnabled: Bool = false,
         in env: EnforcementEnvironment
     ) throws -> Bool {
         if active {
             var driftDetected = false
-            if let info = try? runner.run(executable: Self.pfctlExecutable, arguments: ["-s", "info"]),
-               info.stdout.localizedCaseInsensitiveContains("Status: Disabled")
-            {
+            let info = try? runner.run(executable: Self.pfctlExecutable, arguments: ["-s", "info"])
+            if let info, info.stdout.localizedCaseInsensitiveContains("Status: Disabled") {
                 driftDetected = true
             }
 
             let antiBypassActive = dnsPolicy.blockQUICAndDoHBypassIPs || dnsPolicy.firewallMode != .standard
             var resolvedTablePath: String?
+            var dohTableChanged = false
             if antiBypassActive && !dynamicDoHBypassIPs.isEmpty {
                 let allowedSet = Set(dnsPolicy.provider.serverAddresses.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
                 let mergedIPs = Array(
@@ -220,6 +221,7 @@ public struct PFAnchorManager: Sendable {
                     let desiredTable = mergedIPs.joined(separator: "\n") + "\n"
                     let existingTable = try? String(contentsOf: env.dohBypassTableFileURL, encoding: .utf8)
                     if existingTable != desiredTable {
+                        dohTableChanged = true
                         try? fileFlags.setSystemImmutable(false, at: env.dohBypassTableFileURL)
                         try Data(desiredTable.utf8).write(to: env.dohBypassTableFileURL, options: [.atomic])
                         _ = Darwin.chmod(env.dohBypassTableFileURL.path, 0o644)
@@ -245,6 +247,37 @@ public struct PFAnchorManager: Sendable {
                 _ = Darwin.chmod(env.pfAnchorURL.path, 0o644)
             }
 
+            let anchorBlock = """
+            anchor "\(env.pfAnchorName)"
+            load anchor "\(env.pfAnchorName)" from "\(env.pfAnchorURL.path)"
+            """
+            let pfConfChanged = try ManagedMarkerFile.upsert(
+                in: env.pfConfURL,
+                beginMarker: Self.beginMarker,
+                endMarker: Self.endMarker,
+                body: anchorBlock,
+                permissions: 0o644,
+                beforeWrite: {
+                    try? fileFlags.setSystemImmutable(false, at: env.pfConfURL)
+                }
+            )
+
+            let pfInfoEnabled = info?.stdout.localizedCaseInsensitiveContains("Status: Enabled") == true
+            if skipReloadIfUnchangedAndEnabled && pfInfoEnabled && !driftDetected && !rulesChanged && !pfConfChanged && !dohTableChanged {
+                if lockImmutable {
+                    try? fileFlags.setSystemImmutable(true, at: env.pfAnchorURL)
+                    try? fileFlags.setSystemImmutable(true, at: env.pfConfURL)
+                    if resolvedTablePath != nil {
+                        try? fileFlags.setSystemImmutable(true, at: env.dohBypassTableFileURL)
+                    }
+                } else {
+                    try? fileFlags.setSystemImmutable(false, at: env.pfAnchorURL)
+                    try? fileFlags.setSystemImmutable(false, at: env.pfConfURL)
+                    try? fileFlags.setSystemImmutable(false, at: env.dohBypassTableFileURL)
+                }
+                return false
+            }
+
             let checkResult = try runner.run(
                 executable: Self.pfctlExecutable,
                 arguments: ["-n", "-f", env.pfAnchorURL.path]
@@ -256,19 +289,6 @@ public struct PFAnchorManager: Sendable {
                     stderr: checkResult.stderr
                 )
             }
-
-            let anchorBlock = """
-            anchor "\(env.pfAnchorName)"
-            load anchor "\(env.pfAnchorName)" from "\(env.pfAnchorURL.path)"
-            """
-            try? fileFlags.setSystemImmutable(false, at: env.pfConfURL)
-            let pfConfChanged = try ManagedMarkerFile.upsert(
-                in: env.pfConfURL,
-                beginMarker: Self.beginMarker,
-                endMarker: Self.endMarker,
-                body: anchorBlock,
-                permissions: 0o644
-            )
 
             let mainRules = try? runner.run(executable: Self.pfctlExecutable, arguments: ["-s", "rules"])
             let anchorMissingFromLiveRules = mainRules.map { !$0.stdout.contains("anchor \"\(env.pfAnchorName)\"") } ?? false

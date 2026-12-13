@@ -1137,4 +1137,121 @@ struct ProcessEnforcerTests {
         #expect(outcome.sentSIGTERM.contains(952))
         #expect(outcome.sentSIGTERM.contains(953))
     }
+
+    @Test("AppBundleInspector.normalizeLexicalPath & isTransientDownloadLocation handle traversal, Bazel, and cache paths")
+    func lexicalPathNormalizationAndTransientDownloadChecks() {
+        #expect(AppBundleInspector.normalizeLexicalPath("/Applications/../tmp/evil") == "/tmp/evil")
+        #expect(AppBundleInspector.normalizeLexicalPath("/tmp/../Applications/Good.app") == "/Applications/Good.app")
+        #expect(AppBundleInspector.normalizeLexicalPath("/private//var/./tmp/_bazel_user/hash/execroot") == "/private/var/tmp/_bazel_user/hash/execroot")
+
+        #expect(AppBundleInspector.isTransientDownloadLocation("/Applications/../tmp/evil") == true)
+        #expect(AppBundleInspector.isTransientDownloadLocation("/tmp/../Applications/Good.app") == false)
+        #expect(AppBundleInspector.isTransientDownloadLocation("/private/tmp/payload.app/Contents/MacOS/payload") == true)
+        #expect(AppBundleInspector.isTransientDownloadLocation("/private/var/tmp/_bazel_yehia/abc123/execroot/tool") == false)
+        #expect(AppBundleInspector.isTransientDownloadLocation("/Users/alice/Downloads/Installer.app/Contents/MacOS/Installer") == true)
+        #expect(AppBundleInspector.isTransientDownloadLocation("/Users/alice/Library/Caches/bazelisk/downloads/bazel") == false)
+        #expect(AppBundleInspector.isTransientDownloadLocation("/Volumes/Installer/App.app/Contents/MacOS/App") == true)
+    }
+
+    @Test("DarwinProcessController caches steady-state processes across repeated scans")
+    func darwinProcessControllerRepeatedScanCache() {
+        let controller = DarwinProcessController()
+        let first = controller.listRunningProcesses()
+        let start = CFAbsoluteTimeGetCurrent()
+        let second = controller.listRunningProcesses()
+        let secondElapsed = CFAbsoluteTimeGetCurrent() - start
+
+        let selfPID = getpid()
+        #expect(first.count > 128)
+        #expect(second.count > 128)
+        let firstSelf = first.first { $0.pid == selfPID }
+        let secondSelf = second.first { $0.pid == selfPID }
+        #expect(firstSelf != nil)
+        #expect(firstSelf == secondSelf)
+        #expect(secondElapsed < 0.25)
+    }
+
+    @Test("ProcessEnforcer invalidates clean-process cache on focus, allowance lease, and settings context transitions")
+    func cleanProcessCacheInvalidationAcrossPolicyTransitions() {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let controller = MockProcessController()
+        controller.processes = [
+            RunningProcessInfo(
+                pid: 971,
+                executablePath: "/Applications/Slack.app/Contents/MacOS/Slack",
+                bundleName: "Slack",
+                bundleIdentifier: "com.tinyspeck.slackmacgap",
+                signingIdentifier: "com.tinyspeck.slackmacgap",
+                hasValidCodeSignature: true
+            ),
+            RunningProcessInfo(
+                pid: 972,
+                executablePath: "/System/Library/ExtensionKit/Extensions/ProfilesSettingsExt.appex/Contents/MacOS/ProfilesSettingsExt",
+                bundleName: "ProfilesSettingsExt",
+                bundleIdentifier: "com.apple.profiles-settings.extension",
+                signingIdentifier: "com.apple.profiles-settings.extension",
+                hasValidCodeSignature: true
+            ),
+        ]
+
+        var config = PolicyConfiguration.default
+        config.dns.enforcementEnabled = true
+        config.appBlocker.focusModeEnabled = false
+        config.appBlocker.blockedAppIdentifiers = ["com.tinyspeck.slackmacgap"]
+        config.shields.protectSensitiveSettingsPanesWhenLocked = true
+        config.shields.blockedSettingsItems = ["device management / profiles"]
+
+        let enforcer = ProcessEnforcer(controller: controller, selfPID: 999, gracePeriod: 2.0, tamperGracePeriod: 0.0)
+
+        // 1. Both spared initially (Focus off, allowProfilesExtension true)
+        let pass1 = enforcer.enforce(
+            with: config,
+            settingsGuardContext: SettingsExtensionGuardContext(allowPrivacySecurityExtension: true, allowProfilesExtension: true),
+            at: now
+        )
+        #expect(pass1.sentSIGTERM.isEmpty)
+
+        // 2. Flip Focus Mode on -> Slack must be terminated immediately despite prior clean cache entry
+        config.appBlocker.focusModeEnabled = true
+        let pass2 = enforcer.enforce(
+            with: config,
+            settingsGuardContext: SettingsExtensionGuardContext(allowPrivacySecurityExtension: true, allowProfilesExtension: true),
+            at: now.addingTimeInterval(1)
+        )
+        #expect(pass2.sentSIGTERM == [971])
+
+        // 3. Grant temporary allowance lease to Slack -> spared again; once lease expires -> terminated immediately
+        config.appBlocker.dailyAllowance = DailyAllowanceConfig(
+            enabled: true,
+            dailyBudgetMinutes: 15,
+            eligibleAppIdentifiers: ["com.tinyspeck.slackmacgap"]
+        )
+        config.appBlocker.activeAllowanceLease = TemporaryAllowanceLease(
+            dayKey: TemporaryAllowanceLease.dayKey(for: now),
+            secondsUsedToday: 60,
+            activeUntil: now.addingTimeInterval(120)
+        )
+        let duringLease = enforcer.enforce(
+            with: config,
+            settingsGuardContext: SettingsExtensionGuardContext(allowPrivacySecurityExtension: true, allowProfilesExtension: true),
+            at: now.addingTimeInterval(2)
+        )
+        #expect(duringLease.sentSIGTERM.isEmpty)
+
+        let afterLease = enforcer.enforce(
+            with: config,
+            settingsGuardContext: SettingsExtensionGuardContext(allowPrivacySecurityExtension: true, allowProfilesExtension: true),
+            at: now.addingTimeInterval(125)
+        )
+        #expect(afterLease.sentSIGTERM == [971])
+
+        // 4. Flip allowProfilesExtension to false -> ProfilesSettingsExt terminated immediately
+        controller.processes.removeAll { $0.pid == 971 }
+        let pass4 = enforcer.enforce(
+            with: config,
+            settingsGuardContext: SettingsExtensionGuardContext(allowPrivacySecurityExtension: true, allowProfilesExtension: false),
+            at: now.addingTimeInterval(126)
+        )
+        #expect(pass4.sentSIGTERM == [972])
+    }
 }

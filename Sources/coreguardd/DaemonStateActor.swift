@@ -14,27 +14,37 @@ public struct SystemBootClockReading: Sendable {
         self.bootSessionID = bootSessionID
     }
 
-    public static func current() -> SystemBootClockReading {
+    private static let cachedTimebaseNumer: UInt64 = {
         var info = mach_timebase_info_data_t()
         mach_timebase_info(&info)
-        let denom = max(UInt64(info.denom), 1)
-        let nanos = (Double(mach_continuous_time()) * Double(info.numer)) / Double(denom)
-        let continuousSeconds = nanos / 1_000_000_000.0
+        return UInt64(info.numer)
+    }()
 
+    private static let cachedTimebaseDenom: UInt64 = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return max(UInt64(info.denom), 1)
+    }()
+
+    private static let cachedBootSessionID: String = {
         var size: Int = 0
         sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0)
-        var bootSessionID = "unknown"
-        if size > 0 {
-            var buffer = [CChar](repeating: 0, count: size)
-            if sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 {
-                let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
-                bootSessionID = String(decoding: bytes, as: UTF8.self)
-            }
+        guard size > 0 else { return "unknown" }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 else {
+            return "unknown"
         }
+        let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }()
+
+    public static func current() -> SystemBootClockReading {
+        let nanos = (Double(mach_continuous_time()) * Double(cachedTimebaseNumer)) / Double(cachedTimebaseDenom)
+        let continuousSeconds = nanos / 1_000_000_000.0
         return SystemBootClockReading(
             wallNow: Date(),
             continuousSeconds: continuousSeconds,
-            bootSessionID: bootSessionID
+            bootSessionID: cachedBootSessionID
         )
     }
 }
@@ -73,8 +83,11 @@ public actor DaemonStateActor {
     private var latestAccessibilityGranted: Bool = false
     private var lastFullDiskAccessCheckAt: Date?
     private var lastFullDiskAccessCheckUptime: TimeInterval?
+    private static let installedProfilesCacheTTLSeconds: TimeInterval = 15.0
+
     private let daemonStartedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var lastKnownInstalledProfiles: Set<String> = []
+    private var lastInstalledProfilesCheckUptime: TimeInterval?
     private var recentKeywordTermPIDs: [pid_t: Date] = [:]
     private var latestCaptiveGraceActive: Bool = false
     private var latestCaptiveGraceRemainingSeconds: TimeInterval? = nil
@@ -198,7 +211,8 @@ public actor DaemonStateActor {
         let dynamicDoHIPs = needsDoHBypassList ? dohBypassSyncManager.currentIPs() : []
         let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
         fileTamperWatcher?.beginInternalWrite()
-        let guardContext = settingsGuardContext(at: now)
+        let installedProfiles = currentInstalledProfilesFailClosed(force: true)
+        let guardContext = settingsGuardContext(at: now, installedProfiles: installedProfiles)
         let report = await coordinator.reconcile(
             with: engine.configuration,
             remoteBundle: remoteBundle,
@@ -209,6 +223,7 @@ public actor DaemonStateActor {
             trackedDemotedUsers: engine.demotedAdminUsers,
             trackedResourceOwnerships: engine.protectedResourceOwnerships,
             settingsGuardContext: guardContext,
+            installedProfilesOverride: installedProfiles,
             forceProtectorReapply: forceProtectorReapply,
             at: now
         )
@@ -409,17 +424,29 @@ public actor DaemonStateActor {
         return result
     }
 
-    private func currentInstalledProfilesFailClosed() -> Set<String> {
+    private func currentInstalledProfilesFailClosed(force: Bool = false) -> Set<String> {
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        if !force,
+           let lastCheck = lastInstalledProfilesCheckUptime,
+           (uptimeNow - lastCheck) < Self.installedProfilesCacheTTLSeconds
+        {
+            return lastKnownInstalledProfiles
+        }
         if let probed = profileInspector.tryInstalledProfileIdentifiers() {
             lastKnownInstalledProfiles = probed
+            lastInstalledProfilesCheckUptime = uptimeNow
             return probed
         }
+        lastInstalledProfilesCheckUptime = uptimeNow
         return lastKnownInstalledProfiles
     }
 
-    private func settingsGuardContext(at now: Date) -> SettingsExtensionGuardContext {
+    private func settingsGuardContext(
+        at now: Date,
+        installedProfiles: Set<String>? = nil
+    ) -> SettingsExtensionGuardContext {
         let allowProfiles = engine.isProfileRemovalAuthorized(at: now)
-            || currentInstalledProfilesFailClosed().isEmpty
+            || (installedProfiles ?? currentInstalledProfilesFailClosed(force: false)).isEmpty
         let hasPermissionDenialError = latestResourceProtectorErrors.values.contains { msg in
             let lower = msg.lowercased()
             return lower.contains("operation not permitted")
@@ -521,7 +548,7 @@ public actor DaemonStateActor {
             return .pong(version: Self.version)
 
         case .getSnapshot:
-            return .snapshot(makeSnapshot(at: now))
+            return .snapshot(makeSnapshot(at: now, installedProfiles: currentInstalledProfilesFailClosed(force: true)))
 
         case let .submitAction(dto):
             do {
@@ -536,6 +563,7 @@ public actor DaemonStateActor {
                 }
 
                 let outcome = try engine.submit(action, at: now)
+                lastInstalledProfilesCheckUptime = nil
                 try persistCurrentState()
                 let isRemoteURLChange: Bool
                 if case .setRemoteListsBaseURL = action {
@@ -619,7 +647,7 @@ public actor DaemonStateActor {
             }
             recentKeywordTermPIDs = recentKeywordTermPIDs.filter { now.timeIntervalSince($0.value) <= 15 }
             let shouldForceKill = recentKeywordTermPIDs[pid].map { now.timeIntervalSince($0) <= 10 } ?? false
-            let terminated = ProcessEnforcer().terminateImmediatelyIfPermitted(
+            let terminated = await coordinator.terminateImmediatelyIfPermitted(
                 pid: pid,
                 config: engine.configuration,
                 forceKill: shouldForceKill
@@ -684,7 +712,7 @@ public actor DaemonStateActor {
                 return .error(message: "System Settings pane tamper protection is disabled.")
             }
             let isProfilePane = lowerPane.contains("profile") || lowerPane.contains("device management")
-            if isProfilePane && (engine.isProfileRemovalAuthorized(at: now) || profileInspector.installedProfileIdentifiers().isEmpty) {
+            if isProfilePane && (engine.isProfileRemovalAuthorized(at: now) || currentInstalledProfilesFailClosed(force: true).isEmpty) {
                 return .noOp(snapshot: makeSnapshot(at: now))
             }
             let hasFDA = refreshFullDiskAccessStatus(at: now, force: true)
@@ -697,7 +725,7 @@ public actor DaemonStateActor {
             if isRecoverablePrivacyPane && (!hasFDA || !latestResourceProtectorErrors.isEmpty) {
                 return .noOp(snapshot: makeSnapshot(at: now))
             }
-            let terminated = ProcessEnforcer().terminateImmediatelyIfPermitted(pid: pid, config: engine.configuration)
+            let terminated = await coordinator.terminateImmediatelyIfPermitted(pid: pid, config: engine.configuration)
             let summary = terminated
                 ? "Closed System Settings (PID \(pid)) to protect locked '\(cleanPane)' pane"
                 : "Detected access attempt to locked System Settings pane '\(cleanPane)' (PID \(pid))"
@@ -784,7 +812,7 @@ public actor DaemonStateActor {
 
         case let .exportMobileConfig(kind):
             do {
-                let installed = profileInspector.installedProfileIdentifiers()
+                let installed = currentInstalledProfilesFailClosed(force: true)
                 if installed.contains(kind.profileIdentifier) && !engine.isProfileRemovalAuthorized(at: now) {
                     throw PolicyError.profileAlreadyInstalledNeedsUnlock(kind.displayName)
                 }
@@ -825,6 +853,7 @@ public actor DaemonStateActor {
                     overridePasscode: overridePasscode,
                     at: now
                 )
+                lastInstalledProfilesCheckUptime = nil
                 try persistCurrentState()
                 let revealed = RevealedProfilePasscodes(
                     dnsRemovalPasscode: lockbox.passcode(for: .dns),
@@ -889,7 +918,7 @@ public actor DaemonStateActor {
             let uninstallHandler = self.uninstallHandler
             let trackedDemotedUsers = engine.demotedAdminUsers
             let trackedResourceOwnerships = engine.protectedResourceOwnerships
-            let installedIDs = profileInspector.installedProfileIdentifiers()
+            let installedIDs = currentInstalledProfilesFailClosed(force: true)
             let hasRemainingProfiles = MobileConfigProfileKind.allCases.contains {
                 installedIDs.contains($0.profileIdentifier)
             }
@@ -1065,7 +1094,7 @@ public actor DaemonStateActor {
 
     private func refreshFullDiskAccessStatus(at now: Date, force: Bool = false) -> Bool {
         let uptimeNow = ProcessInfo.processInfo.systemUptime
-        let minCacheSeconds = cachedFullDiskAccessGranted ? 2.0 : 0.5
+        let minCacheSeconds = cachedFullDiskAccessGranted ? 10.0 : 5.0
         if !force,
            let lastUptime = lastFullDiskAccessCheckUptime,
            (uptimeNow - lastUptime) < minCacheSeconds

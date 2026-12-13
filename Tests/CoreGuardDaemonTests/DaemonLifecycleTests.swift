@@ -1633,6 +1633,89 @@ struct DaemonLifecycleTests {
                 && $0.arguments == ["kickstart", "gui/501/\(CoreGuardPaths.launchAgentLabel)"]
         })
     }
+
+    @Test("DaemonStateActor caches installedProfileIdentifiers across 1s/2s watchdog loops while refreshing on reconcileNow and getSnapshot")
+    func installedProfilesCachedOnWatchdogLoopsAndRefreshedOnSnapshot() async throws {
+        final class CountingProfiles: InstalledProfileChecking, @unchecked Sendable {
+            private let lock = NSLock()
+            var ids: Set<String> = []
+            var queryCount = 0
+
+            func installedProfileIdentifiers() -> Set<String> {
+                lock.withLock {
+                    queryCount += 1
+                    return ids
+                }
+            }
+
+            func setIDs(_ next: Set<String>) {
+                lock.withLock { ids = next }
+            }
+
+            func currentQueryCount() -> Int {
+                lock.withLock { queryCount }
+            }
+        }
+
+        let shortID = String(UUID().uuidString.prefix(8))
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-prof-cache-\(shortID)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = InstallEnvironment.testing(rootURL: root)
+        let profiles = CountingProfiles()
+        let coordinator = EnforcementCoordinator(
+            environment: env.enforcementEnvironment,
+            runner: MockCommandRunner(),
+            captivePortalChecker: MockCaptivePortalChecker(),
+            profileInspector: profiles,
+            processController: MockProcessController()
+        )
+        let actor = try DaemonStateActor(
+            stateDirectoryPath: env.stateDirectoryURL.path,
+            coordinator: coordinator,
+            profileInspector: profiles,
+            enableAgentWatchdog: false,
+            enableFileTamperWatcher: false
+        )
+
+        // 1. reconcileNow probes once (shared with coordinator)
+        await actor.reconcileNow()
+        #expect(profiles.currentQueryCount() == 1)
+
+        // 2. Repeated 1s enforceProcessesNow and 2s AX heartbeats within TTL reuse cached profile set
+        await actor.enforceProcessesNow()
+        await actor.enforceProcessesNow()
+        await actor.enforceProcessesNow()
+        _ = await actor.handle(.reportAXHeartbeat(accessibilityGranted: true))
+        _ = await actor.handle(.reportAXHeartbeat(accessibilityGranted: true))
+        #expect(profiles.currentQueryCount() == 1)
+
+        // 3. Explicit .getSnapshot refreshes installed profiles immediately
+        profiles.setIDs([MobileConfigProfileKind.dns.profileIdentifier])
+        let snapResp = await actor.handle(.getSnapshot)
+        #expect(profiles.currentQueryCount() == 2)
+        if case let .snapshot(snapshot) = snapResp {
+            #expect(snapshot.installedProfileIdentifiers == [MobileConfigProfileKind.dns.profileIdentifier])
+        } else {
+            Issue.record("Expected snapshot response")
+        }
+
+        // 4. Profile-pane tamper report also force-refreshes installed profiles
+        _ = await actor.handle(.submitAction(.setHostsProtectionEnabled(true)))
+        _ = await actor.handle(.submitAction(.addBlockedDomains(["profile-cache-test.example"])))
+        _ = await actor.handle(.submitAction(.setProtectSensitiveSettingsPanes(true)))
+        _ = await actor.handle(.submitAction(.addBlockedSettingsItems(["device management / profiles"])))
+        let beforeTamper = profiles.currentQueryCount()
+        let tamperResp = await actor.handle(.reportSettingsTamperViolation(pid: 99999, paneName: "Device Management"))
+        #expect(profiles.currentQueryCount() > beforeTamper)
+        if case let .actionApplied(message, _) = tamperResp {
+            #expect(message.contains("Device Management"))
+        } else {
+            Issue.record("Expected actionApplied response when profile pane is locked and profile is installed")
+        }
+    }
 }
 
 private final class RetryingBootstrapCommandRunner: CommandExecuting, Sendable {

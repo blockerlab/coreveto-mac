@@ -79,13 +79,129 @@ public actor EnforcementCoordinator {
     private let effectiveUIDProvider: @Sendable () -> uid_t
     private let consoleUserProvider: @Sendable () -> ConsoleUserSession?
 
+    private struct FileStatStamp: Equatable {
+        let dev: Int32
+        let ino: UInt64
+        let mtimeSec: Int
+        let mtimeNSec: Int
+        let size: Int64
+        let flags: UInt32
+    }
+
+    private struct DNSProfileCacheKey: Equatable {
+        let enabled: Bool
+        let provider: DNSProvider
+        let removalPasscode: String?
+        let directoryPath: String
+        let fileStamp: FileStatStamp?
+    }
+
+    private struct BrowserProfileCacheKey: Equatable {
+        let enabled: Bool
+        let browserHardening: BrowserHardeningPolicy
+        let webFilter: WebFilterPolicy
+        let dns: DNSPolicy
+        let remoteBundle: RemoteBlocklistBundle
+        let removalPasscode: String?
+        let directoryPath: String
+        let fileStamp: FileStatStamp?
+    }
+
+    private struct PFCacheKey: Equatable {
+        let active: Bool
+        let dnsPolicy: DNSPolicy
+        let scheduleActiveBlackout: Bool
+        let dynamicDoHBypassIPs: [String]
+        let lockImmutable: Bool
+        let scopeActiveDoHToSystemResolver: Bool
+    }
+
+    private struct NetworkSetupCacheKey: Equatable {
+        let enforcing: Bool
+        let serverAddresses: [String]
+    }
+
+    private struct BrowserSyncCacheKey: Equatable {
+        let browserHardening: BrowserHardeningPolicy
+        let webFilter: WebFilterPolicy
+        let dns: DNSPolicy
+        let remoteBundle: RemoteBlocklistBundle
+        let writeFirefoxIfMissingBundle: Bool
+        let chromiumScope: BrowserPolicyWriter.ChromiumPolicyScope
+        let lockImmutable: Bool
+        let firefoxBundleStamp: FileStatStamp?
+        let outputStamps: [FileStatStamp?]
+    }
+
+    private struct HostsSyncCacheKey: Equatable {
+        let webFilter: WebFilterPolicy
+        let remoteBundle: RemoteBlocklistBundle
+        let blockPrivateRelayCanaries: Bool
+        let lockImmutable: Bool
+        let hostsStamp: FileStatStamp?
+    }
+
     private var dnsPreviouslyManaged = false
     private var loggedNonRootNotice = false
     private var lastScreenLockAttemptAt: Date?
     private var captiveGraceTracker = CaptivePortalGraceTracker()
     private var cachedNativeSettingsStatus: [String: NativeSystemSettingStatus] = [:]
     private var lastNativeSettingsSyncKey: String?
-    private var lastNativeSettingsSyncAt: Date?
+    private var lastNativeSettingsSyncUptime: TimeInterval?
+
+    private var lastDNSProfileCacheKey: DNSProfileCacheKey?
+    private var cachedDNSProfileURL: URL?
+    private var lastBrowserProfileCacheKey: BrowserProfileCacheKey?
+
+    private var lastPFCacheKey: PFCacheKey?
+    private var lastPFWasActive: Bool?
+    private var lastPFVerifiedUptime: TimeInterval?
+    private var lastPFAnchorStamp: FileStatStamp?
+    private var lastPFConfStamp: FileStatStamp?
+    private var lastDoHTableStamp: FileStatStamp?
+
+    private var lastNetworkSetupCacheKey: NetworkSetupCacheKey?
+    private var lastNetworkSetupSyncUptime: TimeInterval?
+    private var lastNetworkInterfaceFingerprint: String?
+
+    private var lastBrowserSyncCacheKey: BrowserSyncCacheKey?
+    private var lastHostsSyncCacheKey: HostsSyncCacheKey?
+    private var lastHostsProtectionActive: Bool = false
+
+    private static func fileStatStamp(at url: URL) -> FileStatStamp? {
+        var st = Darwin.stat()
+        guard Darwin.lstat(url.path, &st) == 0 else {
+            return nil
+        }
+        return FileStatStamp(
+            dev: st.st_dev,
+            ino: UInt64(st.st_ino),
+            mtimeSec: Int(st.st_mtimespec.tv_sec),
+            mtimeNSec: Int(st.st_mtimespec.tv_nsec),
+            size: Int64(st.st_size),
+            flags: st.st_flags
+        )
+    }
+
+    private func clearSyncCaches() {
+        lastNativeSettingsSyncKey = nil
+        lastNativeSettingsSyncUptime = nil
+        lastDNSProfileCacheKey = nil
+        cachedDNSProfileURL = nil
+        lastBrowserProfileCacheKey = nil
+        lastPFCacheKey = nil
+        lastPFWasActive = nil
+        lastPFVerifiedUptime = nil
+        lastPFAnchorStamp = nil
+        lastPFConfStamp = nil
+        lastDoHTableStamp = nil
+        lastNetworkSetupCacheKey = nil
+        lastNetworkSetupSyncUptime = nil
+        lastNetworkInterfaceFingerprint = nil
+        lastBrowserSyncCacheKey = nil
+        lastHostsSyncCacheKey = nil
+        lastHostsProtectionActive = false
+    }
 
     public init(
         environment: EnforcementEnvironment,
@@ -144,6 +260,7 @@ public actor EnforcementCoordinator {
         trackedDemotedUsers: Set<String> = [],
         trackedResourceOwnerships: [String: ProtectedResourceOwnership] = [:],
         settingsGuardContext: SettingsExtensionGuardContext = SettingsExtensionGuardContext(),
+        installedProfilesOverride: Set<String>? = nil,
         forceProtectorReapply: Bool = false,
         at now: Date = Date()
     ) async -> EnforcementReport {
@@ -157,30 +274,79 @@ public actor EnforcementCoordinator {
             )
         }
 
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+
         // Keep root-owned UUIDv4 .mobileconfig artifacts synchronized inside stateDirectory/profiles.
+        let dnsProfileURL = environment.mobileConfigDirectory.appendingPathComponent(MobileConfigGenerator.fileName, isDirectory: false)
+        let dnsProfileKey = DNSProfileCacheKey(
+            enabled: config.dns.enforcementEnabled,
+            provider: config.dns.provider,
+            removalPasscode: dnsRemovalPasscode,
+            directoryPath: environment.mobileConfigDirectory.path,
+            fileStamp: Self.fileStatStamp(at: dnsProfileURL)
+        )
         let profileURL: URL?
-        do {
-            profileURL = try mobileConfig.syncProfile(
-                enabled: config.dns.enforcementEnabled,
-                provider: config.dns.provider,
-                removalPasscode: dnsRemovalPasscode,
-                in: environment.mobileConfigDirectory
-            )
-        } catch {
-            Self.logger.error("Failed syncing .mobileconfig DoH profile: \(error.localizedDescription, privacy: .public)")
-            profileURL = nil
+        if !forceProtectorReapply, lastDNSProfileCacheKey == dnsProfileKey {
+            profileURL = cachedDNSProfileURL
+        } else {
+            do {
+                let syncedURL = try mobileConfig.syncProfile(
+                    enabled: config.dns.enforcementEnabled,
+                    provider: config.dns.provider,
+                    removalPasscode: dnsRemovalPasscode,
+                    in: environment.mobileConfigDirectory
+                )
+                profileURL = syncedURL
+                cachedDNSProfileURL = syncedURL
+                lastDNSProfileCacheKey = DNSProfileCacheKey(
+                    enabled: config.dns.enforcementEnabled,
+                    provider: config.dns.provider,
+                    removalPasscode: dnsRemovalPasscode,
+                    directoryPath: environment.mobileConfigDirectory.path,
+                    fileStamp: Self.fileStatStamp(at: dnsProfileURL)
+                )
+            } catch {
+                lastDNSProfileCacheKey = nil
+                cachedDNSProfileURL = nil
+                Self.logger.error("Failed syncing .mobileconfig DoH profile: \(error.localizedDescription, privacy: .public)")
+                profileURL = nil
+            }
         }
 
-        do {
-            _ = try mobileConfig.syncBrowserProfile(
-                enabled: config.browserHardening.managedBrowsersEnabled,
-                config: config,
-                remoteBundle: remoteBundle,
-                removalPasscode: browserRemovalPasscode,
-                in: environment.mobileConfigDirectory
-            )
-        } catch {
-            Self.logger.error("Failed syncing .mobileconfig browser policy profile: \(error.localizedDescription, privacy: .public)")
+        let browserProfileURL = environment.mobileConfigDirectory.appendingPathComponent(MobileConfigGenerator.browserFileName, isDirectory: false)
+        let browserProfileKey = BrowserProfileCacheKey(
+            enabled: config.browserHardening.managedBrowsersEnabled,
+            browserHardening: config.browserHardening,
+            webFilter: config.webFilter,
+            dns: config.dns,
+            remoteBundle: remoteBundle,
+            removalPasscode: browserRemovalPasscode,
+            directoryPath: environment.mobileConfigDirectory.path,
+            fileStamp: Self.fileStatStamp(at: browserProfileURL)
+        )
+        if forceProtectorReapply || lastBrowserProfileCacheKey != browserProfileKey {
+            do {
+                _ = try mobileConfig.syncBrowserProfile(
+                    enabled: config.browserHardening.managedBrowsersEnabled,
+                    config: config,
+                    remoteBundle: remoteBundle,
+                    removalPasscode: browserRemovalPasscode,
+                    in: environment.mobileConfigDirectory
+                )
+                lastBrowserProfileCacheKey = BrowserProfileCacheKey(
+                    enabled: config.browserHardening.managedBrowsersEnabled,
+                    browserHardening: config.browserHardening,
+                    webFilter: config.webFilter,
+                    dns: config.dns,
+                    remoteBundle: remoteBundle,
+                    removalPasscode: browserRemovalPasscode,
+                    directoryPath: environment.mobileConfigDirectory.path,
+                    fileStamp: Self.fileStatStamp(at: browserProfileURL)
+                )
+            } catch {
+                lastBrowserProfileCacheKey = nil
+                Self.logger.error("Failed syncing .mobileconfig browser policy profile: \(error.localizedDescription, privacy: .public)")
+            }
         }
 
         guard hasPrivileges else {
@@ -219,81 +385,198 @@ public actor EnforcementCoordinator {
             && config.appBlocker.dailySchedule.enforcesInternetBlackout
         let pfShouldEnforce = (config.dns.pfPortBlockEnabled || config.dns.firewallMode != .standard || scheduleBlackout)
             && !inCaptiveGrace
+        let scopeActiveDoH = config.dns.enforcementEnabled && !config.browserHardening.forceBrowserDoH
+        let pfKey = PFCacheKey(
+            active: pfShouldEnforce,
+            dnsPolicy: config.dns,
+            scheduleActiveBlackout: scheduleBlackout,
+            dynamicDoHBypassIPs: dynamicDoHBypassIPs,
+            lockImmutable: lockImmutableFiles,
+            scopeActiveDoHToSystemResolver: scopeActiveDoH
+        )
+        let currentPFAnchorStamp = Self.fileStatStamp(at: environment.pfAnchorURL)
+        let currentPFConfStamp = Self.fileStatStamp(at: environment.pfConfURL)
+        let currentDoHTableStamp = Self.fileStatStamp(at: environment.dohBypassTableFileURL)
+        let pfStampsMatch = currentPFAnchorStamp == lastPFAnchorStamp
+            && currentPFConfStamp == lastPFConfStamp
+            && currentDoHTableStamp == lastDoHTableStamp
+
         var pfDriftSelfHealed = false
-        do {
-            pfDriftSelfHealed = try pfAnchor.sync(
-                active: pfShouldEnforce,
-                dnsPolicy: config.dns,
-                scheduleActiveBlackout: scheduleBlackout,
-                dynamicDoHBypassIPs: dynamicDoHBypassIPs,
-                lockImmutable: lockImmutableFiles,
-                scopeActiveDoHToSystemResolver: config.dns.enforcementEnabled && !config.browserHardening.forceBrowserDoH,
-                in: environment
-            )
-        } catch {
-            Self.logger.error("PF anchor enforcement failed: \(error.localizedDescription, privacy: .public)")
+        let canSkipInactivePF = !pfShouldEnforce
+            && lastPFWasActive == false
+            && lastPFCacheKey == pfKey
+            && !forceProtectorReapply
+        if !canSkipInactivePF {
+            let skipReloadIfUnchangedAndEnabled = pfShouldEnforce
+                && lastPFWasActive == true
+                && lastPFCacheKey == pfKey
+                && !forceProtectorReapply
+                && pfStampsMatch
+                && lastPFVerifiedUptime.map { (uptimeNow - $0) < 60.0 } == true
+            do {
+                pfDriftSelfHealed = try pfAnchor.sync(
+                    active: pfShouldEnforce,
+                    dnsPolicy: config.dns,
+                    scheduleActiveBlackout: scheduleBlackout,
+                    dynamicDoHBypassIPs: dynamicDoHBypassIPs,
+                    lockImmutable: lockImmutableFiles,
+                    scopeActiveDoHToSystemResolver: scopeActiveDoH,
+                    skipReloadIfUnchangedAndEnabled: skipReloadIfUnchangedAndEnabled,
+                    in: environment
+                )
+                lastPFCacheKey = pfKey
+                lastPFWasActive = pfShouldEnforce
+                lastPFAnchorStamp = Self.fileStatStamp(at: environment.pfAnchorURL)
+                lastPFConfStamp = Self.fileStatStamp(at: environment.pfConfURL)
+                lastDoHTableStamp = Self.fileStatStamp(at: environment.dohBypassTableFileURL)
+                if pfDriftSelfHealed {
+                    lastPFVerifiedUptime = nil
+                } else if !skipReloadIfUnchangedAndEnabled {
+                    lastPFVerifiedUptime = uptimeNow
+                }
+            } catch {
+                lastPFCacheKey = nil
+                lastPFVerifiedUptime = nil
+                Self.logger.error("PF anchor enforcement failed: \(error.localizedDescription, privacy: .public)")
+            }
         }
 
         let dnsActive = config.dns.enforcementEnabled && !inCaptiveGrace
-        do {
-            dnsPreviouslyManaged = try networkSetup.sync(
-                enforcing: dnsActive,
-                provider: config.dns.provider,
-                previouslyManaged: dnsPreviouslyManaged
-            )
-        } catch {
-            Self.logger.error("networksetup DNS sync failed: \(error.localizedDescription, privacy: .public)")
+        let nsKey = NetworkSetupCacheKey(
+            enforcing: dnsActive,
+            serverAddresses: config.dns.provider.serverAddresses
+        )
+        let currentIfFingerprint = (dnsActive && environment.requiresRootForSystemPaths)
+            ? NetworkStateProbe.currentInterfaceFingerprint()
+            : ""
+        let canSkipNetworkSetup = dnsActive
+            && !forceProtectorReapply
+            && dnsPreviouslyManaged
+            && lastNetworkSetupCacheKey == nsKey
+            && lastNetworkInterfaceFingerprint == currentIfFingerprint
+            && lastNetworkSetupSyncUptime.map { (uptimeNow - $0) < 120.0 } == true
+            && environment.requiresRootForSystemPaths
+            && NetworkStateProbe.currentGlobalDNSServers() == config.dns.provider.serverAddresses
+        if !canSkipNetworkSetup {
+            do {
+                dnsPreviouslyManaged = try networkSetup.sync(
+                    enforcing: dnsActive,
+                    provider: config.dns.provider,
+                    previouslyManaged: dnsPreviouslyManaged
+                )
+                if dnsActive {
+                    lastNetworkSetupCacheKey = nsKey
+                    lastNetworkInterfaceFingerprint = currentIfFingerprint
+                    lastNetworkSetupSyncUptime = uptimeNow
+                } else {
+                    lastNetworkSetupCacheKey = nil
+                    lastNetworkInterfaceFingerprint = nil
+                    lastNetworkSetupSyncUptime = nil
+                }
+            } catch {
+                lastNetworkSetupCacheKey = nil
+                lastNetworkSetupSyncUptime = nil
+                Self.logger.error("networksetup DNS sync failed: \(error.localizedDescription, privacy: .public)")
+            }
         }
 
-        let installedProfiles = profileInspector.installedProfileIdentifiers()
+        let installedProfiles = installedProfilesOverride ?? profileInspector.installedProfileIdentifiers()
         let browserMCXInstalled = installedProfiles.contains(MobileConfigProfileKind.browsers.profileIdentifier)
         let chromiumScope: BrowserPolicyWriter.ChromiumPolicyScope = browserMCXInstalled ? .dynamicLiveRules : .all
 
-        do {
-            try browserWriter.sync(
-                config: config,
-                in: environment,
-                remoteBundle: remoteBundle,
-                writeFirefoxIfMissingBundle: writeFirefoxIfMissingBundle,
-                chromiumScope: chromiumScope,
-                lockImmutable: lockImmutableFiles
-            )
-        } catch {
-            Self.logger.error("Browser policy write failed: \(error.localizedDescription, privacy: .public)")
-        }
-
-        let exceptionHosts = Set(config.webFilter.allowedWebPatterns.compactMap { WebFilterPolicy.extractHost(from: $0) })
-        var effectiveDomains = config.webFilter.hostsProtectionEnabled ? config.webFilter.effectiveHostBlockedDomains : []
-        if config.webFilter.hostsProtectionEnabled && !remoteBundle.domains.isEmpty {
-            for rawHost in remoteBundle.domains {
-                if !exceptionHosts.contains(rawHost),
-                   !exceptionHosts.contains(where: { $0.hasSuffix(".\(rawHost)") || rawHost.hasSuffix(".\($0)") })
-                {
-                    effectiveDomains.insert(rawHost)
-                }
+        let browserOutputURLs = BrowserPolicyWriter.managedOutputFileURLs(in: environment)
+        let browserSyncKey = BrowserSyncCacheKey(
+            browserHardening: config.browserHardening,
+            webFilter: config.webFilter,
+            dns: config.dns,
+            remoteBundle: remoteBundle,
+            writeFirefoxIfMissingBundle: writeFirefoxIfMissingBundle,
+            chromiumScope: chromiumScope,
+            lockImmutable: lockImmutableFiles,
+            firefoxBundleStamp: Self.fileStatStamp(at: environment.firefoxAppBundleURL),
+            outputStamps: browserOutputURLs.map(Self.fileStatStamp(at:))
+        )
+        if forceProtectorReapply || lastBrowserSyncCacheKey != browserSyncKey {
+            do {
+                try browserWriter.sync(
+                    config: config,
+                    in: environment,
+                    remoteBundle: remoteBundle,
+                    writeFirefoxIfMissingBundle: writeFirefoxIfMissingBundle,
+                    chromiumScope: chromiumScope,
+                    lockImmutable: lockImmutableFiles
+                )
+                lastBrowserSyncCacheKey = BrowserSyncCacheKey(
+                    browserHardening: config.browserHardening,
+                    webFilter: config.webFilter,
+                    dns: config.dns,
+                    remoteBundle: remoteBundle,
+                    writeFirefoxIfMissingBundle: writeFirefoxIfMissingBundle,
+                    chromiumScope: chromiumScope,
+                    lockImmutable: lockImmutableFiles,
+                    firefoxBundleStamp: Self.fileStatStamp(at: environment.firefoxAppBundleURL),
+                    outputStamps: browserOutputURLs.map(Self.fileStatStamp(at:))
+                )
+            } catch {
+                lastBrowserSyncCacheKey = nil
+                Self.logger.error("Browser policy write failed: \(error.localizedDescription, privacy: .public)")
             }
         }
+
         let blockPrivateRelayCanaries = config.browserHardening.allowSafari
             && config.browserHardening.blockICloudPrivateRelay
             && config.hasActiveRestrictions
-        if blockPrivateRelayCanaries {
-            effectiveDomains.formUnion(SearchEngineCatalog.iCloudPrivateRelayCanaryDomains)
-        }
-        // Web-scope Telegram/Reddit/Discord/etc. switches always reach /etc/hosts, even when the
-        // general "system-wide domain blocking" shield is off.
-        let mixedServiceHosts = config.webFilter.mixedServiceHostDomains
-        effectiveDomains.formUnion(mixedServiceHosts)
-        let hostsSyncEnabled = (config.webFilter.hostsProtectionEnabled || blockPrivateRelayCanaries || !mixedServiceHosts.isEmpty)
-            && !effectiveDomains.isEmpty
-        do {
-            try hostsManager.sync(
-                enabled: hostsSyncEnabled,
-                blockedDomains: effectiveDomains,
-                lockImmutable: lockImmutableFiles,
-                in: environment
-            )
-        } catch {
-            Self.logger.error("Hosts file sync failed: \(error.localizedDescription, privacy: .public)")
+        let hostsCacheKey = HostsSyncCacheKey(
+            webFilter: config.webFilter,
+            remoteBundle: remoteBundle,
+            blockPrivateRelayCanaries: blockPrivateRelayCanaries,
+            lockImmutable: lockImmutableFiles,
+            hostsStamp: Self.fileStatStamp(at: environment.hostsURL)
+        )
+        let hostsSyncEnabled: Bool
+        if !forceProtectorReapply, lastHostsSyncCacheKey == hostsCacheKey {
+            hostsSyncEnabled = lastHostsProtectionActive
+        } else {
+            let exceptionHosts = Set(config.webFilter.allowedWebPatterns.compactMap { WebFilterPolicy.extractHost(from: $0) })
+            var effectiveDomains = config.webFilter.hostsProtectionEnabled ? config.webFilter.effectiveHostBlockedDomains : []
+            if config.webFilter.hostsProtectionEnabled && !remoteBundle.domains.isEmpty {
+                for rawHost in remoteBundle.domains {
+                    if !exceptionHosts.contains(rawHost),
+                       !exceptionHosts.contains(where: { $0.hasSuffix(".\(rawHost)") || rawHost.hasSuffix(".\($0)") })
+                    {
+                        effectiveDomains.insert(rawHost)
+                    }
+                }
+            }
+            if blockPrivateRelayCanaries {
+                effectiveDomains.formUnion(SearchEngineCatalog.iCloudPrivateRelayCanaryDomains)
+            }
+            // Web-scope Telegram/Reddit/Discord/etc. switches always reach /etc/hosts, even when the
+            // general "system-wide domain blocking" shield is off.
+            let mixedServiceHosts = config.webFilter.mixedServiceHostDomains
+            effectiveDomains.formUnion(mixedServiceHosts)
+            let computedEnabled = (config.webFilter.hostsProtectionEnabled || blockPrivateRelayCanaries || !mixedServiceHosts.isEmpty)
+                && !effectiveDomains.isEmpty
+            hostsSyncEnabled = computedEnabled
+            do {
+                try hostsManager.sync(
+                    enabled: computedEnabled,
+                    blockedDomains: effectiveDomains,
+                    lockImmutable: lockImmutableFiles,
+                    in: environment
+                )
+                lastHostsProtectionActive = computedEnabled
+                lastHostsSyncCacheKey = HostsSyncCacheKey(
+                    webFilter: config.webFilter,
+                    remoteBundle: remoteBundle,
+                    blockPrivateRelayCanaries: blockPrivateRelayCanaries,
+                    lockImmutable: lockImmutableFiles,
+                    hostsStamp: Self.fileStatStamp(at: environment.hostsURL)
+                )
+            } catch {
+                lastHostsSyncCacheKey = nil
+                Self.logger.error("Hosts file sync failed: \(error.localizedDescription, privacy: .public)")
+            }
         }
 
         do {
@@ -311,18 +594,22 @@ public actor EnforcementCoordinator {
             Self.logger.error("Sudoers drop-in sync failed: \(error.localizedDescription, privacy: .public)")
         }
 
+        let enforcedNativeRules = config.shields.parsedSettingsRules
+            .filter { ShieldProtectionPolicy.daemonEnforcedSwitchTargets.contains($0.target) }
+        let hasActiveNativeSettingsRules = config.shields.protectSensitiveSettingsPanesWhenLocked && !enforcedNativeRules.isEmpty
+        let nativeSettingsInterval: TimeInterval = hasActiveNativeSettingsRules ? 30 : 300
         let nativeSettingsKey = "\(config.shields.protectSensitiveSettingsPanesWhenLocked)|"
-            + config.shields.parsedSettingsRules
-                .filter { ShieldProtectionPolicy.daemonEnforcedSwitchTargets.contains($0.target) }
+            + enforcedNativeRules
                 .map(\.rawEntry)
                 .sorted()
                 .joined(separator: ",")
-        let nativeSettingsDue = (nativeSettingsKey != lastNativeSettingsSyncKey)
-            || lastNativeSettingsSyncAt.map { now.timeIntervalSince($0) >= 30 } ?? true
+        let nativeSettingsDue = forceProtectorReapply
+            || (nativeSettingsKey != lastNativeSettingsSyncKey)
+            || lastNativeSettingsSyncUptime.map { (uptimeNow - $0) >= nativeSettingsInterval } ?? true
         if nativeSettingsDue {
             cachedNativeSettingsStatus = systemSettingsEnforcer.sync(config: config)
             lastNativeSettingsSyncKey = nativeSettingsKey
-            lastNativeSettingsSyncAt = now
+            lastNativeSettingsSyncUptime = uptimeNow
         }
 
         let consoleSession = consoleUserProvider()
@@ -517,11 +804,21 @@ public actor EnforcementCoordinator {
         )
     }
 
+    @discardableResult
+    public func terminateImmediatelyIfPermitted(
+        pid: pid_t,
+        config: PolicyConfiguration? = nil,
+        forceKill: Bool = false
+    ) -> Bool {
+        processEnforcer.terminateImmediatelyIfPermitted(pid: pid, config: config, forceKill: forceKill)
+    }
+
     private func performTeardown(
         hasPrivileges: Bool,
         trackedDemotedUsers: Set<String>,
         trackedResourceOwnerships: [String: ProtectedResourceOwnership]
     ) async -> EnforcementReport {
+        clearSyncCaches()
         _ = try? mobileConfig.syncProfile(
             enabled: false,
             provider: .cleanBrowsingFamily,
