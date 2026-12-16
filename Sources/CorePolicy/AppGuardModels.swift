@@ -454,6 +454,36 @@ public enum AppGroupKeyBuilder {
         return resolved.lowercased() == normalized.lowercased()
     }
 
+    /// Validates that a protected-application bundle path points directly to an `.app` bundle
+    /// rather than a bare root or shared directory (such as `/Applications`, `/Users/...`, `/tmp`, or `/Volumes`).
+    public static func isSafeProtectedAppBundlePath(_ rawPath: String) -> Bool {
+        let normalized = normalizeLexicalPath(rawPath.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard normalized.hasPrefix("/"),
+              normalized.lowercased().hasSuffix(".app")
+        else {
+            return false
+        }
+        let lower = normalized.lowercased()
+        if lower.contains("/apptranslocation/")
+            || lower.contains("/volumes/")
+            || lower.hasPrefix("/tmp/")
+            || lower.hasPrefix("/private/tmp/")
+            || lower.hasPrefix("/var/tmp/")
+            || lower.hasPrefix("/private/var/tmp/")
+        {
+            return false
+        }
+        let parts = lower.split(separator: "/", omittingEmptySubsequences: true)
+        guard parts.count >= 2 else { return false }
+        if parts[0] == "users", parts.count >= 3 {
+            let third = parts[2]
+            if third == "downloads" || third == "desktop" || third == "documents" || third == "public" || third == "tmp" || third == "temp" {
+                return false
+            }
+        }
+        return true
+    }
+
     public static func computeGroupKey(
         executablePath: String,
         signingIdentifier: String?,
@@ -471,5 +501,188 @@ public enum AppGroupKeyBuilder {
             return "folder:\(root.lowercased())"
         }
         return "binary:\(normalizeLexicalPath(executablePath).lowercased())"
+    }
+
+    public static func isSafeDeveloperWorkspacePath(_ rawPath: String) -> Bool {
+        let normalized = normalizeLexicalPath(rawPath)
+        guard normalized.hasPrefix("/"), !normalized.contains("..") else {
+            return false
+        }
+        let lower = normalized.lowercased()
+        let forbiddenPrefixes = [
+            "/system",
+            "/library",
+            "/applications",
+            "/volumes",
+            "/tmp",
+            "/private",
+            "/var",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/opt",
+            "/etc",
+            "/users/shared",
+        ]
+        if forbiddenPrefixes.contains(where: { lower == $0 || lower.hasPrefix($0 + "/") }) {
+            return false
+        }
+        let parts = lower.split(separator: "/", omittingEmptySubsequences: true)
+        guard parts.count >= 3, parts[0] == "users" else {
+            return false
+        }
+        let homeSub = String(parts[2])
+        let unsafeHomeTopLevel: Set<String> = [
+            "downloads", "desktop", "documents", "library",
+            "public", "movies", "music", "pictures", "applications", "tmp", "temp",
+        ]
+        if unsafeHomeTopLevel.contains(homeSub) {
+            return false
+        }
+        return true
+    }
+}
+
+/// Plain-English 3-mode App & Binary Protection selector (`UX-01`).
+public enum AppProtectionMode: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case off
+    case smartProtection
+    case strictLockdown
+
+    public var strictnessRank: Int {
+        switch self {
+        case .off: return 0
+        case .smartProtection: return 1
+        case .strictLockdown: return 2
+        }
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .off:
+            return "Off"
+        case .smartProtection:
+            return "Smart Protection (Recommended)"
+        case .strictLockdown:
+            return "Strict Lockdown"
+        }
+    }
+
+    public var shortDescription: String {
+        switch self {
+        case .off:
+            return "Only blocks apps you explicitly list, tampered signatures, and active shields."
+        case .smartProtection:
+            return "Works on day 1. Existing apps and SafeSelfUpdate updates keep running; newly downloaded unknown apps stay queued in the App Inbox."
+        case .strictLockdown:
+            return "Enforces Smart Protection immediately and locks down unknown apps strictly to your approved allowlist and Trust Rules."
+        }
+    }
+}
+
+/// Timed window for installing new signed applications cleanly without disabling core shields.
+public struct InstallWindowState: Codable, Equatable, Hashable, Sendable {
+    public var startedAt: Date?
+    public var activeUntil: Date?
+    public var durationMinutes: Int
+    public var baselineBundleIDsAtStart: Set<String>
+
+    public init(
+        startedAt: Date? = nil,
+        activeUntil: Date? = nil,
+        durationMinutes: Int = 0,
+        baselineBundleIDsAtStart: Set<String> = []
+    ) {
+        self.startedAt = startedAt
+        self.activeUntil = activeUntil
+        self.durationMinutes = durationMinutes
+        self.baselineBundleIDsAtStart = baselineBundleIDsAtStart
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.startedAt = try c.decodeIfPresent(Date.self, forKey: .startedAt)
+        self.activeUntil = try c.decodeIfPresent(Date.self, forKey: .activeUntil)
+        self.durationMinutes = try c.decodeIfPresent(Int.self, forKey: .durationMinutes) ?? 0
+        self.baselineBundleIDsAtStart = try c.decodeIfPresent(Set<String>.self, forKey: .baselineBundleIDsAtStart) ?? []
+    }
+
+    public func isActive(at now: Date) -> Bool {
+        guard let activeUntil else { return false }
+        return now < activeUntil
+    }
+
+    public func isExpiredPendingClosure(at now: Date) -> Bool {
+        guard let activeUntil else { return false }
+        return now >= activeUntil
+    }
+}
+
+/// Opt-in developer build workspace folder exempt from Tier-6 New-App Guard
+/// ONLY when the binary is non-quarantined (`com.apple.quarantine` absent), hardlinkCount == 1,
+/// and outside transient download drop zones.
+public struct DeveloperWorkspaceEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let id: UUID
+    public let folderPath: String
+    public let displayName: String
+    public let addedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        folderPath: String,
+        displayName: String? = nil,
+        addedAt: Date = Date()
+    ) {
+        let normalized = AppGroupKeyBuilder.normalizeLexicalPath(folderPath)
+        self.id = id
+        self.folderPath = normalized
+        if let displayName, !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.displayName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            self.displayName = URL(fileURLWithPath: normalized).lastPathComponent
+        }
+        self.addedAt = addedAt
+    }
+}
+
+/// Discovered signed app metadata registered when closing an Install Window.
+public struct InstallWindowDiscoveredApp: Codable, Equatable, Hashable, Sendable {
+    public let identifier: String
+    public let displayName: String
+    public let bundlePath: String
+
+    public init(identifier: String, displayName: String, bundlePath: String) {
+        self.identifier = identifier
+        self.displayName = displayName
+        self.bundlePath = bundlePath
+    }
+}
+
+/// Persistent state for `BootHealthCircuitBreaker` tracking unexpected daemon restarts
+/// and whether Tier 6 / heuristic blocks have been temporarily demoted to audit-only.
+public struct BootHealthCircuitBreakerState: Codable, Equatable, Sendable {
+    public var recentDaemonBootTimestamps: [Date]
+    public var isTripped: Bool
+    public var trippedAt: Date?
+    public var tripReason: String?
+
+    public init(
+        recentDaemonBootTimestamps: [Date] = [],
+        isTripped: Bool = false,
+        trippedAt: Date? = nil,
+        tripReason: String? = nil
+    ) {
+        self.recentDaemonBootTimestamps = recentDaemonBootTimestamps
+        self.isTripped = isTripped
+        self.trippedAt = trippedAt
+        self.tripReason = tripReason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.recentDaemonBootTimestamps = try c.decodeIfPresent([Date].self, forKey: .recentDaemonBootTimestamps) ?? []
+        self.isTripped = try c.decodeIfPresent(Bool.self, forKey: .isTripped) ?? false
+        self.trippedAt = try c.decodeIfPresent(Date.self, forKey: .trippedAt)
+        self.tripReason = try c.decodeIfPresent(String.self, forKey: .tripReason)
     }
 }

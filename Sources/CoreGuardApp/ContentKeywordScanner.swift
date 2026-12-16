@@ -546,6 +546,16 @@ public enum ContentKeywordScanner {
             || bid == "com.blockerlab.coreguard.app"
     }
 
+    public static func shouldExemptFromCustomElementGuard(app: NSRunningApplication) -> Bool {
+        if AppProcessTrustInspector.isVerifiedSelfOrCompanionApp(app) {
+            return true
+        }
+        return AppProcessTrustInspector.isVerifiedAppleSystemApp(
+            app,
+            expectedSigningIdentifier: "com.apple.systempreferences"
+        )
+    }
+
     private static let ignoredLiveDiscoveryTitles: Set<String> = [
         "done", "cancel", "ok", "close", "help", "?",
         "customize", "customize...", "customize…",
@@ -746,7 +756,7 @@ public enum ContentKeywordScanner {
         let selfPID = ProcessInfo.processInfo.processIdentifier
         let pid = frontApp.processIdentifier
         guard pid > 1, pid != selfPID else { return }
-        if shouldExemptFromCustomElementGuard(bundleIdentifier: frontApp.bundleIdentifier) {
+        if shouldExemptFromCustomElementGuard(app: frontApp) {
             return
         }
 
@@ -1076,9 +1086,11 @@ public enum ContentKeywordScanner {
     @MainActor
     private static func runningSystemSettingsApp() -> NSRunningApplication? {
         NSWorkspace.shared.runningApplications.first {
-            $0.bundleIdentifier?.lowercased() == "com.apple.systempreferences"
-                && $0.bundleURL?.path.hasPrefix("/System/") == true
-                && $0.processIdentifier > 1
+            $0.processIdentifier > 1
+                && AppProcessTrustInspector.isVerifiedAppleSystemApp(
+                    $0,
+                    expectedSigningIdentifier: "com.apple.systempreferences"
+                )
         }
     }
 
@@ -1777,7 +1789,8 @@ public enum ContentKeywordScanner {
             guard len > 0 else { continue }
             let path = String(decoding: pathBuffer.prefix(Int(len)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
             guard path.contains(".appex/Contents/MacOS/"),
-                  monitoredSettingsExtensionNames.contains(where: { path.contains("/\($0)/") })
+                  monitoredSettingsExtensionNames.contains(where: { path.contains("/\($0)/") }),
+                  AppProcessTrustInspector.isVerifiedAppleSystemExecutable(pid: pid, executablePath: path)
             else {
                 continue
             }
@@ -2681,7 +2694,10 @@ public enum ContentKeywordScanner {
         else {
             return false
         }
-        return app.bundleIdentifier?.lowercased() == "com.apple.systempreferences"
+        return AppProcessTrustInspector.isVerifiedAppleSystemApp(
+            app,
+            expectedSigningIdentifier: "com.apple.systempreferences"
+        )
     }
 
     /// Synchronously evaluates whether a discrete mouse click (at Quartz coordinates) or activation/arrow key
@@ -3946,14 +3962,17 @@ public enum ContentKeywordScanner {
                 continue
             }
             if let bid = app.bundleIdentifier?.lowercased() {
-                if normalizedTrusted.contains(bid) {
+                if normalizedTrusted.contains(bid),
+                   AppProcessTrustInspector.isTrustedSignedApp(app, expectedBundleIdentifier: bid)
+                {
                     continue
                 }
                 if exemptBundleIDs.contains(bid) {
-                    // Only exempt Finder/System Preferences from /System/ and CoreGuard from its verified bundle path.
-                    let isSystem = app.bundleURL?.path.hasPrefix("/System/") == true
-                    let isSelfBundle = app.bundleURL == Bundle.main.bundleURL
-                    if isSystem || isSelfBundle {
+                    let isVerifiedSystemTarget = (bid == "com.apple.finder" || bid == "com.apple.systempreferences")
+                        && AppProcessTrustInspector.isVerifiedAppleSystemApp(app, expectedSigningIdentifier: bid)
+                    let isVerifiedSelf = (bid == "com.blockerlab.coreguard" || bid == "com.blockerlab.coreguard.app")
+                        && AppProcessTrustInspector.isVerifiedSelfOrCompanionApp(app)
+                    if isVerifiedSystemTarget || isVerifiedSelf {
                         continue
                     }
                 }
@@ -4321,10 +4340,8 @@ public enum ContentKeywordScanner {
 
         var violations: [SafariURLViolationMatch] = []
         for app in NSWorkspace.shared.runningApplications {
-            guard app.bundleIdentifier == "com.apple.Safari",
-                  let path = app.bundleURL?.path,
-                  path.hasPrefix("/Applications/") || path.hasPrefix("/System/"),
-                  app.processIdentifier > 1
+            guard app.processIdentifier > 1,
+                  AppProcessTrustInspector.isVerifiedAppleSignedApp(app, expectedSigningIdentifier: "com.apple.Safari")
             else {
                 continue
             }

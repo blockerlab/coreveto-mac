@@ -22,11 +22,12 @@ public struct NetworkSetupManager: Sendable {
             }
     }
 
-    /// Sets filtering DNS addresses on all enabled services, or restores DHCP (`Empty`).
+    /// Sets filtering DNS addresses (or local proxy loopback addresses) on all enabled services, or restores DHCP (`Empty`).
     public func sync(
         enforcing: Bool,
         provider: DNSProvider,
-        previouslyManaged: Bool
+        previouslyManaged: Bool,
+        overrideServerAddresses: [String]? = nil
     ) throws -> Bool {
         guard enforcing || previouslyManaged else {
             return false
@@ -45,7 +46,10 @@ public struct NetworkSetupManager: Sendable {
         }
 
         let services = Self.parseNetworkServices(from: listResult.stdout)
-        let targetArgs = enforcing ? provider.serverAddresses : ["Empty"]
+        let configuredAddrs = (overrideServerAddresses?.isEmpty == false)
+            ? overrideServerAddresses!
+            : provider.serverAddresses
+        let targetArgs = enforcing ? configuredAddrs : ["Empty"]
         var succeededCount = 0
         var lastFailure: EnforcementError?
 

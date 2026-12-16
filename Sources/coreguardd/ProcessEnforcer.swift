@@ -5,6 +5,8 @@ import Foundation
 public struct RunningProcessInfo: Equatable, Sendable {
     public let pid: pid_t
     public let ppid: pid_t
+    public let startSec: UInt64
+    public let startUsec: UInt64
     public let executablePath: String
     public let normalizedExecutablePathLower: String
     public let processName: String
@@ -17,17 +19,26 @@ public struct RunningProcessInfo: Equatable, Sendable {
     public let hasValidCodeSignature: Bool
     public let hasTrustedSigningAuthority: Bool?
     public let isAdHocSignature: Bool
+    public let codeSignatureStatus: CodeSignatureStatus
+    public let trustOrigin: CodeSignatureTrustOrigin
     public let declaresHTTPHandler: Bool
     public let hasEmbeddedWebEngine: Bool
     public let isIOSAppWrapper: Bool
+    public let commandLineArgs: [String]
+    public let suspiciousDyldReason: String?
+    public let dynamicCSFlags: UInt32?
+    public let hardlinkCount: UInt32
+    public let hasQuarantineXattr: Bool
 
     public var hasTrustedSigningAuthorityEffective: Bool {
-        hasTrustedSigningAuthority ?? hasValidCodeSignature
+        codeSignatureStatus == .validTrusted && (hasTrustedSigningAuthority ?? hasValidCodeSignature)
     }
 
     public init(
         pid: pid_t,
         ppid: pid_t = 0,
+        startSec: UInt64 = 0,
+        startUsec: UInt64 = 0,
         executablePath: String,
         processName: String? = nil,
         bundleName: String? = nil,
@@ -39,12 +50,21 @@ public struct RunningProcessInfo: Equatable, Sendable {
         hasValidCodeSignature: Bool = true,
         hasTrustedSigningAuthority: Bool? = nil,
         isAdHocSignature: Bool = false,
+        codeSignatureStatus: CodeSignatureStatus? = nil,
+        trustOrigin: CodeSignatureTrustOrigin? = nil,
         declaresHTTPHandler: Bool = false,
         hasEmbeddedWebEngine: Bool = false,
-        isIOSAppWrapper: Bool = false
+        isIOSAppWrapper: Bool = false,
+        commandLineArgs: [String] = [],
+        suspiciousDyldReason: String? = nil,
+        dynamicCSFlags: UInt32? = nil,
+        hardlinkCount: UInt32 = 1,
+        hasQuarantineXattr: Bool = false
     ) {
         self.pid = pid
         self.ppid = ppid
+        self.startSec = startSec
+        self.startUsec = startUsec
         self.executablePath = executablePath
         self.normalizedExecutablePathLower = AppBundleInspector.normalizeLexicalPath(executablePath).lowercased()
         self.processName = processName ?? (executablePath.split(separator: "/").last.map(String.init) ?? executablePath)
@@ -54,12 +74,42 @@ public struct RunningProcessInfo: Equatable, Sendable {
         self.signingIdentifier = signingIdentifier
         self.teamIdentifier = teamIdentifier
         self.cdHashHex = cdHashHex
-        self.hasValidCodeSignature = hasValidCodeSignature
+
+        let inferredTrusted = (hasTrustedSigningAuthority ?? hasValidCodeSignature) && hasValidCodeSignature && !isAdHocSignature
+        let resolvedStatus = codeSignatureStatus ?? (inferredTrusted ? .validTrusted : .unsignedOrUntrusted)
+        self.codeSignatureStatus = resolvedStatus
+        self.hasValidCodeSignature = resolvedStatus == .validTrusted
         self.hasTrustedSigningAuthority = hasTrustedSigningAuthority
         self.isAdHocSignature = isAdHocSignature
+
+        if let trustOrigin {
+            self.trustOrigin = trustOrigin
+        } else if resolvedStatus == .validTrusted {
+            if let teamIdentifier, !teamIdentifier.isEmpty {
+                self.trustOrigin = .developerID(teamID: teamIdentifier)
+            } else if let id = (signingIdentifier ?? bundleIdentifier),
+                      let expectedTeam = AppBundleInspector.expectedManagedBrowserTeamID(forSigningIdentifier: id)
+            {
+                self.trustOrigin = .developerID(teamID: expectedTeam)
+            } else if (signingIdentifier ?? bundleIdentifier)?.lowercased().hasPrefix("com.apple.") == true
+                || AppBundleInspector.isSystemLocation(executablePath)
+            {
+                self.trustOrigin = .applePlatform
+            } else {
+                self.trustOrigin = .developerID(teamID: "TESTLEGACY")
+            }
+        } else {
+            self.trustOrigin = .untrusted
+        }
+
         self.declaresHTTPHandler = declaresHTTPHandler
         self.hasEmbeddedWebEngine = hasEmbeddedWebEngine
         self.isIOSAppWrapper = isIOSAppWrapper
+        self.commandLineArgs = commandLineArgs
+        self.suspiciousDyldReason = suspiciousDyldReason
+        self.dynamicCSFlags = dynamicCSFlags
+        self.hardlinkCount = hardlinkCount
+        self.hasQuarantineXattr = hasQuarantineXattr
     }
 
     public var isInsideAppBundle: Bool {
@@ -74,6 +124,15 @@ public protocol ProcessControlling: Sendable {
     func listRunningProcesses() -> [RunningProcessInfo]
     @discardableResult
     func sendSignal(_ signal: Int32, to pid: pid_t) -> Bool
+    @discardableResult
+    func sendSignal(_ signal: Int32, to pid: pid_t, expectedStartSec: UInt64?, expectedStartUsec: UInt64?) -> Bool
+}
+
+public extension ProcessControlling {
+    @discardableResult
+    func sendSignal(_ signal: Int32, to pid: pid_t, expectedStartSec: UInt64?, expectedStartUsec: UInt64?) -> Bool {
+        sendSignal(signal, to: pid)
+    }
 }
 
 /// Enumerates and signals macOS processes via Darwin `sysctl(KERN_PROC_ALL)`, `libproc`, and `kill(2)`.
@@ -109,17 +168,44 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         let plistMTimeNSec: Int
         let sigMTimeSec: Int
         let sigMTimeNSec: Int
+        let frameworksMTimeSec: Int
+        let frameworksMTimeNSec: Int
+        let execDev: Int32
+        let execIno: UInt64
+        let execMTimeSec: Int
+        let execMTimeNSec: Int
+        let execSize: Int64
+        let execNLink: UInt32
+    }
+
+    private struct StandaloneStampKey: Hashable {
+        let executablePath: String
+        let dev: Int32
+        let ino: UInt64
+        let mtimeSec: Int
+        let mtimeNSec: Int
+        let size: Int64
+        let nlink: UInt32
     }
 
     private static let staggeredReverifyIntervalSeconds: TimeInterval = 60.0
     private static let maxStaggeredReverificationsPerScan = 8
 
+    private let pinnedLocalCertSHA256: String?
     private let lock = NSLock()
     private var cachedProcesses: [KernelProcessKey: CachedProcessEntry] = [:]
     private var processInspectionCache: [ProcessLifetimeKey: AppBundleInspector.BundleInspection?] = [:]
     private var bundleStampCache: [BundleStampKey: AppBundleInspector.BundleInspection?] = [:]
+    private var standaloneStampCache: [StandaloneStampKey: AppBundleInspector.BundleInspection?] = [:]
 
-    public init() {}
+    public init(pinnedLocalCertSHA256: String? = nil) {
+        if let pinnedLocalCertSHA256 {
+            self.pinnedLocalCertSHA256 = pinnedLocalCertSHA256
+        } else {
+            let selfURL = Bundle.main.executableURL ?? URL(fileURLWithPath: ProcessInfo.processInfo.arguments.first ?? CoreGuardPaths.daemonBinaryPath)
+            self.pinnedLocalCertSHA256 = AppBundleInspector.readSigningIdentitySummary(at: selfURL).leafCertificateSHA256Hex
+        }
+    }
 
     public func listRunningProcesses() -> [RunningProcessInfo] {
         guard let kernelProcs = Self.enumerateKernelProcesses() else {
@@ -178,6 +264,8 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                     let updatedInfo = Self.makeProcessInfo(
                         pid: kernelKey.pid,
                         ppid: kernelKey.ppid,
+                        startSec: kernelKey.startSec,
+                        startUsec: kernelKey.startUsec,
                         path: currentPath,
                         inspection: inspection
                     )
@@ -210,6 +298,8 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
             let info = Self.makeProcessInfo(
                 pid: kernelKey.pid,
                 ppid: kernelKey.ppid,
+                startSec: kernelKey.startSec,
+                startUsec: kernelKey.startUsec,
                 path: path,
                 inspection: inspection
             )
@@ -303,12 +393,44 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
     private static func makeProcessInfo(
         pid: pid_t,
         ppid: pid_t = 0,
+        startSec: UInt64 = 0,
+        startUsec: UInt64 = 0,
         path: String,
         inspection: AppBundleInspector.BundleInspection?
     ) -> RunningProcessInfo {
-        RunningProcessInfo(
+        let hardlinkCount = AppBundleInspector.fileHardlinkCount(atPath: path)
+        let isApplePlatform = inspection?.status == .validTrusted && inspection?.trustOrigin == .applePlatform
+        let isAppleSystemDaemon = isApplePlatform && AppBundleInspector.isSystemLocation(path)
+        let quarantined = isAppleSystemDaemon ? false : AppBundleInspector.hasQuarantineAttribute(at: path)
+
+        var args: [String] = []
+        var suspiciousDyld: String? = nil
+        var csFlags: UInt32? = nil
+
+        if !isAppleSystemDaemon {
+            let sidLower = (inspection?.signingIdentifier ?? inspection?.bundleIdentifier)?.lowercased() ?? ""
+            let isManagedBrowser = AppBundleInspector.expectedManagedBrowserTeamID(forSigningIdentifier: sidLower) != nil
+                || sidLower == "com.apple.safari"
+                || (inspection?.declaresHTTPHandler ?? false)
+            let isNonHardenedOrGuarded = !(inspection?.hasValidCodeSignature ?? false) || isManagedBrowser || !(inspection?.isIOSAppWrapper ?? false)
+            if isManagedBrowser || isNonHardenedOrGuarded {
+                csFlags = ProcessArgsInspector.readDynamicCSFlags(pid: pid)
+                if isManagedBrowser || csFlags == nil || ((csFlags ?? 0) & ProcessArgsInspector.csRuntime) == 0 || ((csFlags ?? 0) & ProcessArgsInspector.csValid) == 0 {
+                    if let parsed = ProcessArgsInspector.readProcessArgsAndEnv(pid: pid) {
+                        args = parsed.args
+                        suspiciousDyld = ProcessArgsInspector.detectSuspiciousDyldEnv(env: parsed.env, dynamicCSFlags: csFlags)
+                    } else if let csFlags, (csFlags & ProcessArgsInspector.csValid) == 0 {
+                        suspiciousDyld = "Blocked process with invalidated kernel CS_VALID flag"
+                    }
+                }
+            }
+        }
+
+        return RunningProcessInfo(
             pid: pid,
             ppid: ppid,
+            startSec: startSec,
+            startUsec: startUsec,
             executablePath: path,
             bundleName: inspection?.bundleName,
             bundleDisplayName: inspection?.bundleDisplayName,
@@ -319,9 +441,16 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
             hasValidCodeSignature: inspection?.hasValidCodeSignature ?? false,
             hasTrustedSigningAuthority: inspection?.hasTrustedSigningAuthority ?? false,
             isAdHocSignature: inspection?.isAdHocSignature ?? false,
+            codeSignatureStatus: inspection?.status ?? .unsignedOrUntrusted,
+            trustOrigin: inspection?.trustOrigin ?? .untrusted,
             declaresHTTPHandler: inspection?.declaresHTTPHandler ?? false,
             hasEmbeddedWebEngine: inspection?.hasEmbeddedWebEngine ?? false,
-            isIOSAppWrapper: inspection?.isIOSAppWrapper ?? false
+            isIOSAppWrapper: inspection?.isIOSAppWrapper ?? false,
+            commandLineArgs: args,
+            suspiciousDyldReason: suspiciousDyld,
+            dynamicCSFlags: csFlags,
+            hardlinkCount: hardlinkCount,
+            hasQuarantineXattr: quarantined
         )
     }
 
@@ -372,7 +501,16 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                 passBundleCache: &passBundleCache,
                 activeBundleStamps: &activeBundleStamps
             )
-            results.append(Self.makeProcessInfo(pid: pid, ppid: ppid, path: path, inspection: inspection))
+            results.append(
+                Self.makeProcessInfo(
+                    pid: pid,
+                    ppid: ppid,
+                    startSec: UInt64(startSec),
+                    startUsec: UInt64(startUsec),
+                    path: path,
+                    inspection: inspection
+                )
+            )
         }
 
         lock.lock()
@@ -404,6 +542,21 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         Darwin.kill(pid, signal) == 0
     }
 
+    @discardableResult
+    public func sendSignal(_ signal: Int32, to pid: pid_t, expectedStartSec: UInt64?, expectedStartUsec: UInt64?) -> Bool {
+        if let expectedStartSec, let expectedStartUsec, expectedStartSec > 0 {
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+                  UInt64(info.pbi_start_tvsec) == expectedStartSec,
+                  UInt64(info.pbi_start_tvusec) == expectedStartUsec
+            else {
+                return false
+            }
+        }
+        return Darwin.kill(pid, signal) == 0
+    }
+
     private func resolveInspection(
         forExecutablePath path: String,
         cacheKey: ProcessLifetimeKey,
@@ -416,7 +569,7 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         } else if let range = path.range(of: ".app/") {
             appBundlePath = String(path[..<range.lowerBound]) + ".app"
         } else {
-            return nil
+            return resolveStandaloneInspection(forExecutablePath: path, cacheKey: cacheKey)
         }
 
         lock.lock()
@@ -428,7 +581,7 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         let inspection: AppBundleInspector.BundleInspection?
         if let passCached = passBundleCache[appBundlePath] {
             inspection = passCached
-        } else if let stampKey = makeBundleStampKey(bundlePath: appBundlePath) {
+        } else if let stampKey = makeBundleStampKey(bundlePath: appBundlePath, executablePath: path) {
             activeBundleStamps.insert(stampKey)
             lock.lock()
             let stampCached = bundleStampCache[stampKey]
@@ -437,7 +590,8 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                 inspection = stampCached
             } else {
                 let inspected = AppBundleInspector.inspectAppBundle(
-                    at: URL(fileURLWithPath: appBundlePath, isDirectory: true)
+                    at: URL(fileURLWithPath: appBundlePath, isDirectory: true),
+                    pinnedLocalCertSHA256: pinnedLocalCertSHA256
                 )
                 lock.lock()
                 bundleStampCache[stampKey] = inspected
@@ -447,7 +601,8 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
             passBundleCache[appBundlePath] = inspection
         } else {
             let inspected = AppBundleInspector.inspectAppBundle(
-                at: URL(fileURLWithPath: appBundlePath, isDirectory: true)
+                at: URL(fileURLWithPath: appBundlePath, isDirectory: true),
+                pinnedLocalCertSHA256: pinnedLocalCertSHA256
             )
             passBundleCache[appBundlePath] = inspected
             inspection = inspected
@@ -459,7 +614,78 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         return inspection
     }
 
-    private func makeBundleStampKey(bundlePath: String) -> BundleStampKey? {
+    private func resolveStandaloneInspection(
+        forExecutablePath path: String,
+        cacheKey: ProcessLifetimeKey
+    ) -> AppBundleInspector.BundleInspection? {
+        lock.lock()
+        if let cached = processInspectionCache[cacheKey] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let inspection: AppBundleInspector.BundleInspection?
+        if let stamp = makeStandaloneStampKey(executablePath: path) {
+            lock.lock()
+            let cachedByStamp = standaloneStampCache[stamp]
+            lock.unlock()
+            if let cachedByStamp {
+                inspection = cachedByStamp
+            } else {
+                let sig = AppBundleInspector.inspectStandaloneExecutable(
+                    at: URL(fileURLWithPath: path),
+                    pinnedLocalCertSHA256: pinnedLocalCertSHA256
+                )
+                let built = AppBundleInspector.BundleInspection(
+                    bundleName: nil,
+                    bundleDisplayName: nil,
+                    bundleIdentifier: nil,
+                    signingIdentifier: sig.signingIdentifier,
+                    teamIdentifier: sig.teamIdentifier,
+                    hasValidCodeSignature: sig.isValid,
+                    hasTrustedSigningAuthority: sig.status == .validTrusted,
+                    isAdHocSignature: sig.isAdHocSignature,
+                    status: sig.status,
+                    trustOrigin: sig.trustOrigin,
+                    cdHashHex: sig.cdHashHex,
+                    declaresHTTPHandler: false,
+                    hasEmbeddedWebEngine: false,
+                    isIOSAppWrapper: false
+                )
+                lock.lock()
+                if standaloneStampCache.count > 1024 {
+                    standaloneStampCache.removeAll()
+                }
+                standaloneStampCache[stamp] = built
+                lock.unlock()
+                inspection = built
+            }
+        } else {
+            inspection = nil
+        }
+
+        lock.lock()
+        processInspectionCache[cacheKey] = inspection
+        lock.unlock()
+        return inspection
+    }
+
+    private func makeStandaloneStampKey(executablePath: String) -> StandaloneStampKey? {
+        var st = stat()
+        guard Darwin.lstat(executablePath, &st) == 0 else { return nil }
+        return StandaloneStampKey(
+            executablePath: executablePath,
+            dev: Int32(st.st_dev),
+            ino: UInt64(st.st_ino),
+            mtimeSec: Int(st.st_mtimespec.tv_sec),
+            mtimeNSec: Int(st.st_mtimespec.tv_nsec),
+            size: Int64(st.st_size),
+            nlink: UInt32(st.st_nlink)
+        )
+    }
+
+    private func makeBundleStampKey(bundlePath: String, executablePath: String) -> BundleStampKey? {
         func mtime(at path: String) -> (Int, Int) {
             var st = stat()
             guard Darwin.lstat(path, &st) == 0 else { return (-1, -1) }
@@ -470,6 +696,9 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         guard bSec >= 0 else { return nil }
         let (pSec, pNSec) = mtime(at: bundlePath + "/Contents/Info.plist")
         let (sSec, sNSec) = mtime(at: bundlePath + "/Contents/_CodeSignature/CodeResources")
+        let (fSec, fNSec) = mtime(at: bundlePath + "/Contents/Frameworks")
+        var execSt = stat()
+        let hasExecStat = Darwin.lstat(executablePath, &execSt) == 0
         return BundleStampKey(
             bundlePath: bundlePath,
             bundleMTimeSec: bSec,
@@ -477,7 +706,15 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
             plistMTimeSec: pSec,
             plistMTimeNSec: pNSec,
             sigMTimeSec: sSec,
-            sigMTimeNSec: sNSec
+            sigMTimeNSec: sNSec,
+            frameworksMTimeSec: fSec,
+            frameworksMTimeNSec: fNSec,
+            execDev: hasExecStat ? Int32(execSt.st_dev) : -1,
+            execIno: hasExecStat ? UInt64(execSt.st_ino) : 0,
+            execMTimeSec: hasExecStat ? Int(execSt.st_mtimespec.tv_sec) : -1,
+            execMTimeNSec: hasExecStat ? Int(execSt.st_mtimespec.tv_nsec) : -1,
+            execSize: hasExecStat ? Int64(execSt.st_size) : -1,
+            execNLink: hasExecStat ? UInt32(execSt.st_nlink) : 0
         )
     }
 }
@@ -693,36 +930,37 @@ public final class ProcessEnforcer: @unchecked Sendable {
         }
     }
 
+    private struct ProtectedAppRule: Equatable, Sendable {
+        let bundleIDLower: String
+        let normalizedBundlePathLower: String
+        let pinnedTeamIDUpper: String?
+    }
+
     private struct CompiledProtectionSet: Sendable {
-        let exactLowerTokens: Set<String>
-        let customCanonicalTokens: Set<String>
-        let protectedBundlePaths: [String]
+        let exactAppleLowerTokens: Set<String>
+        let protectedAppRules: [ProtectedAppRule]
 
         init(config: PolicyConfiguration?) {
-            var exact = PolicyConfiguration.coreProtectedSystemAndSelfTokens
-            var canonical = Set<String>()
-            var paths: [String] = []
+            self.exactAppleLowerTokens = PolicyConfiguration.coreProtectedSystemAndSelfTokens
+            var rules: [ProtectedAppRule] = []
             if let apps = config?.resourceProtection.protectedApps {
-                paths.reserveCapacity(apps.count)
+                rules.reserveCapacity(apps.count)
                 for entry in apps {
-                    paths.append(entry.bundlePath)
-                    let bid = entry.bundleIdentifier.lowercased()
-                    let dname = entry.displayName.lowercased()
-                    let appName = URL(fileURLWithPath: entry.bundlePath).deletingPathExtension().lastPathComponent.lowercased()
-                    let entryPath = entry.bundlePath.lowercased()
-                    if !bid.isEmpty { exact.insert(bid) }
-                    if !dname.isEmpty { exact.insert(dname) }
-                    if !appName.isEmpty { exact.insert(appName) }
-                    if !entryPath.isEmpty { exact.insert(entryPath) }
-                    let canonDisplay = PolicyConfiguration.canonicalAppToken(dname)
-                    if canonDisplay.count >= 4 { canonical.insert(canonDisplay) }
-                    let canonApp = PolicyConfiguration.canonicalAppToken(appName)
-                    if canonApp.count >= 4 { canonical.insert(canonApp) }
+                    let normalizedPath = AppBundleInspector.normalizeLexicalPath(entry.bundlePath).lowercased()
+                    guard normalizedPath.hasSuffix(".app") else { continue }
+                    let bid = entry.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !bid.isEmpty else { continue }
+                    let pinnedTeam = entry.pinnedTeamID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    rules.append(
+                        ProtectedAppRule(
+                            bundleIDLower: bid,
+                            normalizedBundlePathLower: normalizedPath,
+                            pinnedTeamIDUpper: (pinnedTeam?.isEmpty == false) ? pinnedTeam : nil
+                        )
+                    )
                 }
             }
-            self.exactLowerTokens = exact
-            self.customCanonicalTokens = canonical
-            self.protectedBundlePaths = paths
+            self.protectedAppRules = rules
         }
     }
 
@@ -790,10 +1028,15 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let settingsGuardContext: SettingsExtensionGuardContext
         let allowanceActive: Bool
         let allowanceEligibleApps: Set<String>
+        let demoteTier6ToAudit: Bool
+        let installWindowActive: Bool
+        let developerWorkspaces: [DeveloperWorkspaceEntry]
     }
 
     private struct CleanProcessKey: Hashable {
         let pid: pid_t
+        let startSec: UInt64
+        let startUsec: UInt64
         let executablePath: String
         let processName: String
         let bundleName: String?
@@ -804,12 +1047,19 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let cdHashHex: String?
         let hasValidCodeSignature: Bool
         let hasTrustedSigningAuthorityEffective: Bool
+        let codeSignatureStatus: CodeSignatureStatus
+        let trustOrigin: CodeSignatureTrustOrigin
         let declaresHTTPHandler: Bool
         let hasEmbeddedWebEngine: Bool
         let isIOSAppWrapper: Bool
+        let commandLineArgs: [String]
+        let suspiciousDyldReason: String?
+        let hardlinkCount: UInt32
 
         init(_ proc: RunningProcessInfo) {
             self.pid = proc.pid
+            self.startSec = proc.startSec
+            self.startUsec = proc.startUsec
             self.executablePath = proc.executablePath
             self.processName = proc.processName
             self.bundleName = proc.bundleName
@@ -820,18 +1070,43 @@ public final class ProcessEnforcer: @unchecked Sendable {
             self.cdHashHex = proc.cdHashHex
             self.hasValidCodeSignature = proc.hasValidCodeSignature
             self.hasTrustedSigningAuthorityEffective = proc.hasTrustedSigningAuthorityEffective
+            self.codeSignatureStatus = proc.codeSignatureStatus
+            self.trustOrigin = proc.trustOrigin
             self.declaresHTTPHandler = proc.declaresHTTPHandler
             self.hasEmbeddedWebEngine = proc.hasEmbeddedWebEngine
             self.isIOSAppWrapper = proc.isIOSAppWrapper
+            self.commandLineArgs = proc.commandLineArgs
+            self.suspiciousDyldReason = proc.suspiciousDyldReason
+            self.hardlinkCount = proc.hardlinkCount
+        }
+    }
+
+    public struct ProcessInstanceKey: Hashable, Sendable {
+        public let pid: pid_t
+        public let startSec: UInt64
+        public let startUsec: UInt64
+
+        public init(pid: pid_t, startSec: UInt64 = 0, startUsec: UInt64 = 0) {
+            self.pid = pid
+            self.startSec = startSec
+            self.startUsec = startUsec
+        }
+
+        public init(_ proc: RunningProcessInfo) {
+            self.pid = proc.pid
+            self.startSec = proc.startSec
+            self.startUsec = proc.startUsec
         }
     }
 
     private let controller: any ProcessControlling
     private let selfPID: pid_t
+    private let selfTeamID: String?
+    private let selfPinnedLeafCertSHA256: String?
     private let gracePeriod: TimeInterval
     private let tamperGracePeriod: TimeInterval
     private let lock = NSLock()
-    private var pendingGraceSince: [pid_t: Date] = [:]
+    private var pendingGraceSince: [ProcessInstanceKey: Date] = [:]
     private var auditedDryRunKeys: Set<DryRunProcessKey> = []
     private var cachedCompiledRuleKey: CompiledRuleCacheKey?
     private var cachedCompiledRuleSet: CompiledRuleSet?
@@ -842,10 +1117,21 @@ public final class ProcessEnforcer: @unchecked Sendable {
         controller: any ProcessControlling = DarwinProcessController(),
         selfPID: pid_t = getpid(),
         gracePeriod: TimeInterval = 2.0,
-        tamperGracePeriod: TimeInterval = 0.0
+        tamperGracePeriod: TimeInterval = 0.0,
+        selfTeamID: String? = nil,
+        selfPinnedLeafCertSHA256: String? = nil
     ) {
         self.controller = controller
         self.selfPID = selfPID
+        if selfTeamID != nil || selfPinnedLeafCertSHA256 != nil {
+            self.selfTeamID = selfTeamID
+            self.selfPinnedLeafCertSHA256 = selfPinnedLeafCertSHA256
+        } else {
+            let selfURL = Bundle.main.executableURL ?? URL(fileURLWithPath: ProcessInfo.processInfo.arguments.first ?? CoreGuardPaths.daemonBinaryPath)
+            let summary = AppBundleInspector.readSigningIdentitySummary(at: selfURL)
+            self.selfTeamID = summary.teamIdentifier
+            self.selfPinnedLeafCertSHA256 = summary.leafCertificateSHA256Hex
+        }
         self.gracePeriod = gracePeriod
         self.tamperGracePeriod = max(0, tamperGracePeriod)
     }
@@ -858,19 +1144,37 @@ public final class ProcessEnforcer: @unchecked Sendable {
         guard pid > 1, pid != selfPID else {
             return false
         }
+        var expectedStartSec: UInt64? = nil
+        var expectedStartUsec: UInt64? = nil
         if let proc = controller.listRunningProcesses().first(where: { $0.pid == pid }) {
             let compiledProtection = CompiledProtectionSet(config: config)
-            guard !Self.isProtected(proc, compiledProtection: compiledProtection, selfPID: selfPID) else {
+            guard !Self.isProtected(
+                proc,
+                compiledProtection: compiledProtection,
+                selfPID: selfPID,
+                selfTeamID: selfTeamID,
+                selfPinnedLeafCertSHA256: selfPinnedLeafCertSHA256
+            ) else {
                 return false
             }
+            if proc.startSec > 0 {
+                expectedStartSec = proc.startSec
+                expectedStartUsec = proc.startUsec
+            }
         }
-        return controller.sendSignal(forceKill ? SIGKILL : SIGTERM, to: pid)
+        return controller.sendSignal(
+            forceKill ? SIGKILL : SIGTERM,
+            to: pid,
+            expectedStartSec: expectedStartSec,
+            expectedStartUsec: expectedStartUsec
+        )
     }
 
     public func enforce(
         with config: PolicyConfiguration,
         remoteBundle: RemoteBlocklistBundle = .empty,
         settingsGuardContext: SettingsExtensionGuardContext = SettingsExtensionGuardContext(),
+        demoteTier6ToAudit: Bool = false,
         at now: Date = Date()
     ) -> ProcessEnforcementOutcome {
         let combinedBrowserTargets = config.browserHardening.blockedBrowserNames.union(remoteBundle.unmanagedBrowserTokens)
@@ -902,6 +1206,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let hasAnyKeywords = !config.webFilter.blockedKeywords.isEmpty || !remoteBundle.keywords.isEmpty
         let blockKeywordsAcrossApps = config.webFilter.keywordScope.strictnessRank >= KeywordBlockingScope.browsersAndApps.strictnessRank
             && hasAnyKeywords
+        let launchFlagGuardActive = BrowserLaunchFlagGuard.isGuardActive(config)
 
         guard blockBrowsers
             || blockDisallowedManagedBrowsers
@@ -915,6 +1220,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
             || blockVPNAndProxyApps
             || blockSettingsExtensions
             || blockKeywordsAcrossApps
+            || launchFlagGuardActive
         else {
             lock.lock()
             pendingGraceSince.removeAll()
@@ -959,17 +1265,28 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let allowanceActive = config.appBlocker.dailyAllowance.enabled
             && config.appBlocker.activeAllowanceLease.isActive(at: now)
             && !config.appBlocker.isLocked(at: now)
+        let installWindowActive = config.appBlocker.activeInstallWindow.isActive(at: now)
+            && !config.appBlocker.isLocked(at: now)
+        let safeWorkspaces = config.appBlocker.developerWorkspaces.filter {
+            AppGroupKeyBuilder.isSafeDeveloperWorkspacePath($0.folderPath)
+        }
+        let procByPIDForSelfUpdate: [pid_t: RunningProcessInfo] = newAppGuard
+            ? Dictionary(running.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+            : [:]
         let evalContextKey = EvaluationContextKey(
             ruleKey: ruleKey,
             settingsGuardContext: settingsGuardContext,
             allowanceActive: allowanceActive,
-            allowanceEligibleApps: allowanceActive ? config.appBlocker.dailyAllowance.eligibleAppIdentifiers : []
+            allowanceEligibleApps: allowanceActive ? config.appBlocker.dailyAllowance.eligibleAppIdentifiers : [],
+            demoteTier6ToAudit: demoteTier6ToAudit,
+            installWindowActive: installWindowActive,
+            developerWorkspaces: safeWorkspaces
         )
 
         let compiledRules: CompiledRuleSet
         var localCleanCache: Set<CleanProcessKey>
         var localDryRunKeys: Set<DryRunProcessKey>
-        let pendingGracePIDs: Set<pid_t>
+        let pendingGraceKeys: Set<ProcessInstanceKey>
         lock.lock()
         let existingCompiled = (cachedCompiledRuleKey == ruleKey) ? cachedCompiledRuleSet : nil
         if cachedEvalContextKey == evalContextKey {
@@ -977,12 +1294,12 @@ public final class ProcessEnforcer: @unchecked Sendable {
         } else {
             localCleanCache = []
         }
-        if config.appBlocker.newAppGuardMode == .auditLearning && existingCompiled != nil {
+        if (config.appBlocker.newAppGuardMode == .auditLearning || demoteTier6ToAudit) && existingCompiled != nil {
             localDryRunKeys = auditedDryRunKeys
         } else {
             localDryRunKeys = []
         }
-        pendingGracePIDs = Set(pendingGraceSince.keys)
+        pendingGraceKeys = Set(pendingGraceSince.keys)
         lock.unlock()
 
         if let existingCompiled {
@@ -1047,7 +1364,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let compiledKeywordMatcher = compiledRules.keywordMatcher
         let isAuditLearningMode = config.appBlocker.newAppGuardMode == .auditLearning
 
-        var matchedPIDs = Set<pid_t>()
+        var matchedInstanceKeys = Set<ProcessInstanceKey>()
         var activeCleanKeys = Set<CleanProcessKey>()
         var activeDryRunKeys = Set<DryRunProcessKey>()
         activeCleanKeys.reserveCapacity(running.count)
@@ -1059,8 +1376,14 @@ public final class ProcessEnforcer: @unchecked Sendable {
         var lazyProcByPID: [pid_t: RunningProcessInfo]?
 
         for proc in running {
+            // Transient I/O inspection error must never cause a false-positive kill.
+            if proc.codeSignatureStatus == .indeterminateIoError {
+                continue
+            }
+
+            let instanceKey = ProcessInstanceKey(proc)
             let cleanKey = CleanProcessKey(proc)
-            let hasPendingGrace = pendingGracePIDs.contains(proc.pid)
+            let hasPendingGrace = pendingGraceKeys.contains(instanceKey)
             if !hasPendingGrace && localCleanCache.contains(cleanKey) {
                 activeCleanKeys.insert(cleanKey)
                 if isAuditLearningMode {
@@ -1072,7 +1395,13 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 continue
             }
 
-            guard !Self.isProtected(proc, compiledProtection: compiledProtection, selfPID: selfPID) else {
+            guard !Self.isProtected(
+                proc,
+                compiledProtection: compiledProtection,
+                selfPID: selfPID,
+                selfTeamID: selfTeamID,
+                selfPinnedLeafCertSHA256: selfPinnedLeafCertSHA256
+            ) else {
                 if !hasPendingGrace {
                     localCleanCache.insert(cleanKey)
                     activeCleanKeys.insert(cleanKey)
@@ -1080,23 +1409,44 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 continue
             }
 
-            // Use cryptographically verified signingIdentifier when backed by a trusted signing authority
-            // (Apple-signed, Developer ID Team ID, or CoreGuard Local Machine Signer) to block ad-hoc spoofing.
-            let hasTrustedSig = proc.hasTrustedSigningAuthorityEffective
-            let verifiedIDLower = (proc.hasValidCodeSignature && hasTrustedSig)
+            // Use cryptographically verified signingIdentifier when backed by a trusted authority
+            // (Apple, MAS, Developer ID, or pinned local signer) to block ad-hoc/self-signed spoofing.
+            let hasTrustedSig = proc.codeSignatureStatus == .validTrusted && proc.hasTrustedSigningAuthorityEffective
+            let verifiedIDLower = hasTrustedSig
                 ? (proc.signingIdentifier ?? proc.bundleIdentifier)?.lowercased()
                 : nil
-            let isKnownManagedBrowser = verifiedIDLower.map { allManagedBrowserIDs.contains($0) } ?? false
-            let isAllowedManagedBrowser = verifiedIDLower.map { allowedManagedBrowserIDs.contains($0) } ?? false
+            let isAppleSigned = hasTrustedSig && proc.trustOrigin == .applePlatform
+
+            let isAuthenticManagedBrowserIdentity: Bool = {
+                guard hasTrustedSig, proc.hardlinkCount == 1, let sidLower = verifiedIDLower else {
+                    return false
+                }
+                guard allManagedBrowserIDs.contains(sidLower) else {
+                    return false
+                }
+                if let expectedTeam = AppBundleInspector.expectedManagedBrowserTeamID(forSigningIdentifier: sidLower) {
+                    guard case let .developerID(actualTeam) = proc.trustOrigin,
+                          actualTeam == expectedTeam,
+                          AppBundleInspector.isCanonicalManagedBrowserInstallPath(proc.executablePath)
+                    else {
+                        return false
+                    }
+                }
+                return true
+            }()
+
+            let isKnownManagedBrowser = isAuthenticManagedBrowserIdentity
+            let isAllowedManagedBrowser = isAuthenticManagedBrowserIdentity
+                && (verifiedIDLower.map { allowedManagedBrowserIDs.contains($0) } ?? false)
             let hitDisallowedManagedBrowser = blockDisallowedManagedBrowsers && isKnownManagedBrowser && !isAllowedManagedBrowser
-            let isSafari = verifiedIDLower == Self.safariBundleID.lowercased()
-                || (proc.bundleIdentifier?.lowercased() == Self.safariBundleID.lowercased() && AppBundleInspector.isSystemLocation(proc.executablePath))
+            let isSafari = isAppleSigned && verifiedIDLower == Self.safariBundleID.lowercased()
             let normalizedExecutablePath = proc.normalizedExecutablePathLower
-            let isApprovedStandaloneBinary = !proc.declaresHTTPHandler
+            let isApprovedStandaloneBinary = proc.codeSignatureStatus != .tampered
+                && !proc.declaresHTTPHandler
                 && !proc.hasEmbeddedWebEngine
                 && !normalizedExecutablePath.isEmpty
                 && normalizedApproved.contains(normalizedExecutablePath)
-            let isApprovedLegacyApp = (proc.hasValidCodeSignature && hasTrustedSig && Self.matchesVerifiedIdentity(process: proc, targets: normalizedApproved))
+            let isApprovedLegacyApp = (hasTrustedSig && Self.matchesVerifiedIdentity(process: proc, targets: normalizedApproved))
                 || isApprovedStandaloneBinary
             let trustEval = Self.evaluateTrustRules(
                 for: proc,
@@ -1104,20 +1454,20 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 hasTrustedSig: hasTrustedSig,
                 legacyApproved: isApprovedLegacyApp
             )
-            let isTrustedScannerApp = proc.hasValidCodeSignature && hasTrustedSig && Self.matchesVerifiedIdentity(process: proc, targets: normalizedTrustedScannerApps)
+            let isTrustedScannerApp = hasTrustedSig && Self.matchesVerifiedIdentity(process: proc, targets: normalizedTrustedScannerApps)
             let isSafeAppleApp = config.webFilter.autoTrustSafeAppleApps
-                && proc.hasValidCodeSignature
-                && hasTrustedSig
+                && isAppleSigned
+                && proc.hardlinkCount == 1
                 && AppBundleInspector.isSystemLocation(proc.executablePath)
                 && (verifiedIDLower.map { safeAppleAppIDs.contains($0) } ?? false)
-            let isAppleDeveloperTool = proc.hasValidCodeSignature
-                && hasTrustedSig
+            let isAppleDeveloperTool = isAppleSigned
+                && proc.hardlinkCount == 1
                 && ((proc.signingIdentifier?.hasPrefix("com.apple.dt.") == true
                         && (AppBundleInspector.isSystemLocation(proc.executablePath) || proc.executablePath.hasPrefix("/Applications/Xcode.app/")))
                     || (proc.executablePath.hasPrefix("/Applications/Xcode.app/Contents/Developer/")
                         && proc.signingIdentifier?.hasPrefix("com.apple.") == true))
-            let isSystemLocation = AppBundleInspector.isSystemLocation(proc.executablePath) || isAppleDeveloperTool
-            let isTransientLocation = AppBundleInspector.isTransientDownloadLocation(proc.executablePath)
+            let isVerifiedAppleSystemLocation = (isAppleSigned && proc.hardlinkCount == 1 && AppBundleInspector.isSystemLocation(proc.executablePath))
+                || isAppleDeveloperTool
 
             let underAllowanceBreak: Bool
             if allowanceActive {
@@ -1133,6 +1483,27 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 underAllowanceBreak = false
             }
 
+            let hitTamperedSignature = proc.codeSignatureStatus == .tampered
+            let hitDyldTamper = proc.suspiciousDyldReason != nil && config.hasActiveRestrictions
+            let launchFlagViolation: String? = {
+                guard launchFlagGuardActive, !proc.commandLineArgs.isEmpty else { return nil }
+                if lazyProcByPID == nil {
+                    var map: [pid_t: RunningProcessInfo] = [:]
+                    map.reserveCapacity(running.count)
+                    for item in running { map[item.pid] = item }
+                    lazyProcByPID = map
+                }
+                let parentExec = lazyProcByPID?[proc.ppid]?.executablePath
+                return BrowserLaunchFlagGuard.evaluate(
+                    executablePath: proc.executablePath,
+                    bundleIdentifier: proc.bundleIdentifier,
+                    signingIdentifier: proc.signingIdentifier,
+                    args: proc.commandLineArgs,
+                    parentExecutablePath: parentExec,
+                    config: config
+                )
+            }()
+
             let hitUnmanagedList = blockBrowsers && !isAllowedManagedBrowser && Self.matches(process: proc, compiled: compiledBrowsers)
             let hitSafariBlock = blockSafari && isSafari
             let hitHeuristicBrowser = heuristicBrowsers
@@ -1142,18 +1513,49 @@ public final class ProcessEnforcer: @unchecked Sendable {
             let hitEmbeddedWeb = blockEmbeddedWeb
                 && proc.hasEmbeddedWebEngine
                 && !isAllowedManagedBrowser
-                && !isSystemLocation
+                && !isVerifiedAppleSystemLocation
                 && !trustEval.allowsEmbeddedWebEngine
                 && !underAllowanceBreak
+            let isDevWorkspaceExempt: Bool = {
+                guard !safeWorkspaces.isEmpty,
+                      !proc.hasQuarantineXattr,
+                      proc.hardlinkCount == 1,
+                      !AppBundleInspector.isTransientDownloadLocation(proc.executablePath)
+                else {
+                    return false
+                }
+                let resolvedLower = AppBundleInspector.canonicalResolvedPath(proc.executablePath).lowercased()
+                return safeWorkspaces.contains { ws in
+                    let wsLower = ws.folderPath.lowercased()
+                    return resolvedLower == wsLower || resolvedLower.hasPrefix(wsLower + "/")
+                }
+            }()
+            let isSafeSelfUpdate: Bool = newAppGuard
+                && !installWindowActive
+                && !isDevWorkspaceExempt
+                && !isVerifiedAppleSystemLocation
+                && !isAllowedManagedBrowser
+                && !isSafari
+                && !trustEval.allowsNewAppGuard
+                && SafeSelfUpdateEvaluator.matchChannel(
+                    for: proc,
+                    parent: proc.ppid > 1 ? procByPIDForSelfUpdate[proc.ppid] : nil,
+                    config: config
+                ) != nil
             let hitNewAppGuard = newAppGuard
-                && (proc.isInsideAppBundle || isTransientLocation)
-                && !isSystemLocation
+                && !installWindowActive
+                && !isDevWorkspaceExempt
+                && !isSafeSelfUpdate
+                && !isVerifiedAppleSystemLocation
                 && !isAllowedManagedBrowser
                 && !isSafari
                 && !trustEval.allowsNewAppGuard
             let hitAlwaysApp = blockAlwaysApps && !underAllowanceBreak && Self.matches(process: proc, compiled: compiledAlwaysApps)
             let hitFocusApp = blockFocusApps && !underAllowanceBreak && Self.matches(process: proc, compiled: compiledApps)
-            let hitTamperTool = blockAntiTamperTools && Self.matches(process: proc, compiled: Self.compiledAntiTamperTargets)
+            let hitTamperTool = hitTamperedSignature
+                || hitDyldTamper
+                || launchFlagViolation != nil
+                || (blockAntiTamperTools && Self.matches(process: proc, compiled: Self.compiledAntiTamperTargets))
             let hitVPNOrProxy = blockVPNAndProxyApps && Self.matches(process: proc, compiled: Self.compiledVPNAndProxyTargets)
             let hitSettingsExtensionPane = blockSettingsExtensions
                 ? Self.matchingProtectedSettingsExtension(
@@ -1164,7 +1566,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 )
                 : nil
             let hitKeyword = compiledKeywordMatcher.map { matcher in
-                !isTrustedScannerApp && !isSafeAppleApp && !isSystemLocation && Self.matchesCompiledKeyword(matcher, process: proc)
+                !isTrustedScannerApp && !isSafeAppleApp && !isVerifiedAppleSystemLocation && Self.matchesCompiledKeyword(matcher, process: proc)
             } ?? false
 
             let anyHardOrEnforcedBlock = hitUnmanagedList
@@ -1178,7 +1580,20 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 || hitVPNOrProxy
                 || hitSettingsExtensionPane != nil
                 || hitKeyword
-            let isPureLearningAuditHit = isAuditLearningMode && hitNewAppGuard && !anyHardOrEnforcedBlock
+            let anyNonTier6Block = hitUnmanagedList
+                || hitDisallowedManagedBrowser
+                || hitSafariBlock
+                || hitAlwaysApp
+                || hitFocusApp
+                || hitTamperTool
+                || hitVPNOrProxy
+                || hitSettingsExtensionPane != nil
+                || hitKeyword
+            let isCircuitBreakerTier6Audit = demoteTier6ToAudit
+                && !anyNonTier6Block
+                && (hitNewAppGuard || hitHeuristicBrowser || hitEmbeddedWeb)
+            let isPureLearningAuditHit = (isAuditLearningMode && hitNewAppGuard && !anyHardOrEnforcedBlock)
+                || isCircuitBreakerTier6Audit
 
             guard anyHardOrEnforcedBlock || hitNewAppGuard else {
                 if !hasPendingGrace {
@@ -1196,8 +1611,19 @@ public final class ProcessEnforcer: @unchecked Sendable {
             } else if hitDisallowedManagedBrowser {
                 reasonTag = "Disallowed Managed Browser (Single-Browser / Allowed Browsers policy)"
                 deepLinkTab = "browserHardening"
+            } else if let launchFlagViolation {
+                reasonTag = "Anti-Tamper Shield (\(launchFlagViolation))"
+                deepLinkTab = "browserHardening"
+            } else if let dyldReason = proc.suspiciousDyldReason, hitDyldTamper {
+                reasonTag = "Anti-Tamper Shield (\(dyldReason))"
+                deepLinkTab = "cooldownShield"
+            } else if hitTamperedSignature {
+                reasonTag = "Anti-Tamper Shield (Tampered Binary)"
+                deepLinkTab = "cooldownShield"
             } else if hitUnmanagedList || hitHeuristicBrowser || hitSafariBlock {
-                reasonTag = "Unmanaged Browser Watchdog"
+                reasonTag = isCircuitBreakerTier6Audit
+                    ? "Unmanaged Browser Watchdog (Circuit Breaker Safe Mode)"
+                    : "Unmanaged Browser Watchdog"
                 deepLinkTab = "browserHardening"
             } else if hitTamperTool {
                 reasonTag = "Anti-Tamper Shield"
@@ -1212,10 +1638,16 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 reasonTag = "Focus App Block"
                 deepLinkTab = "focusSchedules"
             } else if hitEmbeddedWeb {
-                reasonTag = "Unapproved Embedded Web Engine"
+                reasonTag = isCircuitBreakerTier6Audit
+                    ? "Unapproved Embedded Web Engine (Circuit Breaker Safe Mode)"
+                    : "Unapproved Embedded Web Engine"
                 deepLinkTab = "browserHardening"
             } else if hitNewAppGuard {
-                reasonTag = isPureLearningAuditHit ? "New-App Guard (Learning)" : "New-App Guard"
+                if isCircuitBreakerTier6Audit {
+                    reasonTag = "New-App Guard (Circuit Breaker Safe Mode)"
+                } else {
+                    reasonTag = isPureLearningAuditHit ? "New-App Guard (Learning)" : "New-App Guard"
+                }
                 deepLinkTab = "appBlocker"
             } else {
                 reasonTag = "Process Keyword Filter"
@@ -1279,17 +1711,19 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 continue
             }
 
-            matchedPIDs.insert(proc.pid)
+            matchedInstanceKeys.insert(instanceKey)
             let effectiveGrace = isTamperEvent
                 ? tamperGracePeriod
                 : gracePeriod
+            let expectedSec: UInt64? = proc.startSec > 0 ? proc.startSec : nil
+            let expectedUsec: UInt64? = proc.startSec > 0 ? proc.startUsec : nil
 
             if effectiveGrace <= 0 {
                 lock.lock()
-                pendingGraceSince.removeValue(forKey: proc.pid)
+                pendingGraceSince.removeValue(forKey: instanceKey)
                 lock.unlock()
-                let termOK = controller.sendSignal(SIGTERM, to: proc.pid)
-                let killOK = controller.sendSignal(SIGKILL, to: proc.pid)
+                let termOK = controller.sendSignal(SIGTERM, to: proc.pid, expectedStartSec: expectedSec, expectedStartUsec: expectedUsec)
+                let killOK = controller.sendSignal(SIGKILL, to: proc.pid, expectedStartSec: expectedSec, expectedStartUsec: expectedUsec)
                 if termOK {
                     sentSIGTERM.append(proc.pid)
                 }
@@ -1304,21 +1738,21 @@ public final class ProcessEnforcer: @unchecked Sendable {
             }
 
             lock.lock()
-            let firstTermAt = pendingGraceSince[proc.pid]
+            let firstTermAt = pendingGraceSince[instanceKey]
             if let firstTermAt {
                 if now.timeIntervalSince(firstTermAt) >= effectiveGrace {
-                    pendingGraceSince.removeValue(forKey: proc.pid)
+                    pendingGraceSince.removeValue(forKey: instanceKey)
                     lock.unlock()
-                    if controller.sendSignal(SIGKILL, to: proc.pid) {
+                    if controller.sendSignal(SIGKILL, to: proc.pid, expectedStartSec: expectedSec, expectedStartUsec: expectedUsec) {
                         sentSIGKILL.append(proc.pid)
                     }
                 } else {
                     lock.unlock()
                 }
             } else {
-                pendingGraceSince[proc.pid] = now
+                pendingGraceSince[instanceKey] = now
                 lock.unlock()
-                if controller.sendSignal(SIGTERM, to: proc.pid) {
+                if controller.sendSignal(SIGTERM, to: proc.pid, expectedStartSec: expectedSec, expectedStartUsec: expectedUsec) {
                     sentSIGTERM.append(proc.pid)
                     terminatedDescriptions.append("\(displayName) (\(reasonTag))")
                     terminatedEvents.append(makeEvent())
@@ -1327,7 +1761,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
         }
 
         lock.lock()
-        pendingGraceSince = pendingGraceSince.filter { matchedPIDs.contains($0.key) }
+        pendingGraceSince = pendingGraceSince.filter { matchedInstanceKeys.contains($0.key) }
         auditedDryRunKeys = isAuditLearningMode ? activeDryRunKeys : []
         cachedEvalContextKey = evalContextKey
         if localCleanCache.count > running.count * 2 + 64 {
@@ -1402,9 +1836,12 @@ public final class ProcessEnforcer: @unchecked Sendable {
             case .exactBinary:
                 if rule.valueLower.hasPrefix("cdhash:") {
                     let expectedHash = String(rule.valueLower.dropFirst(7))
-                    matched = proc.hasValidCodeSignature && proc.cdHashHex?.lowercased() == expectedHash
+                    matched = proc.codeSignatureStatus != .tampered
+                        && proc.hasValidCodeSignature
+                        && proc.cdHashHex?.lowercased() == expectedHash
                 } else {
-                    matched = proc.normalizedExecutablePathLower == rule.valueLower
+                    matched = proc.codeSignatureStatus != .tampered
+                        && proc.normalizedExecutablePathLower == rule.valueLower
                 }
             }
             if matched {
@@ -1502,7 +1939,9 @@ public final class ProcessEnforcer: @unchecked Sendable {
     private static func isProtected(
         _ proc: RunningProcessInfo,
         compiledProtection: CompiledProtectionSet,
-        selfPID: pid_t
+        selfPID: pid_t,
+        selfTeamID: String?,
+        selfPinnedLeafCertSHA256: String?
     ) -> Bool {
         if proc.pid <= 1 || proc.pid == selfPID {
             return true
@@ -1510,27 +1949,44 @@ public final class ProcessEnforcer: @unchecked Sendable {
         if proc.executablePath == "/sbin/launchd" || proc.executablePath == CoreGuardPaths.daemonBinaryPath {
             return true
         }
-        if proc.hasValidCodeSignature,
-           proc.hasTrustedSigningAuthorityEffective,
-           let sid = (proc.signingIdentifier ?? proc.bundleIdentifier),
+
+        guard proc.codeSignatureStatus == .validTrusted, proc.hasTrustedSigningAuthorityEffective else {
+            return false
+        }
+
+        if let sid = (proc.signingIdentifier ?? proc.bundleIdentifier)?.lowercased(),
            sid == "com.blockerlab.coreguard" || sid == "com.blockerlab.coreguard.app"
         {
-            return true
+            switch proc.trustOrigin {
+            case .applePlatform:
+                return true
+            case let .developerID(teamID):
+                return selfTeamID == nil || selfTeamID == teamID
+            case let .pinnedLocalMachineSigner(leafSHA256):
+                return selfPinnedLeafCertSHA256 == nil || selfPinnedLeafCertSHA256?.lowercased() == leafSHA256.lowercased()
+            case .macAppStore, .untrusted:
+                return false
+            }
         }
-        if (proc.executablePath == "/Applications/CoreGuardApp.app/Contents/MacOS/CoreGuardApp"
-            || proc.executablePath.hasPrefix("/Users/") && proc.executablePath.hasSuffix("/CoreGuardApp.app/Contents/MacOS/CoreGuardApp"))
-            && proc.hasValidCodeSignature
-        {
+
+        // Only exempt user-configured App Protector companion apps when their canonical .app bundle path,
+        // signing/bundle identifier, and pinned Team ID (if recorded) all match a trusted signature.
+        for rule in compiledProtection.protectedAppRules {
+            let insideBundle = proc.normalizedExecutablePathLower == rule.normalizedBundlePathLower
+                || proc.normalizedExecutablePathLower.hasPrefix(rule.normalizedBundlePathLower + "/contents/")
+            guard insideBundle else { continue }
+            let idMatches = proc.signingIdentifier?.lowercased() == rule.bundleIDLower
+                || proc.bundleIdentifier?.lowercased() == rule.bundleIDLower
+            guard idMatches else { continue }
+            if let expectedTeam = rule.pinnedTeamIDUpper {
+                guard proc.teamIdentifier?.uppercased() == expectedTeam else { continue }
+            }
             return true
         }
 
-        // Only trust bundle/signing/display identities backed by a non-ad-hoc trusted signature.
-        if proc.hasValidCodeSignature && proc.hasTrustedSigningAuthorityEffective {
-            for bundlePath in compiledProtection.protectedBundlePaths {
-                if proc.executablePath == bundlePath || proc.executablePath.hasPrefix(bundlePath + "/") {
-                    return true
-                }
-            }
+        // Essential macOS system daemons & UI components (Finder, Dock, mDNSResponder, etc.)
+        // MUST carry an Apple platform anchor (`anchor apple`), never third-party or self-signed certs.
+        if proc.trustOrigin == .applePlatform {
             let verifiedCandidates = [
                 proc.signingIdentifier,
                 proc.bundleIdentifier,
@@ -1541,13 +1997,11 @@ public final class ProcessEnforcer: @unchecked Sendable {
             for candidate in verifiedCandidates {
                 let lower = candidate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 guard !lower.isEmpty else { continue }
-                if compiledProtection.exactLowerTokens.contains(lower) {
+                if compiledProtection.exactAppleLowerTokens.contains(lower) {
                     return true
                 }
                 let canon = PolicyConfiguration.canonicalAppToken(lower)
-                if PolicyConfiguration.coreProtectedSystemAndSelfTokens.contains(canon)
-                    || (canon.count >= 4 && compiledProtection.customCanonicalTokens.contains(canon))
-                {
+                if PolicyConfiguration.coreProtectedSystemAndSelfTokens.contains(canon) {
                     return true
                 }
             }

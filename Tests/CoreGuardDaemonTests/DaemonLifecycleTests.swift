@@ -952,7 +952,7 @@ struct DaemonLifecycleTests {
             }
 
             func run(executable: String, arguments: [String]) throws -> CommandResult {
-                if state.blocked && executable == "/bin/chmod" && arguments.first == "+a" {
+                if state.blocked && executable == "/bin/chmod" && arguments.contains("+a") {
                     return CommandResult(
                         exitCode: 1,
                         stdout: "",

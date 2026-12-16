@@ -1067,7 +1067,12 @@ struct ProcessEnforcerTests {
         #expect(
             AppBundleInspector.isTransientDownloadLocation(
                 "/private/var/tmp/_bazel_alice/abc/install/def/bazel"
-            ) == false
+            ) == true
+        )
+        #expect(
+            AppBundleInspector.isTransientDownloadLocation(
+                "/Volumes/USB/var/tmp/_bazel_/Evil.app/Contents/MacOS/Evil"
+            ) == true
         )
 
         // Approved standalone CLI executable path works under New-App Guard, while unapproved Downloads binary is blocked
@@ -1147,7 +1152,7 @@ struct ProcessEnforcerTests {
         #expect(AppBundleInspector.isTransientDownloadLocation("/Applications/../tmp/evil") == true)
         #expect(AppBundleInspector.isTransientDownloadLocation("/tmp/../Applications/Good.app") == false)
         #expect(AppBundleInspector.isTransientDownloadLocation("/private/tmp/payload.app/Contents/MacOS/payload") == true)
-        #expect(AppBundleInspector.isTransientDownloadLocation("/private/var/tmp/_bazel_yehia/abc123/execroot/tool") == false)
+        #expect(AppBundleInspector.isTransientDownloadLocation("/private/var/tmp/_bazel_yehia/abc123/execroot/tool") == true)
         #expect(AppBundleInspector.isTransientDownloadLocation("/Users/alice/Downloads/Installer.app/Contents/MacOS/Installer") == true)
         #expect(AppBundleInspector.isTransientDownloadLocation("/Users/alice/Library/Caches/bazelisk/downloads/bazel") == false)
         #expect(AppBundleInspector.isTransientDownloadLocation("/Volumes/Installer/App.app/Contents/MacOS/App") == true)

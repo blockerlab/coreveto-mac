@@ -60,6 +60,8 @@ public struct PFAnchorManager: Sendable {
     private static let endMarker = "# END COREGUARD ANCHOR"
     private static let pfctlExecutable = "/sbin/pfctl"
 
+    public static let pinnedSntpServerIPs: [String] = OnlineClockVerifier.pinnedSntpServers
+
     private let runner: any CommandExecuting
     private let fileFlags: any FileFlagControlling
 
@@ -101,7 +103,8 @@ public struct PFAnchorManager: Sendable {
         dnsPolicy: DNSPolicy,
         scheduleActiveBlackout: Bool = false,
         dohBypassTableFilePath: String? = nil,
-        scopeActiveDoHToSystemResolver: Bool = false
+        scopeActiveDoHToSystemResolver: Bool = false,
+        blockVPNTunnelPorts: Bool = false
     ) throws -> String {
         let cleaned = dnsPolicy.provider.serverAddresses.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         guard !cleaned.isEmpty else {
@@ -118,7 +121,11 @@ public struct PFAnchorManager: Sendable {
             "table <coreguard_allowed_dns> persist { \(ipList) }",
             "pass out quick proto { tcp, udp } from any to <coreguard_allowed_dns> port { 53, 853 }",
             "block return out quick proto { tcp, udp } from any to any port { 53, 853 }",
+            "block return out quick proto { tcp, udp } from any to any port { 784, 8853 }",
         ]
+        if blockVPNTunnelPorts {
+            lines.append("block return out quick proto { tcp, udp } from any to any port { 500, 1194, 1701, 1723, 4500, 51820 }")
+        }
 
         let antiBypassActive = dnsPolicy.blockQUICAndDoHBypassIPs || dnsPolicy.firewallMode != .standard
         if antiBypassActive {
@@ -154,8 +161,11 @@ public struct PFAnchorManager: Sendable {
             } else {
                 lines.append("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443")
             }
+            lines.append("table <coreguard_sntp> persist { \(Self.pinnedSntpServerIPs.joined(separator: ", ")) }")
+            lines.append("pass out quick proto udp from any to <coreguard_sntp> port 123 user root")
             lines.append("block return out quick proto { tcp, udp } from any to any port { 80, 443 }")
-            lines.append("pass out quick proto udp from any to any port { 67, 68 }")
+            lines.append("pass quick proto icmp6 all icmp6-type { routersol, routeradv, neighbrsol, neighbradv }")
+            lines.append("pass out quick proto udp from any to any port { 67, 68, 546, 547 }")
             lines.append("block return out quick proto { tcp, udp } from any to any")
         } else if dnsPolicy.firewallMode == .allowlistOnly {
             let extraAllowedIPs = dnsPolicy.allowedDomains
@@ -164,9 +174,12 @@ public struct PFAnchorManager: Sendable {
                 .sorted()
             let allowlistIPs = (cleaned + extraAllowedIPs).joined(separator: ", ")
             lines.append("table <coreguard_allowlist> persist { \(allowlistIPs) }")
+            lines.append("table <coreguard_sntp> persist { \(Self.pinnedSntpServerIPs.joined(separator: ", ")) }")
+            lines.append("pass out quick proto udp from any to <coreguard_sntp> port 123 user root")
             lines.append("pass out quick proto tcp from any to <coreguard_allowlist> port { 80, 443 }")
             lines.append("block return out quick proto { tcp, udp } from any to any port { 80, 443 }")
-            lines.append("pass out quick proto udp from any to any port { 67, 68 }")
+            lines.append("pass quick proto icmp6 all icmp6-type { routersol, routeradv, neighbrsol, neighbradv }")
+            lines.append("pass out quick proto udp from any to any port { 67, 68, 546, 547 }")
             lines.append("block return out quick proto { tcp, udp } from any to any")
         }
 
@@ -196,6 +209,7 @@ public struct PFAnchorManager: Sendable {
         dynamicDoHBypassIPs: [String] = [],
         lockImmutable: Bool = false,
         scopeActiveDoHToSystemResolver: Bool = false,
+        blockVPNTunnelPorts: Bool = false,
         skipReloadIfUnchangedAndEnabled: Bool = false,
         in env: EnforcementEnvironment
     ) throws -> Bool {
@@ -234,7 +248,8 @@ public struct PFAnchorManager: Sendable {
                 dnsPolicy: dnsPolicy,
                 scheduleActiveBlackout: scheduleActiveBlackout,
                 dohBypassTableFilePath: resolvedTablePath,
-                scopeActiveDoHToSystemResolver: scopeActiveDoHToSystemResolver
+                scopeActiveDoHToSystemResolver: scopeActiveDoHToSystemResolver,
+                blockVPNTunnelPorts: blockVPNTunnelPorts
             )
             let anchorDir = env.pfAnchorURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: anchorDir, withIntermediateDirectories: true)
@@ -340,6 +355,16 @@ public struct PFAnchorManager: Sendable {
             )
             return false
         }
+    }
+
+    /// Dynamically adds validated IPv4/IPv6 addresses for allowlisted domains into `<coreguard_allowlist>`.
+    public func addAllowlistIPs(_ ips: [String], in env: EnforcementEnvironment) {
+        let validIPs = Array(Set(ips.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter(Self.isValidIPAddress))).sorted()
+        guard !validIPs.isEmpty else { return }
+        _ = try? runner.run(
+            executable: Self.pfctlExecutable,
+            arguments: ["-a", env.pfAnchorName, "-t", "coreguard_allowlist", "-T", "add"] + validIPs
+        )
     }
 
     /// Completely tears down the pf anchor and removes CoreGuard lines from `/etc/pf.conf`.

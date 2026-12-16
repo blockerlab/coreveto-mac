@@ -88,6 +88,8 @@ public actor DaemonStateActor {
     private let daemonStartedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var lastKnownInstalledProfiles: Set<String> = []
     private var lastInstalledProfilesCheckUptime: TimeInterval?
+    private var lastOnlineClockProbeUptime: TimeInterval?
+    private var onlineClockProbeTask: Task<Void, Never>?
     private var recentKeywordTermPIDs: [pid_t: Date] = [:]
     private var latestCaptiveGraceActive: Bool = false
     private var latestCaptiveGraceRemainingSeconds: TimeInterval? = nil
@@ -95,6 +97,7 @@ public actor DaemonStateActor {
     private let updateManager: AppUpdateManager
     private let updateInstallHandler: (@Sendable () async throws -> ReleaseManifest)?
     private let uninstallHandler: (@Sendable () async -> Void)?
+    private let bootCircuitBreaker: BootHealthCircuitBreaker
 
     public init(
         stateDirectoryPath: String,
@@ -112,11 +115,13 @@ public actor DaemonStateActor {
         enableFileTamperWatcher: Bool = true,
         updateManager: AppUpdateManager? = nil,
         updateInstallHandler: (@Sendable () async throws -> ReleaseManifest)? = nil,
-        uninstallHandler: (@Sendable () async -> Void)? = nil
+        uninstallHandler: (@Sendable () async -> Void)? = nil,
+        bootCircuitBreaker: BootHealthCircuitBreaker? = nil
     ) throws {
         let stateDirURL = URL(fileURLWithPath: stateDirectoryPath, isDirectory: true)
+        let localStateFileURL = stateDirURL.appendingPathComponent("state.json", isDirectory: false)
         self.stateDirectoryURL = stateDirURL
-        self.stateFileURL = stateDirURL.appendingPathComponent("state.json", isDirectory: false)
+        self.stateFileURL = localStateFileURL
         self.profileInspector = profileInspector
         self.remoteSyncManager = RemoteBlocklistSyncManager(
             stateDirectoryURL: stateDirURL,
@@ -126,9 +131,11 @@ public actor DaemonStateActor {
             stateDirectoryURL: stateDirURL,
             fetcher: remoteURLFetcher
         )
+        let isProductionRoot = stateDirectoryPath == CoreGuardPaths.stateDirectoryPath && geteuid() == 0
         self.coordinator = coordinator ?? EnforcementCoordinator(
             environment: .production(stateDirectoryURL: stateDirURL),
             profileInspector: profileInspector,
+            localDNSProxy: isProductionRoot ? LocalDNSProxyServer() : nil,
             consoleUserProvider: consoleUserProvider
         )
         self.clockReader = clockReader
@@ -136,7 +143,6 @@ public actor DaemonStateActor {
         self.agentRunner = agentRunner
         self.fullDiskAccessProbe = fullDiskAccessProbe
         self.launchAgentPlistURL = launchAgentPlistURL
-        let isProductionRoot = stateDirectoryPath == CoreGuardPaths.stateDirectoryPath && geteuid() == 0
         let resolvedFileFlags = fileFlags ?? DarwinFileFlagController(requiresRoot: isProductionRoot)
         self.fileFlags = resolvedFileFlags
         self.enableAgentWatchdog = enableAgentWatchdog ?? isProductionRoot
@@ -144,6 +150,7 @@ public actor DaemonStateActor {
         self.updateManager = updateManager ?? AppUpdateManager(fetcher: remoteURLFetcher)
         self.updateInstallHandler = updateInstallHandler
         self.uninstallHandler = uninstallHandler
+        self.bootCircuitBreaker = bootCircuitBreaker ?? BootHealthCircuitBreaker()
 
         try FileManager.default.createDirectory(
             at: stateDirURL,
@@ -152,20 +159,43 @@ public actor DaemonStateActor {
         )
         self.lockbox = try ProfileLockboxStore(stateDirectoryURL: stateDirURL)
 
-        if FileManager.default.fileExists(atPath: stateFileURL.path) {
-            let data = try Data(contentsOf: stateFileURL)
-            self.engine = try CoreGuardCodec.makeDecoder().decode(PolicyEngine.self, from: data)
-            Self.logger.info("Loaded CoreGuard state from \(self.stateFileURL.path, privacy: .public)")
+        let loadedStatePath = localStateFileURL.path
+        var loadedEngine: PolicyEngine
+        if FileManager.default.fileExists(atPath: loadedStatePath) {
+            let data = try Data(contentsOf: localStateFileURL)
+            loadedEngine = try CoreGuardCodec.makeDecoder().decode(PolicyEngine.self, from: data)
+            Self.logger.info("Loaded CoreGuard state from \(loadedStatePath, privacy: .public)")
         } else {
-            self.engine = PolicyEngine()
+            loadedEngine = PolicyEngine()
             try Self.persist(
-                engine: self.engine,
-                to: stateFileURL,
+                engine: loadedEngine,
+                to: localStateFileURL,
                 fileFlags: resolvedFileFlags,
                 lockImmutable: false
             )
-            Self.logger.info("Initialized fresh CoreGuard state at \(self.stateFileURL.path, privacy: .public)")
+            Self.logger.info("Initialized fresh CoreGuard state at \(loadedStatePath, privacy: .public)")
         }
+
+        if !loadedEngine.isUninstallAuthorized && isProductionRoot {
+            let startupNow = Date()
+            loadedEngine.recordDaemonBootStart(at: startupNow)
+            if !loadedEngine.bootCircuitBreaker.isTripped,
+               loadedEngine.bootCircuitBreaker.recentDaemonBootTimestamps.count >= BootHealthCircuitBreaker.daemonBootTripThreshold
+            {
+                loadedEngine.tripBootCircuitBreaker(
+                    reason: "Detected \(loadedEngine.bootCircuitBreaker.recentDaemonBootTimestamps.count) daemon restarts within 10 minutes",
+                    at: startupNow
+                )
+            }
+            let lockImmutable = loadedEngine.configuration.shields.daemonProtectionEnabled
+            try? Self.persist(
+                engine: loadedEngine,
+                to: localStateFileURL,
+                fileFlags: resolvedFileFlags,
+                lockImmutable: lockImmutable
+            )
+        }
+        self.engine = loadedEngine
 
         if enableFileTamperWatcher {
             final class ActorRefBox: @unchecked Sendable {
@@ -213,6 +243,26 @@ public actor DaemonStateActor {
         fileTamperWatcher?.beginInternalWrite()
         let installedProfiles = currentInstalledProfilesFailClosed(force: true)
         let guardContext = settingsGuardContext(at: now, installedProfiles: installedProfiles)
+        if engine.configuration.appBlocker.activeInstallWindow.isExpiredPendingClosure(at: now) {
+            let baseline = engine.configuration.appBlocker.activeInstallWindow.baselineBundleIDsAtStart
+            let newlyInstalled = AppBundleInspector.scanInstalledSignedAppsInApplications()
+                .filter { !baseline.contains($0.identifier) }
+            engine.completeInstallWindow(newlyInstalledApps: newlyInstalled, at: now)
+            try? persistCurrentState()
+        }
+        let runningSnapshot = await coordinator.currentRunningProcesses()
+        let preBreaker = await bootCircuitBreaker.evaluate(
+            runningProcesses: runningSnapshot,
+            processOutcome: nil,
+            persistedState: engine.bootCircuitBreaker,
+            at: now
+        )
+        if let reason = preBreaker.newlyTrippedReason {
+            engine.tripBootCircuitBreaker(reason: reason, at: now)
+            try? persistCurrentState()
+        } else if preBreaker.healthyBootConfirmed && engine.confirmHealthyBoot() {
+            try? persistCurrentState()
+        }
         let report = await coordinator.reconcile(
             with: engine.configuration,
             remoteBundle: remoteBundle,
@@ -225,8 +275,19 @@ public actor DaemonStateActor {
             settingsGuardContext: guardContext,
             installedProfilesOverride: installedProfiles,
             forceProtectorReapply: forceProtectorReapply,
+            demoteTier6ToAudit: preBreaker.demoteTier6ToAudit || engine.bootCircuitBreaker.isTripped,
             at: now
         )
+        let postBreaker = await bootCircuitBreaker.evaluate(
+            runningProcesses: runningSnapshot,
+            processOutcome: report.processOutcome,
+            persistedState: engine.bootCircuitBreaker,
+            at: now
+        )
+        if let reason = postBreaker.newlyTrippedReason {
+            engine.tripBootCircuitBreaker(reason: reason, at: now)
+            try? persistCurrentState()
+        }
         applyAdminPrivilegeSyncReport(report.adminPrivilegeSync, at: now)
         applyResourceProtectorSyncReport(report.resourceProtectorSync, at: now)
         applyCaptivePortalReport(report)
@@ -468,13 +529,44 @@ public actor DaemonStateActor {
         let now = checkClockTamperAndPrune()
         _ = refreshFullDiskAccessStatus(at: now)
         let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
+        if engine.configuration.appBlocker.activeInstallWindow.isExpiredPendingClosure(at: now) {
+            let baseline = engine.configuration.appBlocker.activeInstallWindow.baselineBundleIDsAtStart
+            let newlyInstalled = AppBundleInspector.scanInstalledSignedAppsInApplications()
+                .filter { !baseline.contains($0.identifier) }
+            engine.completeInstallWindow(newlyInstalledApps: newlyInstalled, at: now)
+            try? persistCurrentState()
+        }
+        let runningSnapshot = await coordinator.currentRunningProcesses()
+        let preBreaker = await bootCircuitBreaker.evaluate(
+            runningProcesses: runningSnapshot,
+            processOutcome: nil,
+            persistedState: engine.bootCircuitBreaker,
+            at: now
+        )
+        if let reason = preBreaker.newlyTrippedReason {
+            engine.tripBootCircuitBreaker(reason: reason, at: now)
+            try? persistCurrentState()
+        } else if preBreaker.healthyBootConfirmed && engine.confirmHealthyBoot() {
+            try? persistCurrentState()
+        }
         let outcome = await coordinator.enforceProcesses(
             with: engine.configuration,
             remoteBundle: remoteBundle,
             uninstallAuthorized: engine.isUninstallAuthorized,
             settingsGuardContext: settingsGuardContext(at: now),
+            demoteTier6ToAudit: preBreaker.demoteTier6ToAudit || engine.bootCircuitBreaker.isTripped,
             at: now
         )
+        let postBreaker = await bootCircuitBreaker.evaluate(
+            runningProcesses: runningSnapshot,
+            processOutcome: outcome,
+            persistedState: engine.bootCircuitBreaker,
+            at: now
+        )
+        if let reason = postBreaker.newlyTrippedReason {
+            engine.tripBootCircuitBreaker(reason: reason, at: now)
+            try? persistCurrentState()
+        }
         recordProcessEnforcementOutcome(outcome, at: now)
         checkLaunchAgentWatchdogIfNeeded(at: now)
         ensureBackgroundServicesEnabledIfNeeded(at: now)
@@ -545,7 +637,32 @@ public actor DaemonStateActor {
         if previousBootID != reading.bootSessionID || skew != nil || !expired.isEmpty {
             try? persistCurrentState()
         }
+        if engine.monotonicClockAnchor?.pendingOnlineClockVerification == true {
+            scheduleOnlineClockVerificationIfNeeded()
+        }
         return reading.wallNow
+    }
+
+    private func scheduleOnlineClockVerificationIfNeeded() {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if let last = lastOnlineClockProbeUptime, (uptime - last) < 60 {
+            return
+        }
+        guard onlineClockProbeTask == nil else { return }
+        lastOnlineClockProbeUptime = uptime
+        let wallAtDispatch = clockReader().wallNow
+        onlineClockProbeTask = Task { [weak self] in
+            let result = await OnlineClockVerifier.probe(localWallNow: wallAtDispatch)
+            await self?.handleOnlineClockVerificationResult(result)
+        }
+    }
+
+    private func handleOnlineClockVerificationResult(_ result: OnlineClockVerificationResult) {
+        onlineClockProbeTask = nil
+        guard result.verified, let consensusUtc = result.consensusUtc else { return }
+        let now = clockReader().wallNow
+        _ = engine.applyOnlineClockVerification(consensusUtc: consensusUtc, localWallNow: now)
+        try? persistCurrentState()
     }
 
     public func handle(_ request: DaemonRequest) async -> DaemonResponse {
@@ -564,13 +681,34 @@ public actor DaemonStateActor {
         case let .submitAction(dto):
             do {
                 var action = dto.policyAction
-                if case let .setNewAppGuardMode(mode, baseline) = action,
+                if case let .setNewAppGuardMode(mode, _) = action,
                    mode != .off,
-                   baseline.isEmpty,
                    engine.configuration.appBlocker.newAppGuardMode == .off
                 {
                     let scanned = AppBundleInspector.scanInstalledAppIdentifiers()
                     action = .setNewAppGuardMode(mode, baselineApprovedApps: scanned)
+                } else if case let .setAppProtectionMode(mode, _) = action,
+                          mode != .off,
+                          engine.configuration.appBlocker.effectiveProtectionMode == .off
+                {
+                    let scanned = AppBundleInspector.scanInstalledAppIdentifiers()
+                    action = .setAppProtectionMode(mode, baselineApprovedApps: scanned)
+                } else if case let .requestInstallWindow(durationMinutes, _) = action {
+                    let scanned = AppBundleInspector.scanInstalledAppIdentifiers()
+                    action = .requestInstallWindow(durationMinutes: durationMinutes, baselineBundleIDs: scanned)
+                } else if case .endInstallWindowEarly = action,
+                          engine.configuration.appBlocker.activeInstallWindow.activeUntil != nil
+                {
+                    let baseline = engine.configuration.appBlocker.activeInstallWindow.baselineBundleIDsAtStart
+                    let newlyInstalled = AppBundleInspector.scanInstalledSignedAppsInApplications()
+                        .filter { !baseline.contains($0.identifier) }
+                    let added = engine.completeInstallWindow(newlyInstalledApps: newlyInstalled, at: now)
+                    try persistCurrentState()
+                    scheduleAsyncReconcile()
+                    return .actionApplied(
+                        message: "Closed Install New App Window; registered \(added) newly installed signed app(s).",
+                        snapshot: makeSnapshot(at: now)
+                    )
                 }
 
                 let outcome = try engine.submit(action, at: now)
@@ -899,25 +1037,31 @@ public actor DaemonStateActor {
             let status = await updateManager.checkForUpdates(currentVersion: Self.version, at: now)
             return .appUpdateStatus(status)
 
+        case .getAppUpdateStatus:
+            return .appUpdateStatus(updateManager.currentStatus(currentVersion: Self.version))
+
         case .installVerifiedAppUpdate:
-            do {
-                let manifest: ReleaseManifest
-                if let updateInstallHandler {
-                    manifest = try await updateInstallHandler()
-                } else {
-                    let manager = DaemonLifecycleManager(environment: .production)
-                    manifest = try await updateManager.downloadAndInstallVerifiedUpdate(lifecycle: manager)
+            let manager = DaemonLifecycleManager(environment: .production)
+            let overrideHandler = updateInstallHandler
+            let status = updateManager.startAsyncVerifiedUpdateInstall(
+                lifecycle: manager,
+                currentVersion: Self.version,
+                overrideHandler: overrideHandler,
+                onInstalled: { manifest in
+                    await self.recordVerifiedUpdateInstalled(version: manifest.version)
                 }
-                engine.recordEnforcementEvent(
-                    summary: "Installed verified CoreGuard update v\(manifest.version) cleanly (TCC permissions preserved).",
-                    at: now
-                )
-                try? persistCurrentState()
-                let msg = "Verified CoreGuard v\(manifest.version) installed. Relaunch CoreGuard to finish switching the UI."
-                return .appUpdateInstalled(newVersion: manifest.version, message: msg)
-            } catch {
-                return .error(message: "Update installation failed: \(error.localizedDescription)")
-            }
+            )
+            return .appUpdateStatus(status)
+
+        case .rearmBootCircuitBreaker:
+            engine.rearmBootCircuitBreaker(at: now)
+            await bootCircuitBreaker.resetTracking()
+            try? persistCurrentState()
+            scheduleAsyncReconcile()
+            return .actionApplied(
+                message: "Boot Health Circuit Breaker re-armed. Tier-6 enforcement restored.",
+                snapshot: makeSnapshot(at: now)
+            )
 
         case .executeUninstall:
             guard engine.isUninstallAuthorized else {
@@ -1226,6 +1370,15 @@ public actor DaemonStateActor {
             installFolderRoot: installFolderRoot,
             requiresMegaPublisherWarning: requiresMegaWarning
         )
+    }
+
+    private func recordVerifiedUpdateInstalled(version: String) {
+        let now = checkClockTamperAndPrune()
+        engine.recordEnforcementEvent(
+            summary: "Installed verified CoreGuard update v\(version) cleanly (TCC permissions preserved).",
+            at: now
+        )
+        try? persistCurrentState()
     }
 
     private func makeSnapshot(

@@ -251,6 +251,10 @@ public final class CoreGuardViewModel {
     public private(set) var isInstallingAppUpdate: Bool = false
     public private(set) var appUpdateMessage: String?
     public private(set) var pendingAppRelaunchVersion: String?
+    public private(set) var bootCircuitBreakerTripped: Bool = false
+    public private(set) var bootCircuitBreakerReason: String?
+    public private(set) var isRearmingBootCircuitBreaker: Bool = false
+    public private(set) var lastEncryptedICloudBackupAt: Date?
 
     public var statusBannerMessage: String?
     public var errorBannerMessage: String?
@@ -999,6 +1003,129 @@ public final class CoreGuardViewModel {
         }
     }
 
+    public var effectiveAppProtectionMode: AppProtectionMode {
+        configuration.appBlocker.effectiveProtectionMode
+    }
+
+    public var isInstallWindowActive: Bool {
+        configuration.appBlocker.activeInstallWindow.isActive(at: now)
+            && !configuration.appBlocker.isLocked(at: now)
+    }
+
+    public var canStartInstallWindow: Bool {
+        !configuration.appBlocker.isLocked(at: now) && !isInstallWindowActive
+    }
+
+    public var installWindowRemainingText: String? {
+        guard isInstallWindowActive, let until = configuration.appBlocker.activeInstallWindow.activeUntil else {
+            return nil
+        }
+        let secs = max(60, Int(ceil(until.timeIntervalSince(now))))
+        let mins = secs / 60
+        return "Install Window active (\(mins) min remaining) — newly installed signed apps register automatically when closed."
+    }
+
+    public var developerWorkspaces: [DeveloperWorkspaceEntry] {
+        configuration.appBlocker.developerWorkspaces
+    }
+
+    public func setAppProtectionMode(_ mode: AppProtectionMode, baselineApprovedApps: Set<String>) async {
+        await submit(.setAppProtectionMode(mode, baselineApprovedApps: baselineApprovedApps))
+    }
+
+    public func requestInstallWindow(minutes: Int, baselineBundleIDs: Set<String>) async {
+        await submit(.requestInstallWindow(durationMinutes: minutes, baselineBundleIDs: baselineBundleIDs))
+    }
+
+    public func endInstallWindowEarly() async {
+        await submit(.endInstallWindowEarly)
+    }
+
+    public func addDeveloperWorkspace(folderPath: String, displayName: String? = nil) async {
+        await submit(.addDeveloperWorkspace(folderPath: folderPath, displayName: displayName))
+    }
+
+    public func removeDeveloperWorkspace(id: UUID) async {
+        await submit(.removeDeveloperWorkspace(id: id))
+    }
+
+    public func rearmBootCircuitBreaker() async {
+        errorBannerMessage = nil
+        if case .localSandbox = connectionMode {
+            sandboxEngine.rearmBootCircuitBreaker(at: now)
+            syncFromSandbox()
+            bootCircuitBreakerTripped = false
+            bootCircuitBreakerReason = nil
+            statusBannerMessage = "Boot Health Circuit Breaker re-armed."
+            return
+        }
+        isRearmingBootCircuitBreaker = true
+        defer { isRearmingBootCircuitBreaker = false }
+        do {
+            let response = try await client.send(.rearmBootCircuitBreaker)
+            applyResponse(response)
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func exportEncryptedICloudBackup(passphrase: String) -> Bool {
+        errorBannerMessage = nil
+        let targetDir: URL
+        if let override = iCloudBackupDirectoryOverride {
+            targetDir = override
+        } else if isICloudDriveAvailable {
+            targetDir = Self.iCloudDriveRootURL.appendingPathComponent("CoreGuard", isDirectory: true)
+        } else {
+            errorBannerMessage = "iCloud Drive is unavailable or signed out on this Mac."
+            return false
+        }
+
+        do {
+            let payload = CoreGuardBackupPayload(exportedAt: Date(), configuration: configuration, cooldown: cooldown)
+            let envelope = try CloudBackupCrypto.encrypt(payload, passphrase: passphrase)
+            try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            let fileURL = targetDir.appendingPathComponent(CloudBackupCrypto.encryptedBackupFileName)
+            let encoded = try CoreGuardCodec.makePrettyEncoder().encode(envelope)
+            try encoded.write(to: fileURL, options: [.atomic])
+            _ = chmod(fileURL.path, 0o600)
+            lastEncryptedICloudBackupAt = Date()
+            statusBannerMessage = "Saved AES-256-GCM encrypted backup to \(fileURL.lastPathComponent)."
+            return true
+        } catch {
+            errorBannerMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func restoreEncryptedICloudBackup(passphrase: String) async -> Bool {
+        errorBannerMessage = nil
+        let targetDir: URL
+        if let override = iCloudBackupDirectoryOverride {
+            targetDir = override
+        } else if isICloudDriveAvailable {
+            targetDir = Self.iCloudDriveRootURL.appendingPathComponent("CoreGuard", isDirectory: true)
+        } else {
+            errorBannerMessage = "iCloud Drive is unavailable or signed out on this Mac."
+            return false
+        }
+
+        let fileURL = targetDir.appendingPathComponent(CloudBackupCrypto.encryptedBackupFileName)
+        do {
+            let data = try Data(contentsOf: fileURL)
+            let envelope = try CoreGuardCodec.makeDecoder().decode(EncryptedCloudBackupEnvelope.self, from: data)
+            let payload = try CloudBackupCrypto.decrypt(envelope, passphrase: passphrase)
+            let plainData = try CoreGuardCodec.makeEncoder().encode(payload)
+            await importBackupData(plainData)
+            return errorBannerMessage == nil
+        } catch {
+            errorBannerMessage = "Encrypted restore failed: \(error.localizedDescription)"
+            return false
+        }
+    }
+
     public func dismissTriggeredBlockNotification() {
         toastDismissTask?.cancel()
         toastDismissTask = nil
@@ -1520,8 +1647,25 @@ public final class CoreGuardViewModel {
         defer { isInstallingAppUpdate = false }
 
         do {
-            let response = try await client.send(.installVerifiedAppUpdate)
-            applyResponse(response)
+            let initialResponse = try await client.send(.installVerifiedAppUpdate)
+            applyResponse(initialResponse)
+
+            if case let .appUpdateStatus(initialStatus) = initialResponse, initialStatus.isBusy {
+                let deadline = Date().addingTimeInterval(22 * 60)
+                while Date() < deadline && !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    guard !Task.isCancelled else { break }
+                    let pollResponse = try await client.send(.getAppUpdateStatus)
+                    applyResponse(pollResponse)
+                    if case let .appUpdateStatus(pollStatus) = pollResponse {
+                        if !pollStatus.isBusy {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
         } catch {
             errorBannerMessage = error.localizedDescription
             appUpdateMessage = error.localizedDescription
@@ -1999,6 +2143,27 @@ public final class CoreGuardViewModel {
             appUpdateStatus = status
             if let errorMsg = status.errorMessage {
                 appUpdateMessage = errorMsg
+                if status.state == "Failed" {
+                    errorBannerMessage = errorMsg
+                }
+            } else if status.state == "RestartingRequired", let latest = status.latestVersion {
+                pendingAppRelaunchVersion = latest
+                let msg = status.statusMessage ?? "Verified CoreGuard v\(latest) installed. Relaunch CoreGuard to finish switching the UI."
+                appUpdateMessage = msg
+                statusBannerMessage = msg
+            } else if status.isBusy {
+                if let downloaded = status.downloadedBytes, downloaded > 0 {
+                    let downloadedStr = ByteCountFormatter.string(fromByteCount: downloaded, countStyle: .file)
+                    if let total = status.totalBytes, total > 0 {
+                        let totalStr = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+                        let pct = min(100, Int((Double(downloaded) / Double(total)) * 100.0))
+                        appUpdateMessage = "\(status.statusMessage ?? "Downloading update...") (\(downloadedStr) / \(totalStr), \(pct)%)"
+                    } else {
+                        appUpdateMessage = "\(status.statusMessage ?? "Downloading update...") (\(downloadedStr))"
+                    }
+                } else {
+                    appUpdateMessage = status.statusMessage ?? "Installing verified CoreGuard update..."
+                }
             } else if status.updateAvailable, let latest = status.latestVersion {
                 appUpdateMessage = "Verified CoreGuard v\(latest) is available (Ed25519 signed; keeps permissions & locks)."
             } else if let latest = status.latestVersion {
@@ -2119,6 +2284,8 @@ public final class CoreGuardViewModel {
         stats = snapshot.stats
         appInbox = snapshot.appInbox
         auditLog = snapshot.auditLog
+        bootCircuitBreakerTripped = snapshot.bootCircuitBreakerTripped
+        bootCircuitBreakerReason = snapshot.bootCircuitBreakerReason
         handleBlockedEventNotifications(events: snapshot.stats.recentBlockedEvents)
 
         if !configuration.remoteLists.enabled || remoteListsStatus.revisionID == "empty" {

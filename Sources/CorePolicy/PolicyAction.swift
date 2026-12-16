@@ -92,6 +92,11 @@ public enum PolicyAction: Equatable, Sendable {
     case startAllowanceBreak(minutes: Int)
     case endAllowanceBreakEarly
     case setNewAppGuardMode(NewAppGuardMode, baselineApprovedApps: Set<String>)
+    case setAppProtectionMode(AppProtectionMode, baselineApprovedApps: Set<String>)
+    case requestInstallWindow(durationMinutes: Int, baselineBundleIDs: Set<String>)
+    case endInstallWindowEarly
+    case addDeveloperWorkspace(folderPath: String, displayName: String?)
+    case removeDeveloperWorkspace(id: UUID)
     case setAuditLearningWindowPreset(AuditLearningWindowPreset)
     case approveNewApp(identifier: String, isBrowserOrWebEngine: Bool)
     case approveInboxApp(groupKey: String, scope: AppTrustScope, confirmedMegaPublisher: Bool)
@@ -197,6 +202,9 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setDailySchedule(DailyScheduleWindow)
     case setDailyAllowance(DailyAllowanceConfig)
     case setNewAppGuardMode(NewAppGuardMode)
+    case setAppProtectionMode(AppProtectionMode)
+    case requestInstallWindow(durationMinutes: Int, baselineBundleIDs: Set<String>)
+    case addDeveloperWorkspace(DeveloperWorkspaceEntry)
     case approveNewApp(identifier: String)
     case addAppTrustRule(AppTrustRule)
     case setProtectedAppImmutable(id: String, immutable: Bool)
@@ -346,6 +354,12 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "app.dailyAllowance"
         case .setNewAppGuardMode:
             return "app.newAppGuard"
+        case .setAppProtectionMode:
+            return "app.protectionMode"
+        case .requestInstallWindow:
+            return "app.installWindow"
+        case let .addDeveloperWorkspace(entry):
+            return "app.devWorkspace:\(entry.folderPath.lowercased())"
         case let .approveNewApp(identifier):
             return "app.approveNew:\(identifier.lowercased())"
         case let .addAppTrustRule(rule):
@@ -525,6 +539,12 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Enable or expand daily break allowance"
         case let .setNewAppGuardMode(mode):
             return "Change New-App Guard mode to \(mode.displayName)"
+        case let .setAppProtectionMode(mode):
+            return "Switch App Protection Mode to \(mode.displayTitle)"
+        case let .requestInstallWindow(durationMinutes, _):
+            return "Open \(durationMinutes)-minute Install New App Window"
+        case let .addDeveloperWorkspace(entry):
+            return "Add Developer Workspace '\(entry.displayName)' (\(entry.folderPath))"
         case let .approveNewApp(identifier):
             return "Approve quarantined app: \(identifier)"
         case let .addAppTrustRule(rule):

@@ -1,10 +1,28 @@
 import CorePolicy
 import CryptoKit
+import Darwin
 import Foundation
+import os
 import Security
 
-/// Inspects macOS `.app` bundles on disk for cryptographic code-signing identity,
-/// heuristic browser signatures, embedded web engines, transient paths, and baseline inventory.
+public enum CodeSignatureStatus: String, Codable, Equatable, Hashable, Sendable {
+    case validTrusted
+    case unsignedOrUntrusted
+    case tampered
+    case indeterminateIoError
+}
+
+public enum CodeSignatureTrustOrigin: Equatable, Hashable, Sendable {
+    case applePlatform
+    case macAppStore
+    case developerID(teamID: String)
+    case pinnedLocalMachineSigner(leafSHA256: String)
+    case untrusted
+}
+
+/// Inspects macOS `.app` bundles and standalone Mach-O executables for 4-state cryptographic
+/// code-signing identity, trust anchors, cache-only revocation, heuristic browser signatures,
+/// embedded web engines, transient paths, and baseline inventory.
 public enum AppBundleInspector {
     private static let browserInternalSignatures: Set<String> = [
         "Google Chrome Framework.framework",
@@ -18,15 +36,74 @@ public enum AppBundleInspector {
         "tor.real",
     ]
 
-    private static let systemPathPrefixes: [String] = [
+    // Strictly excludes user-writable `/usr/local/`, `/Library/Developer/CommandLineTools/`, and `/Library/PrivilegedHelperTools/`.
+    public static let systemPathPrefixes: [String] = [
         "/System/",
-        "/usr/",
+        "/usr/bin/",
+        "/usr/sbin/",
+        "/usr/libexec/",
+        "/usr/lib/",
         "/bin/",
         "/sbin/",
         "/Library/Apple/",
-        "/Library/Developer/CommandLineTools/",
-        "/Library/PrivilegedHelperTools/",
     ]
+
+    private static let transientErrorCodes: Set<OSStatus> = [
+        OSStatus(ENOENT),
+        OSStatus(EIO),
+        OSStatus(EAGAIN),
+        OSStatus(ESTALE),
+        -67067, // errSecCSObjectNotFound (missing / vanished file during inspection)
+    ]
+
+    private static let tamperedSignatureStatuses: Set<OSStatus> = [
+        errSecCSSignatureFailed,
+        errSecCSBadResource,
+        errSecCSStaticCodeChanged,
+        errSecCSBadObjectFormat,
+        errSecCSBadNestedCode,
+        errSecCSResourceDirectoryFailed,
+        errSecCSBadDictionaryFormat,
+        errSecCSInfoPlistFailed,
+        errSecCSResourcesInvalid,
+        errSecCSResourcesNotFound,
+        errSecCSResourceRulesInvalid,
+        errSecCSRegularFile,
+    ]
+
+    private struct RevocationCacheEntry: Sendable {
+        let isRevoked: Bool
+        let expiresAt: Date
+    }
+
+    private struct RequirementBox: @unchecked Sendable {
+        let requirement: SecRequirement
+    }
+
+    private static let revocationCache = OSAllocatedUnfairLock<[String: RevocationCacheEntry]>(initialState: [:])
+    private static let requirementCache = OSAllocatedUnfairLock<[String: RequirementBox]>(initialState: [:])
+    private static let revocationCacheTTLSeconds: TimeInterval = 300
+
+    private static func cachedRequirement(for requirementString: String) -> SecRequirement? {
+        if let cached = requirementCache.withLock({ $0[requirementString] }) {
+            return cached.requirement
+        }
+        var req: SecRequirement?
+        guard SecRequirementCreateWithString(requirementString as CFString, [], &req) == errSecSuccess,
+              let req
+        else {
+            return nil
+        }
+        let box = RequirementBox(requirement: req)
+        requirementCache.withLock { $0[requirementString] = box }
+        return req
+    }
+
+    private static let applePlatformRequirementString = "anchor apple"
+    private static let macAppStoreRequirementString =
+        "anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */"
+    private static let developerIDRequirementString =
+        "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */"
 
     public struct BundleInspection: Equatable, Sendable {
         public let bundleName: String?
@@ -37,6 +114,8 @@ public enum AppBundleInspector {
         public let hasValidCodeSignature: Bool
         public let hasTrustedSigningAuthority: Bool
         public let isAdHocSignature: Bool
+        public let status: CodeSignatureStatus
+        public let trustOrigin: CodeSignatureTrustOrigin
         public let cdHashHex: String?
         public let declaresHTTPHandler: Bool
         public let hasEmbeddedWebEngine: Bool
@@ -51,6 +130,8 @@ public enum AppBundleInspector {
             hasValidCodeSignature: Bool,
             hasTrustedSigningAuthority: Bool? = nil,
             isAdHocSignature: Bool = false,
+            status: CodeSignatureStatus? = nil,
+            trustOrigin: CodeSignatureTrustOrigin? = nil,
             cdHashHex: String?,
             declaresHTTPHandler: Bool,
             hasEmbeddedWebEngine: Bool,
@@ -61,9 +142,23 @@ public enum AppBundleInspector {
             self.bundleIdentifier = bundleIdentifier
             self.signingIdentifier = signingIdentifier
             self.teamIdentifier = teamIdentifier
-            self.hasValidCodeSignature = hasValidCodeSignature
-            self.hasTrustedSigningAuthority = hasTrustedSigningAuthority ?? hasValidCodeSignature
+            let resolvedTrusted = hasTrustedSigningAuthority ?? (hasValidCodeSignature && !isAdHocSignature)
+            let resolvedStatus = status ?? ((hasValidCodeSignature && resolvedTrusted && !isAdHocSignature) ? .validTrusted : .unsignedOrUntrusted)
+            self.status = resolvedStatus
+            self.hasValidCodeSignature = resolvedStatus == .validTrusted
+            self.hasTrustedSigningAuthority = resolvedStatus == .validTrusted && resolvedTrusted
             self.isAdHocSignature = isAdHocSignature
+            if let trustOrigin {
+                self.trustOrigin = trustOrigin
+            } else if resolvedStatus == .validTrusted {
+                if let teamIdentifier, !teamIdentifier.isEmpty {
+                    self.trustOrigin = .developerID(teamID: teamIdentifier)
+                } else {
+                    self.trustOrigin = .applePlatform
+                }
+            } else {
+                self.trustOrigin = .untrusted
+            }
             self.cdHashHex = cdHashHex
             self.declaresHTTPHandler = declaresHTTPHandler
             self.hasEmbeddedWebEngine = hasEmbeddedWebEngine
@@ -82,7 +177,10 @@ public enum AppBundleInspector {
         "43AQ936H96": "Contents/MacOS/XUL",
     ]
 
-    public static func inspectAppBundle(at appURL: URL) -> BundleInspection? {
+    public static func inspectAppBundle(
+        at appURL: URL,
+        pinnedLocalCertSHA256: String? = nil
+    ) -> BundleInspection? {
         guard let bundle = Bundle(url: appURL) else {
             return nil
         }
@@ -165,7 +263,11 @@ public enum AppBundleInspector {
             }
         }
 
-        let signatureInfo = inspectCodeSignatureDetails(at: appURL, allowManagedBrowserResourceFallback: true)
+        let signatureInfo = inspectCodeSignatureDetails(
+            at: appURL,
+            allowManagedBrowserResourceFallback: true,
+            pinnedLocalCertSHA256: pinnedLocalCertSHA256
+        )
 
         return BundleInspection(
             bundleName: name,
@@ -174,8 +276,10 @@ public enum AppBundleInspector {
             signingIdentifier: signatureInfo.signingIdentifier,
             teamIdentifier: signatureInfo.teamIdentifier,
             hasValidCodeSignature: signatureInfo.isValid,
-            hasTrustedSigningAuthority: signatureInfo.isValid && !signatureInfo.isAdHocSignature,
+            hasTrustedSigningAuthority: signatureInfo.status == .validTrusted,
             isAdHocSignature: signatureInfo.isAdHocSignature,
+            status: signatureInfo.status,
+            trustOrigin: signatureInfo.trustOrigin,
             cdHashHex: signatureInfo.cdHashHex,
             declaresHTTPHandler: declaresHTTP,
             hasEmbeddedWebEngine: hasEmbeddedEngine,
@@ -215,6 +319,30 @@ public enum AppBundleInspector {
         return nil
     }
 
+    public static func isCanonicalManagedBrowserInstallPath(_ rawPath: String) -> Bool {
+        let resolved = canonicalResolvedPath(rawPath)
+        guard !isTransientDownloadLocation(resolved) else { return false }
+        let lower = resolved.lowercased()
+        if lower.hasPrefix("/applications/") {
+            return true
+        }
+        let parts = lower.split(separator: "/", omittingEmptySubsequences: true)
+        if parts.count >= 4 && parts[0] == "users" && parts[2] == "applications" {
+            return true
+        }
+        return false
+    }
+
+    public static func isCanonicalSafariInstallPath(_ rawPath: String) -> Bool {
+        let lower = canonicalResolvedPath(rawPath).lowercased()
+        return lower == "/system/volumes/preboot/cryptexes/app/system/applications/safari.app"
+            || lower.hasPrefix("/system/volumes/preboot/cryptexes/app/system/applications/safari.app/")
+            || lower == "/applications/safari.app"
+            || lower.hasPrefix("/applications/safari.app/")
+            || lower == "/system/applications/safari.app"
+            || lower.hasPrefix("/system/applications/safari.app/")
+    }
+
     public static func isManagedBrowserResourceFallbackEligible(
         validityStatus: OSStatus,
         signingIdentifier: String?,
@@ -224,7 +352,9 @@ public enum AppBundleInspector {
         guard validityStatus == errSecCSBadResource || validityStatus == errSecCSBadNestedCode else {
             return nil
         }
-        guard !isTransientDownloadLocation(bundlePath) else {
+        guard !isTransientDownloadLocation(bundlePath),
+              isCanonicalManagedBrowserInstallPath(bundlePath)
+        else {
             return nil
         }
         guard let signingIdentifier,
@@ -287,6 +417,9 @@ public enum AppBundleInspector {
 
     public struct CodeSignatureDetails: Equatable, Sendable {
         public let isValid: Bool
+        public let isCryptographicallyIntact: Bool
+        public let status: CodeSignatureStatus
+        public let trustOrigin: CodeSignatureTrustOrigin
         public let signingIdentifier: String?
         public let teamIdentifier: String?
         public let cdHashHex: String?
@@ -295,13 +428,41 @@ public enum AppBundleInspector {
 
         public init(
             isValid: Bool,
+            isCryptographicallyIntact: Bool? = nil,
+            status: CodeSignatureStatus? = nil,
+            trustOrigin: CodeSignatureTrustOrigin? = nil,
             signingIdentifier: String?,
             teamIdentifier: String?,
             cdHashHex: String?,
             leafCertificateSHA256Hex: String? = nil,
             isAdHocSignature: Bool = false
         ) {
-            self.isValid = isValid
+            let intact = isCryptographicallyIntact ?? isValid
+            let resolvedStatus: CodeSignatureStatus
+            if let status {
+                resolvedStatus = status
+            } else if isValid && !isAdHocSignature {
+                resolvedStatus = .validTrusted
+            } else {
+                resolvedStatus = .unsignedOrUntrusted
+            }
+
+            self.status = resolvedStatus
+            self.isCryptographicallyIntact = intact
+            self.isValid = resolvedStatus == .validTrusted
+            if let trustOrigin {
+                self.trustOrigin = trustOrigin
+            } else if resolvedStatus == .validTrusted {
+                if let teamIdentifier, !teamIdentifier.isEmpty {
+                    self.trustOrigin = .developerID(teamID: teamIdentifier)
+                } else if let leafCertificateSHA256Hex, !leafCertificateSHA256Hex.isEmpty {
+                    self.trustOrigin = .pinnedLocalMachineSigner(leafSHA256: leafCertificateSHA256Hex)
+                } else {
+                    self.trustOrigin = .applePlatform
+                }
+            } else {
+                self.trustOrigin = .untrusted
+            }
             self.signingIdentifier = signingIdentifier
             self.teamIdentifier = teamIdentifier
             self.cdHashHex = cdHashHex
@@ -315,7 +476,7 @@ public enum AppBundleInspector {
         /// Returns `false` when both bundles share the same non-ad-hoc signing certificate/team so
         /// normal upgrades preserve TCC permissions untouched.
         public func requiresTCCResetOnUpgrade(to newDetails: CodeSignatureDetails) -> Bool {
-            guard self.isValid, newDetails.isValid else {
+            guard self.isCryptographicallyIntact, newDetails.isCryptographicallyIntact else {
                 return false
             }
             if self.isAdHocSignature != newDetails.isAdHocSignature {
@@ -331,33 +492,87 @@ public enum AppBundleInspector {
 
     public static func inspectCodeSignature(
         at url: URL,
-        allowManagedBrowserResourceFallback: Bool = false
+        allowManagedBrowserResourceFallback: Bool = false,
+        pinnedLocalCertSHA256: String? = nil
     ) -> (isValid: Bool, signingIdentifier: String?, cdHashHex: String?) {
         let details = inspectCodeSignatureDetails(
             at: url,
-            allowManagedBrowserResourceFallback: allowManagedBrowserResourceFallback
+            allowManagedBrowserResourceFallback: allowManagedBrowserResourceFallback,
+            pinnedLocalCertSHA256: pinnedLocalCertSHA256
         )
         return (details.isValid, details.signingIdentifier, details.cdHashHex)
     }
 
-    public static func inspectCodeSignatureDetails(
-        at url: URL,
-        allowManagedBrowserResourceFallback: Bool = false
+    public static func inspectStandaloneExecutable(
+        at executableURL: URL,
+        pinnedLocalCertSHA256: String? = nil
     ) -> CodeSignatureDetails {
+        inspectCodeSignatureDetails(
+            at: executableURL,
+            allowManagedBrowserResourceFallback: false,
+            pinnedLocalCertSHA256: pinnedLocalCertSHA256
+        )
+    }
+
+    /// Reads the running executable's own Team ID or leaf certificate SHA-256 (for pinning locally signed builds).
+    public static func readSigningIdentitySummary(at url: URL) -> (teamIdentifier: String?, leafCertificateSHA256Hex: String?) {
         var staticCode: SecStaticCode?
         guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess,
               let staticCode
         else {
-            return CodeSignatureDetails(isValid: false, signingIdentifier: nil, teamIdentifier: nil, cdHashHex: nil)
+            return (nil, nil)
         }
-
-        let validityStatus = SecStaticCodeCheckValidity(staticCode, [], nil)
         var infoCF: CFDictionary?
         guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
               let dict = (infoCF as NSDictionary?) as? [String: Any]
         else {
+            return (nil, nil)
+        }
+        let team = (dict[kSecCodeInfoTeamIdentifier as String] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedTeam = (team?.isEmpty == false) ? team : nil
+        let certs = dict[kSecCodeInfoCertificates as String] as? [SecCertificate] ?? []
+        let leafHex = certs.first.map { leaf in
+            let der = SecCertificateCopyData(leaf) as Data
+            return SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
+        }
+        return (normalizedTeam, leafHex)
+    }
+
+    public static func inspectCodeSignatureDetails(
+        at url: URL,
+        allowManagedBrowserResourceFallback: Bool = false,
+        pinnedLocalCertSHA256: String? = nil
+    ) -> CodeSignatureDetails {
+        var staticCode: SecStaticCode?
+        let createStatus = SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode)
+        guard createStatus == errSecSuccess, let staticCode else {
+            let status: CodeSignatureStatus = (transientErrorCodes.contains(createStatus) || !FileManager.default.fileExists(atPath: url.path))
+                ? .indeterminateIoError
+                : .unsignedOrUntrusted
             return CodeSignatureDetails(
-                isValid: validityStatus == errSecSuccess,
+                isValid: false,
+                isCryptographicallyIntact: false,
+                status: status,
+                trustOrigin: .untrusted,
+                signingIdentifier: nil,
+                teamIdentifier: nil,
+                cdHashHex: nil
+            )
+        }
+
+        let checkFlags: SecCSFlags = []
+        let validityStatus = SecStaticCodeCheckValidity(staticCode, checkFlags, nil)
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let dict = (infoCF as NSDictionary?) as? [String: Any]
+        else {
+            let status = mapFailureStatus(validityStatus)
+            return CodeSignatureDetails(
+                isValid: false,
+                isCryptographicallyIntact: validityStatus == errSecSuccess,
+                status: status,
+                trustOrigin: .untrusted,
                 signingIdentifier: nil,
                 teamIdentifier: nil,
                 cdHashHex: nil
@@ -370,43 +585,109 @@ public enum AppBundleInspector {
         let normalizedTeamID = (teamID?.isEmpty == false) ? teamID : nil
         let cdHashData = dict[kSecCodeInfoUnique as String] as? Data
         let cdHashHex = cdHashData?.map { String(format: "%02x", $0) }.joined()
-        let leafCertHex: String? = {
-            guard let certs = dict[kSecCodeInfoCertificates as String] as? [SecCertificate],
-                  let leaf = certs.first
-            else {
-                return nil
-            }
+        let certs = dict[kSecCodeInfoCertificates as String] as? [SecCertificate] ?? []
+        let leafCertHex: String? = certs.first.map { leaf in
             let derData = SecCertificateCopyData(leaf) as Data
             return SHA256.hash(data: derData).map { String(format: "%02x", $0) }.joined()
-        }()
+        }
         let rawFlags = (dict[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
         let adHocFlagSet = (rawFlags & SecCodeSignatureFlags.adhoc.rawValue) != 0
         let isAdHocSignature = adHocFlagSet || (normalizedTeamID == nil && leafCertHex == nil)
 
-        var isValid = (validityStatus == errSecSuccess)
-        if !isValid && allowManagedBrowserResourceFallback {
-            let resolvedURL = url.resolvingSymlinksInPath()
-            if !isTransientDownloadLocation(url.path),
-               !isTransientDownloadLocation(resolvedURL.path),
-               let expectedTeam = isManagedBrowserResourceFallbackEligible(
-                   validityStatus: validityStatus,
-                   signingIdentifier: signingID,
-                   teamIdentifier: normalizedTeamID,
-                   bundlePath: resolvedURL.path
-               ),
-               verifyDeveloperIDStaticCode(
-                   staticCode,
-                   expectedTeamID: expectedTeam,
-                   flags: SecCSFlags(rawValue: kSecCSDoNotValidateResources)
-               ),
-               verifyManagedBrowserEngineIfPresent(in: resolvedURL, expectedTeamID: expectedTeam)
-            {
-                isValid = true
+        var intact = (validityStatus == errSecSuccess)
+        var resolvedStatus: CodeSignatureStatus = .unsignedOrUntrusted
+        var resolvedOrigin: CodeSignatureTrustOrigin = .untrusted
+
+        if intact {
+            if isAdHocSignature {
+                resolvedStatus = .unsignedOrUntrusted
+                resolvedOrigin = .untrusted
+            } else {
+                resolvedOrigin = evaluateTrustOrigin(
+                    staticCode: staticCode,
+                    flags: checkFlags,
+                    teamID: normalizedTeamID,
+                    leafCertHex: leafCertHex,
+                    pinnedLocalCertSHA256: pinnedLocalCertSHA256
+                )
+                if resolvedOrigin == .untrusted {
+                    resolvedStatus = .unsignedOrUntrusted
+                } else if !certs.isEmpty,
+                          case .developerID = resolvedOrigin,
+                          isCertificateRevokedCacheOnly(certs: certs, leafHex: leafCertHex)
+                {
+                    resolvedStatus = .tampered
+                    resolvedOrigin = .untrusted
+                } else if !certs.isEmpty,
+                          case .macAppStore = resolvedOrigin,
+                          isCertificateRevokedCacheOnly(certs: certs, leafHex: leafCertHex)
+                {
+                    resolvedStatus = .tampered
+                    resolvedOrigin = .untrusted
+                } else {
+                    resolvedStatus = .validTrusted
+                }
+            }
+        } else {
+            resolvedStatus = mapFailureStatus(validityStatus)
+            if allowManagedBrowserResourceFallback {
+                let resolvedURL = url.resolvingSymlinksInPath()
+                if !isTransientDownloadLocation(url.path),
+                   !isTransientDownloadLocation(resolvedURL.path),
+                   let expectedTeam = isManagedBrowserResourceFallbackEligible(
+                       validityStatus: validityStatus,
+                       signingIdentifier: signingID,
+                       teamIdentifier: normalizedTeamID,
+                       bundlePath: resolvedURL.path
+                   ),
+                   verifyDeveloperIDStaticCode(
+                       staticCode,
+                       expectedTeamID: expectedTeam,
+                       flags: SecCSFlags(rawValue: kSecCSDoNotValidateResources)
+                   ),
+                   verifyManagedBrowserEngineIfPresent(in: resolvedURL, expectedTeamID: expectedTeam)
+                {
+                    if !certs.isEmpty, isCertificateRevokedCacheOnly(certs: certs, leafHex: leafCertHex) {
+                        intact = false
+                        resolvedStatus = .tampered
+                        resolvedOrigin = .untrusted
+                    } else {
+                        intact = true
+                        resolvedStatus = .validTrusted
+                        resolvedOrigin = .developerID(teamID: expectedTeam)
+                    }
+                }
+            }
+        }
+
+        // Enforce managed browser Team ID + canonical install path on ALL valid paths (never trust
+        // third-party Developer ID or self-signed certs claiming Chrome/Edge/Brave/Firefox/Safari).
+        if resolvedStatus == .validTrusted, let signingID {
+            let lowerSID = signingID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let expectedTeam = expectedManagedBrowserTeamID(forSigningIdentifier: lowerSID) {
+                let matchesExpectedTeam: Bool
+                if case let .developerID(actualTeam) = resolvedOrigin {
+                    matchesExpectedTeam = (actualTeam == expectedTeam)
+                } else {
+                    matchesExpectedTeam = false
+                }
+                if !matchesExpectedTeam || !isCanonicalManagedBrowserInstallPath(url.path) {
+                    resolvedStatus = .unsignedOrUntrusted
+                    resolvedOrigin = .untrusted
+                }
+            } else if lowerSID == "com.apple.safari" {
+                if resolvedOrigin != .applePlatform || !isCanonicalSafariInstallPath(url.path) {
+                    resolvedStatus = .unsignedOrUntrusted
+                    resolvedOrigin = .untrusted
+                }
             }
         }
 
         return CodeSignatureDetails(
-            isValid: isValid,
+            isValid: resolvedStatus == .validTrusted,
+            isCryptographicallyIntact: intact,
+            status: resolvedStatus,
+            trustOrigin: resolvedOrigin,
             signingIdentifier: signingID,
             teamIdentifier: normalizedTeamID,
             cdHashHex: cdHashHex,
@@ -415,8 +696,126 @@ public enum AppBundleInspector {
         )
     }
 
+    private static func mapFailureStatus(_ osStatus: OSStatus) -> CodeSignatureStatus {
+        if transientErrorCodes.contains(osStatus) {
+            return .indeterminateIoError
+        }
+        if tamperedSignatureStatuses.contains(osStatus) {
+            return .tampered
+        }
+        if osStatus == errSecCSUnsigned {
+            return .unsignedOrUntrusted
+        }
+        return .unsignedOrUntrusted
+    }
+
+    private static func evaluateTrustOrigin(
+        staticCode: SecStaticCode,
+        flags: SecCSFlags,
+        teamID: String?,
+        leafCertHex: String?,
+        pinnedLocalCertSHA256: String?
+    ) -> CodeSignatureTrustOrigin {
+        if let req = cachedRequirement(for: applePlatformRequirementString),
+           SecStaticCodeCheckValidity(staticCode, flags, req) == errSecSuccess
+        {
+            return .applePlatform
+        }
+        if let req = cachedRequirement(for: macAppStoreRequirementString),
+           SecStaticCodeCheckValidity(staticCode, flags, req) == errSecSuccess
+        {
+            return .macAppStore
+        }
+        if let teamID,
+           !teamID.isEmpty,
+           let req = cachedRequirement(for: developerIDRequirementString),
+           SecStaticCodeCheckValidity(staticCode, flags, req) == errSecSuccess
+        {
+            return .developerID(teamID: teamID)
+        }
+        if let pinned = pinnedLocalCertSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !pinned.isEmpty,
+           let leafHex = leafCertHex?.lowercased(),
+           leafHex == pinned
+        {
+            return .pinnedLocalMachineSigner(leafSHA256: leafHex)
+        }
+        return .untrusted
+    }
+
+    private static func isCertificateRevokedCacheOnly(certs: [SecCertificate], leafHex: String?) -> Bool {
+        let now = Date()
+        if let leafHex {
+            let cached = revocationCache.withLock { cache -> Bool? in
+                guard let entry = cache[leafHex] else { return nil }
+                if entry.expiresAt > now {
+                    return entry.isRevoked
+                }
+                cache.removeValue(forKey: leafHex)
+                return nil
+            }
+            if let cached {
+                return cached
+            }
+        }
+
+        let policies: [SecPolicy] = [
+            SecPolicyCreateBasicX509(),
+            SecPolicyCreateRevocation(CFOptionFlags(kSecRevocationUseAnyAvailableMethod))!,
+        ]
+        var trust: SecTrust?
+        guard SecTrustCreateWithCertificates(certs as CFArray, policies as CFArray, &trust) == errSecSuccess,
+              let trust
+        else {
+            return false
+        }
+        // Strictly cache-only: never stall daemon scans on OCSP/CRL network requests.
+        SecTrustSetNetworkFetchAllowed(trust, false)
+        var cfError: CFError?
+        let ok = SecTrustEvaluateWithError(trust, &cfError)
+        var revoked = false
+        if !ok, let err = cfError {
+            let nsErr = err as Error as NSError
+            if nsErr.code == Int(errSecCertificateRevoked) {
+                revoked = true
+            }
+        }
+        let finalRevoked = revoked
+        if let leafHex {
+            revocationCache.withLock { cache in
+                if cache.count >= 512 {
+                    cache = cache.filter { $0.value.expiresAt > now }
+                }
+                cache[leafHex] = RevocationCacheEntry(
+                    isRevoked: finalRevoked,
+                    expiresAt: now.addingTimeInterval(revocationCacheTTLSeconds)
+                )
+            }
+        }
+        return finalRevoked
+    }
+
+    /// Resolves symlinks via Darwin `realpath(3)` when the target exists on disk, falling back to lexical normalization.
+    public static func canonicalResolvedPath(_ path: String) -> String {
+        guard !path.isEmpty else { return "" }
+        if let cResolved = Darwin.realpath(path, nil) {
+            defer { Darwin.free(cResolved) }
+            return String(cString: cResolved)
+        }
+        return normalizeLexicalPath(path)
+    }
+
+    public static func fileHardlinkCount(atPath path: String) -> UInt32 {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else {
+            return 1
+        }
+        return UInt32(st.st_nlink)
+    }
+
     public static func isSystemLocation(_ executablePath: String) -> Bool {
-        systemPathPrefixes.contains { executablePath.hasPrefix($0) }
+        let resolved = canonicalResolvedPath(executablePath)
+        return systemPathPrefixes.contains { resolved.hasPrefix($0) }
     }
 
     /// Normalizes `.` and `..` segments and redundant slashes lexically without touching the filesystem (`stat`).
@@ -425,30 +824,84 @@ public enum AppBundleInspector {
     }
 
     public static func isTransientDownloadLocation(_ executablePath: String) -> Bool {
-        let lower = normalizeLexicalPath(executablePath.lowercased())
-        // Exempt Bazel's per-user build cache (`/private/var/tmp/_bazel_<user>/...`) just like `$TMPDIR` compiler helpers.
-        if lower.contains("/var/tmp/_bazel_") {
-            return false
-        }
-        if lower.contains("/apptranslocation/")
-            || lower.contains("/volumes/")
-            || lower.hasPrefix("/tmp/")
-            || lower.hasPrefix("/private/tmp/")
-            || lower.hasPrefix("/var/tmp/")
-            || lower.hasPrefix("/private/var/tmp/")
-        {
-            return true
-        }
-        // Only treat real user Downloads directories (`/Users/<user>/Downloads/...` or top-level `/Downloads/...`)
-        // as transient downloads—never developer package caches like `~/Library/Caches/bazelisk/downloads/...`.
-        let parts = lower.split(separator: "/")
-        if parts.count >= 3 && parts[0] == "users" && parts[2] == "downloads" {
-            return true
-        }
-        if parts.count >= 1 && parts[0] == "downloads" {
-            return true
+        let candidates = [
+            normalizeLexicalPath(executablePath.lowercased()),
+            canonicalResolvedPath(executablePath).lowercased(),
+        ]
+        for lower in candidates {
+            if lower.contains("/apptranslocation/")
+                || lower.contains("/volumes/")
+                || lower.hasPrefix("/tmp/")
+                || lower.hasPrefix("/private/tmp/")
+                || lower.hasPrefix("/var/tmp/")
+                || lower.hasPrefix("/private/var/tmp/")
+            {
+                return true
+            }
+            // Only treat real user Downloads directories (`/Users/<user>/Downloads/...` or top-level `/Downloads/...`)
+            // as transient downloads—never developer package caches like `~/Library/Caches/bazelisk/downloads/...`.
+            let parts = lower.split(separator: "/")
+            if parts.count >= 3 && parts[0] == "users" && parts[2] == "downloads" {
+                return true
+            }
+            if parts.count >= 1 && parts[0] == "downloads" {
+                return true
+            }
         }
         return false
+    }
+
+    /// Checks whether the binary or its enclosing `.app` bundle carries macOS Gatekeeper's
+    /// `com.apple.quarantine` extended attribute (`XATTR_NOFOLLOW`).
+    public static func hasQuarantineAttribute(at executablePath: String) -> Bool {
+        let resolved = canonicalResolvedPath(executablePath)
+        if getxattr(resolved, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) > 0 {
+            return true
+        }
+        if let appRange = resolved.range(of: ".app/", options: .caseInsensitive) {
+            let bundlePath = String(resolved[..<appRange.lowerBound]) + ".app"
+            if getxattr(bundlePath, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) > 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Scans `/Applications` and user `Applications` for valid trusted `.app` bundles to register after closing an Install Window.
+    public static func scanInstalledSignedAppsInApplications(
+        searchRoots: [URL] = AppBundleInspector.defaultApplicationSearchRoots()
+    ) -> [InstallWindowDiscoveredApp] {
+        var results: [InstallWindowDiscoveredApp] = []
+        var seenIDs = Set<String>()
+        let fm = FileManager.default
+
+        for root in searchRoots {
+            guard let items = try? fm.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+            for item in items where item.pathExtension == "app" {
+                let sig = inspectCodeSignatureDetails(at: item, allowManagedBrowserResourceFallback: true)
+                guard sig.status == .validTrusted else {
+                    continue
+                }
+                let identifier = (sig.signingIdentifier ?? Bundle(url: item)?.bundleIdentifier ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !identifier.isEmpty else { continue }
+                let lower = identifier.lowercased()
+                guard seenIDs.insert(lower).inserted else { continue }
+                let displayName = item.deletingPathExtension().lastPathComponent
+                results.append(InstallWindowDiscoveredApp(
+                    identifier: identifier,
+                    displayName: displayName,
+                    bundlePath: item.path
+                ))
+            }
+        }
+        return results
     }
 
     public static func defaultApplicationSearchRoots() -> [URL] {
@@ -472,6 +925,7 @@ public enum AppBundleInspector {
     }
 
     /// Scans `/Applications` and user `~/Applications` directories to build the initial trusted baseline when enabling New-App Guard.
+    /// Excludes unsigned, ad-hoc, tampered, or untrusted self-signed bundles.
     public static func scanInstalledAppIdentifiers(
         searchRoots: [URL] = AppBundleInspector.defaultApplicationSearchRoots()
     ) -> Set<String> {
@@ -487,10 +941,13 @@ public enum AppBundleInspector {
                 continue
             }
             for item in items where item.pathExtension == "app" {
-                let sig = inspectCodeSignature(at: item, allowManagedBrowserResourceFallback: true)
-                if sig.isValid, let signingID = sig.signingIdentifier {
+                let sig = inspectCodeSignatureDetails(at: item, allowManagedBrowserResourceFallback: true)
+                guard sig.status == .validTrusted else {
+                    continue
+                }
+                if let signingID = sig.signingIdentifier, !signingID.isEmpty {
                     identifiers.insert(signingID)
-                } else if let bundle = Bundle(url: item), let id = bundle.bundleIdentifier {
+                } else if let bundle = Bundle(url: item), let id = bundle.bundleIdentifier, !id.isEmpty {
                     identifiers.insert(id)
                 }
             }

@@ -3,33 +3,270 @@ import Darwin
 import Foundation
 import OSLog
 
-/// Abstraction over HTTPS plain-text list fetching for unit-test hermeticity.
+/// HTTP response including optional cache validators returned by `RemoteURLFetching.fetchConditional`.
+public struct ConditionalFetchResponse: Equatable, Sendable {
+    public let data: Data
+    public let statusCode: Int
+    public let etag: String?
+    public let lastModified: String?
+
+    public init(
+        data: Data,
+        statusCode: Int,
+        etag: String? = nil,
+        lastModified: String? = nil
+    ) {
+        self.data = data
+        self.statusCode = statusCode
+        self.etag = etag
+        self.lastModified = lastModified
+    }
+}
+
+/// Abstraction over HTTPS plain-text list fetching and verified binary streaming for unit-test hermeticity.
 public protocol RemoteURLFetching: Sendable {
     func fetch(url: URL) async throws -> (data: Data, statusCode: Int)
+    func fetchConditional(url: URL, etag: String?, lastModified: String?) async throws -> ConditionalFetchResponse
+    func downloadFile(
+        url: URL,
+        destinationURL: URL,
+        inactivityTimeoutSeconds: TimeInterval,
+        totalTimeoutSeconds: TimeInterval,
+        maxBytes: Int64,
+        onProgress: (@Sendable (_ downloadedBytes: Int64, _ totalBytes: Int64?) -> Void)?
+    ) async throws -> Int
+}
+
+public extension RemoteURLFetching {
+    func fetchConditional(url: URL, etag: String?, lastModified: String?) async throws -> ConditionalFetchResponse {
+        let (data, statusCode) = try await fetch(url: url)
+        return ConditionalFetchResponse(data: data, statusCode: statusCode, etag: nil, lastModified: nil)
+    }
+
+    func downloadFile(
+        url: URL,
+        destinationURL: URL,
+        inactivityTimeoutSeconds: TimeInterval,
+        totalTimeoutSeconds: TimeInterval,
+        maxBytes: Int64,
+        onProgress: (@Sendable (_ downloadedBytes: Int64, _ totalBytes: Int64?) -> Void)?
+    ) async throws -> Int {
+        let (data, statusCode) = try await fetch(url: url)
+        guard (200 ... 299).contains(statusCode) else {
+            return statusCode
+        }
+        guard Int64(data.count) <= maxBytes else {
+            throw PolicyError.invalidRemoteFeedURL("Download exceeds maximum allowed size (\(maxBytes) bytes).")
+        }
+        try data.write(to: destinationURL, options: [.atomic])
+        let total = Int64(data.count)
+        onProgress?(total, total)
+        return statusCode
+    }
+}
+
+private final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        guard request.url?.scheme?.lowercased() == "https" else {
+            return nil
+        }
+        return request
+    }
+}
+
+private final class DownloadWatchdogBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastActivityAt: Date
+    private var timedOutReason: String?
+
+    init(now: Date = Date()) {
+        self.lastActivityAt = now
+    }
+
+    func touch(_ now: Date = Date()) {
+        lock.withLock {
+            lastActivityAt = now
+        }
+    }
+
+    func lastActivity() -> Date {
+        lock.withLock { lastActivityAt }
+    }
+
+    func markTimedOut(_ reason: String) {
+        lock.withLock {
+            if timedOutReason == nil {
+                timedOutReason = reason
+            }
+        }
+    }
+
+    func failureReason() -> String? {
+        lock.withLock { timedOutReason }
+    }
 }
 
 /// Default ephemeral `URLSession` fetcher requiring valid HTTPS responses.
 public struct URLSessionRemoteFetcher: RemoteURLFetching {
     private let session: URLSession
+    private let redirectDelegate = HTTPSOnlyRedirectDelegate()
 
     public init(timeoutSeconds: TimeInterval = 20) {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeoutSeconds
         config.timeoutIntervalForResource = max(30, timeoutSeconds * 2)
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.session = URLSession(configuration: config)
+        self.session = URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
     }
 
     public func fetch(url: URL) async throws -> (data: Data, statusCode: Int) {
+        let response = try await fetchConditional(url: url, etag: nil, lastModified: nil)
+        return (response.data, response.statusCode)
+    }
+
+    public func fetchConditional(url: URL, etag: String?, lastModified: String?) async throws -> ConditionalFetchResponse {
         guard url.scheme?.lowercased() == "https" else {
             throw PolicyError.invalidRemoteFeedURL("Refusing non-HTTPS feed URL: \(url.absoluteString)")
         }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("CoreGuard/\(CoreGuardPaths.daemonVersion)", forHTTPHeaderField: "User-Agent")
+        if let etag, !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        if let lastModified, !lastModified.isEmpty {
+            request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
+        }
         let (data, response) = try await session.data(for: request)
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        return (data, code)
+        let http = response as? HTTPURLResponse
+        let code = http?.statusCode ?? 0
+        return ConditionalFetchResponse(
+            data: data,
+            statusCode: code,
+            etag: http?.value(forHTTPHeaderField: "ETag"),
+            lastModified: http?.value(forHTTPHeaderField: "Last-Modified")
+        )
+    }
+
+    public func downloadFile(
+        url: URL,
+        destinationURL: URL,
+        inactivityTimeoutSeconds: TimeInterval,
+        totalTimeoutSeconds: TimeInterval,
+        maxBytes: Int64,
+        onProgress: (@Sendable (_ downloadedBytes: Int64, _ totalBytes: Int64?) -> Void)?
+    ) async throws -> Int {
+        guard url.scheme?.lowercased() == "https" else {
+            throw PolicyError.invalidRemoteFeedURL("Refusing non-HTTPS download URL: \(url.absoluteString)")
+        }
+        let streamConfig = URLSessionConfiguration.ephemeral
+        streamConfig.timeoutIntervalForRequest = max(1, inactivityTimeoutSeconds)
+        streamConfig.timeoutIntervalForResource = max(10, totalTimeoutSeconds)
+        streamConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let streamSession = URLSession(configuration: streamConfig, delegate: redirectDelegate, delegateQueue: nil)
+        defer { streamSession.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = max(1, inactivityTimeoutSeconds)
+        request.setValue("CoreGuard/\(CoreGuardPaths.daemonVersion)", forHTTPHeaderField: "User-Agent")
+
+        let (asyncBytes, response) = try await streamSession.bytes(for: request, delegate: redirectDelegate)
+        let http = response as? HTTPURLResponse
+        let statusCode = http?.statusCode ?? 0
+        guard (200 ... 299).contains(statusCode) else {
+            return statusCode
+        }
+        let expectedTotal: Int64? = response.expectedContentLength > 0 ? response.expectedContentLength : nil
+        if let expectedTotal, expectedTotal > maxBytes {
+            throw PolicyError.invalidRemoteFeedURL("Download Content-Length (\(expectedTotal)) exceeds max limit (\(maxBytes)).")
+        }
+
+        let fm = FileManager.default
+        let tempURL = destinationURL.deletingLastPathComponent()
+            .appendingPathComponent(".part-\(UUID().uuidString)-\(destinationURL.lastPathComponent)", isDirectory: false)
+        _ = fm.createFile(atPath: tempURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        defer { try? fm.removeItem(at: tempURL) }
+
+        let handle = try FileHandle(forWritingTo: tempURL)
+        defer { try? handle.close() }
+
+        let startedAt = Date()
+        let watchdogBox = DownloadWatchdogBox(now: startedAt)
+        let streamTask = Task<Void, Error> {
+            let bufferCapacity = 65_536
+            var chunk = Data()
+            chunk.reserveCapacity(bufferCapacity)
+            var totalDownloaded: Int64 = 0
+
+            for try await byte in asyncBytes {
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+                chunk.append(byte)
+                if chunk.count >= bufferCapacity {
+                    try handle.write(contentsOf: chunk)
+                    totalDownloaded += Int64(chunk.count)
+                    if totalDownloaded > maxBytes {
+                        throw PolicyError.invalidRemoteFeedURL("Download exceeded max limit (\(maxBytes) bytes).")
+                    }
+                    chunk.removeAll(keepingCapacity: true)
+                    watchdogBox.touch()
+                    onProgress?(totalDownloaded, expectedTotal)
+                }
+            }
+            if !chunk.isEmpty {
+                try handle.write(contentsOf: chunk)
+                totalDownloaded += Int64(chunk.count)
+                if totalDownloaded > maxBytes {
+                    throw PolicyError.invalidRemoteFeedURL("Download exceeded max limit (\(maxBytes) bytes).")
+                }
+                watchdogBox.touch()
+                onProgress?(totalDownloaded, expectedTotal)
+            }
+        }
+
+        let watchdogTask = Task<Void, Never> {
+            let pollInterval = Duration.milliseconds(250)
+            while !Task.isCancelled && !streamTask.isCancelled {
+                try? await Task.sleep(for: pollInterval)
+                if Task.isCancelled || streamTask.isCancelled { break }
+                let now = Date()
+                if now.timeIntervalSince(startedAt) >= totalTimeoutSeconds {
+                    watchdogBox.markTimedOut("total download timeout")
+                    streamTask.cancel()
+                    break
+                }
+                if now.timeIntervalSince(watchdogBox.lastActivity()) >= inactivityTimeoutSeconds {
+                    watchdogBox.markTimedOut("read-inactivity timeout")
+                    streamTask.cancel()
+                    break
+                }
+            }
+        }
+        defer { watchdogTask.cancel() }
+
+        do {
+            try await streamTask.value
+        } catch {
+            if watchdogBox.failureReason() != nil {
+                throw URLError(.timedOut)
+            }
+            throw error
+        }
+
+        try handle.close()
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
+        }
+        try fm.moveItem(at: tempURL, to: destinationURL)
+        _ = Darwin.chmod(destinationURL.path, 0o600)
+        return statusCode
     }
 }
 
@@ -43,6 +280,13 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         var lastError: String?
         var consecutiveFailures: Int?
         var nextRetryAfter: Date?
+        var etagByFeed: [String: String]?
+        var lastModifiedByFeed: [String: String]?
+    }
+
+    private enum FeedFetchOutcome {
+        case updated(entries: [String], etag: String?, lastModified: String?)
+        case notModified(etag: String?, lastModified: String?)
     }
 
     private struct RateLimitedError: LocalizedError {
@@ -166,13 +410,32 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         }
 
         let baseURL = policy.baseURL
-        var fetchedResults: [RemoteBlocklistFeed: Result<[String], Error>] = [:]
+        let conditionalHeadersByFeed: [RemoteBlocklistFeed: (etag: String?, lastModified: String?)] = lock.withLock {
+            var map: [RemoteBlocklistFeed: (String?, String?)] = [:]
+            for feed in feedsToFetch {
+                let hasCachedEntries = !(entriesByFeed[feed]?.isEmpty ?? true)
+                if hasCachedEntries {
+                    map[feed] = (
+                        manifest.etagByFeed?[feed.fileName],
+                        manifest.lastModifiedByFeed?[feed.fileName]
+                    )
+                }
+            }
+            return map
+        }
+        var fetchedResults: [RemoteBlocklistFeed: Result<FeedFetchOutcome, Error>] = [:]
         var hitRateLimit = false
 
         for feed in feedsToFetch {
             do {
-                let entries = try await self.fetchFeedEntries(feed, baseURL: baseURL)
-                fetchedResults[feed] = .success(entries)
+                let conditional = conditionalHeadersByFeed[feed]
+                let outcome = try await self.fetchFeedEntries(
+                    feed,
+                    baseURL: baseURL,
+                    etag: conditional?.etag,
+                    lastModified: conditional?.lastModified
+                )
+                fetchedResults[feed] = .success(outcome)
             } catch let rateLimit as RateLimitedError {
                 fetchedResults[feed] = .failure(rateLimit)
                 hitRateLimit = true
@@ -216,7 +479,7 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
     private func finishSync(
         policy: RemoteBlocklistsPolicy,
         feedsToFetch: [RemoteBlocklistFeed],
-        fetchedResults: [RemoteBlocklistFeed: Result<[String], Error>],
+        fetchedResults: [RemoteBlocklistFeed: Result<FeedFetchOutcome, Error>],
         hitRateLimit: Bool,
         baseURL: String,
         at now: Date
@@ -227,14 +490,38 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         let (finalEntries, finalManifest, finishedGeneration) = lock.withLock { () -> ([RemoteBlocklistFeed: [String]], Manifest, UInt64) in
             for feed in feedsToFetch {
                 switch fetchedResults[feed] {
-                case let .success(entries):
+                case let .success(outcome):
                     succeededCount += 1
-                    entriesByFeed[feed] = entries
-                    let fileURL = listsDirectoryURL.appendingPathComponent(feed.fileName, isDirectory: false)
-                    let joined = entries.joined(separator: "\n") + "\n"
-                    if (try? String(contentsOf: fileURL, encoding: .utf8)) != joined {
-                        try? Data(joined.utf8).write(to: fileURL, options: [.atomic])
-                        _ = Darwin.chmod(fileURL.path, 0o600)
+                    switch outcome {
+                    case let .updated(entries, etag, lastModified):
+                        entriesByFeed[feed] = entries
+                        let fileURL = listsDirectoryURL.appendingPathComponent(feed.fileName, isDirectory: false)
+                        let joined = entries.joined(separator: "\n") + "\n"
+                        if (try? String(contentsOf: fileURL, encoding: .utf8)) != joined {
+                            try? Data(joined.utf8).write(to: fileURL, options: [.atomic])
+                            _ = Darwin.chmod(fileURL.path, 0o600)
+                        }
+                        if let etag, !etag.isEmpty {
+                            var map = manifest.etagByFeed ?? [:]
+                            map[feed.fileName] = etag
+                            manifest.etagByFeed = map
+                        }
+                        if let lastModified, !lastModified.isEmpty {
+                            var map = manifest.lastModifiedByFeed ?? [:]
+                            map[feed.fileName] = lastModified
+                            manifest.lastModifiedByFeed = map
+                        }
+                    case let .notModified(etag, lastModified):
+                        if let etag, !etag.isEmpty {
+                            var map = manifest.etagByFeed ?? [:]
+                            map[feed.fileName] = etag
+                            manifest.etagByFeed = map
+                        }
+                        if let lastModified, !lastModified.isEmpty {
+                            var map = manifest.lastModifiedByFeed ?? [:]
+                            map[feed.fileName] = lastModified
+                            manifest.lastModifiedByFeed = map
+                        }
                     }
                 case let .failure(error):
                     errors.append("\(feed.fileName): \(error.localizedDescription)")
@@ -305,7 +592,12 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         return computed
     }
 
-    private func fetchFeedEntries(_ feed: RemoteBlocklistFeed, baseURL: String) async throws -> [String] {
+    private func fetchFeedEntries(
+        _ feed: RemoteBlocklistFeed,
+        baseURL: String,
+        etag: String?,
+        lastModified: String?
+    ) async throws -> FeedFetchOutcome {
         let candidates = feed.candidateURLs(baseURL: baseURL)
         guard !candidates.isEmpty else {
             throw PolicyError.invalidRemoteFeedURL("Invalid HTTPS base URL: \(baseURL)")
@@ -314,14 +606,23 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         var lastFailure: Error = PolicyError.invalidRemoteFeedURL("No valid URL for \(feed.fileName)")
         for url in candidates {
             do {
-                let (data, statusCode) = try await fetcher.fetch(url: url)
+                let response = try await fetcher.fetchConditional(
+                    url: url,
+                    etag: etag,
+                    lastModified: lastModified
+                )
+                let statusCode = response.statusCode
                 if statusCode == 429 {
                     throw RateLimitedError(fileName: feed.fileName)
+                }
+                if statusCode == 304 {
+                    return .notModified(etag: response.etag, lastModified: response.lastModified)
                 }
                 guard (200 ... 299).contains(statusCode) else {
                     lastFailure = PolicyError.invalidRemoteFeedURL("HTTP \(statusCode) for \(feed.fileName)")
                     continue
                 }
+                let data = response.data
                 let headPrefix = String(decoding: data.prefix(256), as: UTF8.self).lowercased()
                 guard !headPrefix.contains("<!doctype html"), !headPrefix.contains("<html") else {
                     lastFailure = PolicyError.invalidRemoteFeedURL("Received HTML page instead of plain-text list for \(feed.fileName)")
@@ -332,7 +633,7 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
                     lastFailure = PolicyError.invalidRemoteFeedURL("Empty feed payload rejected for \(feed.fileName)")
                     continue
                 }
-                return entries
+                return .updated(entries: entries, etag: response.etag, lastModified: response.lastModified)
             } catch let rateLimit as RateLimitedError {
                 throw rateLimit
             } catch {

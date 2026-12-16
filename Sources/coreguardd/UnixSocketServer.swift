@@ -1,4 +1,5 @@
 import CorePolicy
+import CryptoKit
 import Darwin
 import Foundation
 import os
@@ -15,8 +16,8 @@ public protocol SocketClientAuthorizing: Sendable {
     func authorizeClient(fileDescriptor fd: Int32) -> SocketClientAuthResult
 }
 
-/// Authenticates connecting processes via `LOCAL_PEERPID` / `LOCAL_PEERCRED` and `SecCodeCopyGuestWithAttributes`
-/// so arbitrary scripts (`nc`, Python, unsigned helpers) cannot spoof IPC requests on `/var/run/coreguard.sock`.
+/// Authenticates connecting processes via `LOCAL_PEERTOKEN` (`audit_token_t`) and `SecCodeCopyGuestWithAttributes`
+/// so arbitrary scripts (`nc`, Python, unsigned helpers, PID-reuse races) cannot spoof IPC requests on `/var/run/coreguard.sock`.
 public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
     private static let logger = Logger(subsystem: "com.blockerlab.coreguard", category: "ipc-auth")
     private static let allowedSigningIdentifiers: Set<String> = [
@@ -43,15 +44,25 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
     private let selfPID: pid_t
     private let installedAppRecordURL: URL?
     private let daemonTeamID: String?
+    private let daemonLeafCertSHA256: String?
     private let authorizedPeerCache = OSAllocatedUnfairLock<[AuthCacheKey: AuthCacheEntry]>(initialState: [:])
 
     public init(
         selfPID: pid_t = getpid(),
-        installedAppRecordURL: URL? = URL(fileURLWithPath: CoreGuardPaths.installedAppExecutableRecordPath)
+        installedAppRecordURL: URL? = URL(fileURLWithPath: CoreGuardPaths.installedAppExecutableRecordPath),
+        daemonTeamID: String? = nil,
+        daemonLeafCertSHA256: String? = nil
     ) {
         self.selfPID = selfPID
         self.installedAppRecordURL = installedAppRecordURL
-        self.daemonTeamID = Self.inspectRunningPIDCodeSignature(pid: selfPID)?.teamIdentifier
+        if daemonTeamID == nil && daemonLeafCertSHA256 == nil {
+            let sig = Self.inspectRunningPIDCodeSignature(pid: selfPID)
+            self.daemonTeamID = sig?.teamIdentifier
+            self.daemonLeafCertSHA256 = sig?.leafCertificateSHA256Hex
+        } else {
+            self.daemonTeamID = daemonTeamID
+            self.daemonLeafCertSHA256 = daemonLeafCertSHA256
+        }
     }
 
     private static func processStartTime(pid: pid_t) -> (UInt64, UInt64)? {
@@ -95,11 +106,38 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
         return daemonTeam == clientTeam
     }
 
+    /// Fails closed when the daemon lacks a Team ID unless both binaries share the exact same leaf signing certificate SHA-256.
+    public static func isClientAuthorityAuthorized(
+        daemonTeamID: String?,
+        daemonLeafCertSHA256: String?,
+        clientTeamID: String?,
+        clientLeafCertSHA256: String?
+    ) -> Bool {
+        let normalizedDaemonTeam = daemonTeamID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let normalizedDaemonTeam, !normalizedDaemonTeam.isEmpty {
+            return isTeamIdentifierAuthorized(daemonTeamID: normalizedDaemonTeam, clientTeamID: clientTeamID)
+        }
+        guard let daemonLeaf = daemonLeafCertSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !daemonLeaf.isEmpty,
+              let clientLeaf = clientLeafCertSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !clientLeaf.isEmpty
+        else {
+            return false
+        }
+        return daemonLeaf == clientLeaf
+    }
+
     public func authorizeClient(fileDescriptor fd: Int32) -> SocketClientAuthResult {
-        var peerPID: pid_t = -1
-        var pidLen = socklen_t(MemoryLayout<pid_t>.size)
-        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peerPID, &pidLen) == 0, peerPID > 0 else {
-            return .denied("Could not verify connecting PID (LOCAL_PEERPID).")
+        var peerToken = audit_token_t()
+        var tokenLen = socklen_t(MemoryLayout<audit_token_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &peerToken, &tokenLen) == 0,
+              tokenLen == socklen_t(MemoryLayout<audit_token_t>.size)
+        else {
+            return .denied("Could not verify connecting audit token (LOCAL_PEERTOKEN).")
+        }
+        let peerPID = pid_t(bitPattern: peerToken.val.5)
+        guard peerPID > 0 else {
+            return .denied("Invalid connecting PID in audit token.")
         }
 
         if peerPID == selfPID {
@@ -142,28 +180,11 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
             }
         }
 
-        guard let sigInfo = Self.inspectRunningPIDCodeSignature(pid: peerPID) else {
+        guard let sigInfo = Self.inspectRunningAuditTokenCodeSignature(auditToken: peerToken) else {
             return .denied("IPC client PID \(peerPID) lacks a valid code signature.")
         }
 
-        let effectiveSigningID: String?
-        let effectiveTeamID: String?
-        let effectiveCDHashHex: String?
-        var authorizedViaOnDiskRebuild = false
-
-        if sigInfo.isValid {
-            effectiveSigningID = sigInfo.signingIdentifier
-            effectiveTeamID = sigInfo.teamIdentifier
-            effectiveCDHashHex = sigInfo.cdHashHex
-        } else if sigInfo.validityStatus == errSecCSStaticCodeChanged,
-                  let onDiskSig = Self.inspectOnDiskCodeSignature(at: URL(fileURLWithPath: peerPath)),
-                  onDiskSig.isValid
-        {
-            effectiveSigningID = onDiskSig.signingIdentifier
-            effectiveTeamID = onDiskSig.teamIdentifier
-            effectiveCDHashHex = onDiskSig.cdHashHex
-            authorizedViaOnDiskRebuild = true
-        } else {
+        guard sigInfo.isValid else {
             if sigInfo.validityStatus == errSecCSStaticCodeChanged {
                 return .denied(
                     "CoreGuardApp on disk was updated while PID \(peerPID) was already running. Quit (Cmd+Q) and reopen CoreGuardApp."
@@ -177,12 +198,22 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
             return .denied("IPC client PID \(peerPID) lacks a valid code signature (\(sigInfo.validityStatus)).")
         }
 
+        let effectiveSigningID = sigInfo.signingIdentifier
+        let effectiveTeamID = sigInfo.teamIdentifier
+        let effectiveCDHashHex = sigInfo.cdHashHex
+        let effectiveLeafCertSHA256 = sigInfo.leafCertificateSHA256Hex
+
         guard let signingID = effectiveSigningID, Self.allowedSigningIdentifiers.contains(signingID) else {
             return .denied("Unexpected signing identifier '\(effectiveSigningID ?? "<none>")' for PID \(peerPID).")
         }
 
-        guard Self.isTeamIdentifierAuthorized(daemonTeamID: daemonTeamID, clientTeamID: effectiveTeamID) else {
-            return .denied("IPC client Team ID does not match installed coreguardd signature.")
+        guard Self.isClientAuthorityAuthorized(
+            daemonTeamID: daemonTeamID,
+            daemonLeafCertSHA256: daemonLeafCertSHA256,
+            clientTeamID: effectiveTeamID,
+            clientLeafCertSHA256: effectiveLeafCertSHA256
+        ) else {
+            return .denied("IPC client signing authority does not match installed coreguardd signature.")
         }
 
         if let recordURL = installedAppRecordURL,
@@ -192,11 +223,14 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
             if !recordedPath.isEmpty {
                 let pathMatches = peerPath == recordedPath
                 if FileManager.default.isExecutableFile(atPath: recordedPath) {
-                    let recordedSig = AppBundleInspector.inspectCodeSignature(at: URL(fileURLWithPath: recordedPath))
+                    let recordedSig = AppBundleInspector.inspectCodeSignature(
+                        at: URL(fileURLWithPath: recordedPath),
+                        pinnedLocalCertSHA256: daemonLeafCertSHA256
+                    )
                     let cdHashMatches = recordedSig.isValid
                         && recordedSig.cdHashHex != nil
                         && recordedSig.cdHashHex == effectiveCDHashHex
-                    guard pathMatches || cdHashMatches else {
+                    guard pathMatches && cdHashMatches else {
                         return .denied("Client executable '\(peerPath)' does not match installed CoreGuardApp.")
                     }
                 } else if !pathMatches {
@@ -213,9 +247,7 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
             }
         }
 
-        if authorizedViaOnDiskRebuild {
-            Self.logger.notice("Authorizing updated on-disk CoreGuardApp for transition PID \(peerPID)")
-        } else if let cacheKey, let binaryStamp {
+        if let cacheKey, let binaryStamp {
             let entry = AuthCacheEntry(
                 expiresAt: now.addingTimeInterval(Self.authCacheTTLSeconds),
                 fileInode: binaryStamp.inode,
@@ -233,33 +265,32 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
         return .authorized(peerPID)
     }
 
-    private static func inspectOnDiskCodeSignature(at url: URL) -> (isValid: Bool, signingIdentifier: String?, teamIdentifier: String?, cdHashHex: String?)? {
-        var staticCode: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess,
-              let staticCode
-        else {
-            return nil
-        }
+    private typealias RunningSignatureInfo = (
+        isValid: Bool,
+        validityStatus: OSStatus,
+        signingIdentifier: String?,
+        teamIdentifier: String?,
+        cdHashHex: String?,
+        leafCertificateSHA256Hex: String?
+    )
 
-        let validity = SecStaticCodeCheckValidity(staticCode, [], nil)
-        var infoCF: CFDictionary?
-        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
-              let dict = (infoCF as NSDictionary?) as? [String: Any]
-        else {
-            return (validity == errSecSuccess, nil, nil, nil)
-        }
-
-        let signingID = dict[kSecCodeInfoIdentifier as String] as? String
-        let teamID = dict[kSecCodeInfoTeamIdentifier as String] as? String
-        let cdHashData = dict[kSecCodeInfoUnique as String] as? Data
-        let cdHashHex = cdHashData?.map { String(format: "%02x", $0) }.joined()
-        return (validity == errSecSuccess, signingID, teamID, cdHashHex)
+    private static func inspectRunningAuditTokenCodeSignature(auditToken: audit_token_t) -> RunningSignatureInfo? {
+        var tokenCopy = auditToken
+        let tokenData = Data(bytes: &tokenCopy, count: MemoryLayout<audit_token_t>.size)
+        let attributes: [String: Any] = [
+            kSecGuestAttributeAudit as String: tokenData,
+        ]
+        return inspectGuestCodeSignature(attributes: attributes)
     }
 
-    private static func inspectRunningPIDCodeSignature(pid: pid_t) -> (isValid: Bool, validityStatus: OSStatus, signingIdentifier: String?, teamIdentifier: String?, cdHashHex: String?)? {
+    private static func inspectRunningPIDCodeSignature(pid: pid_t) -> RunningSignatureInfo? {
         let attributes: [String: Any] = [
             kSecGuestAttributePid as String: NSNumber(value: pid),
         ]
+        return inspectGuestCodeSignature(attributes: attributes)
+    }
+
+    private static func inspectGuestCodeSignature(attributes: [String: Any]) -> RunningSignatureInfo? {
         var guestCode: SecCode?
         guard SecCodeCopyGuestWithAttributes(nil, attributes as CFDictionary, [], &guestCode) == errSecSuccess,
               let guestCode
@@ -272,21 +303,28 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
         guard SecCodeCopyStaticCode(guestCode, [], &staticCode) == errSecSuccess,
               let staticCode
         else {
-            return (validity == errSecSuccess, validity, nil, nil, nil)
+            return (validity == errSecSuccess, validity, nil, nil, nil, nil)
         }
 
         var infoCF: CFDictionary?
         guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
               let dict = (infoCF as NSDictionary?) as? [String: Any]
         else {
-            return (validity == errSecSuccess, validity, nil, nil, nil)
+            return (validity == errSecSuccess, validity, nil, nil, nil, nil)
         }
 
         let signingID = dict[kSecCodeInfoIdentifier as String] as? String
         let teamID = dict[kSecCodeInfoTeamIdentifier as String] as? String
         let cdHashData = dict[kSecCodeInfoUnique as String] as? Data
         let cdHashHex = cdHashData?.map { String(format: "%02x", $0) }.joined()
-        return (validity == errSecSuccess, validity, signingID, teamID, cdHashHex)
+        var leafCertSHA256: String?
+        if let certs = dict[kSecCodeInfoCertificates as String] as? [SecCertificate],
+           let leafCert = certs.first
+        {
+            let certData = SecCertificateCopyData(leafCert) as Data
+            leafCertSHA256 = SHA256.hash(data: certData).map { String(format: "%02x", $0) }.joined()
+        }
+        return (validity == errSecSuccess, validity, signingID, teamID, cdHashHex, leafCertSHA256)
     }
 }
 
@@ -303,6 +341,7 @@ public final class UnixSocketServer: @unchecked Sendable {
         qos: .userInitiated,
         attributes: .concurrent
     )
+    private let activeClientSemaphore = DispatchSemaphore(value: 32)
     private let lock = NSLock()
     private var serverFD: Int32 = -1
     private var wakeReadFD: Int32 = -1
@@ -456,17 +495,25 @@ public final class UnixSocketServer: @unchecked Sendable {
                 return
             }
 
+            if activeClientSemaphore.wait(timeout: .now() + .milliseconds(250)) != .success {
+                Self.logger.warning("IPC concurrency limit (32) reached; dropping excess client connection.")
+                Darwin.close(clientFD)
+                continue
+            }
+
             UnixSocketFraming.disableSigPipe(on: clientFD)
             UnixSocketFraming.setTimeouts(on: clientFD, seconds: 10)
             let actor = stateActor
             let authorizer = clientAuthorizer
             let ioQueue = clientIOQueue
+            let semaphore = activeClientSemaphore
             ioQueue.async {
                 Self.handleClientSyncIO(
                     fd: clientFD,
                     stateActor: actor,
                     authorizer: authorizer,
-                    ioQueue: ioQueue
+                    ioQueue: ioQueue,
+                    semaphore: semaphore
                 )
             }
         }
@@ -476,7 +523,8 @@ public final class UnixSocketServer: @unchecked Sendable {
         fd: Int32,
         stateActor: DaemonStateActor,
         authorizer: any SocketClientAuthorizing,
-        ioQueue: DispatchQueue
+        ioQueue: DispatchQueue,
+        semaphore: DispatchSemaphore
     ) {
         if case let .denied(reason) = authorizer.authorizeClient(fileDescriptor: fd) {
             Self.logger.warning("Rejected unauthorized IPC connection: \(reason, privacy: .public)")
@@ -490,6 +538,7 @@ public final class UnixSocketServer: @unchecked Sendable {
             }
             Darwin.shutdown(fd, SHUT_WR)
             Darwin.close(fd)
+            semaphore.signal()
             return
         }
 
@@ -503,13 +552,17 @@ public final class UnixSocketServer: @unchecked Sendable {
                 try? UnixSocketFraming.writeFrame(encoded, to: fd)
             }
             Darwin.close(fd)
+            semaphore.signal()
             return
         }
 
         Task(priority: .userInitiated) {
             let response = await stateActor.handle(request)
             ioQueue.async {
-                defer { Darwin.close(fd) }
+                defer {
+                    Darwin.close(fd)
+                    semaphore.signal()
+                }
                 do {
                     let responseData = try CoreGuardCodec.makeEncoder().encode(response)
                     try UnixSocketFraming.writeFrame(responseData, to: fd)

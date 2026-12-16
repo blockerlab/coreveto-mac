@@ -9,6 +9,7 @@ public struct BrowserPolicyWriter: Sendable {
         public let plistFileName: String
         public let incognitoPolicyKey: String
         public let isEdge: Bool
+        public var isBrave: Bool { domainIdentifier == "com.brave.Browser" }
     }
 
     private struct ExtensionMapping: Sendable {
@@ -157,16 +158,18 @@ public struct BrowserPolicyWriter: Sendable {
         lockImmutable: Bool = false
     ) throws {
         let managed = config.browserHardening.managedBrowsersEnabled
+        let structuralDNSOrProxyActive = config.dns.enforcementEnabled
+            || config.dns.blockQUICAndDoHBypassIPs
+            || config.shields.blockVPNAndProxyAppsWhenLocked
+        let shouldEnforceChromium = managed || structuralDNSOrProxyActive
+        let shouldEnforceFirefox = managed || structuralDNSOrProxyActive
 
-        try FileManager.default.createDirectory(
-            at: env.managedPreferencesDirectory,
-            withIntermediateDirectories: true
-        )
+        try SafeFileOps.ensureDirectoryNoFollow(path: env.managedPreferencesDirectory.path, mode: 0o755)
 
         var anyChromiumChanged = false
         for target in Self.chromiumTargets {
             let plistURL = env.managedPreferencesDirectory.appendingPathComponent(target.plistFileName, isDirectory: false)
-            if managed {
+            if shouldEnforceChromium {
                 let dict = buildChromiumPolicyDictionary(
                     target: target,
                     config: config,
@@ -204,26 +207,37 @@ public struct BrowserPolicyWriter: Sendable {
             _ = try? runner.run(executable: "/usr/bin/killall", arguments: ["-HUP", "cfprefsd"])
         }
 
+        let distributionDir = env.firefoxPoliciesURL.deletingLastPathComponent()
         let firefoxBundleExists = FileManager.default.fileExists(atPath: env.firefoxAppBundleURL.path)
-        if managed && (firefoxBundleExists || writeFirefoxIfMissingBundle) {
+        if shouldEnforceFirefox && (firefoxBundleExists || writeFirefoxIfMissingBundle) {
             let policiesObject = buildFirefoxPoliciesJSON(config: config, remoteBundle: remoteBundle)
-            let data = try JSONSerialization.data(
-                withJSONObject: policiesObject,
-                options: [.prettyPrinted, .sortedKeys]
-            )
-            try FileManager.default.createDirectory(
-                at: env.firefoxPoliciesURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try writeIfChanged(data: data, to: env.firefoxPoliciesURL, permissions: 0o644, unlockImmutable: true)
-            if lockImmutable {
-                try? fileFlags.setSystemImmutable(true, at: env.firefoxPoliciesURL)
-            } else {
+            let policiesMap = (policiesObject["policies"] as? [String: Any]) ?? [:]
+            if policiesMap.isEmpty {
+                try? fileFlags.setSystemImmutable(false, at: distributionDir)
                 try? fileFlags.setSystemImmutable(false, at: env.firefoxPoliciesURL)
+                _ = try? removeIfExists(env.firefoxPoliciesURL)
+            } else {
+                let data = try JSONSerialization.data(
+                    withJSONObject: policiesObject,
+                    options: [.prettyPrinted, .sortedKeys]
+                )
+                try? fileFlags.setSystemImmutable(false, at: distributionDir)
+                try SafeFileOps.ensureDirectoryNoFollow(path: distributionDir.path, mode: 0o755)
+                try writeIfChanged(data: data, to: env.firefoxPoliciesURL, permissions: 0o644, unlockImmutable: true)
+                if lockImmutable {
+                    try? fileFlags.setSystemImmutable(true, at: env.firefoxPoliciesURL)
+                    try? fileFlags.setSystemImmutable(true, at: distributionDir)
+                } else {
+                    try? fileFlags.setSystemImmutable(false, at: env.firefoxPoliciesURL)
+                    try? fileFlags.setSystemImmutable(false, at: distributionDir)
+                }
             }
-        } else if FileManager.default.fileExists(atPath: env.firefoxPoliciesURL.path) {
+        } else {
+            try? fileFlags.setSystemImmutable(false, at: distributionDir)
             try? fileFlags.setSystemImmutable(false, at: env.firefoxPoliciesURL)
-            try removeIfExists(env.firefoxPoliciesURL)
+            if FileManager.default.fileExists(atPath: env.firefoxPoliciesURL.path) {
+                try removeIfExists(env.firefoxPoliciesURL)
+            }
         }
     }
 
@@ -240,6 +254,8 @@ public struct BrowserPolicyWriter: Sendable {
         if anyChromiumRemoved && (notifyPreferencesDaemon || env.requiresRootForSystemPaths) {
             _ = try? runner.run(executable: "/usr/bin/killall", arguments: ["-HUP", "cfprefsd"])
         }
+        let distributionDir = env.firefoxPoliciesURL.deletingLastPathComponent()
+        try? fileFlags.setSystemImmutable(false, at: distributionDir)
         try? fileFlags.setSystemImmutable(false, at: env.firefoxPoliciesURL)
         try removeIfExists(env.firefoxPoliciesURL)
     }
@@ -251,34 +267,18 @@ public struct BrowserPolicyWriter: Sendable {
         scope: ChromiumPolicyScope = .all
     ) -> [String: Any] {
         var policy: [String: Any] = [:]
+        let managed = config.browserHardening.managedBrowsersEnabled
 
         if scope == .staticStructuralLocks || scope == .all {
-            if config.browserHardening.disableIncognito {
-                policy[target.incognitoPolicyKey] = 1
+            if config.dns.blockQUICAndDoHBypassIPs || config.dns.enforcementEnabled {
+                policy["QuicAllowed"] = false
+                policy["EncryptedClientHelloEnabled"] = false
             }
-            if config.browserHardening.disableHistoryDeletion {
-                policy["AllowDeletingBrowserHistory"] = false
+            if config.dns.enforcementEnabled {
+                policy["BuiltInDnsClientEnabled"] = false
             }
-            if config.browserHardening.disableGuestAndProfileCreation {
-                policy["BrowserGuestModeEnabled"] = false
-                policy["BrowserAddPersonEnabled"] = false
-            }
-            if config.browserHardening.disableDeveloperTools {
-                policy["DeveloperToolsAvailability"] = 2
-            }
-            if config.browserHardening.textOnlyNoImagesMode {
-                policy["DefaultImagesSetting"] = 2
-            }
-            if config.webFilter.safeSearchEnforced {
-                policy["ForceGoogleSafeSearch"] = true
-                if target.isEdge {
-                    policy["ForceBingSafeSearch"] = 2
-                }
-            }
-            if config.browserHardening.youtubeMode == .strict || config.browserHardening.strictYouTubeRestrict {
-                policy["ForceYouTubeRestrict"] = 2
-            } else if config.browserHardening.youtubeMode == .moderate {
-                policy["ForceYouTubeRestrict"] = 1
+            if managed || config.dns.enforcementEnabled || config.shields.blockVPNAndProxyAppsWhenLocked {
+                policy["ProxyMode"] = config.shields.blockVPNAndProxyAppsWhenLocked ? "direct" : "system"
             }
             if config.browserHardening.forceBrowserDoH && config.dns.enforcementEnabled {
                 policy["DnsOverHttpsMode"] = "secure"
@@ -286,9 +286,57 @@ public struct BrowserPolicyWriter: Sendable {
             } else if config.dns.enforcementEnabled {
                 policy["DnsOverHttpsMode"] = "off"
             }
+            if target.isBrave && (managed || config.shields.blockVPNAndProxyAppsWhenLocked) {
+                policy["TorDisabled"] = true
+                policy["BraveVPNDisabled"] = 1
+                policy["BraveAIChatEnabled"] = false
+            }
+
+            if managed {
+                if config.browserHardening.disableIncognito {
+                    policy[target.incognitoPolicyKey] = 1
+                }
+                if config.browserHardening.disableHistoryDeletion {
+                    policy["AllowDeletingBrowserHistory"] = false
+                }
+                if config.browserHardening.disableGuestAndProfileCreation {
+                    policy["BrowserGuestModeEnabled"] = false
+                    policy["BrowserAddPersonEnabled"] = false
+                }
+                if config.browserHardening.disableDeveloperTools {
+                    policy["DeveloperToolsAvailability"] = 2
+                }
+                if config.browserHardening.disableDeveloperTools || config.browserHardening.blockInternalBrowserEscapeRoutes {
+                    policy["RemoteDebuggingAllowed"] = false
+                }
+                if config.browserHardening.textOnlyNoImagesMode {
+                    policy["DefaultImagesSetting"] = 2
+                }
+                if config.browserHardening.blockUnapprovedExtensions {
+                    policy["ExtensionDeveloperModeSettings"] = 1
+                    policy["BlockExternalExtensions"] = true
+                }
+                if config.browserHardening.blockInstallerDownloads {
+                    policy["DownloadRestrictions"] = 1
+                }
+                if target.isEdge && config.browserHardening.blockInternalBrowserEscapeRoutes {
+                    policy["HubsSidebarEnabled"] = false
+                }
+                if config.webFilter.safeSearchEnforced {
+                    policy["ForceGoogleSafeSearch"] = true
+                    if target.isEdge {
+                        policy["ForceBingSafeSearch"] = 2
+                    }
+                }
+                if config.browserHardening.youtubeMode == .strict || config.browserHardening.strictYouTubeRestrict {
+                    policy["ForceYouTubeRestrict"] = 2
+                } else if config.browserHardening.youtubeMode == .moderate {
+                    policy["ForceYouTubeRestrict"] = 1
+                }
+            }
         }
 
-        if scope == .dynamicLiveRules || scope == .all {
+        if managed && (scope == .dynamicLiveRules || scope == .all) {
             if config.browserHardening.textOnlyNoImagesMode, !config.dns.allowedDomains.isEmpty {
                 policy["ImagesAllowedForUrls"] = config.dns.allowedDomains.sorted().map { "https://\($0)" }
             }
@@ -465,56 +513,93 @@ public struct BrowserPolicyWriter: Sendable {
     ) -> [String: Any] {
         var policies: [String: Any] = [:]
         var preferences: [String: Any] = [:]
+        let managed = config.browserHardening.managedBrowsersEnabled
 
-        if config.browserHardening.disableIncognito {
-            policies["DisablePrivateBrowsing"] = true
+        if managed || config.dns.enforcementEnabled || config.shields.blockVPNAndProxyAppsWhenLocked {
+            policies["Proxy"] = [
+                "Mode": config.shields.blockVPNAndProxyAppsWhenLocked ? "none" : "system",
+                "Locked": true,
+            ]
         }
-        if config.browserHardening.disableHistoryDeletion {
-            policies["DisableForgetButton"] = true
-            preferences["privacy.sanitize.sanitizeOnShutdown"] = [
+        if config.dns.blockQUICAndDoHBypassIPs || config.dns.enforcementEnabled {
+            preferences["network.http.http3.enable"] = [
                 "Value": false,
                 "Status": "locked",
             ]
-            preferences["places.history.enabled"] = [
-                "Value": true,
+            preferences["network.dns.echconfig.enabled"] = [
+                "Value": false,
                 "Status": "locked",
             ]
-        }
-        if config.browserHardening.disableGuestAndProfileCreation {
-            policies["DisableProfileImport"] = true
-            policies["DisableFirefoxAccounts"] = true
-        }
-        if config.browserHardening.disableDeveloperTools {
-            policies["DisableDeveloperTools"] = true
-        }
-        if config.browserHardening.textOnlyNoImagesMode {
-            preferences["permissions.default.image"] = [
-                "Value": 2,
-                "Status": "locked",
-            ]
-        }
-        if !preferences.isEmpty {
-            policies["Preferences"] = preferences
         }
         if config.browserHardening.forceBrowserDoH && config.dns.enforcementEnabled {
             policies["DNSOverHTTPS"] = [
                 "Enabled": true,
                 "ProviderURL": config.dns.provider.serverURL,
+                "Fallback": false,
                 "Locked": true,
             ]
         } else if config.dns.enforcementEnabled {
             policies["DNSOverHTTPS"] = [
                 "Enabled": false,
+                "Fallback": false,
                 "Locked": true,
             ]
         }
 
-        var extensionSettings = resolveFirefoxExtensionSettings(extensions: config.browserHardening.forceExtensions)
-        if config.browserHardening.blockUnapprovedExtensions {
-            extensionSettings["*"] = ["installation_mode": "blocked"]
+        if managed {
+            if config.browserHardening.disableIncognito {
+                policies["DisablePrivateBrowsing"] = true
+            }
+            if config.browserHardening.disableHistoryDeletion {
+                policies["DisableForgetButton"] = true
+                preferences["privacy.sanitize.sanitizeOnShutdown"] = [
+                    "Value": false,
+                    "Status": "locked",
+                ]
+                preferences["places.history.enabled"] = [
+                    "Value": true,
+                    "Status": "locked",
+                ]
+            }
+            if config.browserHardening.disableGuestAndProfileCreation {
+                policies["DisableProfileImport"] = true
+                policies["DisableFirefoxAccounts"] = true
+            }
+            if config.browserHardening.disableDeveloperTools {
+                policies["DisableDeveloperTools"] = true
+            }
+            if config.browserHardening.blockInternalBrowserEscapeRoutes {
+                policies["DisableSafeMode"] = true
+                policies["DisableProfileRefresh"] = true
+                policies["BlockAboutConfig"] = true
+                policies["BlockAboutProfiles"] = true
+                policies["BlockAboutSupport"] = true
+                policies["BlockAboutAddons"] = true
+            } else if config.browserHardening.blockUnapprovedExtensions {
+                policies["BlockAboutAddons"] = true
+            }
+            if config.browserHardening.textOnlyNoImagesMode {
+                preferences["permissions.default.image"] = [
+                    "Value": 2,
+                    "Status": "locked",
+                ]
+            }
+
+            var extensionSettings = resolveFirefoxExtensionSettings(extensions: config.browserHardening.forceExtensions)
+            if config.browserHardening.blockUnapprovedExtensions {
+                extensionSettings["*"] = ["installation_mode": "blocked"]
+            }
+            if !extensionSettings.isEmpty {
+                policies["ExtensionSettings"] = extensionSettings
+            }
         }
-        if !extensionSettings.isEmpty {
-            policies["ExtensionSettings"] = extensionSettings
+
+        if !preferences.isEmpty {
+            policies["Preferences"] = preferences
+        }
+
+        guard managed else {
+            return ["policies": policies]
         }
 
         let toFirefoxPattern: (String) -> String = { raw in
@@ -543,9 +628,6 @@ public struct BrowserPolicyWriter: Sendable {
             }
         }
 
-        if config.browserHardening.blockInternalBrowserEscapeRoutes {
-            appendUnique(["about:addons", "about:config", "about:networking", "about:policies", "about:profiles", "about:support"], into: &patterns, seen: &seen)
-        }
         if config.browserHardening.blockInstallerDownloads {
             appendUnique(["*://*/*.dmg*", "*://*/*.pkg*"], into: &patterns, seen: &seen)
         }
@@ -683,22 +765,23 @@ public struct BrowserPolicyWriter: Sendable {
 
     @discardableResult
     private func writeIfChanged(data: Data, to url: URL, permissions: mode_t, unlockImmutable: Bool = false) throws -> Bool {
-        if let existing = try? Data(contentsOf: url), existing == data {
-            return false
+        if FileManager.default.fileExists(atPath: url.path) {
+            try SafeFileOps.validateNoSymlinks(atPath: url.path)
+            if let existing = try? Data(contentsOf: url), existing == data {
+                return false
+            }
         }
         if unlockImmutable {
             try? fileFlags.setSystemImmutable(false, at: url)
         }
-        try data.write(to: url, options: [.atomic])
-        _ = Darwin.chmod(url.path, permissions)
+        try SafeFileOps.writeFileAtomicNoFollow(data: data, to: url, mode: permissions)
         return true
     }
 
     @discardableResult
     private func removeIfExists(_ url: URL) throws -> Bool {
         if FileManager.default.fileExists(atPath: url.path) {
-            try FileManager.default.removeItem(at: url)
-            return true
+            return try SafeFileOps.removeFileNoFollow(at: url)
         }
         return false
     }

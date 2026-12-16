@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// Parsed semantic version (`major.minor.patch`) used for monotonic anti-downgrade upgrade checks.
@@ -57,6 +58,7 @@ public struct ReleaseManifest: Codable, Equatable, Sendable {
     public let daemonBinarySHA256: String
     public let publishedAtISO8601: String
     public let gitlabProject: String
+    public let bundleFileHashes: [String: String]?
 
     public init(
         version: String,
@@ -64,7 +66,8 @@ public struct ReleaseManifest: Codable, Equatable, Sendable {
         appBinarySHA256: String,
         daemonBinarySHA256: String,
         publishedAtISO8601: String,
-        gitlabProject: String
+        gitlabProject: String,
+        bundleFileHashes: [String: String]? = nil
     ) {
         self.version = version
         self.buildNumber = buildNumber
@@ -72,6 +75,7 @@ public struct ReleaseManifest: Codable, Equatable, Sendable {
         self.daemonBinarySHA256 = daemonBinarySHA256
         self.publishedAtISO8601 = publishedAtISO8601
         self.gitlabProject = gitlabProject
+        self.bundleFileHashes = bundleFileHashes
     }
 }
 
@@ -230,6 +234,13 @@ public enum ReleaseSignatureVerifier {
 
         let appBinaryURL = appBundleURL.appendingPathComponent("Contents/MacOS/CoreGuardApp", isDirectory: false)
         let daemonBinaryURL = appBundleURL.appendingPathComponent("Contents/Helpers/coreguardd", isDirectory: false)
+        let infoPlistURL = appBundleURL.appendingPathComponent("Contents/Info.plist", isDirectory: false)
+
+        try ensureRegularNonSymlinkFile(at: appBinaryURL, component: "CoreGuardApp")
+        try ensureRegularNonSymlinkFile(at: daemonBinaryURL, component: "coreguardd")
+        if FileManager.default.fileExists(atPath: infoPlistURL.path) {
+            try ensureRegularNonSymlinkFile(at: infoPlistURL, component: "Contents/Info.plist")
+        }
 
         let actualAppHex = try sha256Hex(ofFileAt: appBinaryURL)
         guard actualAppHex.lowercased() == manifest.appBinarySHA256.lowercased() else {
@@ -241,6 +252,30 @@ public enum ReleaseSignatureVerifier {
             throw ReleaseSignatureError.binaryHashMismatch(component: "coreguardd")
         }
 
+        if let extraHashes = manifest.bundleFileHashes {
+            for (relPath, expectedHex) in extraHashes {
+                guard !relPath.isEmpty,
+                      !relPath.hasPrefix("/"),
+                      !relPath.split(separator: "/").contains("..")
+                else {
+                    throw ReleaseSignatureError.binaryHashMismatch(component: relPath)
+                }
+                let fileURL = appBundleURL.appendingPathComponent(relPath, isDirectory: false)
+                try ensureRegularNonSymlinkFile(at: fileURL, component: relPath)
+                let actualHex = try sha256Hex(ofFileAt: fileURL)
+                guard actualHex.lowercased() == expectedHex.lowercased() else {
+                    throw ReleaseSignatureError.binaryHashMismatch(component: relPath)
+                }
+            }
+        }
+
         return manifest
+    }
+
+    private static func ensureRegularNonSymlinkFile(at url: URL, component: String) throws {
+        var st = Darwin.stat()
+        guard Darwin.lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw ReleaseSignatureError.binaryHashMismatch(component: component)
+        }
     }
 }

@@ -73,11 +73,13 @@ public actor EnforcementCoordinator {
     private let fileFlags: any FileFlagControlling
     private let captivePortalChecker: any CaptivePortalChecking
     private let profileInspector: any InstalledProfileChecking
+    private let processController: any ProcessControlling
     private let processEnforcer: ProcessEnforcer
     private let commandRunner: any CommandExecuting
     private let writeFirefoxIfMissingBundle: Bool
     private let effectiveUIDProvider: @Sendable () -> uid_t
     private let consoleUserProvider: @Sendable () -> ConsoleUserSession?
+    private let localDNSProxy: LocalDNSProxyServer?
 
     private struct FileStatStamp: Equatable {
         let dev: Int32
@@ -114,6 +116,7 @@ public actor EnforcementCoordinator {
         let dynamicDoHBypassIPs: [String]
         let lockImmutable: Bool
         let scopeActiveDoHToSystemResolver: Bool
+        let blockVPNTunnelPorts: Bool
     }
 
     private struct NetworkSetupCacheKey: Equatable {
@@ -215,12 +218,14 @@ public actor EnforcementCoordinator {
         selfPID: pid_t = getpid(),
         processGracePeriod: TimeInterval = 2.0,
         writeFirefoxIfMissingBundle: Bool = false,
+        localDNSProxy: LocalDNSProxyServer? = nil,
         effectiveUIDProvider: @escaping @Sendable () -> uid_t = { Darwin.geteuid() },
         consoleUserProvider: @escaping @Sendable () -> ConsoleUserSession? = { ConsoleSessionInspector.activeConsoleUser() }
     ) {
         self.environment = environment
         self.commandRunner = runner
         self.mobileConfig = MobileConfigGenerator()
+        self.localDNSProxy = localDNSProxy
         let flags = fileFlags ?? DarwinFileFlagController(requiresRoot: environment.requiresRootForSystemPaths)
         self.fileFlags = flags
         let ownership = ownershipController ?? DarwinPOSIXOwnershipController(requiresRoot: environment.requiresRootForSystemPaths)
@@ -239,6 +244,7 @@ public actor EnforcementCoordinator {
         )
         self.captivePortalChecker = captivePortalChecker
         self.profileInspector = profileInspector ?? SystemProfileInspector(runner: runner)
+        self.processController = processController
         self.processEnforcer = ProcessEnforcer(
             controller: processController,
             selfPID: selfPID,
@@ -262,6 +268,7 @@ public actor EnforcementCoordinator {
         settingsGuardContext: SettingsExtensionGuardContext = SettingsExtensionGuardContext(),
         installedProfilesOverride: Set<String>? = nil,
         forceProtectorReapply: Bool = false,
+        demoteTier6ToAudit: Bool = false,
         at now: Date = Date()
     ) async -> EnforcementReport {
         let hasPrivileges = !environment.requiresRootForSystemPaths || effectiveUIDProvider() == 0
@@ -386,13 +393,15 @@ public actor EnforcementCoordinator {
         let pfShouldEnforce = (config.dns.pfPortBlockEnabled || config.dns.firewallMode != .standard || scheduleBlackout)
             && !inCaptiveGrace
         let scopeActiveDoH = config.dns.enforcementEnabled && !config.browserHardening.forceBrowserDoH
+        let blockVPNPorts = config.shields.blockVPNAndProxyAppsWhenLocked && config.hasActiveRestrictions
         let pfKey = PFCacheKey(
             active: pfShouldEnforce,
             dnsPolicy: config.dns,
             scheduleActiveBlackout: scheduleBlackout,
             dynamicDoHBypassIPs: dynamicDoHBypassIPs,
             lockImmutable: lockImmutableFiles,
-            scopeActiveDoHToSystemResolver: scopeActiveDoH
+            scopeActiveDoHToSystemResolver: scopeActiveDoH,
+            blockVPNTunnelPorts: blockVPNPorts
         )
         let currentPFAnchorStamp = Self.fileStatStamp(at: environment.pfAnchorURL)
         let currentPFConfStamp = Self.fileStatStamp(at: environment.pfConfURL)
@@ -421,6 +430,7 @@ public actor EnforcementCoordinator {
                     dynamicDoHBypassIPs: dynamicDoHBypassIPs,
                     lockImmutable: lockImmutableFiles,
                     scopeActiveDoHToSystemResolver: scopeActiveDoH,
+                    blockVPNTunnelPorts: blockVPNPorts,
                     skipReloadIfUnchangedAndEnabled: skipReloadIfUnchangedAndEnabled,
                     in: environment
                 )
@@ -442,9 +452,38 @@ public actor EnforcementCoordinator {
         }
 
         let dnsActive = config.dns.enforcementEnabled && !inCaptiveGrace
+        var effectiveDNSAddresses = config.dns.provider.serverAddresses
+        if let localDNSProxy {
+            if dnsActive {
+                let pf = pfAnchor
+                let envCopy = environment
+                localDNSProxy.updatePolicy(
+                    configuration: config,
+                    remoteBundle: remoteBundle,
+                    captivePortalGraceActive: inCaptiveGrace,
+                    scheduleActiveBlackout: scheduleBlackout,
+                    onAllowlistIPsResolved: { ips in
+                        pf.addAllowlistIPs(ips, in: envCopy)
+                    }
+                )
+                if !localDNSProxy.isRunning {
+                    do {
+                        try localDNSProxy.start()
+                    } catch {
+                        Self.logger.warning("Local DoH proxy failed to bind loopback port 53; falling back to direct provider IPs: \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+                if localDNSProxy.isRunning && localDNSProxy.boundPort == 53 {
+                    effectiveDNSAddresses = localDNSProxy.hasIPv6Listener ? ["127.0.0.1", "::1"] : ["127.0.0.1"]
+                }
+            } else if localDNSProxy.isRunning {
+                localDNSProxy.stop()
+            }
+        }
+
         let nsKey = NetworkSetupCacheKey(
             enforcing: dnsActive,
-            serverAddresses: config.dns.provider.serverAddresses
+            serverAddresses: effectiveDNSAddresses
         )
         let currentIfFingerprint = (dnsActive && environment.requiresRootForSystemPaths)
             ? NetworkStateProbe.currentInterfaceFingerprint()
@@ -456,13 +495,14 @@ public actor EnforcementCoordinator {
             && lastNetworkInterfaceFingerprint == currentIfFingerprint
             && lastNetworkSetupSyncUptime.map { (uptimeNow - $0) < 120.0 } == true
             && environment.requiresRootForSystemPaths
-            && NetworkStateProbe.currentGlobalDNSServers() == config.dns.provider.serverAddresses
+            && NetworkStateProbe.currentGlobalDNSServers() == effectiveDNSAddresses
         if !canSkipNetworkSetup {
             do {
                 dnsPreviouslyManaged = try networkSetup.sync(
                     enforcing: dnsActive,
                     provider: config.dns.provider,
-                    previouslyManaged: dnsPreviouslyManaged
+                    previouslyManaged: dnsPreviouslyManaged,
+                    overrideServerAddresses: effectiveDNSAddresses
                 )
                 if dnsActive {
                     lastNetworkSetupCacheKey = nsKey
@@ -676,6 +716,7 @@ public actor EnforcementCoordinator {
             with: config,
             remoteBundle: remoteBundle,
             settingsGuardContext: settingsGuardContext,
+            demoteTier6ToAudit: demoteTier6ToAudit,
             at: now
         )
 
@@ -781,12 +822,17 @@ public actor EnforcementCoordinator {
         )
     }
 
+    public func currentRunningProcesses() -> [RunningProcessInfo] {
+        processController.listRunningProcesses()
+    }
+
     @discardableResult
     public func enforceProcesses(
         with config: PolicyConfiguration,
         remoteBundle: RemoteBlocklistBundle = .empty,
         uninstallAuthorized: Bool,
         settingsGuardContext: SettingsExtensionGuardContext = SettingsExtensionGuardContext(),
+        demoteTier6ToAudit: Bool = false,
         at now: Date = Date()
     ) -> ProcessEnforcementOutcome {
         guard !uninstallAuthorized else {
@@ -800,6 +846,7 @@ public actor EnforcementCoordinator {
             with: config,
             remoteBundle: remoteBundle,
             settingsGuardContext: settingsGuardContext,
+            demoteTier6ToAudit: demoteTier6ToAudit,
             at: now
         )
     }
@@ -833,6 +880,7 @@ public actor EnforcementCoordinator {
         var adminPrivilegeSync = AdminPrivilegeSyncResult.empty
         var resourceProtectorSync = ResourceProtectorSyncResult.empty
         if hasPrivileges {
+            localDNSProxy?.stop()
             adminPrivilegeSync = adminPrivilegeManager.restoreUsers(trackedDemotedUsers)
             let restored = await resourceProtector.teardownAll(trackedOwnerships: trackedResourceOwnerships)
             resourceProtectorSync = ResourceProtectorSyncResult(restoredPaths: restored)

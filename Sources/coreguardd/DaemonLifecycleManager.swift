@@ -28,30 +28,24 @@ public struct DarwinFileFlagController: FileFlagControlling {
         guard !requiresRoot || Darwin.geteuid() == 0 else {
             return
         }
-
-        var fileStat = stat()
-        guard lstat(url.path, &fileStat) == 0 else {
-            if errno == ENOENT {
-                return
+        do {
+            try SafeFileOps.setSystemImmutableNoFollow(
+                immutable,
+                at: url,
+                useSystemFlag: requiresRoot && Darwin.geteuid() == 0
+            )
+        } catch let safeErr as SafeFileOps.SafeFileError {
+            switch safeErr {
+            case .symlinkDetected:
+                throw EnforcementError.validationFailed(safeErr.localizedDescription)
+            case let .posixError(_, _, code):
+                if !immutable && code == ENOENT {
+                    return
+                }
+                throw SocketTransportError.syscallFailed("fchflags(\(url.path))", errno: code)
+            case .invalidPath:
+                throw EnforcementError.validationFailed(safeErr.localizedDescription)
             }
-            throw SocketTransportError.syscallFailed("lstat(\(url.path))", errno: errno)
-        }
-        // Never mutate chflags through a symbolic link target.
-        if (fileStat.st_mode & S_IFMT) == S_IFLNK {
-            return
-        }
-
-        let currentFlags = fileStat.st_flags
-        let targetFlags: UInt32 = immutable
-            ? (currentFlags | UInt32(SF_IMMUTABLE))
-            : (currentFlags & ~UInt32(SF_IMMUTABLE))
-
-        if targetFlags == currentFlags {
-            return
-        }
-
-        guard Darwin.chflags(url.path, targetFlags) == 0 else {
-            throw SocketTransportError.syscallFailed("chflags(\(url.path))", errno: errno)
         }
     }
 }
@@ -333,6 +327,7 @@ public struct DaemonLifecycleManager: Sendable {
     public func install(
         from sourceExecutableURL: URL,
         verifiedReleaseManifest: ReleaseManifest? = nil,
+        expectedDaemonBinarySHA256: String? = nil,
         skipSelfBootout: Bool = false
     ) throws {
         guard FileManager.default.isExecutableFile(atPath: sourceExecutableURL.path) else {
@@ -341,7 +336,8 @@ public struct DaemonLifecycleManager: Sendable {
 
         try verifyUpgradeAllowedIfLocked(
             sourceExecutableURL: sourceExecutableURL,
-            verifiedReleaseManifest: verifiedReleaseManifest
+            verifiedReleaseManifest: verifiedReleaseManifest,
+            expectedDaemonBinarySHA256: expectedDaemonBinarySHA256
         )
 
         if !skipSelfBootout && environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
@@ -427,6 +423,13 @@ public struct DaemonLifecycleManager: Sendable {
         }
         if FileManager.default.fileExists(atPath: environment.localSignerPasswordURL.path) {
             try? fileFlags.setSystemImmutable(true, at: environment.localSignerPasswordURL)
+        }
+        if environment.requiresRootForOwnershipAndFlags,
+           Darwin.geteuid() == 0,
+           let installedAppBundle = Self.resolveAppBundleURL(fromDaemonSource: sourceExecutableURL)
+        {
+            setRootOwnershipIfApplicable(at: installedAppBundle)
+            Self.setCoreGuardAppBundleImmutable(true, at: installedAppBundle, using: fileFlags)
         }
         try fileFlags.setSystemImmutable(true, at: environment.enforcementEnvironment.sudoersDropInURL)
 
@@ -641,9 +644,33 @@ public struct DaemonLifecycleManager: Sendable {
         publicKeyBase64: String = ReleaseSignatureVerifier.officialPublicKeyBase64,
         skipSelfBootout: Bool = false
     ) throws -> ReleaseManifest {
+        let fm = FileManager.default
+        try fm.createDirectory(
+            at: environment.stateDirectoryURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        _ = Darwin.chmod(environment.stateDirectoryURL.path, 0o700)
+        setRootOwnershipIfApplicable(at: environment.stateDirectoryURL)
+
+        // Copy incoming bundle & signature into a root-owned 0o700 staging directory under stateDirectoryURL
+        // BEFORE running Ed25519 + SHA-256 verification or local re-signing (eliminates /Applications & TOCTOU races).
+        let privateStageRoot = environment.stateDirectoryURL
+            .appendingPathComponent("update-staging-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: privateStageRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        _ = Darwin.chmod(privateStageRoot.path, 0o700)
+        setRootOwnershipIfApplicable(at: privateStageRoot)
+        defer { try? fm.removeItem(at: privateStageRoot) }
+
+        let privateStagedApp = privateStageRoot.appendingPathComponent("CoreGuardApp.app", isDirectory: true)
+        let privateStagedSig = privateStageRoot.appendingPathComponent("ReleaseSignature.json", isDirectory: false)
+        try fm.copyItem(at: stagedAppBundleURL, to: privateStagedApp)
+        try fm.copyItem(at: signatureFileURL, to: privateStagedSig)
+
+        try Self.validateBundleHasNoEscapingSymlinks(at: privateStagedApp)
         let manifest = try ReleaseSignatureVerifier.verifyBundle(
-            at: stagedAppBundleURL,
-            signatureFileURL: signatureFileURL,
+            at: privateStagedApp,
+            signatureFileURL: privateStagedSig,
             minimumVersion: currentVersion,
             publicKeyBase64: publicKeyBase64
         )
@@ -656,7 +683,6 @@ public struct DaemonLifecycleManager: Sendable {
             )
         }
 
-        let fm = FileManager.default
         Self.setCoreGuardAppBundleImmutable(false, at: targetAppBundleURL, using: fileFlags)
         if let existingAppURL = Self.resolveInstalledAppBundleURL(fromRecordURL: environment.installedAppRecordURL),
            existingAppURL.standardizedFileURL != targetAppBundleURL.standardizedFileURL
@@ -672,28 +698,26 @@ public struct DaemonLifecycleManager: Sendable {
 
         let targetParent = targetAppBundleURL.deletingLastPathComponent()
         try fm.createDirectory(at: targetParent, withIntermediateDirectories: true)
-
-        let stagingURL = targetParent.appendingPathComponent(".\(targetAppBundleURL.lastPathComponent).staging.\(UUID().uuidString)", isDirectory: true)
         let previousURL = targetParent.appendingPathComponent(".\(targetAppBundleURL.lastPathComponent).previous.\(UUID().uuidString)", isDirectory: true)
-        defer { try? fm.removeItem(at: stagingURL) }
 
         let hadExistingTarget = fm.fileExists(atPath: targetAppBundleURL.path)
         let previousAppSignature: AppBundleInspector.CodeSignatureDetails? = hadExistingTarget
             ? AppBundleInspector.inspectCodeSignatureDetails(at: targetAppBundleURL)
             : nil
 
-        try fm.copyItem(at: stagedAppBundleURL, to: stagingURL)
         if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
-            // Fall back cleanly to the Ed25519-verified Hardened-Runtime bundle if local TCC keychain signing fails.
-            _ = try? makeLocalMachineSigner().signAppBundleIfAdHoc(at: stagingURL)
+            // Sign inside private 0o700 root staging where non-root processes cannot race bundle contents.
+            _ = try? makeLocalMachineSigner().signAppBundleIfAdHoc(at: privateStagedApp)
         }
-        let newAppSignature = AppBundleInspector.inspectCodeSignatureDetails(at: stagingURL)
+        let newAppSignature = AppBundleInspector.inspectCodeSignatureDetails(at: privateStagedApp)
+        let stagedDaemonURL = privateStagedApp.appendingPathComponent("Contents/Helpers/coreguardd", isDirectory: false)
+        let postSignDaemonSHA256 = try ReleaseSignatureVerifier.sha256Hex(ofFileAt: stagedDaemonURL)
 
         if hadExistingTarget {
             try fm.moveItem(at: targetAppBundleURL, to: previousURL)
         }
         do {
-            try fm.moveItem(at: stagingURL, to: targetAppBundleURL)
+            try fm.moveItem(at: privateStagedApp, to: targetAppBundleURL)
             if hadExistingTarget, fm.fileExists(atPath: previousURL.path) {
                 try? fm.removeItem(at: previousURL)
             }
@@ -704,21 +728,46 @@ public struct DaemonLifecycleManager: Sendable {
             throw error
         }
 
-        if environment.requiresRootForOwnershipAndFlags,
-           Darwin.geteuid() == 0,
-           let previousAppSignature,
-           previousAppSignature.requiresTCCResetOnUpgrade(to: newAppSignature)
-        {
-            _ = try? runner.run(
-                executable: Self.tccutilExecutable,
-                arguments: ["reset", "Accessibility", "com.blockerlab.coreguard.app"]
-            )
-            Self.logger.notice("Reset stale Accessibility TCC entry because CoreGuard signing identity changed during upgrade.")
+        if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
+            setRootOwnershipIfApplicable(at: targetAppBundleURL)
+            if let previousAppSignature, previousAppSignature.requiresTCCResetOnUpgrade(to: newAppSignature) {
+                _ = try? runner.run(
+                    executable: Self.tccutilExecutable,
+                    arguments: ["reset", "Accessibility", "com.blockerlab.coreguard.app"]
+                )
+                Self.logger.notice("Reset stale Accessibility TCC entry because CoreGuard signing identity changed during upgrade.")
+            }
         }
 
         let updatedDaemonURL = targetAppBundleURL.appendingPathComponent("Contents/Helpers/coreguardd", isDirectory: false)
-        try install(from: updatedDaemonURL, verifiedReleaseManifest: manifest, skipSelfBootout: skipSelfBootout)
+        try install(
+            from: updatedDaemonURL,
+            verifiedReleaseManifest: manifest,
+            expectedDaemonBinarySHA256: postSignDaemonSHA256,
+            skipSelfBootout: skipSelfBootout
+        )
         return manifest
+    }
+
+    private static func validateBundleHasNoEscapingSymlinks(at bundleRoot: URL) throws {
+        let resolvedRoot = bundleRoot.resolvingSymlinksInPath().path
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: bundleRoot,
+            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            options: []
+        ) else {
+            return
+        }
+        for case let itemURL as URL in enumerator {
+            let values = try? itemURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+            if values?.isSymbolicLink == true {
+                let targetPath = itemURL.resolvingSymlinksInPath().path
+                if targetPath != resolvedRoot && !targetPath.hasPrefix(resolvedRoot + "/") {
+                    throw EnforcementError.validationFailed("Refused update bundle with escaping symlink at \(itemURL.path)")
+                }
+            }
+        }
     }
 
     /// Blocks overwriting an actively locked `coreguardd` installation with an unsigned, ad-hoc-modified,
@@ -726,9 +775,17 @@ public struct DaemonLifecycleManager: Sendable {
     /// or the incoming bundle carries a valid monotonic Ed25519 official release signature.
     private func verifyUpgradeAllowedIfLocked(
         sourceExecutableURL: URL,
-        verifiedReleaseManifest: ReleaseManifest? = nil
+        verifiedReleaseManifest: ReleaseManifest? = nil,
+        expectedDaemonBinarySHA256: String? = nil
     ) throws {
-        if verifiedReleaseManifest != nil {
+        if let manifest = verifiedReleaseManifest {
+            let expectedHex = (expectedDaemonBinarySHA256 ?? manifest.daemonBinarySHA256).lowercased()
+            let actualHex = try ReleaseSignatureVerifier.sha256Hex(ofFileAt: sourceExecutableURL).lowercased()
+            guard actualHex == expectedHex else {
+                throw EnforcementError.validationFailed(
+                    "Refused verified upgrade: installed daemon binary digest mismatch."
+                )
+            }
             return
         }
         let fm = FileManager.default
@@ -736,9 +793,21 @@ public struct DaemonLifecycleManager: Sendable {
             return
         }
         let stateFileURL = environment.stateDirectoryURL.appendingPathComponent("state.json", isDirectory: false)
-        guard let stateData = try? Data(contentsOf: stateFileURL),
-              let engine = try? CoreGuardCodec.makeDecoder().decode(PolicyEngine.self, from: stateData),
-              engine.configuration.shields.daemonProtectionEnabled,
+        guard fm.fileExists(atPath: stateFileURL.path) else {
+            return
+        }
+        let stateData: Data
+        let engine: PolicyEngine
+        do {
+            stateData = try Data(contentsOf: stateFileURL)
+            engine = try CoreGuardCodec.makeDecoder().decode(PolicyEngine.self, from: stateData)
+        } catch {
+            // Fail closed when state.json exists but cannot be read/decoded.
+            throw EnforcementError.validationFailed(
+                "Refused daemon overwrite: existing CoreGuard state.json could not be verified (\(error.localizedDescription))."
+            )
+        }
+        guard engine.configuration.shields.daemonProtectionEnabled,
               engine.configuration.hasActiveRestrictions,
               !engine.isUninstallAuthorized
         else {
@@ -746,12 +815,14 @@ public struct DaemonLifecycleManager: Sendable {
         }
 
         let installedSig = AppBundleInspector.inspectCodeSignatureDetails(at: environment.daemonBinaryURL)
-        guard installedSig.isValid else {
-            return
+        guard installedSig.isCryptographicallyIntact else {
+            throw EnforcementError.validationFailed(
+                "Refused daemon overwrite while CoreGuard shields are locked: active daemon signature could not be verified."
+            )
         }
 
         let incomingSig = AppBundleInspector.inspectCodeSignatureDetails(at: sourceExecutableURL)
-        guard incomingSig.isValid else {
+        guard incomingSig.isCryptographicallyIntact else {
             throw EnforcementError.validationFailed(
                 "Refused daemon overwrite while CoreGuard shields are locked: incoming binary lacks a valid code signature."
             )

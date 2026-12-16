@@ -45,6 +45,25 @@ public final class SettingsInputInterceptor {
             }
             return state.hasCustomNonSettingsRules
         }
+
+        public static func shouldInspectFrontmostApp(
+            app: NSRunningApplication?,
+            state: GuardState
+        ) -> Bool {
+            guard state.isEnabled else { return false }
+            if let app, AppProcessTrustInspector.isVerifiedSelfOrCompanionApp(app) {
+                return false
+            }
+            if let app,
+               AppProcessTrustInspector.isVerifiedAppleSystemApp(
+                   app,
+                   expectedSigningIdentifier: "com.apple.systempreferences"
+               )
+            {
+                return true
+            }
+            return state.hasCustomNonSettingsRules
+        }
     }
 
     private final class TapStorage: @unchecked Sendable {
@@ -190,17 +209,23 @@ public final class SettingsInputInterceptor {
             return true
         }
 
-        let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let frontApp = NSWorkspace.shared.frontmostApplication
         let isMouseEvent = (type == .leftMouseDown || type == .rightMouseDown)
         let mouseTargetIsSystemSettings = isMouseEvent && state.isEnabled && ContentKeywordScanner.isQuartzLocationInsideSystemSettings(event.location)
         let shouldInspect = mouseTargetIsSystemSettings
-            || GuardState.shouldInspectFrontmostApp(bundleIdentifier: frontBundleID, state: state)
+            || GuardState.shouldInspectFrontmostApp(app: frontApp, state: state)
         guard shouldInspect else {
             swallowedCurrentMousePress = false
             return true
         }
 
-        let isSystemSettings = mouseTargetIsSystemSettings || frontBundleID?.lowercased() == "com.apple.systempreferences"
+        let isVerifiedSystemSettingsFrontmost = frontApp.map {
+            AppProcessTrustInspector.isVerifiedAppleSystemApp(
+                $0,
+                expectedSigningIdentifier: "com.apple.systempreferences"
+            )
+        } ?? false
+        let isSystemSettings = mouseTargetIsSystemSettings || isVerifiedSystemSettingsFrontmost
 
         switch type {
         case .leftMouseDown, .rightMouseDown:

@@ -1,0 +1,159 @@
+import CorePolicy
+import Foundation
+import Testing
+
+private func buildDNSWireQuery(qname: String, qtype: UInt16, txID: UInt16 = 0x1234) -> Data {
+    var data = Data()
+    data.append(UInt8(txID >> 8))
+    data.append(UInt8(txID & 0xFF))
+    data.append(0x01) // RD=1
+    data.append(0x00)
+    data.append(0x00); data.append(0x01) // QDCOUNT=1
+    data.append(0x00); data.append(0x00) // ANCOUNT=0
+    data.append(0x00); data.append(0x00) // NSCOUNT=0
+    data.append(0x00); data.append(0x00) // ARCOUNT=0
+    for label in qname.split(separator: ".") {
+        let utf8 = Array(label.utf8)
+        data.append(UInt8(utf8.count))
+        data.append(contentsOf: utf8)
+    }
+    data.append(0x00)
+    data.append(UInt8(qtype >> 8))
+    data.append(UInt8(qtype & 0xFF))
+    data.append(0x00); data.append(0x01) // QCLASS=IN
+    return data
+}
+
+@Suite("Batch M2: DNS Wire Codec, Filter Engine, & Boot Circuit Breaker Policy State")
+struct BatchM2PolicyAndDNSTests {
+    @Test("DNSWireCodec parses queries, builds CNAME+A responses, and guards compression pointer loops")
+    func wireCodecRoundTripAndLoopGuard() throws {
+        let queryPacket = buildDNSWireQuery(qname: "www.example.com", qtype: DNSRecordType.a, txID: 0xABCD)
+        let parsed = try #require(DNSWireCodec.parseQuery(queryPacket))
+        #expect(parsed.transactionID == 0xABCD)
+        #expect(parsed.qname == "www.example.com")
+        #expect(parsed.qtype == DNSRecordType.a)
+
+        let built = DNSWireCodec.buildCnameAndAddressResponse(
+            for: parsed,
+            cnameTarget: "forcesafesearch.google.com",
+            ipv4s: ["216.239.38.120"],
+            ipv6s: [],
+            ttl: 300
+        )
+        #expect(DNSWireCodec.extractCnameTargets(built) == ["forcesafesearch.google.com"])
+        #expect(DNSWireCodec.extractAnswerIPAddresses(built).ipv4s == ["216.239.38.120"])
+        #expect(DNSWireCodec.extractMinimumAnswerTTL(built) == 300)
+
+        let rewrittenQuery = DNSWireCodec.rewriteTransactionID(queryPacket, to: 0xBEEF)
+        let reparsed = try #require(DNSWireCodec.parseQuery(rewrittenQuery))
+        #expect(reparsed.transactionID == 0xBEEF)
+        let rewrittenResponse = DNSWireCodec.rewriteTransactionID(built, to: 0xBEEF)
+        #expect(rewrittenResponse[0] == 0xBE && rewrittenResponse[1] == 0xEF)
+
+        // Malformed self-referential pointer loop inside ANCOUNT=1 must not crash or loop infinitely.
+        var evil = Data(queryPacket)
+        evil[6] = 0x00; evil[7] = 0x01 // ANCOUNT=1
+        evil.append(contentsOf: [0xC0, UInt8(queryPacket.count & 0xFF)]) // Pointer to itself
+        evil.append(contentsOf: [0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x02, 0xC0, UInt8(queryPacket.count & 0xFF)])
+        let cnames = DNSWireCodec.extractCnameTargets(evil)
+        #expect(cnames.isEmpty)
+    }
+
+    @Test("DNSFilterEngine enforces HTTPS/SVCB stripping, SafeSearch non-A/AAAA preservation, CNAME chasing, and Unrestricted YouTube override")
+    func filterEngineRulesAndOverrides() {
+        var config = PolicyConfiguration.default
+        config.dns.enforcementEnabled = true
+        config.dns.firewallMode = .allowlistOnly
+        config.dns.provider = .cleanBrowsingFamily
+        config.dns.allowedDomains = ["allowed.example"]
+        config.webFilter.allowedWebPatterns = ["allowed.example"]
+        config.webFilter.blockedDomains = ["explicit-bad.example"]
+        config.browserHardening.youtubeMode = .unrestricted
+        config.webFilter.safeSearchEnforced = true
+
+        let engine = DNSFilterEngine(
+            configuration: config,
+            remoteBundle: RemoteBlocklistBundle(
+                revisionID: "test",
+                highPriorityDomains: [],
+                domains: ["remote-bad.example", "cdn-bypass.unrelated.net"],
+                keywords: [],
+                urlSubstrings: [],
+                unmanagedBrowserTokens: []
+            )
+        )
+
+        // 1. HTTPS / SVCB stripped cleanly on any blocked or filtered policy.
+        #expect(engine.evaluate(qname: "allowed.example", qtype: DNSRecordType.https).kind == .returnNodata)
+        #expect(engine.evaluate(qname: "allowed.example", qtype: DNSRecordType.svcb).kind == .returnNodata)
+
+        // 2. Non-allowlisted domain is blocked in AllowlistOnly without captive grace, but captive probe passes during captive grace.
+        #expect(engine.evaluate(qname: "captive.apple.com", qtype: DNSRecordType.a).kind == .blockSinkhole)
+        let captiveGraceEngine = DNSFilterEngine(configuration: config, remoteBundle: .empty, captivePortalGraceActive: true)
+        #expect(captiveGraceEngine.evaluate(qname: "captive.apple.com", qtype: DNSRecordType.a).kind == .forwardUpstream)
+
+        // 3. DoH canary domain blocked.
+        #expect(engine.evaluate(qname: "use-application-dns.net", qtype: DNSRecordType.a).kind == .blockSinkhole)
+
+        // 4. SafeSearch rewrites A/AAAA/CNAME on google.com, but preserves non-address types like MX/TXT.
+        config.dns.firewallMode = .standard
+        let safeEngine = DNSFilterEngine(configuration: config, remoteBundle: .empty)
+        let safeDecision = safeEngine.evaluate(qname: "www.google.com", qtype: DNSRecordType.a)
+        #expect(safeDecision.kind == .rewriteSafeSearchCname)
+        #expect(safeDecision.cnameTarget == "forcesafesearch.google.com")
+        #expect(safeEngine.evaluate(qname: "www.google.com", qtype: DNSRecordType.mx).kind == .forwardUpstream)
+        #expect(safeEngine.evaluate(qname: "www.google.com", qtype: DNSRecordType.txt).kind == .forwardUpstream)
+
+        // 5. AllowlistOnly CNAME chasing blocks CNAME cloaking targeting blocked domains while permitting unblocked CDN CNAMEs.
+        #expect(engine.evaluate(qname: "allowed.example", qtype: DNSRecordType.a).kind == .forwardUpstream)
+        #expect(engine.evaluateCnameTarget("cdn-bypass.unrelated.net").kind == .blockSinkhole)
+        #expect(engine.evaluateCnameTarget("d1234.cloudfront.net").kind == .forwardUpstream)
+        #expect(engine.evaluateCnameTarget("edge.allowed.example").kind == .forwardUpstream)
+
+        // 6. Unrestricted YouTube provider override respects non-forcing providers and switches forcing providers.
+        let cbOverride = SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: .cleanBrowsingFamily)
+        #expect(cbOverride?.url.contains("adult-filter") == true)
+        let cdOverride = SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: .controlDFamily)
+        #expect(cdOverride?.url.contains("/p2") == true)
+        #expect(SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: .cloudflareFamily) == nil)
+    }
+
+    @Test("BootHealthCircuitBreakerState and AppUpdateStatus preserve backward-compatible decoding and clean lifecycle")
+    func bootBreakerPolicyAndBackwardCompatDecoding() throws {
+        var engine = PolicyEngine()
+        let base = Date(timeIntervalSince1970: 1_750_000_000)
+
+        engine.recordDaemonBootStart(at: base)
+        engine.recordDaemonBootStart(at: base.addingTimeInterval(60))
+        engine.recordDaemonBootStart(at: base.addingTimeInterval(120))
+        #expect(engine.bootCircuitBreaker.recentDaemonBootTimestamps.count == 3)
+
+        // Confirming healthy boot clears counter before tripping.
+        #expect(engine.confirmHealthyBoot() == true)
+        #expect(engine.bootCircuitBreaker.recentDaemonBootTimestamps.isEmpty)
+
+        // Tripping records audit entry and manual re-arm restores clean state.
+        engine.tripBootCircuitBreaker(reason: "Test crash loop", at: base.addingTimeInterval(200))
+        #expect(engine.bootCircuitBreaker.isTripped == true)
+        #expect(engine.bootCircuitBreaker.tripReason == "Test crash loop")
+
+        engine.rearmBootCircuitBreaker(at: base.addingTimeInterval(250))
+        #expect(engine.bootCircuitBreaker.isTripped == false)
+        #expect(engine.bootCircuitBreaker.tripReason == nil)
+
+        // Old AppUpdateStatus JSON without progress fields decodes cleanly.
+        let legacyUpdateJSON = """
+        {
+          "currentVersion": "1.2.0",
+          "latestVersion": "1.3.0",
+          "updateAvailable": true,
+          "checkedAt": "2026-01-01T00:00:00Z"
+        }
+        """
+        let decodedUpdate = try CoreGuardCodec.makeDecoder().decode(AppUpdateStatus.self, from: Data(legacyUpdateJSON.utf8))
+        #expect(decodedUpdate.isBusy == false)
+        #expect(decodedUpdate.state == "Idle")
+        #expect(decodedUpdate.downloadedBytes == nil)
+    }
+}

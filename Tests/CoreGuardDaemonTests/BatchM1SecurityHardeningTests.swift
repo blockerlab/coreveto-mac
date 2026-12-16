@@ -1,0 +1,449 @@
+import CorePolicy
+import CryptoKit
+import Darwin
+import Foundation
+import Testing
+@testable import coreguardd
+
+private final class M1MockProcessController: ProcessControlling, @unchecked Sendable {
+    private let lock = NSLock()
+    var processes: [RunningProcessInfo] = []
+    var signals: [(signal: Int32, pid: pid_t, expectedStartSec: UInt64?, expectedStartUsec: UInt64?)] = []
+
+    func listRunningProcesses() -> [RunningProcessInfo] {
+        lock.withLock { processes }
+    }
+
+    @discardableResult
+    func sendSignal(_ signal: Int32, to pid: pid_t) -> Bool {
+        sendSignal(signal, to: pid, expectedStartSec: nil, expectedStartUsec: nil)
+    }
+
+    @discardableResult
+    func sendSignal(
+        _ signal: Int32,
+        to pid: pid_t,
+        expectedStartSec: UInt64?,
+        expectedStartUsec: UInt64?
+    ) -> Bool {
+        lock.withLock {
+            signals.append((signal, pid, expectedStartSec, expectedStartUsec))
+        }
+        return true
+    }
+}
+
+@Suite("Batch M1: Daemon Security & Anti-Bypass Hardening")
+struct BatchM1SecurityHardeningTests {
+    private static func makeTempDir(prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @Test("AppBundleInspector separates valid Apple/DevID vs pinned local vs untrusted/ad-hoc in 4-state status")
+    func fourStateSignatureStatusAndPinning() throws {
+        let root = try Self.makeTempDir(prefix: "cg-m1-sig")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let binURL = root.appendingPathComponent("adhoc-helper")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: binURL)
+        let runner = ProcessCommandRunner()
+        #expect((try runner.run(executable: "/usr/bin/codesign", arguments: ["--force", "--sign", "-", binURL.path])).exitCode == 0)
+
+        let details = AppBundleInspector.inspectCodeSignatureDetails(at: binURL)
+        #expect(details.isCryptographicallyIntact == true)
+        #expect(details.isAdHocSignature == true)
+        #expect(details.status == .unsignedOrUntrusted)
+        #expect(details.isValid == false)
+        #expect(details.trustOrigin == .untrusted)
+
+        // Unsigned binary -> unsignedOrUntrusted & not intact
+        let rawBin = root.appendingPathComponent("unsigned-tool")
+        try Data("#!/bin/sh\necho hi\n".utf8).write(to: rawBin)
+        let rawDetails = AppBundleInspector.inspectCodeSignatureDetails(at: rawBin)
+        #expect(rawDetails.status == .unsignedOrUntrusted)
+        #expect(rawDetails.isCryptographicallyIntact == false)
+
+        // Non-existent path -> indeterminateIoError (never triggers false-positive kill)
+        let missing = AppBundleInspector.inspectCodeSignatureDetails(at: root.appendingPathComponent("does-not-exist"))
+        #expect(missing.status == .indeterminateIoError)
+
+        // Real signed Apple system binary -> validTrusted + .applePlatform
+        let appleDetails = AppBundleInspector.inspectCodeSignatureDetails(at: URL(fileURLWithPath: "/usr/bin/true"))
+        #expect(appleDetails.status == .validTrusted)
+        #expect(appleDetails.isValid == true)
+        #expect(appleDetails.trustOrigin == .applePlatform)
+
+        // /usr/local/ and CommandLineTools must NOT qualify as trusted OS system binary locations
+        #expect(AppBundleInspector.isSystemLocation("/usr/local/bin/evil") == false)
+        #expect(AppBundleInspector.isSystemLocation("/Library/Developer/CommandLineTools/usr/bin/git") == false)
+        #expect(AppBundleInspector.isSystemLocation("/usr/bin/true") == true)
+    }
+
+    @Test("ProcessEnforcer removes fuzzy/tilde backdoors, requires .applePlatform for Safari, blocks /usr/local & tampered binaries, and uses ProcessInstanceKey")
+    func processEnforcerAntiBypassAndPidReuse() {
+        var config = PolicyConfiguration.recommendedHardened
+        config.appBlocker.alwaysBlockedAppIdentifiers = ["com.example.blocked"]
+        config.appBlocker.newAppGuardMode = .delayBeforeLaunch
+
+        let controller = M1MockProcessController()
+        let enforcer = ProcessEnforcer(controller: controller, gracePeriod: 0, tamperGracePeriod: 0)
+
+        // 1. Fake tilde path claiming CoreGuardApp.app without trusted authority MUST NOT evade blocking
+        let tildeSpoof = RunningProcessInfo(
+            pid: 5001,
+            startSec: 100,
+            startUsec: 1,
+            executablePath: "/Users/attacker/Applications/CoreGuardApp.app/Contents/MacOS/CoreGuardApp",
+            bundleIdentifier: "com.example.blocked",
+            signingIdentifier: "com.blockerlab.coreguard.app",
+            hasValidCodeSignature: false,
+            codeSignatureStatus: .unsignedOrUntrusted,
+            trustOrigin: .untrusted
+        )
+        // 2. Spoof claiming com.apple.Safari without .applePlatform is treated as untrusted / blocked
+        let fakeSafari = RunningProcessInfo(
+            pid: 5002,
+            startSec: 100,
+            startUsec: 2,
+            executablePath: "/Applications/FakeSafari.app/Contents/MacOS/Safari",
+            bundleIdentifier: "com.apple.Safari",
+            signingIdentifier: "com.apple.Safari",
+            hasValidCodeSignature: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .developerID(teamID: "EVILTEAM01")
+        )
+        // 3. Transient .indeterminateIoError must never trigger a kill
+        let ioErrorProc = RunningProcessInfo(
+            pid: 5003,
+            startSec: 100,
+            startUsec: 3,
+            executablePath: "/Applications/Legit.app/Contents/MacOS/Legit",
+            bundleIdentifier: "com.example.Legit",
+            hasValidCodeSignature: false,
+            codeSignatureStatus: .indeterminateIoError,
+            trustOrigin: .untrusted
+        )
+        // 4. Standalone Mach-O binary in /usr/local/bin triggers New App Guard
+        let standalone = RunningProcessInfo(
+            pid: 5004,
+            startSec: 100,
+            startUsec: 4,
+            executablePath: "/usr/local/bin/rogue-proxy",
+            hasValidCodeSignature: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .developerID(teamID: "ROGUE12345")
+        )
+
+        controller.processes = [tildeSpoof, fakeSafari, ioErrorProc, standalone]
+        let outcome = enforcer.enforce(with: config, at: Date())
+        let killed = Set(outcome.sentSIGTERM).union(outcome.sentSIGKILL)
+        #expect(killed.contains(5001))
+        #expect(killed.contains(5002))
+        #expect(!killed.contains(5003))
+        #expect(killed.contains(5004))
+
+        // 5. PID reuse check: different startSec/startUsec must NOT inherit prior grace expiry
+        let graceController = M1MockProcessController()
+        let graceEnforcer = ProcessEnforcer(controller: graceController, gracePeriod: 3.0, tamperGracePeriod: 3.0)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        graceController.processes = [
+            RunningProcessInfo(
+                pid: 6001,
+                startSec: 111,
+                startUsec: 1,
+                executablePath: "/Applications/Blocked.app/Contents/MacOS/Blocked",
+                bundleIdentifier: "com.example.blocked",
+                hasValidCodeSignature: true,
+                codeSignatureStatus: .validTrusted,
+                trustOrigin: .developerID(teamID: "TEAM000001")
+            ),
+        ]
+        _ = graceEnforcer.enforce(with: config, at: t0)
+
+        // New process reuses PID 6001 with startSec=222 at t0+4s -> starts fresh SIGTERM grace (NO immediate SIGKILL)
+        graceController.processes = [
+            RunningProcessInfo(
+                pid: 6001,
+                startSec: 222,
+                startUsec: 9,
+                executablePath: "/Applications/Blocked.app/Contents/MacOS/Blocked",
+                bundleIdentifier: "com.example.blocked",
+                hasValidCodeSignature: true,
+                codeSignatureStatus: .validTrusted,
+                trustOrigin: .developerID(teamID: "TEAM000001")
+            ),
+        ]
+        let reuseOutcome = graceEnforcer.enforce(with: config, at: t0.addingTimeInterval(4.0))
+        #expect(reuseOutcome.sentSIGTERM.contains(6001))
+        #expect(reuseOutcome.sentSIGKILL.isEmpty)
+
+        // Subsequent poll at t0+8s completes fresh 3s grace and passes startSec=222 to SIGKILL
+        let finalOutcome = graceEnforcer.enforce(with: config, at: t0.addingTimeInterval(8.0))
+        #expect(finalOutcome.sentSIGKILL.contains(6001))
+        #expect(graceController.signals.last?.expectedStartSec == 222)
+    }
+
+    @Test("BrowserLaunchFlagGuard, DYLD injection check, and KERN_PROCARGS2 parser block bypass attempts while sparing verified child helpers")
+    func browserLaunchFlagAndDyldGuard() {
+        let config = PolicyConfiguration.recommendedHardened
+
+        // Top-level Chromium launch with --proxy-server is blocked
+        let proxyHit = BrowserLaunchFlagGuard.evaluate(
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            bundleIdentifier: "com.google.Chrome",
+            signingIdentifier: "com.google.Chrome",
+            args: ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "--proxy-server=socks5://127.0.0.1:9050"],
+            parentExecutablePath: "/sbin/launchd",
+            config: config
+        )
+        #expect(proxyHit != nil)
+
+        // Child helper with --type=renderer verified against same-browser parent is spared
+        let rendererChild = BrowserLaunchFlagGuard.evaluate(
+            executablePath: "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)",
+            bundleIdentifier: "com.google.Chrome.helper.renderer",
+            signingIdentifier: "com.google.Chrome.helper.renderer",
+            args: ["Helper", "--type=renderer", "--remote-debugging-port=9222"],
+            parentExecutablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            config: config
+        )
+        #expect(rendererChild == nil)
+
+        // Non-browser shell launching Chrome claiming --type=renderer is still evaluated & blocked
+        let spoofedRenderer = BrowserLaunchFlagGuard.evaluate(
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            bundleIdentifier: "com.google.Chrome",
+            signingIdentifier: "com.google.Chrome",
+            args: ["Chrome", "--type=renderer", "--remote-debugging-port=9222"],
+            parentExecutablePath: "/bin/zsh",
+            config: config
+        )
+        #expect(spoofedRenderer != nil)
+
+        // DYLD_INSERT_LIBRARIES without hardened runtime flagged
+        let dyldHit = ProcessArgsInspector.detectSuspiciousDyldEnv(
+            env: ["DYLD_INSERT_LIBRARIES": "/tmp/hook.dylib"],
+            dynamicCSFlags: ProcessArgsInspector.csValid
+        )
+        #expect(dyldHit?.contains("DYLD_INSERT_LIBRARIES") == true)
+
+        // parseProcArgs2Buffer parses argc, skips exec_path + NUL padding, reads argv & env
+        var raw = [UInt8]()
+        raw += [2, 0, 0, 0] // argc = 2
+        raw += Array("/usr/bin/demo\0\0\0".utf8)
+        raw += Array("demo\0--flag=1\0KEY=VAL\0EMPTY\0".utf8)
+        let parsed = ProcessArgsInspector.parseProcArgs2Buffer(raw)
+        #expect(parsed?.args == ["demo", "--flag=1"])
+        #expect(parsed?.env["KEY"] == "VAL")
+    }
+
+    @Test("OnlineClockVerifier consensus & SNTP parser and PFAnchorManager <coreguard_sntp> rules")
+    func onlineClockAndSntpPfRules() throws {
+        let realNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let tamperedLocal = realNow.addingTimeInterval(-3_600)
+
+        let eval = OnlineClockVerifier.evaluateSamples(
+            [realNow, realNow.addingTimeInterval(2), realNow.addingTimeInterval(-3)],
+            localWallNow: tamperedLocal,
+            tolerance: 120
+        )
+        #expect(eval.verified == true)
+        #expect(eval.clockTamperConfirmed == true)
+
+        // Insufficient (<2) samples fail closed
+        let singleEval = OnlineClockVerifier.evaluateSamples([realNow], localWallNow: tamperedLocal)
+        #expect(singleEval.verified == false)
+
+        // Build valid 48-byte RFC 4330 server response packet (LI=0, VN=4, Mode=4 => 0x24; Stratum=2)
+        var packet = [UInt8](repeating: 0, count: 48)
+        packet[0] = 0x24
+        packet[1] = 2
+        let ntpEpochDelta: UInt32 = 2_208_988_800
+        let expectedUnix: UInt32 = 1_750_000_000
+        let ntpSecs = expectedUnix &+ ntpEpochDelta
+        packet[40] = UInt8((ntpSecs >> 24) & 0xFF)
+        packet[41] = UInt8((ntpSecs >> 16) & 0xFF)
+        packet[42] = UInt8((ntpSecs >> 8) & 0xFF)
+        packet[43] = UInt8(ntpSecs & 0xFF)
+        let sntpDate = OnlineClockVerifier.parseSntpResponsePacket(packet)
+        #expect(sntpDate != nil)
+        if let sntpDate {
+            #expect(abs(sntpDate.timeIntervalSince1970 - Double(expectedUnix)) < 1.0)
+        }
+
+        // Kiss-o'-Death stratum 0 must be rejected
+        var kodPacket = packet
+        kodPacket[1] = 0
+        #expect(OnlineClockVerifier.parseSntpResponsePacket(kodPacket) == nil)
+
+        // PFAnchorManager includes pinned root-only SNTP fallback rules under blackout & allowlist-only
+        let pf = PFAnchorManager()
+        let blackoutRules = try pf.generateAnchorRules(
+            dnsPolicy: PolicyConfiguration.recommendedHardened.dns,
+            scheduleActiveBlackout: true
+        )
+        #expect(blackoutRules.contains("table <coreguard_sntp> persist"))
+        #expect(blackoutRules.contains("pass out quick proto udp from any to <coreguard_sntp> port 123 user root"))
+
+        var allowlistDNS = PolicyConfiguration.recommendedHardened.dns
+        allowlistDNS.firewallMode = .allowlistOnly
+        let allowlistRules = try pf.generateAnchorRules(
+            dnsPolicy: allowlistDNS,
+            scheduleActiveBlackout: false
+        )
+        #expect(allowlistRules.contains("table <coreguard_sntp> persist"))
+        #expect(allowlistRules.contains("pass out quick proto udp from any to <coreguard_sntp> port 123 user root"))
+    }
+
+    @Test("SafeFileOps refuses symlinks across intermediate & leaf paths and enforces mode 0600")
+    func safeFileOpsSymlinkRejection() throws {
+        let root = try Self.makeTempDir(prefix: "cg-m1-safeio")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let realDir = root.appendingPathComponent("real", isDirectory: true)
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        let linkDir = root.appendingPathComponent("symdir")
+        try FileManager.default.createSymbolicLink(at: linkDir, withDestinationURL: realDir)
+
+        #expect(throws: Error.self) {
+            try SafeFileOps.writeFileAtomicNoFollow(
+                data: Data("secret".utf8),
+                to: linkDir.appendingPathComponent("secret.txt"),
+                mode: 0o600
+            )
+        }
+
+        let target = realDir.appendingPathComponent("secret.txt")
+        try SafeFileOps.writeFileAtomicNoFollow(data: Data("secret".utf8), to: target, mode: 0o600)
+        let attrs = try FileManager.default.attributesOfItem(atPath: target.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+    }
+
+    @Test("BrowserPolicyWriter refuses Firefox distribution symlink and ResourceProtectorManager refuses symlinked bundles")
+    func symlinkRefusalsInBrowserWriterAndResourceProtector() async throws {
+        let root = try Self.makeTempDir(prefix: "cg-m1-links")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = EnforcementEnvironment.testing(rootURL: root)
+        let attackerTarget = root.appendingPathComponent("attacker-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: attackerTarget, withIntermediateDirectories: true)
+
+        let ffDistDir = env.firefoxPoliciesURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: ffDistDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: ffDistDir, withDestinationURL: attackerTarget)
+
+        let writer = BrowserPolicyWriter(notifyPreferencesDaemon: false)
+        #expect(throws: Error.self) {
+            try writer.sync(config: .recommendedHardened, in: env, writeFirefoxIfMissingBundle: true)
+        }
+
+        // ResourceProtectorManager rejects symlinked app bundle on both protect sync and teardown restore
+        let realApp = root.appendingPathComponent("Real.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: realApp, withIntermediateDirectories: true)
+        let linkApp = root.appendingPathComponent("SymLink.app")
+        try FileManager.default.createSymbolicLink(at: linkApp, withDestinationURL: realApp)
+
+        var cfg = PolicyConfiguration.recommendedHardened
+        cfg.resourceProtection.protectedApps = [
+            ProtectedAppEntry(
+                bundleIdentifier: "com.example.SymLink",
+                displayName: "SymLink",
+                bundlePath: linkApp.path,
+                protectBundleImmutable: true
+            ),
+        ]
+        let protector = ResourceProtectorManager()
+        _ = await protector.sync(config: cfg, uninstallAuthorized: false, trackedOwnerships: [:])
+        let lockErrors = await protector.currentLockErrors()
+        #expect(!lockErrors.isEmpty)
+
+        let restored = await protector.teardownAll(
+            trackedOwnerships: [linkApp.path: ProtectedResourceOwnership(uid: 501, gid: 20)]
+        )
+        #expect(restored.isEmpty)
+    }
+
+    @Test("DaemonLifecycleManager fails closed on corrupt state.json during locked upgrade")
+    func lockedUpgradeFailClosedOnUnreadableState() throws {
+        let root = try Self.makeTempDir(prefix: "cg-m1-upgrade")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = InstallEnvironment.testing(rootURL: root)
+        try FileManager.default.createDirectory(at: env.daemonBinaryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: env.daemonBinaryURL)
+        try FileManager.default.createDirectory(at: env.stateDirectoryURL, withIntermediateDirectories: true)
+        try Data("{corrupt json".utf8).write(to: env.stateDirectoryURL.appendingPathComponent("state.json"))
+
+        let incoming = root.appendingPathComponent("coreguardd-new")
+        try Data("not-even-a-binary".utf8).write(to: incoming)
+
+        let manager = DaemonLifecycleManager(environment: env)
+        #expect(throws: EnforcementError.self) {
+            try manager.install(from: incoming)
+        }
+    }
+
+    @Test("DarwinSocketClientAuthorizer pins leaf cert when Team ID is absent and rejects TeamID-less/mismatched clients")
+    func ipcAuthorizerLeafCertPinning() {
+        #expect(DarwinSocketClientAuthorizer.isClientAuthorityAuthorized(
+            daemonTeamID: nil,
+            daemonLeafCertSHA256: nil,
+            clientTeamID: nil,
+            clientLeafCertSHA256: nil
+        ) == false)
+
+        #expect(DarwinSocketClientAuthorizer.isClientAuthorityAuthorized(
+            daemonTeamID: nil,
+            daemonLeafCertSHA256: "abc123",
+            clientTeamID: nil,
+            clientLeafCertSHA256: "ABC123"
+        ) == true)
+        #expect(DarwinSocketClientAuthorizer.isClientAuthorityAuthorized(
+            daemonTeamID: nil,
+            daemonLeafCertSHA256: "abc123",
+            clientTeamID: nil,
+            clientLeafCertSHA256: "different999"
+        ) == false)
+    }
+
+    @Test("LocalMachineSigner accepts intact ad-hoc bundles and quotes interactive security commands without control chars")
+    func localMachineSignerHardening() throws {
+        let adHocIntact = AppBundleInspector.CodeSignatureDetails(
+            isValid: false,
+            isCryptographicallyIntact: true,
+            status: .unsignedOrUntrusted,
+            trustOrigin: .untrusted,
+            signingIdentifier: "com.blockerlab.coreguard.app",
+            teamIdentifier: nil,
+            cdHashHex: "1234",
+            leafCertificateSHA256Hex: nil,
+            isAdHocSignature: true
+        )
+        #expect(LocalMachineSigner.shouldLocallySignBundle(signatureDetails: adHocIntact) == true)
+
+        let alreadyPinned = AppBundleInspector.CodeSignatureDetails(
+            isValid: true,
+            isCryptographicallyIntact: true,
+            status: .validTrusted,
+            trustOrigin: .pinnedLocalMachineSigner(leafSHA256: "beef"),
+            signingIdentifier: "com.blockerlab.coreguard.app",
+            teamIdentifier: nil,
+            cdHashHex: "1234",
+            leafCertificateSHA256Hex: "beef",
+            isAdHocSignature: false
+        )
+        #expect(LocalMachineSigner.shouldLocallySignBundle(signatureDetails: alreadyPinned) == false)
+
+        let cmd = try LocalMachineSigner.formatInteractiveSecurityCommand(["unlock-keychain", "-p", "pa\"ss\\1", "/tmp/a.keychain-db"])
+        #expect(cmd.contains("\\\""))
+        #expect(cmd.contains("\\\\"))
+
+        #expect(throws: EnforcementError.self) {
+            _ = try LocalMachineSigner.formatInteractiveSecurityCommand(["unlock-keychain", "-p", "bad\nline"])
+        }
+    }
+}

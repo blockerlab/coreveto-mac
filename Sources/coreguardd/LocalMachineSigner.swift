@@ -40,14 +40,30 @@ public struct LocalMachineSigner: Sendable {
         self.requiresRoot = requiresRoot
     }
 
-    /// Returns `true` only for valid ad-hoc bundles (`TeamIdentifier == nil` and `leafCertificate == nil`).
+    /// Returns `true` only for cryptographically intact ad-hoc bundles (`TeamIdentifier == nil` and `leafCertificate == nil`).
     /// Paid Apple Developer ID bundles and already cert-signed bundles are left untouched.
     public static func shouldLocallySignBundle(
         signatureDetails: AppBundleInspector.CodeSignatureDetails
     ) -> Bool {
-        signatureDetails.isValid
+        signatureDetails.isCryptographicallyIntact
             && signatureDetails.teamIdentifier == nil
             && signatureDetails.leafCertificateSHA256Hex == nil
+    }
+
+    /// Formats a command line for `/usr/bin/security -i` while rejecting control characters and quoting every token.
+    public static func formatInteractiveSecurityCommand(_ tokens: [String]) throws -> String {
+        var encodedTokens: [String] = []
+        encodedTokens.reserveCapacity(tokens.count)
+        for token in tokens {
+            if token.contains("\n") || token.contains("\r") || token.contains("\0") {
+                throw EnforcementError.validationFailed("Interactive security token contains invalid control characters.")
+            }
+            let escaped = token
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            encodedTokens.append("\"\(escaped)\"")
+        }
+        return encodedTokens.joined(separator: " ")
     }
 
     /// Ensures the per-machine keychain & code-signing certificate exist and returns the keychain password.
@@ -63,9 +79,8 @@ public struct LocalMachineSigner: Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !existingPass.isEmpty
         {
-            _ = try? runner.run(
-                executable: Self.securityExecutable,
-                arguments: ["unlock-keychain", "-p", existingPass, keychainURL.path]
+            _ = try? runSecurityInteractiveBestEffort(
+                commands: [["unlock-keychain", "-p", existingPass, keychainURL.path]]
             )
             let verifiedCheck = try? runner.run(
                 executable: Self.securityExecutable,
@@ -88,9 +103,14 @@ public struct LocalMachineSigner: Sendable {
                pemResult.exitCode == 0,
                pemResult.stdout.contains("BEGIN CERTIFICATE")
             {
-                let certTmp = fm.temporaryDirectory.appendingPathComponent("cg-retrust-\(UUID().uuidString).cer")
+                let certTmp = keychainURL.deletingLastPathComponent()
+                    .appendingPathComponent(".cg-retrust-\(UUID().uuidString).cer", isDirectory: false)
                 defer { try? fm.removeItem(at: certTmp) }
-                if (try? Data(pemResult.stdout.utf8).write(to: certTmp, options: [.atomic])) != nil {
+                if (try? SafeFileOps.writeFileAtomicNoFollow(
+                    data: Data(pemResult.stdout.utf8),
+                    to: certTmp,
+                    mode: 0o600
+                )) != nil {
                     _ = try? runner.run(
                         executable: Self.securityExecutable,
                         arguments: ["delete-certificate", "-c", identityName, systemKeychainPath]
@@ -116,8 +136,10 @@ public struct LocalMachineSigner: Sendable {
         let keychainPassword = try generateRandomHex(byteCount: 32)
         try writeSecretFile(keychainPassword + "\n", to: passwordFileURL)
 
-        let workDir = fm.temporaryDirectory.appendingPathComponent("cg-local-signer-\(UUID().uuidString)", isDirectory: true)
+        let workDir = parentDir.appendingPathComponent(".cg-local-signer-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        _ = Darwin.chmod(workDir.path, 0o700)
+        setRootOwnershipIfApplicable(at: workDir)
         defer { try? fm.removeItem(at: workDir) }
 
         let configURL = workDir.appendingPathComponent("openssl.cnf")
@@ -168,31 +190,27 @@ public struct LocalMachineSigner: Sendable {
             try? fm.removeItem(at: keychainURL)
         }
 
-        try runChecked(
-            executable: Self.securityExecutable,
-            arguments: ["create-keychain", "-p", keychainPassword, keychainURL.path]
+        try runSecurityInteractive(
+            commands: [["create-keychain", "-p", keychainPassword, keychainURL.path]]
         )
         try runChecked(
             executable: Self.securityExecutable,
             arguments: ["set-keychain-settings", keychainURL.path]
         )
-        try runChecked(
-            executable: Self.securityExecutable,
-            arguments: ["unlock-keychain", "-p", keychainPassword, keychainURL.path]
+        try runSecurityInteractive(
+            commands: [["unlock-keychain", "-p", keychainPassword, keychainURL.path]]
         )
-        try runChecked(
-            executable: Self.securityExecutable,
-            arguments: [
+        try runSecurityInteractive(
+            commands: [[
                 "import", p12URL.path, "-k", keychainURL.path, "-f", "pkcs12",
                 "-P", p12Password, "-T", Self.codesignExecutable,
-            ]
+            ]]
         )
-        try runChecked(
-            executable: Self.securityExecutable,
-            arguments: [
+        try runSecurityInteractive(
+            commands: [[
                 "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
                 "-s", "-k", keychainPassword, keychainURL.path,
-            ]
+            ]]
         )
         _ = try? runner.run(
             executable: Self.securityExecutable,
@@ -254,9 +272,8 @@ public struct LocalMachineSigner: Sendable {
         }
 
         let password = try ensureIdentityExists()
-        try runChecked(
-            executable: Self.securityExecutable,
-            arguments: ["unlock-keychain", "-p", password, keychainURL.path]
+        try runSecurityInteractive(
+            commands: [["unlock-keychain", "-p", password, keychainURL.path]]
         )
 
         let originalKeychains: [String]
@@ -350,6 +367,31 @@ public struct LocalMachineSigner: Sendable {
         )
     }
 
+    private func runSecurityInteractive(commands: [[String]]) throws {
+        let script = try commands.map { try Self.formatInteractiveSecurityCommand($0) }.joined(separator: "\n") + "\n"
+        let result = try runner.run(
+            executable: Self.securityExecutable,
+            arguments: ["-i"],
+            standardInput: Data(script.utf8)
+        )
+        if result.exitCode != 0 {
+            throw EnforcementError.commandFailed(
+                executable: Self.securityExecutable,
+                exitCode: result.exitCode,
+                stderr: result.stderr
+            )
+        }
+    }
+
+    private func runSecurityInteractiveBestEffort(commands: [[String]]) throws -> CommandResult {
+        let script = try commands.map { try Self.formatInteractiveSecurityCommand($0) }.joined(separator: "\n") + "\n"
+        return try runner.run(
+            executable: Self.securityExecutable,
+            arguments: ["-i"],
+            standardInput: Data(script.utf8)
+        )
+    }
+
     private func runChecked(executable: String, arguments: [String]) throws {
         let result = try runner.run(executable: executable, arguments: arguments)
         if result.exitCode != 0 {
@@ -362,8 +404,7 @@ public struct LocalMachineSigner: Sendable {
     }
 
     private func writeSecretFile(_ content: String, to url: URL) throws {
-        try Data(content.utf8).write(to: url, options: [.atomic])
-        _ = Darwin.chmod(url.path, 0o600)
+        try SafeFileOps.writeFileAtomicNoFollow(data: Data(content.utf8), to: url, mode: 0o600)
         setRootOwnershipIfApplicable(at: url)
     }
 
@@ -372,7 +413,7 @@ public struct LocalMachineSigner: Sendable {
             return
         }
         if Darwin.geteuid() == 0 {
-            _ = Darwin.chown(url.path, 0, 0)
+            try? SafeFileOps.chownNoFollow(uid: 0, gid: 0, at: url)
         }
     }
 

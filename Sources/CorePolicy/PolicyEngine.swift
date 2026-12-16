@@ -4,11 +4,39 @@ public struct MonotonicClockAnchor: Codable, Equatable, Sendable {
     public var wallClockAtAnchor: Date
     public var continuousSecondsAtAnchor: TimeInterval
     public var bootSessionID: String
+    public var highestObservedUtc: Date
+    public var unverifiedCrossRebootForwardDrift: TimeInterval
+    public var pendingOnlineClockVerification: Bool
+    public var tentativeLockedUntilShift: TimeInterval
 
-    public init(wallClockAtAnchor: Date, continuousSecondsAtAnchor: TimeInterval, bootSessionID: String) {
+    public init(
+        wallClockAtAnchor: Date,
+        continuousSecondsAtAnchor: TimeInterval,
+        bootSessionID: String,
+        highestObservedUtc: Date? = nil,
+        unverifiedCrossRebootForwardDrift: TimeInterval = 0,
+        pendingOnlineClockVerification: Bool = false,
+        tentativeLockedUntilShift: TimeInterval = 0
+    ) {
         self.wallClockAtAnchor = wallClockAtAnchor
         self.continuousSecondsAtAnchor = continuousSecondsAtAnchor
         self.bootSessionID = bootSessionID
+        self.highestObservedUtc = highestObservedUtc ?? wallClockAtAnchor
+        self.unverifiedCrossRebootForwardDrift = max(0, unverifiedCrossRebootForwardDrift)
+        self.pendingOnlineClockVerification = pendingOnlineClockVerification
+        self.tentativeLockedUntilShift = tentativeLockedUntilShift
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let wall = try c.decode(Date.self, forKey: .wallClockAtAnchor)
+        self.wallClockAtAnchor = wall
+        self.continuousSecondsAtAnchor = try c.decode(TimeInterval.self, forKey: .continuousSecondsAtAnchor)
+        self.bootSessionID = try c.decode(String.self, forKey: .bootSessionID)
+        self.highestObservedUtc = try c.decodeIfPresent(Date.self, forKey: .highestObservedUtc) ?? wall
+        self.unverifiedCrossRebootForwardDrift = max(0, try c.decodeIfPresent(TimeInterval.self, forKey: .unverifiedCrossRebootForwardDrift) ?? 0)
+        self.pendingOnlineClockVerification = try c.decodeIfPresent(Bool.self, forKey: .pendingOnlineClockVerification) ?? false
+        self.tentativeLockedUntilShift = try c.decodeIfPresent(TimeInterval.self, forKey: .tentativeLockedUntilShift) ?? 0
     }
 }
 
@@ -30,14 +58,27 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
     public private(set) var protectedResourceOwnerships: [String: ProtectedResourceOwnership]
     public private(set) var auditLog: [AuditEntry]
     public private(set) var appInbox: [BlockedOrQuarantinedAppEntry]
+    public private(set) var bootCircuitBreaker: BootHealthCircuitBreakerState
 
     public var isUninstallAuthorized: Bool {
         uninstallAuthorizedAt != nil
     }
 
+    public func effectiveVerificationNow(from now: Date) -> Date {
+        guard let anchor = monotonicClockAnchor,
+              anchor.pendingOnlineClockVerification
+        else {
+            return now
+        }
+        return min(now, anchor.highestObservedUtc)
+    }
+
     public func isProfileRemovalAuthorized(at now: Date = Date()) -> Bool {
         if isUninstallAuthorized || !configuration.hasActiveRestrictions {
             return true
+        }
+        if monotonicClockAnchor?.pendingOnlineClockVerification == true {
+            return false
         }
         guard let profileRemovalAuthorizedUntil else {
             return false
@@ -57,7 +98,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         demotedAdminUsers: Set<String> = [],
         protectedResourceOwnerships: [String: ProtectedResourceOwnership] = [:],
         auditLog: [AuditEntry] = [],
-        appInbox: [BlockedOrQuarantinedAppEntry] = []
+        appInbox: [BlockedOrQuarantinedAppEntry] = [],
+        bootCircuitBreaker: BootHealthCircuitBreakerState = BootHealthCircuitBreakerState()
     ) {
         self.configuration = configuration
         self.cooldown = cooldown
@@ -71,6 +113,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         self.protectedResourceOwnerships = protectedResourceOwnerships
         self.auditLog = auditLog
         self.appInbox = appInbox
+        self.bootCircuitBreaker = bootCircuitBreaker
     }
 
     public init(from decoder: Decoder) throws {
@@ -87,6 +130,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         self.protectedResourceOwnerships = try c.decodeIfPresent([String: ProtectedResourceOwnership].self, forKey: .protectedResourceOwnerships) ?? [:]
         self.auditLog = try c.decode([AuditEntry].self, forKey: .auditLog)
         self.appInbox = try c.decodeIfPresent([BlockedOrQuarantinedAppEntry].self, forKey: .appInbox) ?? []
+        self.bootCircuitBreaker = try c.decodeIfPresent(BootHealthCircuitBreakerState.self, forKey: .bootCircuitBreaker)
+            ?? BootHealthCircuitBreakerState()
     }
 
     /// Convenience initializer accepting an optional plaintext override passcode during setup.
@@ -380,8 +425,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
     }
 
     /// Detects abnormal wall-clock jumps within the same macOS boot session using continuous monotonic time
-    /// and shifts active cooldown/lock deadlines so setting the system date forward or backward cannot
-    /// bypass delays or extend allowances. Returns the detected skew in seconds when tamper defense fired.
+    /// AND tracks cross-reboot monotonic high-water marks (`highestObservedUtc`) so offline forward/backward
+    /// BIOS/system-clock tampering across reboots cannot silently expire cooldowns or Commitment Locks.
     @discardableResult
     public mutating func defendClockTamper(
         wallNow: Date,
@@ -392,15 +437,70 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         guard continuousSeconds.isFinite, continuousSeconds >= 0, !bootSessionID.isEmpty else {
             return nil
         }
-        guard let anchor = monotonicClockAnchor,
-              anchor.bootSessionID == bootSessionID,
-              continuousSeconds >= anchor.continuousSecondsAtAnchor
-        else {
+        guard let anchor = monotonicClockAnchor else {
             monotonicClockAnchor = MonotonicClockAnchor(
                 wallClockAtAnchor: wallNow,
                 continuousSecondsAtAnchor: continuousSeconds,
-                bootSessionID: bootSessionID
+                bootSessionID: bootSessionID,
+                highestObservedUtc: wallNow
             )
+            return nil
+        }
+
+        let pendingOnline = anchor.pendingOnlineClockVerification
+        let candidateHighest = pendingOnline
+            ? anchor.highestObservedUtc
+            : max(anchor.highestObservedUtc, wallNow)
+
+        // Reboot or monotonic counter reset across sessions: evaluate against persisted high-water mark.
+        if anchor.bootSessionID != bootSessionID || continuousSeconds < anchor.continuousSecondsAtAnchor {
+            let suspiciousBackward = wallNow < anchor.highestObservedUtc.addingTimeInterval(-tolerance)
+            let crossRebootJump = max(0, wallNow.timeIntervalSince(anchor.highestObservedUtc))
+            let cumulativeCrossRebootForward = anchor.unverifiedCrossRebootForwardDrift + crossRebootJump
+            let suspiciousLargeForward = crossRebootJump > 300 || cumulativeCrossRebootForward > 300
+            let nextPendingOnline = pendingOnline || suspiciousBackward || suspiciousLargeForward
+            let preservedHighWater = nextPendingOnline ? anchor.highestObservedUtc : candidateHighest
+
+            // If wall clock rolled backward across a reboot, prevent active allowance leases from stretching.
+            if suspiciousBackward,
+               let activeUntil = configuration.appBlocker.activeAllowanceLease.activeUntil,
+               activeUntil > wallNow
+            {
+                let backDelta = wallNow.timeIntervalSince(anchor.highestObservedUtc)
+                configuration.appBlocker.activeAllowanceLease.activeUntil = activeUntil.addingTimeInterval(backDelta)
+            }
+
+            monotonicClockAnchor = MonotonicClockAnchor(
+                wallClockAtAnchor: wallNow,
+                continuousSecondsAtAnchor: continuousSeconds,
+                bootSessionID: bootSessionID,
+                highestObservedUtc: preservedHighWater,
+                unverifiedCrossRebootForwardDrift: cumulativeCrossRebootForward,
+                pendingOnlineClockVerification: nextPendingOnline,
+                tentativeLockedUntilShift: anchor.tentativeLockedUntilShift
+            )
+
+            if suspiciousBackward {
+                let backSeconds = Int(abs(wallNow.timeIntervalSince(anchor.highestObservedUtc)).rounded())
+                if configuration.hasActiveRestrictions || !pendingChanges.isEmpty {
+                    recordAudit(
+                        kind: .tamperDefended,
+                        tier: .critical,
+                        summary: "Cross-reboot backward clock jump detected (\(backSeconds)s below high-water mark); queued online clock verification",
+                        at: wallNow
+                    )
+                    recordBlockedEvent(
+                        BlockedEventRecord(
+                            timestamp: wallNow,
+                            kind: .tamperAttempt,
+                            target: "System Clock",
+                            reason: "Cross-reboot backward clock jump (\(backSeconds)s below high-water mark)"
+                        )
+                    )
+                }
+                return wallNow.timeIntervalSince(anchor.highestObservedUtc)
+            }
+
             return nil
         }
 
@@ -409,9 +509,116 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         let skew = wallDelta - continuousDelta
 
         guard abs(skew) > tolerance else {
+            monotonicClockAnchor = MonotonicClockAnchor(
+                wallClockAtAnchor: wallNow,
+                continuousSecondsAtAnchor: continuousSeconds,
+                bootSessionID: bootSessionID,
+                highestObservedUtc: candidateHighest,
+                unverifiedCrossRebootForwardDrift: anchor.unverifiedCrossRebootForwardDrift,
+                pendingOnlineClockVerification: pendingOnline,
+                tentativeLockedUntilShift: anchor.tentativeLockedUntilShift
+            )
             return nil
         }
 
+        let shifted = shiftTimers(by: skew)
+        // Within-boot jumps are already defended monotonically by mach_continuous_time();
+        // preserve any pre-existing cross-reboot pendingOnlineClockVerification without double-triggering.
+        monotonicClockAnchor = MonotonicClockAnchor(
+            wallClockAtAnchor: wallNow,
+            continuousSecondsAtAnchor: continuousSeconds,
+            bootSessionID: bootSessionID,
+            highestObservedUtc: anchor.highestObservedUtc,
+            unverifiedCrossRebootForwardDrift: anchor.unverifiedCrossRebootForwardDrift,
+            pendingOnlineClockVerification: pendingOnline,
+            tentativeLockedUntilShift: anchor.tentativeLockedUntilShift
+        )
+
+        if shifted || configuration.hasActiveRestrictions {
+            let direction = skew > 0 ? "forward" : "backward"
+            let absSeconds = Int(abs(skew).rounded())
+            recordAudit(
+                kind: .tamperDefended,
+                tier: .critical,
+                summary: shifted
+                    ? "Defended system clock jump (\(direction) by \(absSeconds)s): preserved remaining cooldown/lock durations"
+                    : "Detected abnormal system clock jump (\(direction) by \(absSeconds)s)",
+                at: wallNow
+            )
+            recordBlockedEvent(
+                BlockedEventRecord(
+                    timestamp: wallNow,
+                    kind: .tamperAttempt,
+                    target: "System Clock",
+                    reason: "Wall clock jumped \(direction) by \(absSeconds)s vs monotonic uptime"
+                )
+            )
+        }
+
+        return skew
+    }
+
+    /// Reconciles cross-reboot clock state against an independent multi-source HTTPS / SNTP time consensus.
+    @discardableResult
+    public mutating func applyOnlineClockVerification(
+        consensusUtc: Date,
+        localWallNow: Date,
+        tolerance: TimeInterval = 120
+    ) -> TimeInterval? {
+        let skew = localWallNow.timeIntervalSince(consensusUtc)
+        let currentAnchor = monotonicClockAnchor
+        let updatedHighWater = max(currentAnchor?.highestObservedUtc ?? consensusUtc, consensusUtc)
+
+        guard abs(skew) > tolerance else {
+            if let currentAnchor {
+                monotonicClockAnchor = MonotonicClockAnchor(
+                    wallClockAtAnchor: localWallNow,
+                    continuousSecondsAtAnchor: currentAnchor.continuousSecondsAtAnchor,
+                    bootSessionID: currentAnchor.bootSessionID,
+                    highestObservedUtc: updatedHighWater,
+                    unverifiedCrossRebootForwardDrift: 0,
+                    pendingOnlineClockVerification: false,
+                    tentativeLockedUntilShift: 0
+                )
+            }
+            return nil
+        }
+
+        let shifted = shiftTimers(by: skew)
+        if let currentAnchor {
+            monotonicClockAnchor = MonotonicClockAnchor(
+                wallClockAtAnchor: localWallNow,
+                continuousSecondsAtAnchor: currentAnchor.continuousSecondsAtAnchor,
+                bootSessionID: currentAnchor.bootSessionID,
+                highestObservedUtc: updatedHighWater,
+                unverifiedCrossRebootForwardDrift: 0,
+                pendingOnlineClockVerification: false,
+                tentativeLockedUntilShift: 0
+            )
+        }
+
+        if shifted || configuration.hasActiveRestrictions {
+            let direction = skew > 0 ? "forward" : "backward"
+            let absSeconds = Int(abs(skew).rounded())
+            recordAudit(
+                kind: .tamperDefended,
+                tier: .critical,
+                summary: "Online clock consensus corrected cross-reboot \(direction) skew (\(absSeconds)s)",
+                at: consensusUtc
+            )
+            recordBlockedEvent(
+                BlockedEventRecord(
+                    timestamp: consensusUtc,
+                    kind: .tamperAttempt,
+                    target: "System Clock",
+                    reason: "Online clock verification detected \(direction) skew of \(absSeconds)s"
+                )
+            )
+        }
+        return skew
+    }
+
+    private mutating func shiftTimers(by skew: TimeInterval) -> Bool {
         let hasActiveTimers = !pendingChanges.isEmpty
             || configuration.appBlocker.lockedUntil != nil
             || configuration.appBlocker.auditLearningEndsAt != nil
@@ -437,35 +644,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 configuration.appBlocker.activeAllowanceLease.activeUntil = activeUntil.addingTimeInterval(skew)
             }
         }
-
-        monotonicClockAnchor = MonotonicClockAnchor(
-            wallClockAtAnchor: wallNow,
-            continuousSecondsAtAnchor: continuousSeconds,
-            bootSessionID: bootSessionID
-        )
-
-        if hasActiveTimers || configuration.hasActiveRestrictions {
-            let direction = skew > 0 ? "forward" : "backward"
-            let absSeconds = Int(abs(skew).rounded())
-            recordAudit(
-                kind: .tamperDefended,
-                tier: .critical,
-                summary: hasActiveTimers
-                    ? "Defended system clock jump (\(direction) by \(absSeconds)s): preserved remaining cooldown/lock durations"
-                    : "Detected abnormal system clock jump (\(direction) by \(absSeconds)s)",
-                at: wallNow
-            )
-            recordBlockedEvent(
-                BlockedEventRecord(
-                    timestamp: wallNow,
-                    kind: .tamperAttempt,
-                    target: "System Clock",
-                    reason: "Wall clock jumped \(direction) by \(absSeconds)s vs monotonic uptime"
-                )
-            )
-        }
-
-        return skew
+        return hasActiveTimers
     }
 
     /// Exports a secret-free portable JSON backup of rules and cooldown settings.
@@ -546,8 +725,23 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .removeBlockedApps(Array(configuration.appBlocker.blockedAppIdentifiers.subtracting(target.appBlocker.blockedAppIdentifiers))),
             .setDailySchedule(target.appBlocker.dailySchedule),
             .setDailyAllowance(target.appBlocker.dailyAllowance),
-            .setNewAppGuardMode(target.appBlocker.newAppGuardMode, baselineApprovedApps: baselineApps),
-            .setAuditLearningWindowPreset(target.appBlocker.auditLearningWindowPreset),
+        ]
+
+        var allActions = candidateActions
+        // Apply trust rules BEFORE protectionMode/newAppGuardMode so backups with .lockCompletely / .strictLockdown do not drop trust rules.
+        for rule in target.appBlocker.appTrustRules {
+            allActions.append(.addAppTrustRule(rule))
+        }
+        for ws in target.appBlocker.developerWorkspaces {
+            allActions.append(.addDeveloperWorkspace(folderPath: ws.folderPath, displayName: ws.displayName))
+        }
+        if let targetProtectionMode = target.appBlocker.protectionMode {
+            allActions.append(.setAppProtectionMode(targetProtectionMode, baselineApprovedApps: baselineApps))
+        } else {
+            allActions.append(.setNewAppGuardMode(target.appBlocker.newAppGuardMode, baselineApprovedApps: baselineApps))
+        }
+        allActions.append(.setAuditLearningWindowPreset(target.appBlocker.auditLearningWindowPreset))
+        allActions.append(contentsOf: [
             .setDaemonProtectionEnabled(target.shields.daemonProtectionEnabled),
             .setSystemTimeAndAuthProtectionEnabled(target.shields.systemTimeAndAuthProtectionEnabled),
             .setCLISelfProtectionLevel(target.shields.cliSelfProtectionLevel),
@@ -559,9 +753,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .removeBlockedSettingsItems(Array(configuration.shields.blockedSettingsItems.subtracting(target.shields.blockedSettingsItems))),
             .setDemoteAdminWhileLocked(target.shields.demoteAdminWhileLocked),
             .setAdminPrivilegeCustomDelay(target.shields.adminPrivilegeCustomDelay),
-        ]
-
-        var allActions = candidateActions
+        ])
         for pack in BlocklistCategoryPack.allCases {
             allActions.append(.setCategoryPack(pack, enabled: target.webFilter.enabledCategoryPacks.contains(pack)))
         }
@@ -574,9 +766,6 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         for var appEntry in target.resourceProtection.protectedApps {
             appEntry.updateWindowUntil = nil
             allActions.append(.protectApp(appEntry))
-        }
-        for rule in target.appBlocker.appTrustRules {
-            allActions.append(.addAppTrustRule(rule))
         }
         for folderEntry in target.resourceProtection.protectedFolders {
             allActions.append(.protectFolder(folderEntry))
@@ -618,12 +807,13 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             throw PolicyError.pendingChangeNotFound(id)
         }
         let change = pendingChanges[index]
+        let evalNow = effectiveVerificationNow(from: now)
 
-        if let lockedUntil = configuration.appBlocker.lockedUntil, now < lockedUntil {
+        if let lockedUntil = configuration.appBlocker.lockedUntil, evalNow < lockedUntil {
             throw PolicyError.focusSessionLocked(until: lockedUntil)
         }
 
-        switch change.status(at: now) {
+        switch change.status(at: evalNow) {
         case let .coolingDown(remaining):
             throw PolicyError.cooldownNotElapsed(remaining: remaining)
 
@@ -716,9 +906,10 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
     /// Removes any pending changes whose 30-minute confirmation window has expired at `now`.
     @discardableResult
     public mutating func pruneExpiredPendingChanges(at now: Date = Date()) -> [PendingChange] {
+        let evalNow = effectiveVerificationNow(from: now)
         var expired: [PendingChange] = []
         pendingChanges.removeAll { change in
-            if change.status(at: now) == .expired {
+            if change.status(at: evalNow) == .expired {
                 expired.append(change)
                 return true
             }
@@ -1663,7 +1854,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
 
         case let .setNewAppGuardMode(mode, baselineApprovedApps):
             let current = configuration.appBlocker.newAppGuardMode
-            if current == mode {
+            if current == mode && configuration.appBlocker.protectionMode == nil {
                 return .noOp
             }
             if mode.strictnessRank > current.strictnessRank {
@@ -1675,6 +1866,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                             .subtracting($0.configuration.appBlocker.alwaysBlockedAppIdentifiers)
                         $0.configuration.appBlocker.approvedAppIdentifiers.formUnion(filtered)
                     }
+                    $0.configuration.appBlocker.protectionMode = nil
                     $0.configuration.appBlocker.newAppGuardMode = mode
                     if mode == .auditLearning {
                         $0.configuration.appBlocker.auditLearningEndsAt = $0.configuration.appBlocker.auditLearningWindowPreset.durationSeconds.map {
@@ -1690,6 +1882,86 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 }
             }
             return .loosening(tier: .critical, mutation: .setNewAppGuardMode(mode))
+
+        case let .setAppProtectionMode(mode, baselineApprovedApps):
+            let current = configuration.appBlocker.effectiveProtectionMode
+            if current == mode && configuration.appBlocker.protectionMode == mode {
+                return .noOp
+            }
+            if mode.strictnessRank > current.strictnessRank {
+                let normalizedBaseline = Self.normalizeTrimmedTokens(Array(baselineApprovedApps))
+                return .immediate(summary: "Switched App Protection Mode to \(mode.displayTitle)") {
+                    if current == .off {
+                        let filtered = normalizedBaseline
+                            .subtracting($0.configuration.appBlocker.blockedAppIdentifiers)
+                            .subtracting($0.configuration.appBlocker.alwaysBlockedAppIdentifiers)
+                        $0.configuration.appBlocker.approvedAppIdentifiers.formUnion(filtered)
+                    }
+                    $0.applyProtectionModeImmediate(mode, at: now)
+                }
+            }
+            if configuration.appBlocker.isLocked(at: now), let lockedUntil = configuration.appBlocker.lockedUntil {
+                throw PolicyError.focusSessionLocked(until: lockedUntil)
+            }
+            return .loosening(tier: .critical, mutation: .setAppProtectionMode(mode))
+
+        case let .requestInstallWindow(durationMinutes, baselineBundleIDs):
+            if configuration.appBlocker.isLocked(at: now), let lockedUntil = configuration.appBlocker.lockedUntil {
+                throw PolicyError.installWindowBlockedByCommitmentLock(until: lockedUntil)
+            }
+            let clamped = durationMinutes <= 15 ? 15 : (durationMinutes <= 30 ? 30 : 60)
+            let normalizedBaseline = Self.normalizeTrimmedTokens(Array(baselineBundleIDs))
+            if cooldown.effectiveDelay(for: .critical) == 0 || !configuration.hasActiveRestrictions {
+                return .immediate(summary: "Opened \(clamped)-minute Install New App Window") {
+                    $0.configuration.appBlocker.activeInstallWindow = InstallWindowState(
+                        startedAt: now,
+                        activeUntil: now.addingTimeInterval(TimeInterval(clamped * 60)),
+                        durationMinutes: clamped,
+                        baselineBundleIDsAtStart: normalizedBaseline
+                    )
+                    $0.cancelPendingChanges(matchingKey: "app.installWindow", at: now)
+                }
+            }
+            return .loosening(tier: .critical, mutation: .requestInstallWindow(durationMinutes: clamped, baselineBundleIDs: normalizedBaseline))
+
+        case .endInstallWindowEarly:
+            guard configuration.appBlocker.activeInstallWindow.isActive(at: now)
+                || configuration.appBlocker.activeInstallWindow.isExpiredPendingClosure(at: now)
+                || pendingChanges.contains(where: { $0.mutation.deduplicationKey == "app.installWindow" })
+            else {
+                return .noOp
+            }
+            return .immediate(summary: "Closed Install New App Window and restored full app protection") {
+                $0.configuration.appBlocker.activeInstallWindow = InstallWindowState()
+                $0.cancelPendingChanges(matchingKey: "app.installWindow", at: now)
+            }
+
+        case let .addDeveloperWorkspace(folderPath, displayName):
+            let entry = DeveloperWorkspaceEntry(folderPath: folderPath, displayName: displayName, addedAt: now)
+            guard AppGroupKeyBuilder.isSafeDeveloperWorkspacePath(entry.folderPath) else {
+                throw PolicyError.unsafeDeveloperWorkspacePath(folderPath)
+            }
+            if configuration.appBlocker.developerWorkspaces.contains(where: { $0.folderPath.lowercased() == entry.folderPath.lowercased() }) {
+                return .noOp
+            }
+            if configuration.appBlocker.isLocked(at: now), let lockedUntil = configuration.appBlocker.lockedUntil {
+                throw PolicyError.focusSessionLocked(until: lockedUntil)
+            }
+            if configuration.appBlocker.effectiveProtectionMode == .off && !configuration.hasActiveRestrictions {
+                return .immediate(summary: "Added Developer Workspace '\(entry.displayName)'") {
+                    $0.configuration.appBlocker.developerWorkspaces.append(entry)
+                }
+            }
+            return .loosening(tier: .critical, mutation: .addDeveloperWorkspace(entry))
+
+        case let .removeDeveloperWorkspace(id):
+            guard let idx = configuration.appBlocker.developerWorkspaces.firstIndex(where: { $0.id == id }) else {
+                return .noOp
+            }
+            let removed = configuration.appBlocker.developerWorkspaces[idx]
+            return .immediate(summary: "Removed Developer Workspace '\(removed.displayName)'") {
+                $0.configuration.appBlocker.developerWorkspaces.removeAll { $0.id == id }
+            }
 
         case let .setAuditLearningWindowPreset(preset):
             if configuration.appBlocker.auditLearningWindowPreset == preset {
@@ -1713,12 +1985,16 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             if configuration.appBlocker.newAppGuardMode == .lockCompletely {
                 throw PolicyError.newAppsLockedCompletely
             }
-            if configuration.appBlocker.newAppGuardMode == .off || configuration.appBlocker.newAppGuardMode == .auditLearning {
+            let blocksEmbeddedWeb = configuration.browserHardening.blockEmbeddedWebViewApps
+            if (configuration.appBlocker.newAppGuardMode == .off || configuration.appBlocker.newAppGuardMode == .auditLearning)
+                && !isBrowserOrWebEngine
+                && !blocksEmbeddedWeb
+            {
                 return .immediate(summary: "Approved app \(cleaned)") {
                     $0.configuration.appBlocker.approvedAppIdentifiers.insert(cleaned)
                 }
             }
-            let tier: DelayTier = isBrowserOrWebEngine ? .critical : .standard
+            let tier: DelayTier = (isBrowserOrWebEngine || blocksEmbeddedWeb) ? .critical : .standard
             return .loosening(tier: tier, mutation: .approveNewApp(identifier: cleaned))
 
         case let .approveInboxApp(groupKey, scope, confirmedMegaPublisher):
@@ -1758,31 +2034,50 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 else {
                     throw PolicyError.invalidTrustScope("A valid Developer Team ID is required to trust by Publisher.")
                 }
-                if entry.requiresMegaPublisherWarning && !confirmedMegaPublisher {
+                if (entry.requiresMegaPublisherWarning
+                    || AppGroupKeyBuilder.isMegaPublisher(teamIdentifier: team, signingIdentifier: entry.signingIdentifier))
+                    && !confirmedMegaPublisher
+                {
                     throw PolicyError.megaPublisherConfirmationRequired(team)
                 }
                 ruleValue = team.uppercased()
             case .exactBinary:
-                let normalizedPath = AppGroupKeyBuilder.normalizeLexicalPath(entry.sampleExecutablePath)
-                guard !normalizedPath.isEmpty else {
-                    throw PolicyError.invalidTrustScope("Executable path is missing for Exact Binary rule.")
+                if entry.isValidCodeSignature,
+                   let cdHash = entry.cdHashHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !cdHash.isEmpty
+                {
+                    ruleValue = "cdhash:\(cdHash.lowercased())"
+                } else {
+                    let normalizedPath = AppGroupKeyBuilder.normalizeLexicalPath(entry.sampleExecutablePath)
+                    guard !normalizedPath.isEmpty else {
+                        throw PolicyError.invalidTrustScope("Executable path is missing for Exact Binary rule.")
+                    }
+                    ruleValue = normalizedPath
                 }
-                ruleValue = normalizedPath
             }
 
-            let isZeroCooldownLearning = entry.wasDryRunAudit && configuration.appBlocker.newAppGuardMode == .auditLearning
+            let blocksEmbeddedWeb = configuration.browserHardening.blockEmbeddedWebViewApps
+            let isZeroCooldownLearning = entry.wasDryRunAudit
+                && configuration.appBlocker.newAppGuardMode == .auditLearning
+                && !entry.isBrowserOrWebEngine
+            // Never allow zero-cooldown or .off mode to override blockEmbeddedWebViewApps.
+            let overridesWebView = isZeroCooldownLearning
+                ? !blocksEmbeddedWeb
+                : (entry.isBrowserOrWebEngine || !blocksEmbeddedWeb)
             let rule = AppTrustRule(
                 scope: scope,
                 value: ruleValue,
                 displayName: entry.displayName,
                 approvedAt: now,
-                overridesEmbeddedWebEngine: isZeroCooldownLearning ? !configuration.browserHardening.blockEmbeddedWebViewApps : true,
+                overridesEmbeddedWebEngine: overridesWebView,
                 overridesNewAppGuard: true
             )
 
+            let evalNow = effectiveVerificationNow(from: now)
+            let requiresCriticalWebViewGate = blocksEmbeddedWeb && overridesWebView
             let canApplyImmediately = isZeroCooldownLearning
-                || configuration.appBlocker.newAppGuardMode == .off
-                || (entry.readyToAllowAt <= now && !configuration.appBlocker.isLocked(at: now))
+                || (configuration.appBlocker.newAppGuardMode == .off && !requiresCriticalWebViewGate && !entry.isBrowserOrWebEngine)
+                || (entry.readyToAllowAt <= evalNow && !configuration.appBlocker.isLocked(at: evalNow) && !(requiresCriticalWebViewGate && !entry.isBrowserOrWebEngine))
 
             if canApplyImmediately {
                 return .immediate(summary: "Approved '\(entry.displayName)' (\(scope.displayName)) from App Inbox") {
@@ -1792,8 +2087,11 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 }
             }
 
-            let remainingDelay = max(0, entry.readyToAllowAt.timeIntervalSince(now))
-            let tier: DelayTier = entry.isBrowserOrWebEngine ? .critical : .standard
+            let tier: DelayTier = (entry.isBrowserOrWebEngine || requiresCriticalWebViewGate) ? .critical : .standard
+            let minimumReadyAt = requiresCriticalWebViewGate && !entry.isBrowserOrWebEngine
+                ? max(entry.readyToAllowAt, now.addingTimeInterval(cooldown.effectiveDelay(for: .critical)))
+                : entry.readyToAllowAt
+            let remainingDelay = max(0, minimumReadyAt.timeIntervalSince(now))
             return .loosening(
                 tier: tier,
                 mutation: .addAppTrustRule(rule),
@@ -1812,15 +2110,20 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         case let .applyLearningInboxBatch(groupKeys, promoteToMode):
             let requestedKeys = Set(groupKeys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
             let current = configuration.appBlocker.newAppGuardMode
+            let blocksEmbeddedWeb = configuration.browserHardening.blockEmbeddedWebViewApps
+            let evalNow = effectiveVerificationNow(from: now)
             let eligible = appInbox.filter { entry in
                 guard entry.isReversibleViaAllow else { return false }
                 if !requestedKeys.isEmpty && !requestedKeys.contains(entry.groupKey.lowercased()) {
                     return false
                 }
-                if entry.wasDryRunAudit && current == .auditLearning {
+                if entry.wasDryRunAudit && current == .auditLearning && !(blocksEmbeddedWeb && entry.isBrowserOrWebEngine) {
                     return true
                 }
-                return current != .lockCompletely && entry.readyToAllowAt <= now && !configuration.appBlocker.isLocked(at: now)
+                return current != .lockCompletely
+                    && !(blocksEmbeddedWeb && entry.isBrowserOrWebEngine)
+                    && entry.readyToAllowAt <= evalNow
+                    && !configuration.appBlocker.isLocked(at: evalNow)
             }
             let shouldPromote = promoteToMode.map { $0.strictnessRank > current.strictnessRank } ?? false
             guard !eligible.isEmpty || shouldPromote else {
@@ -1841,16 +2144,22 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                        !sid.isEmpty
                     {
                         value = sid
+                    } else if entry.isValidCodeSignature,
+                              let cdHash = entry.cdHashHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !cdHash.isEmpty
+                    {
+                        value = "cdhash:\(cdHash.lowercased())"
                     } else {
                         value = AppGroupKeyBuilder.normalizeLexicalPath(entry.sampleExecutablePath)
                     }
                     let isLearning = entry.wasDryRunAudit && current == .auditLearning
+                    let localBlocksEmbeddedWeb = $0.configuration.browserHardening.blockEmbeddedWebViewApps
                     let rule = AppTrustRule(
                         scope: scope,
                         value: value,
                         displayName: entry.displayName,
                         approvedAt: now,
-                        overridesEmbeddedWebEngine: isLearning ? !$0.configuration.browserHardening.blockEmbeddedWebViewApps : true,
+                        overridesEmbeddedWebEngine: isLearning ? !localBlocksEmbeddedWeb : (entry.isBrowserOrWebEngine || !localBlocksEmbeddedWeb),
                         overridesNewAppGuard: true
                     )
                     $0.upsertAppTrustRule(rule)
@@ -1876,12 +2185,19 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             if configuration.appBlocker.newAppGuardMode == .lockCompletely {
                 throw PolicyError.newAppsLockedCompletely
             }
-            if configuration.appBlocker.newAppGuardMode == .off || configuration.appBlocker.newAppGuardMode == .auditLearning {
+            let overridesWebViewUnderLock = rule.overridesEmbeddedWebEngine && configuration.browserHardening.blockEmbeddedWebViewApps
+            let isMegaPublisher = rule.scope == .developerTeamID
+                && AppGroupKeyBuilder.isMegaPublisher(teamIdentifier: rule.value, signingIdentifier: nil)
+            if (configuration.appBlocker.newAppGuardMode == .off || configuration.appBlocker.newAppGuardMode == .auditLearning)
+                && !overridesWebViewUnderLock
+                && !isMegaPublisher
+            {
                 return .immediate(summary: "Added trust rule for '\(rule.displayName)' (\(rule.scope.displayName))") {
                     $0.upsertAppTrustRule(rule)
                 }
             }
-            return .loosening(tier: .standard, mutation: .addAppTrustRule(rule))
+            let tier: DelayTier = (overridesWebViewUnderLock || isMegaPublisher) ? .critical : .standard
+            return .loosening(tier: tier, mutation: .addAppTrustRule(rule))
 
         case let .removeAppTrustRule(id):
             guard let existing = configuration.appBlocker.appTrustRules.first(where: { $0.id == id }) else {
@@ -1907,6 +2223,24 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             }
 
         case let .protectApp(entry):
+            guard AppGroupKeyBuilder.isSafeProtectedAppBundlePath(entry.bundlePath) else {
+                throw PolicyError.unsafeProtectedFolderPath(entry.bundlePath)
+            }
+            let candidateKeys = Set([
+                entry.bundleIdentifier,
+                entry.displayName,
+                URL(fileURLWithPath: entry.bundlePath).deletingPathExtension().lastPathComponent,
+            ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+            let activeBlocked = Set(
+                configuration.appBlocker.blockedAppIdentifiers
+                    .union(configuration.appBlocker.alwaysBlockedAppIdentifiers)
+                    .union(configuration.browserHardening.blockedBrowserNames)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            )
+            if candidateKeys.contains(where: { activeBlocked.contains($0) }) {
+                throw PolicyError.protectedTargetCannotBeBlocked("\(entry.displayName) is currently blocked and cannot be moved to Protected Apps while blocked")
+            }
+
             if let existing = configuration.resourceProtection.protectedApps.first(where: { $0.id == entry.id }) {
                 let userFieldsMatch = existing.bundleIdentifier == entry.bundleIdentifier
                     && existing.displayName == entry.displayName
@@ -1922,9 +2256,11 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                     )
                 }
             }
-            return .immediate(summary: "Protected application: \(entry.displayName)") {
-                let existing = $0.configuration.resourceProtection.protectedApps.first(where: { $0.id == entry.id })
-                var updated = entry
+            var normalizedEntry = entry
+            normalizedEntry.bundlePath = AppGroupKeyBuilder.normalizeLexicalPath(entry.bundlePath)
+            return .immediate(summary: "Protected application: \(normalizedEntry.displayName)") {
+                let existing = $0.configuration.resourceProtection.protectedApps.first(where: { $0.id == normalizedEntry.id })
+                var updated = normalizedEntry
                 if updated.pinnedTeamID == nil {
                     updated.pinnedTeamID = existing?.pinnedTeamID
                 }
@@ -1936,15 +2272,11 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 if updated.lastUpdateVerificationWarning == nil {
                     updated.lastUpdateVerificationWarning = existing?.lastUpdateVerificationWarning
                 }
-                $0.configuration.resourceProtection.protectedApps.removeAll { $0.id == entry.id }
+                $0.configuration.resourceProtection.protectedApps.removeAll { $0.id == normalizedEntry.id }
                 $0.configuration.resourceProtection.protectedApps.append(updated)
-                $0.configuration.appBlocker.blockedAppIdentifiers.remove(entry.bundleIdentifier)
-                $0.configuration.appBlocker.blockedAppIdentifiers.remove(entry.displayName)
-                $0.configuration.appBlocker.alwaysBlockedAppIdentifiers.remove(entry.bundleIdentifier)
-                $0.configuration.appBlocker.alwaysBlockedAppIdentifiers.remove(entry.displayName)
-                $0.cancelPendingChanges(matchingKey: "protector.unprotectApp:\(entry.id)", at: now)
+                $0.cancelPendingChanges(matchingKey: "protector.unprotectApp:\(normalizedEntry.id)", at: now)
                 if let existing, existing.protectBundleImmutable != updated.protectBundleImmutable {
-                    $0.cancelPendingChanges(matchingKey: "protector.appImmutable:\(entry.id):false", at: now)
+                    $0.cancelPendingChanges(matchingKey: "protector.appImmutable:\(normalizedEntry.id):false", at: now)
                 }
             }
 
@@ -2443,6 +2775,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         case let .setDailyAllowance(allowance):
             configuration.appBlocker.dailyAllowance = allowance
         case let .setNewAppGuardMode(mode):
+            configuration.appBlocker.protectionMode = nil
             configuration.appBlocker.newAppGuardMode = mode
             if mode == .auditLearning {
                 configuration.appBlocker.auditLearningEndsAt = configuration.appBlocker.auditLearningWindowPreset.durationSeconds.map {
@@ -2450,6 +2783,21 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 }
             } else {
                 configuration.appBlocker.auditLearningEndsAt = nil
+            }
+        case let .setAppProtectionMode(mode):
+            applyProtectionModeImmediate(mode, at: now)
+        case let .requestInstallWindow(durationMinutes, baselineBundleIDs):
+            configuration.appBlocker.activeInstallWindow = InstallWindowState(
+                startedAt: now,
+                activeUntil: now.addingTimeInterval(TimeInterval(durationMinutes * 60)),
+                durationMinutes: durationMinutes,
+                baselineBundleIDsAtStart: baselineBundleIDs
+            )
+        case let .addDeveloperWorkspace(entry):
+            if AppGroupKeyBuilder.isSafeDeveloperWorkspacePath(entry.folderPath),
+               !configuration.appBlocker.developerWorkspaces.contains(where: { $0.folderPath.lowercased() == entry.folderPath.lowercased() })
+            {
+                configuration.appBlocker.developerWorkspaces.append(entry)
             }
         case let .approveNewApp(identifier):
             configuration.appBlocker.approvedAppIdentifiers.insert(identifier)
@@ -2618,6 +2966,122 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 at: timestamp
             )
         }
+    }
+
+    public mutating func recordDaemonBootStart(
+        at timestamp: Date = Date(),
+        windowSeconds: TimeInterval = 600
+    ) {
+        let cutoff = timestamp.addingTimeInterval(-windowSeconds)
+        var recent = bootCircuitBreaker.recentDaemonBootTimestamps.filter { $0 >= cutoff && $0 <= timestamp.addingTimeInterval(60) }
+        recent.append(timestamp)
+        if recent.count > 16 {
+            recent.removeFirst(recent.count - 16)
+        }
+        bootCircuitBreaker.recentDaemonBootTimestamps = recent
+    }
+
+    public mutating func tripBootCircuitBreaker(reason: String, at timestamp: Date = Date()) {
+        if !bootCircuitBreaker.isTripped {
+            bootCircuitBreaker.isTripped = true
+            bootCircuitBreaker.trippedAt = timestamp
+            bootCircuitBreaker.tripReason = reason
+            recordAudit(
+                kind: .tamperDefended,
+                tier: nil,
+                summary: "BootHealthCircuitBreaker tripped: \(reason)",
+                at: timestamp
+            )
+        }
+    }
+
+    private mutating func applyProtectionModeImmediate(_ mode: AppProtectionMode, at now: Date) {
+        configuration.appBlocker.protectionMode = mode
+        configuration.appBlocker.auditLearningEndsAt = nil
+        switch mode {
+        case .off:
+            configuration.appBlocker.newAppGuardMode = .off
+            configuration.appBlocker.activeInstallWindow = InstallWindowState()
+        case .smartProtection:
+            if configuration.appBlocker.newAppGuardMode == .auditLearning {
+                rebaseInboxEntriesOnEnforcePromotion(at: now)
+            }
+            configuration.appBlocker.newAppGuardMode = .delayBeforeLaunch
+        case .strictLockdown:
+            if configuration.appBlocker.newAppGuardMode != .lockCompletely {
+                rebaseInboxEntriesOnEnforcePromotion(at: now)
+            }
+            configuration.appBlocker.newAppGuardMode = .lockCompletely
+        }
+        cancelPendingChanges(matchingKey: "app.protectionMode", at: now)
+        cancelPendingChanges(matchingKey: "app.newAppGuard", at: now)
+    }
+
+    @discardableResult
+    public mutating func completeInstallWindow(
+        newlyInstalledApps: [InstallWindowDiscoveredApp],
+        at now: Date = Date()
+    ) -> Int {
+        guard configuration.appBlocker.activeInstallWindow.activeUntil != nil else {
+            return 0
+        }
+        configuration.appBlocker.activeInstallWindow = InstallWindowState()
+        cancelPendingChanges(matchingKey: "app.installWindow", at: now)
+
+        var addedCount = 0
+        for app in newlyInstalledApps {
+            let trimmedID = app.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedID.isEmpty else { continue }
+            if configuration.appBlocker.blockedAppIdentifiers.contains(where: { $0.caseInsensitiveCompare(trimmedID) == .orderedSame })
+                || configuration.appBlocker.alwaysBlockedAppIdentifiers.contains(where: { $0.caseInsensitiveCompare(trimmedID) == .orderedSame })
+            {
+                continue
+            }
+            let rule = AppTrustRule(
+                scope: .bundleOrSigningID,
+                value: trimmedID,
+                displayName: app.displayName,
+                approvedAt: now,
+                overridesEmbeddedWebEngine: false,
+                overridesNewAppGuard: true
+            )
+            if !configuration.appBlocker.appTrustRules.contains(where: { $0.canonicalKey == rule.canonicalKey }) {
+                upsertAppTrustRule(rule)
+                addedCount += 1
+            }
+        }
+
+        recordAudit(
+            kind: .appliedImmediately,
+            tier: nil,
+            summary: "Closed Install New App Window; registered \(addedCount) newly installed signed app(s).",
+            at: now
+        )
+        return addedCount
+    }
+
+    public mutating func rearmBootCircuitBreaker(at timestamp: Date = Date()) {
+        let wasTripped = bootCircuitBreaker.isTripped
+        bootCircuitBreaker = BootHealthCircuitBreakerState()
+        if wasTripped {
+            recordAudit(
+                kind: .appliedImmediately,
+                tier: nil,
+                summary: "BootHealthCircuitBreaker re-armed manually",
+                at: timestamp
+            )
+        }
+    }
+
+    @discardableResult
+    public mutating func confirmHealthyBoot() -> Bool {
+        guard !bootCircuitBreaker.isTripped,
+              !bootCircuitBreaker.recentDaemonBootTimestamps.isEmpty
+        else {
+            return false
+        }
+        bootCircuitBreaker.recentDaemonBootTimestamps.removeAll()
+        return true
     }
 
     @discardableResult

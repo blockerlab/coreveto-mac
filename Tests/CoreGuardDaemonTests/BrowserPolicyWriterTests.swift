@@ -75,8 +75,22 @@ struct BrowserPolicyWriterTests {
         #expect(ffBlocks.contains("*://freedns.controld.com/*"))
         #expect(ffBlocks.contains("*://dns.nextdns.io/*"))
 
-        // Disable removes all written policy files
+        // Disabling managedBrowsersEnabled alone still preserves structural DNS/QUIC/ECH/Proxy keys while DNS/QUIC shields are active,
+        // and strips optional UX hardening keys (Incognito/DevTools/URLBlocklist).
         config.browserHardening.managedBrowsersEnabled = false
+        try writer.sync(config: config, in: env, writeFirefoxIfMissingBundle: true)
+        let structuralChromePlist = try #require(
+            NSDictionary(contentsOf: env.managedPreferencesDirectory.appendingPathComponent("com.google.Chrome.plist")) as? [String: Any]
+        )
+        #expect(structuralChromePlist["QuicAllowed"] as? Bool == false)
+        #expect(structuralChromePlist["ProxyMode"] as? String == "system")
+        #expect(structuralChromePlist["IncognitoModeAvailability"] == nil)
+        #expect(FileManager.default.fileExists(atPath: env.firefoxPoliciesURL.path))
+
+        // Disabling DNS/QUIC/VPN as well removes all written policy files
+        config.dns.enforcementEnabled = false
+        config.dns.blockQUICAndDoHBypassIPs = false
+        config.shields.blockVPNAndProxyAppsWhenLocked = false
         try writer.sync(config: config, in: env, writeFirefoxIfMissingBundle: true)
         #expect(!FileManager.default.fileExists(atPath: env.managedPreferencesDirectory.appendingPathComponent("com.google.Chrome.plist").path))
         #expect(!FileManager.default.fileExists(atPath: env.firefoxPoliciesURL.path))
@@ -163,7 +177,10 @@ struct BrowserPolicyWriterTests {
         let ffBlocks = try #require(wf["Block"] as? [String])
         let ffExceptions = try #require(wf["Exceptions"] as? [String])
         #expect(ffBlocks.contains("<all_urls>"))
-        #expect(ffBlocks.contains("about:config"))
+        #expect(!ffBlocks.contains("about:config"))
+        #expect(policies["BlockAboutConfig"] as? Bool == true)
+        #expect(policies["BlockAboutAddons"] as? Bool == true)
+        #expect(policies["DisableSafeMode"] as? Bool == true)
         #expect(ffExceptions.contains("*://reddit.com/r/swift*"))
         #expect(ffExceptions.contains("*://wikipedia.org/*"))
     }

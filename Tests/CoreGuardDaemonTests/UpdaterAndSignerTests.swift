@@ -7,11 +7,16 @@ import Testing
 
 private final class UpdaterMockCommandRunner: CommandExecuting, @unchecked Sendable {
     private let lock = NSLock()
-    var recorded: [(executable: String, arguments: [String])] = []
+    var recorded: [(executable: String, arguments: [String], standardInput: String?)] = []
 
     func run(executable: String, arguments: [String]) throws -> CommandResult {
+        try run(executable: executable, arguments: arguments, standardInput: nil)
+    }
+
+    func run(executable: String, arguments: [String], standardInput: Data?) throws -> CommandResult {
+        let stdinText = standardInput.map { String(decoding: $0, as: UTF8.self) }
         lock.withLock {
-            recorded.append((executable, arguments))
+            recorded.append((executable, arguments, stdinText))
         }
         return CommandResult(exitCode: 0)
     }
@@ -156,7 +161,18 @@ struct UpdaterAndSignerTests {
         let cmds = mockRunner.recorded
         #expect(cmds.contains { $0.executable == "/usr/bin/openssl" && $0.arguments.contains("req") && $0.arguments.contains("-config") })
         #expect(cmds.contains { $0.executable == "/usr/bin/openssl" && $0.arguments.contains("pkcs12") })
-        #expect(cmds.contains { $0.executable == "/usr/bin/security" && $0.arguments.first == "create-keychain" })
+        #expect(cmds.contains {
+            $0.executable == "/usr/bin/security"
+                && $0.arguments == ["-i"]
+                && ($0.standardInput?.contains("create-keychain") == true)
+        })
+        #expect(!cmds.contains {
+            guard $0.executable == "/usr/bin/security" else { return false }
+            let sub = $0.arguments.first
+            return sub == "create-keychain" || sub == "unlock-keychain"
+                || sub == "import" || sub == "set-key-partition-list"
+                || $0.arguments.contains("-P")
+        })
         #expect(cmds.contains { $0.executable == "/usr/bin/security" && $0.arguments.first == "add-trusted-cert" })
         #expect(cmds.contains { $0.executable == "/usr/bin/codesign" && $0.arguments.contains("--verify") })
         #expect(cmds.contains { $0.executable == "/usr/bin/security" && $0.arguments.first == "lock-keychain" })

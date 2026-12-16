@@ -71,10 +71,134 @@ public struct AppUpdateManager: Sendable {
         }
     }
 
+    private final class InstallProgressBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isBusy = false
+        private var state = "Idle"
+        private var statusMessage: String?
+        private var downloadedBytes: Int64?
+        private var totalBytes: Int64?
+        private var latestVersion: String?
+        private var updateAvailable = false
+        private var publishedAtISO8601: String?
+        private var releasePageURL: String?
+        private var checkedAt: Date?
+        private var errorMessage: String?
+
+        func snapshot(currentVersion: String) -> AppUpdateStatus {
+            lock.withLock {
+                AppUpdateStatus(
+                    currentVersion: currentVersion,
+                    latestVersion: latestVersion,
+                    updateAvailable: updateAvailable,
+                    publishedAtISO8601: publishedAtISO8601,
+                    releasePageURL: releasePageURL,
+                    checkedAt: checkedAt ?? Date(),
+                    errorMessage: errorMessage,
+                    isBusy: isBusy,
+                    state: state,
+                    statusMessage: statusMessage,
+                    downloadedBytes: downloadedBytes,
+                    totalBytes: totalBytes
+                )
+            }
+        }
+
+        func recordCheckResult(_ status: AppUpdateStatus) {
+            lock.withLock {
+                latestVersion = status.latestVersion ?? latestVersion
+                updateAvailable = status.updateAvailable
+                publishedAtISO8601 = status.publishedAtISO8601 ?? publishedAtISO8601
+                releasePageURL = status.releasePageURL ?? releasePageURL
+                checkedAt = status.checkedAt
+                if !isBusy {
+                    errorMessage = status.errorMessage
+                    if status.errorMessage != nil {
+                        state = "Failed"
+                        statusMessage = status.errorMessage
+                    } else if status.updateAvailable {
+                        state = "UpdateAvailable"
+                        statusMessage = status.latestVersion.map { "Verified CoreGuard v\($0) available." }
+                    } else {
+                        state = "UpToDate"
+                        statusMessage = status.latestVersion.map { "Up to date (v\($0))." }
+                    }
+                }
+            }
+        }
+
+        func tryBeginInstall() -> Bool {
+            lock.withLock {
+                guard !isBusy else { return false }
+                isBusy = true
+                state = "Downloading"
+                statusMessage = "Starting verified CoreGuard update download..."
+                downloadedBytes = 0
+                totalBytes = nil
+                errorMessage = nil
+                checkedAt = Date()
+                return true
+            }
+        }
+
+        func markActiveIfIdle() {
+            lock.withLock {
+                if !isBusy {
+                    isBusy = true
+                    state = "Downloading"
+                    statusMessage = "Downloading verified CoreGuard update..."
+                    downloadedBytes = 0
+                    totalBytes = nil
+                    errorMessage = nil
+                    checkedAt = Date()
+                }
+            }
+        }
+
+        func updateProgress(state newState: String, message: String?, downloaded: Int64?, total: Int64?) {
+            lock.withLock {
+                state = newState
+                if let message {
+                    statusMessage = message
+                }
+                if let downloaded {
+                    downloadedBytes = downloaded
+                }
+                if let total {
+                    totalBytes = total
+                }
+            }
+        }
+
+        func completeSuccess(manifest: ReleaseManifest) {
+            lock.withLock {
+                isBusy = false
+                state = "RestartingRequired"
+                latestVersion = manifest.version
+                updateAvailable = false
+                publishedAtISO8601 = manifest.publishedAtISO8601
+                errorMessage = nil
+                statusMessage = "Verified CoreGuard v\(manifest.version) installed. Relaunch CoreGuard to finish switching the UI."
+                checkedAt = Date()
+            }
+        }
+
+        func completeFailure(error: String) {
+            lock.withLock {
+                isBusy = false
+                state = "Failed"
+                errorMessage = error
+                statusMessage = "Update installation failed: \(error)"
+                checkedAt = Date()
+            }
+        }
+    }
+
     private let fetcher: any RemoteURLFetching
     private let runner: any CommandExecuting
     private let baseDownloadsURL: URL
     private let cacheState = CacheState()
+    private let installProgress = InstallProgressBox()
 
     public init(
         fetcher: any RemoteURLFetching = URLSessionRemoteFetcher(timeoutSeconds: 30),
@@ -115,13 +239,16 @@ public struct AppUpdateManager: Sendable {
                 envelopeData = cached
             } else if let blockedUntil = cacheState.activeRateLimitUntil(now: now) {
                 let mins = max(1, Int(ceil(blockedUntil.timeIntervalSince(now) / 60)))
-                return AppUpdateStatus(
+                let status = AppUpdateStatus(
                     currentVersion: currentVersion,
                     latestVersion: nil,
                     updateAvailable: false,
                     checkedAt: now,
-                    errorMessage: "GitLab rate-limited update checks (HTTP 429). Next retry allowed in ~\(mins) min."
+                    errorMessage: "GitLab rate-limited update checks (HTTP 429). Next retry allowed in ~\(mins) min.",
+                    state: "Failed"
                 )
+                installProgress.recordCheckResult(status)
+                return status
             } else {
                 let (data, statusCode) = try await fetcher.fetch(url: signatureURL)
                 guard (200 ... 299).contains(statusCode) else {
@@ -131,13 +258,16 @@ public struct AppUpdateManager: Sendable {
                     let message = statusCode == 429
                         ? "GitLab temporarily rate-limited update checks from this IP (HTTP 429). Please retry later, or install an offline verified release bundle."
                         : "Update check failed: ReleaseSignature.json returned HTTP \(statusCode)."
-                    return AppUpdateStatus(
+                    let status = AppUpdateStatus(
                         currentVersion: currentVersion,
                         latestVersion: nil,
                         updateAvailable: false,
                         checkedAt: now,
-                        errorMessage: message
+                        errorMessage: message,
+                        state: "Failed"
                     )
+                    installProgress.recordCheckResult(status)
+                    return status
                 }
                 cacheState.storeEnvelope(data, at: now)
                 envelopeData = data
@@ -157,112 +287,240 @@ public struct AppUpdateManager: Sendable {
                 isNewer = false
             }
 
-            return AppUpdateStatus(
+            let status = AppUpdateStatus(
                 currentVersion: currentVersion,
                 latestVersion: manifest.version,
                 updateAvailable: isNewer,
                 publishedAtISO8601: manifest.publishedAtISO8601,
                 releasePageURL: "https://gitlab.com/blockerlab/coreguard-mac/-/releases/v" + manifest.version,
                 checkedAt: now,
-                errorMessage: nil
+                errorMessage: nil,
+                state: isNewer ? "UpdateAvailable" : "UpToDate"
             )
+            installProgress.recordCheckResult(status)
+            return status
         } catch {
-            return AppUpdateStatus(
+            let status = AppUpdateStatus(
                 currentVersion: currentVersion,
                 latestVersion: nil,
                 updateAvailable: false,
                 checkedAt: now,
-                errorMessage: error.localizedDescription
+                errorMessage: error.localizedDescription,
+                state: "Failed"
             )
+            installProgress.recordCheckResult(status)
+            return status
         }
     }
 
-    /// Downloads `SHA256SUMS.txt` and `CoreGuard-macOS.zip`, verifies SHA-256 + Ed25519 + monotonic version,
-    /// re-signs for local TCC continuity if ad-hoc, and installs cleanly via `DaemonLifecycleManager`.
+    public func currentStatus(currentVersion: String = CoreGuardPaths.daemonVersion) -> AppUpdateStatus {
+        installProgress.snapshot(currentVersion: currentVersion)
+    }
+
+    private static func isTransientDownloadError(_ error: Error) -> Bool {
+        if error is URLError {
+            return true
+        }
+        if case let AppUpdateError.downloadFailed(statusCode, _) = error {
+            return statusCode >= 500 || statusCode == 0
+        }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain
+    }
+
+    /// Starts verified update download & installation in the background and returns live status immediately
+    /// so Unix-socket IPC never times out during large release downloads.
+    public func startAsyncVerifiedUpdateInstall(
+        lifecycle: DaemonLifecycleManager,
+        currentVersion: String = CoreGuardPaths.daemonVersion,
+        targetAppBundleURL: URL = URL(fileURLWithPath: "/Applications/CoreGuardApp.app"),
+        publicKeyBase64: String = ReleaseSignatureVerifier.officialPublicKeyBase64,
+        inactivityTimeoutSeconds: TimeInterval = 30,
+        overrideHandler: (@Sendable () async throws -> ReleaseManifest)? = nil,
+        onInstalled: (@Sendable (ReleaseManifest) async -> Void)? = nil
+    ) -> AppUpdateStatus {
+        guard installProgress.tryBeginInstall() else {
+            return installProgress.snapshot(currentVersion: currentVersion)
+        }
+        Task {
+            do {
+                let manifest: ReleaseManifest
+                if let overrideHandler {
+                    manifest = try await overrideHandler()
+                    self.installProgress.completeSuccess(manifest: manifest)
+                } else {
+                    manifest = try await self.downloadAndInstallVerifiedUpdate(
+                        lifecycle: lifecycle,
+                        currentVersion: currentVersion,
+                        targetAppBundleURL: targetAppBundleURL,
+                        publicKeyBase64: publicKeyBase64,
+                        inactivityTimeoutSeconds: inactivityTimeoutSeconds
+                    )
+                }
+                if let onInstalled {
+                    await onInstalled(manifest)
+                }
+            } catch {
+                self.installProgress.completeFailure(error: error.localizedDescription)
+            }
+        }
+        return installProgress.snapshot(currentVersion: currentVersion)
+    }
+
+    /// Downloads `SHA256SUMS.txt` and `CoreGuard-macOS.zip` via streaming with read-inactivity watchdog,
+    /// verifies SHA-256 + Ed25519 + monotonic version, re-signs for local TCC continuity if ad-hoc,
+    /// and installs cleanly via `DaemonLifecycleManager`.
     @discardableResult
     public func downloadAndInstallVerifiedUpdate(
         lifecycle: DaemonLifecycleManager,
         currentVersion: String = CoreGuardPaths.daemonVersion,
         targetAppBundleURL: URL = URL(fileURLWithPath: "/Applications/CoreGuardApp.app"),
-        publicKeyBase64: String = ReleaseSignatureVerifier.officialPublicKeyBase64
+        publicKeyBase64: String = ReleaseSignatureVerifier.officialPublicKeyBase64,
+        inactivityTimeoutSeconds: TimeInterval = 30
     ) async throws -> ReleaseManifest {
-        // Resolve the target release version first so SHA256SUMS.txt + CoreGuard-macOS.zip are pinned
-        // to the exact version tag when using the official GitLab downloads endpoint (avoids permalink race).
-        var downloadRootURL = baseDownloadsURL
-        if baseDownloadsURL == Self.defaultBaseDownloadsURL {
-            let sigURL = baseDownloadsURL.appendingPathComponent("ReleaseSignature.json")
-            let (sigData, sigStatus) = try await fetcher.fetch(url: sigURL)
-            guard (200 ... 299).contains(sigStatus) else {
-                throw AppUpdateError.downloadFailed(statusCode: sigStatus, resource: "ReleaseSignature.json")
+        installProgress.markActiveIfIdle()
+        do {
+            // Resolve the target release version first so SHA256SUMS.txt + CoreGuard-macOS.zip are pinned
+            // to the exact version tag when using the official GitLab downloads endpoint (avoids permalink race).
+            var downloadRootURL = baseDownloadsURL
+            if baseDownloadsURL == Self.defaultBaseDownloadsURL {
+                installProgress.updateProgress(
+                    state: "Downloading",
+                    message: "Fetching verified release manifest...",
+                    downloaded: nil,
+                    total: nil
+                )
+                let sigURL = baseDownloadsURL.appendingPathComponent("ReleaseSignature.json")
+                let (sigData, sigStatus) = try await fetcher.fetch(url: sigURL)
+                guard (200 ... 299).contains(sigStatus) else {
+                    throw AppUpdateError.downloadFailed(statusCode: sigStatus, resource: "ReleaseSignature.json")
+                }
+                let previewManifest = try ReleaseSignatureVerifier.verifyEnvelopeData(
+                    sigData,
+                    minimumVersion: currentVersion,
+                    publicKeyBase64: publicKeyBase64
+                )
+                if let pinned = URL(string: "https://gitlab.com/blockerlab/coreguard-mac/-/releases/v" + previewManifest.version + "/downloads") {
+                    downloadRootURL = pinned
+                }
             }
-            let previewManifest = try ReleaseSignatureVerifier.verifyEnvelopeData(
-                sigData,
-                minimumVersion: currentVersion,
-                publicKeyBase64: publicKeyBase64
+
+            let checksumsURL = downloadRootURL.appendingPathComponent("SHA256SUMS.txt")
+            let (sumsData, sumsStatus) = try await fetcher.fetch(url: checksumsURL)
+            guard (200 ... 299).contains(sumsStatus) else {
+                throw AppUpdateError.downloadFailed(statusCode: sumsStatus, resource: "SHA256SUMS.txt")
+            }
+            let sumsText = String(decoding: sumsData, as: UTF8.self)
+            guard let expectedZipSHA = Self.parseSHA256(forFileName: "CoreGuard-macOS.zip", in: sumsText) else {
+                throw AppUpdateError.missingChecksum("CoreGuard-macOS.zip")
+            }
+
+            let fm = FileManager.default
+            let workDir = fm.temporaryDirectory.appendingPathComponent("cg-app-update-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            defer { try? fm.removeItem(at: workDir) }
+
+            let zipURL = downloadRootURL.appendingPathComponent("CoreGuard-macOS.zip")
+            let localZipURL = workDir.appendingPathComponent("CoreGuard-macOS.zip", isDirectory: false)
+            let progressBox = installProgress
+            let maxAttempts = 2
+            var lastDownloadError: Error?
+            var zipDownloaded = false
+
+            for attempt in 1 ... maxAttempts {
+                try? fm.removeItem(at: localZipURL)
+                progressBox.updateProgress(
+                    state: "Downloading",
+                    message: attempt == 1
+                        ? "Downloading verified CoreGuard archive..."
+                        : "Retrying CoreGuard archive download (attempt \(attempt)/\(maxAttempts))...",
+                    downloaded: 0,
+                    total: nil
+                )
+                do {
+                    let zipStatus = try await fetcher.downloadFile(
+                        url: zipURL,
+                        destinationURL: localZipURL,
+                        inactivityTimeoutSeconds: inactivityTimeoutSeconds,
+                        totalTimeoutSeconds: 20 * 60,
+                        maxBytes: 350 * 1024 * 1024
+                    ) { downloaded, total in
+                        progressBox.updateProgress(
+                            state: "Downloading",
+                            message: "Downloading verified CoreGuard archive...",
+                            downloaded: downloaded,
+                            total: total
+                        )
+                    }
+                    guard (200 ... 299).contains(zipStatus) else {
+                        throw AppUpdateError.downloadFailed(statusCode: zipStatus, resource: "CoreGuard-macOS.zip")
+                    }
+                    zipDownloaded = true
+                    break
+                } catch {
+                    lastDownloadError = error
+                    if attempt < maxAttempts && Self.isTransientDownloadError(error) {
+                        Self.logger.warning("CoreGuard archive download hit transient error on attempt \(attempt): \(error.localizedDescription, privacy: .public); retrying once")
+                        continue
+                    }
+                    throw error
+                }
+            }
+            if !zipDownloaded {
+                throw lastDownloadError ?? AppUpdateError.downloadFailed(statusCode: 0, resource: "CoreGuard-macOS.zip")
+            }
+
+            installProgress.updateProgress(
+                state: "Verifying",
+                message: "Verifying SHA-256 checksum & Ed25519 signature...",
+                downloaded: nil,
+                total: nil
             )
-            if let pinned = URL(string: "https://gitlab.com/blockerlab/coreguard-mac/-/releases/v" + previewManifest.version + "/downloads") {
-                downloadRootURL = pinned
+            let actualZipSHA = try ReleaseSignatureVerifier.sha256Hex(ofFileAt: localZipURL).lowercased()
+            guard actualZipSHA == expectedZipSHA else {
+                throw AppUpdateError.checksumMismatch(expected: expectedZipSHA, actual: actualZipSHA)
             }
+
+            let extractedDir = workDir.appendingPathComponent("extracted", isDirectory: true)
+            try fm.createDirectory(at: extractedDir, withIntermediateDirectories: true)
+            let dittoResult = try runner.run(
+                executable: "/usr/bin/ditto",
+                arguments: ["-x", "-k", localZipURL.path, extractedDir.path]
+            )
+            guard dittoResult.exitCode == 0 else {
+                throw AppUpdateError.extractionFailed(dittoResult.stderr)
+            }
+
+            let extractedAppURL = extractedDir.appendingPathComponent("CoreGuardApp.app", isDirectory: true)
+            guard fm.fileExists(atPath: extractedAppURL.path) else {
+                throw AppUpdateError.missingExtractedArtifact("CoreGuardApp.app")
+            }
+
+            let extractedSigURL = extractedDir.appendingPathComponent("ReleaseSignature.json", isDirectory: false)
+            guard fm.fileExists(atPath: extractedSigURL.path) else {
+                throw AppUpdateError.missingExtractedArtifact("ReleaseSignature.json")
+            }
+
+            installProgress.updateProgress(
+                state: "Installing",
+                message: "Installing verified CoreGuard bundle...",
+                downloaded: nil,
+                total: nil
+            )
+            let manifest = try lifecycle.upgradeFromVerifiedBundle(
+                stagedAppBundleURL: extractedAppURL,
+                signatureFileURL: extractedSigURL,
+                targetAppBundleURL: targetAppBundleURL,
+                currentVersion: currentVersion,
+                publicKeyBase64: publicKeyBase64,
+                skipSelfBootout: true
+            )
+            installProgress.completeSuccess(manifest: manifest)
+            Self.logger.notice("Installed verified CoreGuard update v\(manifest.version, privacy: .public)")
+            return manifest
+        } catch {
+            installProgress.completeFailure(error: error.localizedDescription)
+            throw error
         }
-
-        let checksumsURL = downloadRootURL.appendingPathComponent("SHA256SUMS.txt")
-        let (sumsData, sumsStatus) = try await fetcher.fetch(url: checksumsURL)
-        guard (200 ... 299).contains(sumsStatus) else {
-            throw AppUpdateError.downloadFailed(statusCode: sumsStatus, resource: "SHA256SUMS.txt")
-        }
-        let sumsText = String(decoding: sumsData, as: UTF8.self)
-        guard let expectedZipSHA = Self.parseSHA256(forFileName: "CoreGuard-macOS.zip", in: sumsText) else {
-            throw AppUpdateError.missingChecksum("CoreGuard-macOS.zip")
-        }
-
-        let zipURL = downloadRootURL.appendingPathComponent("CoreGuard-macOS.zip")
-        let (zipData, zipStatus) = try await fetcher.fetch(url: zipURL)
-        guard (200 ... 299).contains(zipStatus) else {
-            throw AppUpdateError.downloadFailed(statusCode: zipStatus, resource: "CoreGuard-macOS.zip")
-        }
-
-        let fm = FileManager.default
-        let workDir = fm.temporaryDirectory.appendingPathComponent("cg-app-update-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: workDir) }
-
-        let localZipURL = workDir.appendingPathComponent("CoreGuard-macOS.zip", isDirectory: false)
-        try zipData.write(to: localZipURL, options: [.atomic])
-
-        let actualZipSHA = try ReleaseSignatureVerifier.sha256Hex(ofFileAt: localZipURL).lowercased()
-        guard actualZipSHA == expectedZipSHA else {
-            throw AppUpdateError.checksumMismatch(expected: expectedZipSHA, actual: actualZipSHA)
-        }
-
-        let extractedDir = workDir.appendingPathComponent("extracted", isDirectory: true)
-        try fm.createDirectory(at: extractedDir, withIntermediateDirectories: true)
-        let dittoResult = try runner.run(
-            executable: "/usr/bin/ditto",
-            arguments: ["-x", "-k", localZipURL.path, extractedDir.path]
-        )
-        guard dittoResult.exitCode == 0 else {
-            throw AppUpdateError.extractionFailed(dittoResult.stderr)
-        }
-
-        let extractedAppURL = extractedDir.appendingPathComponent("CoreGuardApp.app", isDirectory: true)
-        guard fm.fileExists(atPath: extractedAppURL.path) else {
-            throw AppUpdateError.missingExtractedArtifact("CoreGuardApp.app")
-        }
-
-        let extractedSigURL = extractedDir.appendingPathComponent("ReleaseSignature.json", isDirectory: false)
-        guard fm.fileExists(atPath: extractedSigURL.path) else {
-            throw AppUpdateError.missingExtractedArtifact("ReleaseSignature.json")
-        }
-
-        let manifest = try lifecycle.upgradeFromVerifiedBundle(
-            stagedAppBundleURL: extractedAppURL,
-            signatureFileURL: extractedSigURL,
-            targetAppBundleURL: targetAppBundleURL,
-            currentVersion: currentVersion,
-            publicKeyBase64: publicKeyBase64,
-            skipSelfBootout: true
-        )
-        Self.logger.notice("Installed verified CoreGuard update v\(manifest.version, privacy: .public)")
-        return manifest
     }
 }

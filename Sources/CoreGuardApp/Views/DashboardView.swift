@@ -3,11 +3,38 @@ import SwiftUI
 
 struct DashboardView: View {
     @Bindable var viewModel: CoreGuardViewModel
+    @State private var encryptedBackupPassphrase: String = ""
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 heroCard
+
+                if viewModel.bootCircuitBreakerTripped {
+                    GroupBox {
+                        HStack(spacing: 12) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Safe Mode Fallback Active (Boot Health Circuit Breaker)")
+                                    .font(.subheadline.weight(.semibold))
+                                Text((viewModel.bootCircuitBreakerReason ?? "CoreGuard paused heuristic new-app blocks after repeated boot/desktop instability.") + " Core DNS, Firewall, Cooldowns, and explicit blocks stay 100% enforced.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Re-arm Full Protection") {
+                                Task { await viewModel.rearmBootCircuitBreaker() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                            .disabled(viewModel.isRearmingBootCircuitBreaker)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
 
                 if shouldShowUpdateCard {
                     updateBannerCard
@@ -419,6 +446,27 @@ struct DashboardView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                HStack(spacing: 8) {
+                    SecureField("Encrypted iCloud Backup passphrase (min 6 chars)", text: $encryptedBackupPassphrase)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Save Encrypted") {
+                        let pass = encryptedBackupPassphrase
+                        encryptedBackupPassphrase = ""
+                        _ = viewModel.exportEncryptedICloudBackup(passphrase: pass)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(encryptedBackupPassphrase.count < CloudBackupCrypto.minimumPassphraseLength)
+                    Button("Restore Encrypted") {
+                        let pass = encryptedBackupPassphrase
+                        encryptedBackupPassphrase = ""
+                        Task { _ = await viewModel.restoreEncryptedICloudBackup(passphrase: pass) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(encryptedBackupPassphrase.count < CloudBackupCrypto.minimumPassphraseLength)
                 }
 
                 HStack(spacing: 16) {

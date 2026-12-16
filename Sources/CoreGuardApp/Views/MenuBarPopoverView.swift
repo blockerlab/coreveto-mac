@@ -31,6 +31,28 @@ struct MenuBarPopoverView: View {
 
             Divider()
 
+            if viewModel.bootCircuitBreakerTripped {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Safe Mode Fallback Active", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text(viewModel.bootCircuitBreakerReason ?? "Heuristic new-app blocks are paused; Core DNS/Firewall/Cooldowns remain enforced.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Re-arm Full Protection") {
+                        Task { await viewModel.rearmBootCircuitBreaker() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .tint(.orange)
+                    .disabled(viewModel.isRearmingBootCircuitBreaker)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
             if viewModel.isConnectedToDaemon && !viewModel.accessibilityGranted {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("Keyword Blocker Paused", systemImage: "exclamationmark.triangle.fill")

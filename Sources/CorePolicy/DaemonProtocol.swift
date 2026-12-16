@@ -48,6 +48,8 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
     public let stats: EnforcementStats
     public let auditLog: [AuditEntry]
     public let appInbox: [BlockedOrQuarantinedAppEntry]
+    public let bootCircuitBreakerTripped: Bool
+    public let bootCircuitBreakerReason: String?
 
     public init(
         daemonVersion: String,
@@ -64,7 +66,9 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         captivePortalGraceActive: Bool = false,
         captivePortalGraceRemainingSeconds: TimeInterval? = nil,
         nativeSystemSettingsStatus: [String: NativeSystemSettingStatus] = [:],
-        appInbox: [BlockedOrQuarantinedAppEntry]? = nil
+        appInbox: [BlockedOrQuarantinedAppEntry]? = nil,
+        bootCircuitBreakerTripped: Bool? = nil,
+        bootCircuitBreakerReason: String? = nil
     ) {
         self.daemonVersion = daemonVersion
         self.pid = pid
@@ -89,6 +93,8 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.stats = engine.stats
         self.auditLog = engine.auditLog
         self.appInbox = appInbox ?? engine.appInbox
+        self.bootCircuitBreakerTripped = bootCircuitBreakerTripped ?? engine.bootCircuitBreaker.isTripped
+        self.bootCircuitBreakerReason = bootCircuitBreakerReason ?? engine.bootCircuitBreaker.tripReason
     }
 
     public init(from decoder: Decoder) throws {
@@ -116,6 +122,8 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.stats = try container.decodeIfPresent(EnforcementStats.self, forKey: .stats) ?? EnforcementStats()
         self.auditLog = try container.decode([AuditEntry].self, forKey: .auditLog)
         self.appInbox = try container.decodeIfPresent([BlockedOrQuarantinedAppEntry].self, forKey: .appInbox) ?? []
+        self.bootCircuitBreakerTripped = try container.decodeIfPresent(Bool.self, forKey: .bootCircuitBreakerTripped) ?? false
+        self.bootCircuitBreakerReason = try container.decodeIfPresent(String.self, forKey: .bootCircuitBreakerReason)
     }
 }
 
@@ -140,11 +148,13 @@ public enum DaemonRequest: Codable, Equatable, Sendable {
     case importBackup(CoreGuardBackupPayload)
     case reapplyResourceProtector
     case checkForAppUpdates
+    case getAppUpdateStatus
     case installVerifiedAppUpdate
+    case rearmBootCircuitBreaker
     case executeUninstall
 }
 
-/// Verified update check metadata returned by `coreguardd`.
+/// Verified update check metadata and async install progress returned by `coreguardd`.
 public struct AppUpdateStatus: Codable, Equatable, Sendable {
     public let currentVersion: String
     public let latestVersion: String?
@@ -153,6 +163,11 @@ public struct AppUpdateStatus: Codable, Equatable, Sendable {
     public let releasePageURL: String?
     public let checkedAt: Date
     public let errorMessage: String?
+    public let isBusy: Bool
+    public let state: String
+    public let statusMessage: String?
+    public let downloadedBytes: Int64?
+    public let totalBytes: Int64?
 
     public init(
         currentVersion: String,
@@ -161,7 +176,12 @@ public struct AppUpdateStatus: Codable, Equatable, Sendable {
         publishedAtISO8601: String? = nil,
         releasePageURL: String? = nil,
         checkedAt: Date = Date(),
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        isBusy: Bool = false,
+        state: String = "Idle",
+        statusMessage: String? = nil,
+        downloadedBytes: Int64? = nil,
+        totalBytes: Int64? = nil
     ) {
         self.currentVersion = currentVersion
         self.latestVersion = latestVersion
@@ -170,6 +190,27 @@ public struct AppUpdateStatus: Codable, Equatable, Sendable {
         self.releasePageURL = releasePageURL
         self.checkedAt = checkedAt
         self.errorMessage = errorMessage
+        self.isBusy = isBusy
+        self.state = state
+        self.statusMessage = statusMessage
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.currentVersion = try c.decode(String.self, forKey: .currentVersion)
+        self.latestVersion = try c.decodeIfPresent(String.self, forKey: .latestVersion)
+        self.updateAvailable = try c.decode(Bool.self, forKey: .updateAvailable)
+        self.publishedAtISO8601 = try c.decodeIfPresent(String.self, forKey: .publishedAtISO8601)
+        self.releasePageURL = try c.decodeIfPresent(String.self, forKey: .releasePageURL)
+        self.checkedAt = try c.decode(Date.self, forKey: .checkedAt)
+        self.errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        self.isBusy = try c.decodeIfPresent(Bool.self, forKey: .isBusy) ?? false
+        self.state = try c.decodeIfPresent(String.self, forKey: .state) ?? "Idle"
+        self.statusMessage = try c.decodeIfPresent(String.self, forKey: .statusMessage)
+        self.downloadedBytes = try c.decodeIfPresent(Int64.self, forKey: .downloadedBytes)
+        self.totalBytes = try c.decodeIfPresent(Int64.self, forKey: .totalBytes)
     }
 }
 
@@ -249,6 +290,11 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case startAllowanceBreak(minutes: Int)
     case endAllowanceBreakEarly
     case setNewAppGuardMode(NewAppGuardMode, baselineApprovedApps: Set<String>)
+    case setAppProtectionMode(AppProtectionMode, baselineApprovedApps: Set<String>)
+    case requestInstallWindow(durationMinutes: Int, baselineBundleIDs: Set<String>)
+    case endInstallWindowEarly
+    case addDeveloperWorkspace(folderPath: String, displayName: String?)
+    case removeDeveloperWorkspace(id: UUID)
     case setAuditLearningWindowPreset(AuditLearningWindowPreset)
     case approveNewApp(identifier: String, isBrowserOrWebEngine: Bool)
     case approveInboxApp(groupKey: String, scope: AppTrustScope, confirmedMegaPublisher: Bool)
@@ -359,6 +405,16 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case .endAllowanceBreakEarly: self = .endAllowanceBreakEarly
         case let .setNewAppGuardMode(mode, baseline):
             self = .setNewAppGuardMode(mode, baselineApprovedApps: baseline)
+        case let .setAppProtectionMode(mode, baseline):
+            self = .setAppProtectionMode(mode, baselineApprovedApps: baseline)
+        case let .requestInstallWindow(minutes, baseline):
+            self = .requestInstallWindow(durationMinutes: minutes, baselineBundleIDs: baseline)
+        case .endInstallWindowEarly:
+            self = .endInstallWindowEarly
+        case let .addDeveloperWorkspace(folderPath, displayName):
+            self = .addDeveloperWorkspace(folderPath: folderPath, displayName: displayName)
+        case let .removeDeveloperWorkspace(id):
+            self = .removeDeveloperWorkspace(id: id)
         case let .setAuditLearningWindowPreset(preset):
             self = .setAuditLearningWindowPreset(preset)
         case let .approveNewApp(identifier, isBrowser):
@@ -494,6 +550,16 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case .endAllowanceBreakEarly: return .endAllowanceBreakEarly
         case let .setNewAppGuardMode(mode, baseline):
             return .setNewAppGuardMode(mode, baselineApprovedApps: baseline)
+        case let .setAppProtectionMode(mode, baseline):
+            return .setAppProtectionMode(mode, baselineApprovedApps: baseline)
+        case let .requestInstallWindow(minutes, baseline):
+            return .requestInstallWindow(durationMinutes: minutes, baselineBundleIDs: baseline)
+        case .endInstallWindowEarly:
+            return .endInstallWindowEarly
+        case let .addDeveloperWorkspace(folderPath, displayName):
+            return .addDeveloperWorkspace(folderPath: folderPath, displayName: displayName)
+        case let .removeDeveloperWorkspace(id):
+            return .removeDeveloperWorkspace(id: id)
         case let .setAuditLearningWindowPreset(preset):
             return .setAuditLearningWindowPreset(preset)
         case let .approveNewApp(identifier, isBrowser):

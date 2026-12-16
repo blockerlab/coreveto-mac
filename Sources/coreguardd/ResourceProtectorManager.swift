@@ -31,7 +31,12 @@ public struct DarwinPOSIXOwnershipController: POSIXOwnershipControlling {
         guard !requiresRoot || Darwin.geteuid() == 0 else {
             return false
         }
-        return Darwin.lchown(url.path, uid, gid) == 0
+        do {
+            try SafeFileOps.chownNoFollow(uid: uid, gid: gid, at: url)
+            return true
+        } catch {
+            return false
+        }
     }
 }
 
@@ -532,11 +537,12 @@ public actor ResourceProtectorManager {
         let allPaths = Set(trackedOwnerships.keys).union(lastAppliedSignatures.keys)
         var restored: [String] = []
         for path in allPaths.sorted() {
-            restoreResource(atPath: path, originalOwner: trackedOwnerships[path])
+            if restoreResource(atPath: path, originalOwner: trackedOwnerships[path]) {
+                restored.append(path)
+            }
             lastAppliedSignatures.removeValue(forKey: path)
             lockErrorsByPath.removeValue(forKey: path)
             lastFailedAttemptAt.removeValue(forKey: path)
-            restored.append(path)
         }
         activeUpdateWindowAppIDs.removeAll()
         pinnedTeamIDByAppID.removeAll()
@@ -544,6 +550,11 @@ public actor ResourceProtectorManager {
     }
 
     private func applyAppBundleLock(at appURL: URL, originalOwner: ProtectedResourceOwnership?) -> String? {
+        do {
+            try SafeFileOps.validateNoSymlinks(atPath: appURL.path)
+        } catch {
+            return formatLockFailureMessage(targetName: appURL.lastPathComponent, detail: error.localizedDescription)
+        }
         let treeItems = boundedTreeItemsBFS(under: appURL, includePackageContents: true)
         clearImmutableFlags(in: treeItems)
 
@@ -619,9 +630,14 @@ public actor ResourceProtectorManager {
         at folderURL: URL,
         originalOwner: ProtectedResourceOwnership?
     ) -> String? {
+        do {
+            try SafeFileOps.validateNoSymlinks(atPath: folderURL.path)
+        } catch {
+            return formatLockFailureMessage(targetName: folderURL.lastPathComponent, detail: error.localizedDescription)
+        }
         let targets = boundedTreeItemsBFS(under: folderURL, includePackageContents: false)
         clearImmutableFlags(in: targets)
-        _ = try? runner.run(executable: Self.chmodExecutable, arguments: ["-RN", folderURL.path])
+        _ = try? runner.run(executable: Self.chmodExecutable, arguments: ["-h", "-RN", folderURL.path])
 
         let originalUserRule = resolvedUserAllowRule(originalOwner: originalOwner)
         let originalGID = originalOwner?.gid ?? 0
@@ -630,11 +646,11 @@ public actor ResourceProtectorManager {
         switch entry.mode {
         case .preventFolderDeleteAllowAppWrites:
             if let allowRule = originalUserRule,
-               let err = runChmodChecked(arguments: ["+a", "\(allowRule) allow list,search,readattr,readextattr,readsecurity,add_file,add_subdirectory,write,append,writeattr,writeextattr", folderURL.path])
+               let err = runChmodChecked(arguments: ["-h", "+a", "\(allowRule) allow list,search,readattr,readextattr,readsecurity,add_file,add_subdirectory,write,append,writeattr,writeextattr", folderURL.path])
             {
                 firstError = firstError ?? err
             }
-            if let err = runChmodChecked(arguments: ["+a", "everyone deny delete,writesecurity,chown", folderURL.path]) {
+            if let err = runChmodChecked(arguments: ["-h", "+a", "everyone deny delete,writesecurity,chown", folderURL.path]) {
                 firstError = firstError ?? err
             }
             if !ownership.setOwner(uid: 0, gid: originalGID, at: folderURL) {
@@ -645,23 +661,23 @@ public actor ResourceProtectorManager {
             for item in targets {
                 if item.isDirectory {
                     if let allowRule = originalUserRule,
-                       let err = runChmodChecked(arguments: ["+a", "\(allowRule) allow list,search,readattr,readextattr,readsecurity,add_file,add_subdirectory,write,append,writeattr,writeextattr,file_inherit,directory_inherit", item.url.path])
+                       let err = runChmodChecked(arguments: ["-h", "+a", "\(allowRule) allow list,search,readattr,readextattr,readsecurity,add_file,add_subdirectory,write,append,writeattr,writeextattr,file_inherit,directory_inherit", item.url.path])
                     {
                         firstError = firstError ?? err
                     }
-                    if let err = runChmodChecked(arguments: ["+a", "everyone deny delete,writesecurity,chown,file_inherit,directory_inherit", item.url.path]) {
+                    if let err = runChmodChecked(arguments: ["-h", "+a", "everyone deny delete,writesecurity,chown,file_inherit,directory_inherit", item.url.path]) {
                         firstError = firstError ?? err
                     }
-                    if let err = runChmodChecked(arguments: ["+a", "everyone deny delete_child,directory_inherit", item.url.path]) {
+                    if let err = runChmodChecked(arguments: ["-h", "+a", "everyone deny delete_child,directory_inherit", item.url.path]) {
                         firstError = firstError ?? err
                     }
                 } else {
                     if let allowRule = originalUserRule,
-                       let err = runChmodChecked(arguments: ["+a", "\(allowRule) allow read,write,append,readattr,writeattr,readextattr,writeextattr,readsecurity", item.url.path])
+                       let err = runChmodChecked(arguments: ["-h", "+a", "\(allowRule) allow read,write,append,readattr,writeattr,readextattr,writeextattr,readsecurity", item.url.path])
                     {
                         firstError = firstError ?? err
                     }
-                    if let err = runChmodChecked(arguments: ["+a", "everyone deny delete,writesecurity,chown", item.url.path]) {
+                    if let err = runChmodChecked(arguments: ["-h", "+a", "everyone deny delete,writesecurity,chown", item.url.path]) {
                         firstError = firstError ?? err
                     }
                 }
@@ -672,7 +688,7 @@ public actor ResourceProtectorManager {
 
         case .strictImmutableVault:
             for item in targets.reversed() {
-                if let err = runChmodChecked(arguments: ["+a", "everyone deny delete,writesecurity,chown", item.url.path]) {
+                if let err = runChmodChecked(arguments: ["-h", "+a", "everyone deny delete,writesecurity,chown", item.url.path]) {
                     firstError = firstError ?? err
                 }
                 if !ownership.setOwner(uid: 0, gid: originalGID, at: item.url) {
@@ -703,9 +719,16 @@ public actor ResourceProtectorManager {
         return nil
     }
 
-    private func restoreResource(atPath path: String, originalOwner: ProtectedResourceOwnership?) {
+    @discardableResult
+    private func restoreResource(atPath path: String, originalOwner: ProtectedResourceOwnership?) -> Bool {
         let rootURL = URL(fileURLWithPath: path)
-        guard FileManager.default.fileExists(atPath: path) else { return }
+        guard FileManager.default.fileExists(atPath: path) else { return false }
+        do {
+            try SafeFileOps.validateNoSymlinks(atPath: path)
+        } catch {
+            Self.logger.error("Refused Resource Protector restore on symlinked path \(path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return false
+        }
 
         let includePackages = rootURL.pathExtension.lowercased() == "app"
         let items = boundedTreeItemsBFS(under: rootURL, includePackageContents: includePackages)
@@ -720,6 +743,7 @@ public actor ResourceProtectorManager {
             }
         }
         Self.logger.info("Restored unprotected ownership and cleared locks on \(path, privacy: .public)")
+        return true
     }
 
     private func clearImmutableFlags(in items: [TreeItem]) {
@@ -840,7 +864,7 @@ public actor ResourceProtectorManager {
         while index < paths.count {
             let end = min(index + Self.chmodBatchSize, paths.count)
             let batch = Array(paths[index ..< end])
-            if let err = runChmodChecked(arguments: ["+a", rule] + batch), firstError == nil {
+            if let err = runChmodChecked(arguments: ["-h", "+a", rule] + batch), firstError == nil {
                 firstError = err
             }
             index = end
@@ -855,7 +879,7 @@ public actor ResourceProtectorManager {
         while index < paths.count {
             let end = min(index + Self.chmodBatchSize, paths.count)
             let batch = Array(paths[index ..< end])
-            if let err = runChmodChecked(arguments: ["-N"] + batch), firstError == nil {
+            if let err = runChmodChecked(arguments: ["-h", "-N"] + batch), firstError == nil {
                 firstError = err
             }
             index = end

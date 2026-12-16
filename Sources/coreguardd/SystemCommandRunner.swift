@@ -15,6 +15,13 @@ public struct CommandResult: Equatable, Sendable {
 
 public protocol CommandExecuting: Sendable {
     func run(executable: String, arguments: [String]) throws -> CommandResult
+    func run(executable: String, arguments: [String], standardInput: Data?) throws -> CommandResult
+}
+
+public extension CommandExecuting {
+    func run(executable: String, arguments: [String], standardInput: Data?) throws -> CommandResult {
+        try run(executable: executable, arguments: arguments)
+    }
 }
 
 public enum EnforcementError: Error, Equatable, Sendable, LocalizedError {
@@ -44,18 +51,38 @@ public struct ProcessCommandRunner: CommandExecuting {
     }
 
     public func run(executable: String, arguments: [String]) throws -> CommandResult {
+        try run(executable: executable, arguments: arguments, standardInput: nil)
+    }
+
+    public func run(executable: String, arguments: [String], standardInput: Data?) throws -> CommandResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
 
         let outPipe = Pipe()
         let errPipe = Pipe()
-        for fd in [
+        var fdsToProtect = [
             outPipe.fileHandleForReading.fileDescriptor,
             outPipe.fileHandleForWriting.fileDescriptor,
             errPipe.fileHandleForReading.fileDescriptor,
             errPipe.fileHandleForWriting.fileDescriptor,
-        ] where fd >= 0 {
+        ]
+        let inPipe: Pipe?
+        if standardInput != nil {
+            let pipe = Pipe()
+            let readFD = pipe.fileHandleForReading.fileDescriptor
+            let writeFD = pipe.fileHandleForWriting.fileDescriptor
+            fdsToProtect.append(readFD)
+            fdsToProtect.append(writeFD)
+            if writeFD >= 0 {
+                _ = Darwin.fcntl(writeFD, F_SETNOSIGPIPE, 1)
+            }
+            inPipe = pipe
+        } else {
+            inPipe = nil
+        }
+
+        for fd in fdsToProtect where fd >= 0 {
             let flags = Darwin.fcntl(fd, F_GETFD)
             if flags >= 0 {
                 _ = Darwin.fcntl(fd, F_SETFD, flags | FD_CLOEXEC)
@@ -63,6 +90,9 @@ public struct ProcessCommandRunner: CommandExecuting {
         }
         process.standardOutput = outPipe
         process.standardError = errPipe
+        if let inPipe {
+            process.standardInput = inPipe
+        }
 
         let exitSemaphore = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in
@@ -73,10 +103,23 @@ public struct ProcessCommandRunner: CommandExecuting {
             try process.run()
         }
 
-        // Drain stdout and stderr concurrently before exit sync to avoid pipe deadlocks.
+        // Drain stdout/stderr and feed stdin concurrently before exit sync to avoid pipe deadlocks.
         let group = DispatchGroup()
         let outBox = LockedDataBox()
         let errBox = LockedDataBox()
+
+        if let inPipe, let inputData = standardInput {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer {
+                    try? inPipe.fileHandleForWriting.close()
+                    group.leave()
+                }
+                if !inputData.isEmpty {
+                    try? inPipe.fileHandleForWriting.write(contentsOf: inputData)
+                }
+            }
+        }
 
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {

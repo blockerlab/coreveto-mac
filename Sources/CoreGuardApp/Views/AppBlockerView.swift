@@ -19,6 +19,7 @@ struct AppBlockerView: View {
     @State private var approveIsBrowserOrEngine: Bool = false
     @State private var inboxFilter: InboxFilter = .all
     @State private var megaPublisherConfirmationEntry: BlockedOrQuarantinedAppEntry? = nil
+    @State private var showAdvancedGuardOptions: Bool = false
 
     private var quarantinedApps: [QuarantinedAppItem] {
         viewModel.quarantinedApps(from: discoveredApps)
@@ -42,82 +43,165 @@ struct AppBlockerView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("App Blocker & New-App Guard")
+                Text("App Protection & Blocker")
                     .font(.title2.bold())
 
+                if viewModel.bootCircuitBreakerTripped {
+                    GroupBox {
+                        HStack(spacing: 12) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Safe Mode Fallback Active (New-App Guard Paused to Protect Stability)")
+                                    .font(.subheadline.weight(.semibold))
+                                Text((viewModel.bootCircuitBreakerReason ?? "Repeated boot or desktop process instability detected.") + " Core DNS, Firewall, Anti-Tamper, and explicit blocks remain 100% enforced.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Re-arm Full Protection") {
+                                Task { await viewModel.rearmBootCircuitBreaker() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                            .disabled(viewModel.isRearmingBootCircuitBreaker)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
                 GroupBox {
-                    VStack(alignment: .leading, spacing: 10) {
-                        PolicySectionHeader(
-                            "Smart New-App Quarantine & App Install Lock",
-                            systemImage: "app.badge.checkmark",
-                            help: PolicyHelpContent(
-                                title: "Smart New-App Quarantine",
-                                summary: "Snapshots your currently installed applications as an approved baseline and closes any newly downloaded or unknown app until approved.",
-                                howToUse: "• Off: any non-browser app can launch freely.\n• Quarantine New Apps: blocks newly downloaded apps until approved via Cooldown Delay (Critical Cooldown for browsers).\n• Lock New Apps Completely: freezes app approvals completely until this mode is stepped down via Critical Cooldown.",
-                                cooldownNote: "Critical Shield — stepping down waits out Critical Minimum Delay."
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            PolicySectionHeader(
+                                "App & Binary Protection",
+                                systemImage: "app.badge.checkmark",
+                                help: PolicyHelpContent(
+                                    title: "App & Binary Protection",
+                                    summary: "Choose how CoreGuard protects your Mac from newly downloaded apps and scripts. Smart Protection works right away without breaking existing apps or SafeSelfUpdate updaters; Strict Lockdown restricts launches to approved apps only.",
+                                    howToUse: "• Off: only blocks apps you explicitly list plus tampered binaries.\n• Smart Protection (Recommended): snapshots existing apps cleanly, permits trusted self-updaters (SafeSelfUpdate), and quarantines newly downloaded unknown apps.\n• Strict Lockdown: requires explicit approval or Trust Rules for any non-system app.\n• Install New App ▾: open a temporary 15/30/60m install window that registers newly installed signed apps when closed.",
+                                    cooldownNote: "Critical Shield — stepping down waits out Critical Minimum Delay and obeys Commitment Lock."
+                                )
                             )
-                        )
-                        Text("Prevents launching newly downloaded browsers, installers, or unapproved web apps. Turning this on snapshots your existing apps as a trusted baseline.")
+                            Spacer()
+                            if viewModel.isInstallWindowActive {
+                                Button("Close Install Window & Register Apps") {
+                                    Task { await viewModel.endInstallWindowEarly() }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .controlSize(.small)
+                            } else {
+                                Menu("Install New App") {
+                                    Button("15 Minutes") {
+                                        let baseline = Set(discoveredApps.map(\.bundleIdentifier))
+                                        Task { await viewModel.requestInstallWindow(minutes: 15, baselineBundleIDs: baseline) }
+                                    }
+                                    Button("30 Minutes") {
+                                        let baseline = Set(discoveredApps.map(\.bundleIdentifier))
+                                        Task { await viewModel.requestInstallWindow(minutes: 30, baselineBundleIDs: baseline) }
+                                    }
+                                    Button("60 Minutes") {
+                                        let baseline = Set(discoveredApps.map(\.bundleIdentifier))
+                                        Task { await viewModel.requestInstallWindow(minutes: 60, baselineBundleIDs: baseline) }
+                                    }
+                                }
+                                .menuStyle(.borderedButton)
+                                .controlSize(.small)
+                                .disabled(!viewModel.canStartInstallWindow)
+                            }
+                        }
+
+                        if let installStatus = viewModel.installWindowRemainingText {
+                            HStack(spacing: 8) {
+                                Image(systemName: "clock.badge.checkmark")
+                                    .foregroundStyle(.orange)
+                                Text(installStatus)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                        }
+
+                        Text("Smart Protection works on day 1 without breaking existing apps or SafeSelfUpdate updates. Unknown apps stay blocked until approved.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
-                        ForEach(NewAppGuardMode.allCases, id: \.self) { mode in
-                            let isSelected = viewModel.configuration.appBlocker.newAppGuardMode == mode
-                            HStack(spacing: 6) {
-                                Button {
-                                    let baseline = Set(discoveredApps.map(\.bundleIdentifier))
-                                    Task { await viewModel.submit(.setNewAppGuardMode(mode, baselineApprovedApps: baseline)) }
-                                } label: {
-                                    HStack {
-                                        Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
-                                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(mode.displayName)
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(.primary)
-                                            Text(mode.summary)
-                                                .font(.caption)
+                        ForEach(AppProtectionMode.allCases, id: \.self) { mode in
+                            let isSelected = viewModel.effectiveAppProtectionMode == mode
+                            Button {
+                                let baseline = Set(discoveredApps.map(\.bundleIdentifier))
+                                Task { await viewModel.setAppProtectionMode(mode, baselineApprovedApps: baseline) }
+                            } label: {
+                                HStack(alignment: .top, spacing: 10) {
+                                    Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                        .padding(.top, 2)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(mode.displayTitle)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        Text(mode.shortDescription)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer()
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .padding(9)
+                            .background(isSelected ? Color.accentColor.opacity(0.1) : Color.secondary.opacity(0.05))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+
+                        Divider()
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Developer Workspaces (Opt-In)")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Button("Add Build Folder...") {
+                                    chooseDeveloperWorkspaceFolder()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            Text("Allows your own unsigned non-quarantined builds inside explicit project folders (e.g. ~/Projects/my-app) without weakening blocks on downloaded or quarantined files.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+
+                            if viewModel.developerWorkspaces.isEmpty {
+                                Text("No Developer Workspaces configured.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(viewModel.developerWorkspaces) { ws in
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "folder.badge.gearshape")
+                                            .foregroundStyle(.blue)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(ws.displayName)
+                                                .font(.caption.weight(.semibold))
+                                            Text(ws.folderPath)
+                                                .font(.caption2.monospaced())
                                                 .foregroundStyle(.secondary)
                                         }
                                         Spacer()
-                                    }
-                                }
-                                .buttonStyle(.plain)
-
-                                PolicyHelpButton(content: newAppGuardHelp(mode))
-                            }
-                            .padding(8)
-                            .background(isSelected ? Color.accentColor.opacity(0.1) : Color.secondary.opacity(0.05))
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                        }
-
-                        if viewModel.configuration.appBlocker.newAppGuardMode == .auditLearning {
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "sparkles.rectangle.stack")
-                                        .foregroundStyle(.blue)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(viewModel.auditLearningStatusText() ?? "Audit Learning Mode Active")
-                                            .font(.caption.weight(.semibold))
-                                        Text("Launches are logged to the Unified App Inbox without interrupting your workflow or builds.")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Picker("Learning Window", selection: Binding(
-                                        get: { viewModel.configuration.appBlocker.auditLearningWindowPreset },
-                                        set: { preset in Task { await viewModel.setAuditLearningWindowPreset(preset) } }
-                                    )) {
-                                        ForEach(AuditLearningWindowPreset.allCases, id: \.self) { preset in
-                                            Text(preset.displayName).tag(preset)
+                                        Button("Remove", role: .destructive) {
+                                            Task { await viewModel.removeDeveloperWorkspace(id: ws.id) }
                                         }
+                                        .buttonStyle(.borderless)
+                                        .controlSize(.small)
                                     }
-                                    .labelsHidden()
-                                    .frame(width: 190)
+                                    .padding(6)
+                                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
                                 }
                             }
-                            .padding(10)
-                            .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                         }
 
                         if viewModel.configuration.appBlocker.newAppGuardMode != .off || !viewModel.appInbox.isEmpty || !currentQuarantined.isEmpty {
@@ -225,98 +309,156 @@ struct AppBlockerView: View {
                                 }
                             }
 
-                            if !viewModel.appTrustRules.isEmpty {
-                                Divider()
-                                DisclosureGroup("Structured Trust Rules (\(viewModel.appTrustRules.count))") {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        ForEach(viewModel.appTrustRules) { rule in
-                                            HStack(spacing: 8) {
-                                                Text(rule.scope.displayName)
-                                                    .font(.caption2.weight(.semibold))
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.green.opacity(0.14), in: Capsule())
-                                                VStack(alignment: .leading, spacing: 1) {
-                                                    Text(rule.displayName)
-                                                        .font(.caption.weight(.semibold))
-                                                    Text(rule.value)
-                                                        .font(.caption2.monospaced())
-                                                        .foregroundStyle(.secondary)
-                                                }
-                                                Spacer()
-                                                if viewModel.configuration.isProtectedFromBlocking(rule.value) {
-                                                    Text("Protected")
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                } else {
-                                                    Button("Revoke", role: .destructive) {
-                                                        Task { await viewModel.removeAppTrustRule(id: rule.id) }
-                                                    }
-                                                    .buttonStyle(.borderless)
-                                                    .controlSize(.small)
-                                                }
-                                            }
-                                            .padding(.vertical, 2)
-                                        }
-                                    }
-                                    .padding(.top, 4)
-                                }
-                                .font(.subheadline.weight(.semibold))
-                            }
-
                             Divider()
-                            Text("Approved Baseline Apps (\(viewModel.configuration.appBlocker.approvedAppIdentifiers.count))")
-                                .font(.subheadline.weight(.semibold))
-
-                            HStack {
-                                TextField("Manual bundle ID (e.g., llc.turing.CrystalFetch)", text: $newApprovedIdentifier)
-                                    .textFieldStyle(.roundedBorder)
-                                Toggle("Browser / Web Engine", isOn: $approveIsBrowserOrEngine)
-                                    .toggleStyle(.checkbox)
-                                Button("Choose .app...") {
-                                    chooseAppForApproval()
-                                }
-                                .buttonStyle(.bordered)
-                                Button("Allow App") {
-                                    let id = newApprovedIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    guard !id.isEmpty else { return }
-                                    newApprovedIdentifier = ""
-                                    Task { await viewModel.submit(.approveNewApp(identifier: id, isBrowserOrWebEngine: approveIsBrowserOrEngine)) }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(
-                                    newApprovedIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                        || viewModel.configuration.appBlocker.newAppGuardMode == .lockCompletely
-                                )
-                            }
-
-                            if !viewModel.configuration.appBlocker.approvedAppIdentifiers.isEmpty {
-                                DisclosureGroup("View & Revoke Approved Apps (\(viewModel.configuration.appBlocker.approvedAppIdentifiers.count))") {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        ForEach(viewModel.configuration.appBlocker.approvedAppIdentifiers.sorted(), id: \.self) { app in
-                                            let isProtected = viewModel.configuration.isProtectedFromBlocking(app)
-                                            HStack {
-                                                Text(app)
-                                                    .font(.caption.monospaced())
-                                                Spacer()
-                                                if isProtected {
-                                                    Text("Protected")
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                } else {
-                                                    Button("Revoke", role: .destructive) {
-                                                        Task { await viewModel.submit(.revokeApprovedApp(identifier: app)) }
+                            DisclosureGroup("Advanced & Legacy App Guard Controls", isExpanded: $showAdvancedGuardOptions) {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text("Low-Level 4-Mode Switch (Audit Learning / Delay / Lock)")
+                                        .font(.caption.weight(.semibold))
+                                    ForEach(NewAppGuardMode.allCases, id: \.self) { mode in
+                                        let isSelected = viewModel.configuration.appBlocker.newAppGuardMode == mode
+                                        HStack(spacing: 6) {
+                                            Button {
+                                                let baseline = Set(discoveredApps.map(\.bundleIdentifier))
+                                                Task { await viewModel.submit(.setNewAppGuardMode(mode, baselineApprovedApps: baseline)) }
+                                            } label: {
+                                                HStack {
+                                                    Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                                                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                                    VStack(alignment: .leading, spacing: 2) {
+                                                        Text(mode.displayName)
+                                                            .font(.caption.weight(.semibold))
+                                                            .foregroundStyle(.primary)
+                                                        Text(mode.summary)
+                                                            .font(.caption2)
+                                                            .foregroundStyle(.secondary)
                                                     }
-                                                    .buttonStyle(.borderless)
-                                                    .controlSize(.small)
+                                                    Spacer()
                                                 }
                                             }
+                                            .buttonStyle(.plain)
+                                            PolicyHelpButton(content: newAppGuardHelp(mode))
+                                        }
+                                        .padding(6)
+                                        .background(isSelected ? Color.accentColor.opacity(0.08) : Color.secondary.opacity(0.04))
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    }
+
+                                    if viewModel.configuration.appBlocker.newAppGuardMode == .auditLearning {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "sparkles.rectangle.stack")
+                                                .foregroundStyle(.blue)
+                                            Text(viewModel.auditLearningStatusText() ?? "Audit Learning Active")
+                                                .font(.caption.weight(.semibold))
+                                            Spacer()
+                                            Picker("Learning Window", selection: Binding(
+                                                get: { viewModel.configuration.appBlocker.auditLearningWindowPreset },
+                                                set: { preset in Task { await viewModel.setAuditLearningWindowPreset(preset) } }
+                                            )) {
+                                                ForEach(AuditLearningWindowPreset.allCases, id: \.self) { preset in
+                                                    Text(preset.displayName).tag(preset)
+                                                }
+                                            }
+                                            .labelsHidden()
+                                            .frame(width: 190)
                                         }
                                     }
-                                    .padding(.top, 4)
+
+                                    if !viewModel.appTrustRules.isEmpty {
+                                        Divider()
+                                        DisclosureGroup("Structured Trust Rules (\(viewModel.appTrustRules.count))") {
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                ForEach(viewModel.appTrustRules) { rule in
+                                                    HStack(spacing: 8) {
+                                                        Text(rule.scope.displayName)
+                                                            .font(.caption2.weight(.semibold))
+                                                            .padding(.horizontal, 6)
+                                                            .padding(.vertical, 2)
+                                                            .background(Color.green.opacity(0.14), in: Capsule())
+                                                        VStack(alignment: .leading, spacing: 1) {
+                                                            Text(rule.displayName)
+                                                                .font(.caption.weight(.semibold))
+                                                            Text(rule.value)
+                                                                .font(.caption2.monospaced())
+                                                                .foregroundStyle(.secondary)
+                                                        }
+                                                        Spacer()
+                                                        if viewModel.configuration.isProtectedFromBlocking(rule.value) {
+                                                            Text("Protected")
+                                                                .font(.caption2)
+                                                                .foregroundStyle(.secondary)
+                                                        } else {
+                                                            Button("Revoke", role: .destructive) {
+                                                                Task { await viewModel.removeAppTrustRule(id: rule.id) }
+                                                            }
+                                                            .buttonStyle(.borderless)
+                                                            .controlSize(.small)
+                                                        }
+                                                    }
+                                                    .padding(.vertical, 2)
+                                                }
+                                            }
+                                            .padding(.top, 4)
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                    }
+
+                                    Divider()
+                                    Text("Approved Baseline Apps (\(viewModel.configuration.appBlocker.approvedAppIdentifiers.count))")
+                                        .font(.caption.weight(.semibold))
+
+                                    HStack {
+                                        TextField("Manual bundle ID (e.g., llc.turing.CrystalFetch)", text: $newApprovedIdentifier)
+                                            .textFieldStyle(.roundedBorder)
+                                        Toggle("Browser / Web Engine", isOn: $approveIsBrowserOrEngine)
+                                            .toggleStyle(.checkbox)
+                                        Button("Choose .app...") {
+                                            chooseAppForApproval()
+                                        }
+                                        .buttonStyle(.bordered)
+                                        Button("Allow App") {
+                                            let id = newApprovedIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+                                            guard !id.isEmpty else { return }
+                                            newApprovedIdentifier = ""
+                                            Task { await viewModel.submit(.approveNewApp(identifier: id, isBrowserOrWebEngine: approveIsBrowserOrEngine)) }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .disabled(
+                                            newApprovedIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                                || viewModel.configuration.appBlocker.newAppGuardMode == .lockCompletely
+                                        )
+                                    }
+
+                                    if !viewModel.configuration.appBlocker.approvedAppIdentifiers.isEmpty {
+                                        DisclosureGroup("View & Revoke Approved Apps (\(viewModel.configuration.appBlocker.approvedAppIdentifiers.count))") {
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                ForEach(viewModel.configuration.appBlocker.approvedAppIdentifiers.sorted(), id: \.self) { app in
+                                                    let isProtected = viewModel.configuration.isProtectedFromBlocking(app)
+                                                    HStack {
+                                                        Text(app)
+                                                            .font(.caption.monospaced())
+                                                        Spacer()
+                                                        if isProtected {
+                                                            Text("Protected")
+                                                                .font(.caption2)
+                                                                .foregroundStyle(.secondary)
+                                                        } else {
+                                                            Button("Revoke", role: .destructive) {
+                                                                Task { await viewModel.submit(.revokeApprovedApp(identifier: app)) }
+                                                            }
+                                                            .buttonStyle(.borderless)
+                                                            .controlSize(.small)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            .padding(.top, 4)
+                                        }
+                                        .font(.caption.weight(.medium))
+                                    }
                                 }
-                                .font(.caption.weight(.medium))
+                                .padding(.top, 6)
                             }
+                            .font(.subheadline.weight(.semibold))
                         }
                     }
                     .padding(.vertical, 4)
@@ -597,6 +739,20 @@ struct AppBlockerView: View {
         } else {
             newApprovedIdentifier = url.deletingPathExtension().lastPathComponent
         }
+    }
+
+    private func chooseDeveloperWorkspaceFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.treatsFilePackagesAsDirectories = false
+        panel.title = "Choose Developer Workspace Folder (e.g. ~/Projects/my-app)"
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let path = url.path
+        let display = url.lastPathComponent
+        Task { await viewModel.addDeveloperWorkspace(folderPath: path, displayName: display) }
     }
 
     private func chooseAppOrBinaryForAlwaysBlock() {

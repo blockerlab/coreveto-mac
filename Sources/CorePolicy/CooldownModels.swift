@@ -130,6 +130,8 @@ public enum PolicyError: Error, Equatable, Sendable, LocalizedError {
     case unsafeInstallFolder(String)
     case megaPublisherConfirmationRequired(String)
     case invalidTrustScope(String)
+    case unsafeDeveloperWorkspacePath(String)
+    case installWindowBlockedByCommitmentLock(until: Date)
 
     public var errorDescription: String? {
         switch self {
@@ -179,6 +181,10 @@ public enum PolicyError: Error, Equatable, Sendable, LocalizedError {
             return "Confirm mega-publisher trust for '\(publisher)' before allowing all apps signed by this Team ID."
         case let .invalidTrustScope(reason):
             return reason
+        case let .unsafeDeveloperWorkspacePath(path):
+            return "'\(path)' is a broad user directory or system folder and cannot be added as a Developer Workspace. Choose a dedicated subfolder such as ~/Projects/my-app."
+        case let .installWindowBlockedByCommitmentLock(until):
+            return "Install New App window is disabled while Commitment Lock is active until \(until.formatted(date: .abbreviated, time: .shortened))."
         }
     }
 }

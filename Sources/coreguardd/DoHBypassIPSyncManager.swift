@@ -19,6 +19,8 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
         var feedURL: String?
         var consecutiveFailures: Int?
         var nextRetryAfter: Date?
+        var etag: String?
+        var lastModified: String?
     }
 
     private struct RateLimitedError: LocalizedError {
@@ -88,10 +90,38 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
         }
 
         do {
-            let (data, statusCode) = try await fetcher.fetch(url: feedURL)
+            let conditional = lock.withLock { () -> (String?, String?) in
+                cachedIPs.isEmpty ? (nil, nil) : (manifest.etag, manifest.lastModified)
+            }
+            let response = try await fetcher.fetchConditional(
+                url: feedURL,
+                etag: conditional.0,
+                lastModified: conditional.1
+            )
+            let statusCode = response.statusCode
             if statusCode == 429 {
                 throw RateLimitedError()
             }
+            if statusCode == 304 {
+                let preserved = lock.withLock { () -> ([String], Manifest) in
+                    manifest.lastSuccessAt = now
+                    manifest.feedURL = feedURL.absoluteString
+                    manifest.consecutiveFailures = nil
+                    manifest.nextRetryAfter = nil
+                    if let newEtag = response.etag, !newEtag.isEmpty {
+                        manifest.etag = newEtag
+                    }
+                    if let newLastMod = response.lastModified, !newLastMod.isEmpty {
+                        manifest.lastModified = newLastMod
+                    }
+                    isSyncing = false
+                    return (cachedIPs, manifest)
+                }
+                persistManifest(preserved.1)
+                Self.logger.info("DoH bypass IP feed unchanged (HTTP 304); preserved \(preserved.0.count, privacy: .public) cached IPs")
+                return preserved.0
+            }
+            let data = response.data
             guard (200 ... 299).contains(statusCode) else {
                 throw EnforcementError.validationFailed("HTTP \(statusCode) from \(feedURL.absoluteString)")
             }
@@ -124,6 +154,12 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
                 manifest.feedURL = feedURL.absoluteString
                 manifest.consecutiveFailures = nil
                 manifest.nextRetryAfter = nil
+                if let newEtag = response.etag, !newEtag.isEmpty {
+                    manifest.etag = newEtag
+                }
+                if let newLastMod = response.lastModified, !newLastMod.isEmpty {
+                    manifest.lastModified = newLastMod
+                }
                 isSyncing = false
                 return manifest
             }
