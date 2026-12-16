@@ -379,4 +379,48 @@ struct CooldownDelayTests {
             #expect(pending.tier == .critical)
         }
     }
+
+    @Test("CompiledKeywordMatcher restricts allowlist exemption to real browser tab URL when requested")
+    func compiledKeywordMatcherRestrictAllowlistToBrowserURL() {
+        let matcher = CompiledKeywordMatcher(
+            blockedKeywords: ["blocked phrase"],
+            ignoredKeywords: [],
+            allowedWebPatterns: ["youtube.com", "github.com"],
+            allowlistExemptsKeywords: true
+        )
+        let telegramChatTexts = [
+            "Telegram Web",
+            "Check this out https://youtube.com/watch?v=dQw4w9WgXcQ and also blocked phrase here",
+        ]
+
+        // Legacy unfiltered mode exempts because texts[1] contains youtube.com.
+        #expect(matcher.findMatch(in: telegramChatTexts) == nil)
+
+        // Browser-URL-restricted mode does NOT allow embedded chat links to exempt a Telegram Web tab.
+        #expect(
+            matcher.findMatch(
+                in: telegramChatTexts,
+                browserTabURL: "https://web.telegram.org/a/",
+                restrictAllowlistToBrowserURL: true
+            ) == "blocked phrase"
+        )
+
+        // Genuine allowlisted browser tab URL STILL exempts the page.
+        #expect(
+            matcher.findMatch(
+                in: telegramChatTexts,
+                browserTabURL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                restrictAllowlistToBrowserURL: true
+            ) == nil
+        )
+
+        // contentFingerprint changes whenever keywords or allowlist patterns change.
+        let differentMatcher = CompiledKeywordMatcher(
+            blockedKeywords: ["blocked phrase", "second phrase"],
+            ignoredKeywords: [],
+            allowedWebPatterns: ["youtube.com", "github.com"],
+            allowlistExemptsKeywords: true
+        )
+        #expect(matcher.contentFingerprint != differentMatcher.contentFingerprint)
+    }
 }

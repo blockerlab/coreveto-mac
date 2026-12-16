@@ -23,6 +23,7 @@ public struct CompiledKeywordMatcher: Sendable {
     private let ignoredKeywords: [String]
     private let normalizedAllowedPatterns: [String]
     private let allowlistExemptsKeywords: Bool
+    public let contentFingerprint: UInt64
 
     public var isEmpty: Bool {
         keywordsByFirstToken.isEmpty && fallbackSymbolKeywords.isEmpty
@@ -106,13 +107,48 @@ public struct CompiledKeywordMatcher: Sendable {
             return (!cleaned.isEmpty && allowedSeen.insert(cleaned).inserted) ? cleaned : nil
         }
         self.allowlistExemptsKeywords = allowlistExemptsKeywords
+
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        let fnvPrime: UInt64 = 1_099_511_628_211
+        @inline(__always)
+        func mix(_ str: String) {
+            for byte in str.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= fnvPrime
+            }
+            hash ^= 0x1F
+            hash &*= fnvPrime
+        }
+        for kw in uniqueBlocked.sorted() { mix(kw) }
+        hash ^= 0x1D; hash &*= fnvPrime
+        for ig in self.ignoredKeywords.sorted() { mix(ig) }
+        hash ^= 0x1D; hash &*= fnvPrime
+        for pat in self.normalizedAllowedPatterns.sorted() { mix(pat) }
+        hash ^= allowlistExemptsKeywords ? 1 : 0
+        hash &*= fnvPrime
+        self.contentFingerprint = hash
     }
 
     public func findMatch(in texts: [String]) -> String? {
+        findMatch(in: texts, browserTabURL: nil, restrictAllowlistToBrowserURL: false)
+    }
+
+    public func findMatch(
+        in texts: [String],
+        browserTabURL: String?,
+        restrictAllowlistToBrowserURL: Bool
+    ) -> String? {
         guard !isEmpty else { return nil }
 
         if allowlistExemptsKeywords && !normalizedAllowedPatterns.isEmpty {
-            if texts.contains(where: { text in
+            if restrictAllowlistToBrowserURL {
+                if let browserTabURL,
+                   !browserTabURL.isEmpty,
+                   Self.urlMatchesAnyAllowlistPattern(browserTabURL, patterns: normalizedAllowedPatterns)
+                {
+                    return nil
+                }
+            } else if texts.contains(where: { text in
                 Self.urlMatchesAnyAllowlistPattern(text, patterns: normalizedAllowedPatterns)
             }) {
                 return nil

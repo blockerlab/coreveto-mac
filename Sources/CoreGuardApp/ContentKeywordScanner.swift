@@ -3772,8 +3772,22 @@ public enum ContentKeywordScanner {
 
     private static let chromiumBrowserBundleIDsLower: Set<String> = [
         "com.microsoft.edgemac",
+        "com.microsoft.edgemac.beta",
+        "com.microsoft.edgemac.dev",
+        "com.microsoft.edgemac.canary",
         "com.google.chrome",
+        "com.google.chrome.beta",
+        "com.google.chrome.dev",
+        "com.google.chrome.canary",
         "com.brave.browser",
+        "com.brave.browser.beta",
+        "com.brave.browser.nightly",
+    ]
+
+    private static let chromiumAppShimPrefixesLower: [String] = [
+        "com.microsoft.edgemac.app.",
+        "com.google.chrome.app.",
+        "com.brave.browser.app.",
     ]
 
     private static let nonWebAreaChromeContainerRoles: Set<String> = [
@@ -3799,6 +3813,9 @@ public enum ContentKeywordScanner {
     @MainActor
     private static var manualAXEnabledPIDs: Set<pid_t> = []
 
+    @MainActor
+    private static var lastCleanWebContentScanByPID: [pid_t: (url: String, textFingerprint: UInt64, matcherFingerprint: UInt64)] = [:]
+
     public static func isManagedBrowserBundleID(_ bundleIdentifier: String?) -> Bool {
         guard let raw = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !raw.isEmpty
@@ -3808,13 +3825,206 @@ public enum ContentKeywordScanner {
         return managedBrowserBundleIDsLower.contains(raw)
     }
 
-    private static func isChromiumBrowserBundleID(_ bundleIdentifier: String?) -> Bool {
+    internal static func isChromiumBrowserOrShimBundleID(_ bundleIdentifier: String?) -> Bool {
         guard let raw = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !raw.isEmpty
         else {
             return false
         }
-        return chromiumBrowserBundleIDsLower.contains(raw)
+        if chromiumBrowserBundleIDsLower.contains(raw) {
+            return true
+        }
+        return chromiumAppShimPrefixesLower.contains { raw.hasPrefix($0) }
+    }
+
+    private static func canScanWebAreaContent(bundleIdentifier: String?) -> Bool {
+        if isManagedBrowserBundleID(bundleIdentifier) || isChromiumBrowserOrShimBundleID(bundleIdentifier) {
+            return true
+        }
+        guard let raw = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return raw.hasPrefix("com.apple.safari.webapp.")
+    }
+
+    internal struct WebAreaCandidate<Element> {
+        let element: Element
+        let url: String?
+        let area: Double
+        let containsFocus: Bool
+    }
+
+    private static func isWebHTTPURL(_ rawURL: String?) -> Bool {
+        guard let lower = rawURL?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !lower.isEmpty
+        else {
+            return false
+        }
+        return lower.hasPrefix("https://") || lower.hasPrefix("http://")
+    }
+
+    private static func isInternalBrowserUIURL(_ rawURL: String?) -> Bool {
+        guard let lower = rawURL?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !lower.isEmpty
+        else {
+            return false
+        }
+        return lower.hasPrefix("edge://")
+            || lower.hasPrefix("chrome://")
+            || lower.hasPrefix("brave://")
+            || lower.hasPrefix("about:")
+            || lower.hasPrefix("devtools://")
+            || lower.hasPrefix("chrome-extension://")
+            || lower.hasPrefix("extension://")
+    }
+
+    internal static func selectPrimaryWebAreas<Element>(
+        _ candidates: [WebAreaCandidate<Element>],
+        maxCount: Int = 2
+    ) -> [Element] {
+        guard !candidates.isEmpty, maxCount > 0 else { return [] }
+        let nonTiny = candidates.filter { candidate in
+            candidate.containsFocus || candidate.area <= 0 || candidate.area >= 15_000
+        }
+        let pool = nonTiny.isEmpty ? candidates : nonTiny
+        let sorted = pool.sorted { lhs, rhs in
+            if lhs.containsFocus != rhs.containsFocus {
+                return lhs.containsFocus && !rhs.containsFocus
+            }
+            let lhsWeb = isWebHTTPURL(lhs.url)
+            let rhsWeb = isWebHTTPURL(rhs.url)
+            if lhsWeb != rhsWeb {
+                return lhsWeb && !rhsWeb
+            }
+            let lhsInternal = isInternalBrowserUIURL(lhs.url)
+            let rhsInternal = isInternalBrowserUIURL(rhs.url)
+            if lhsInternal != rhsInternal {
+                return !lhsInternal && rhsInternal
+            }
+            return lhs.area > rhs.area
+        }
+        var selected: [Element] = [sorted[0].element]
+        if maxCount > 1, sorted.count > 1 {
+            for candidate in sorted.dropFirst() {
+                if selected.count >= maxCount { break }
+                if candidate.containsFocus || (isWebHTTPURL(candidate.url) && (candidate.area <= 0 || candidate.area >= 15_000)) {
+                    selected.append(candidate.element)
+                }
+            }
+        }
+        return selected
+    }
+
+    internal static func selectBalancedChildIndices(
+        count: Int,
+        maxTotal: Int = 80,
+        tailBias: Int = 50
+    ) -> [Int] {
+        guard count > 0, maxTotal > 0 else { return [] }
+        if count <= maxTotal {
+            return Array(0 ..< count)
+        }
+        let clampedTail = min(max(0, tailBias), maxTotal)
+        let tailStart = max(0, count - clampedTail)
+        let headCount = min(tailStart, maxTotal - (count - tailStart))
+        var result: [Int] = []
+        result.reserveCapacity(min(count, maxTotal))
+        // Visit newest bottom children first (reverse chronological), then top header children.
+        for idx in stride(from: count - 1, through: tailStart, by: -1) {
+            result.append(idx)
+        }
+        if headCount > 0 {
+            result.append(contentsOf: 0 ..< headCount)
+        }
+        return result
+    }
+
+    internal static func sampleLongWebText(
+        _ rawText: String,
+        maxChars: Int = 32_768,
+        chunkSize: Int = 8_192
+    ) -> [String] {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, maxChars > 0, chunkSize > 0 else { return [] }
+
+        func splitIntoChunks(_ slice: Substring) -> [String] {
+            guard !slice.isEmpty else { return [] }
+            var chunks: [String] = []
+            var cursor = slice.startIndex
+            while cursor < slice.endIndex {
+                let next = slice.index(cursor, offsetBy: chunkSize, limitedBy: slice.endIndex) ?? slice.endIndex
+                let piece = slice[cursor ..< next].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !piece.isEmpty {
+                    chunks.append(piece)
+                }
+                cursor = next
+            }
+            return chunks
+        }
+
+        let totalCount = trimmed.count
+        if totalCount <= maxChars {
+            return splitIntoChunks(trimmed[...])
+        }
+
+        let tailBudget = max(1, maxChars / 2)
+        let middleBudget = max(0, maxChars / 4)
+        let headBudget = max(0, maxChars - tailBudget - middleBudget)
+
+        let tailStart = trimmed.index(trimmed.endIndex, offsetBy: -tailBudget, limitedBy: trimmed.startIndex) ?? trimmed.startIndex
+        let tailSlice = trimmed[tailStart ..< trimmed.endIndex]
+
+        var result = splitIntoChunks(tailSlice)
+
+        if middleBudget > 0 {
+            let middleOffset = max(0, (totalCount - middleBudget) / 2)
+            let midStart = trimmed.index(trimmed.startIndex, offsetBy: middleOffset, limitedBy: trimmed.endIndex) ?? trimmed.startIndex
+            let midEnd = trimmed.index(midStart, offsetBy: middleBudget, limitedBy: tailStart) ?? tailStart
+            if midStart < midEnd {
+                result.append(contentsOf: splitIntoChunks(trimmed[midStart ..< midEnd]))
+            }
+        }
+
+        if headBudget > 0 {
+            let headEnd = trimmed.index(trimmed.startIndex, offsetBy: headBudget, limitedBy: tailStart) ?? tailStart
+            if trimmed.startIndex < headEnd {
+                result.append(contentsOf: splitIntoChunks(trimmed[trimmed.startIndex ..< headEnd]))
+            }
+        }
+
+        return result
+    }
+
+    internal static func intersectsViewport(
+        elementFrame: CGRect,
+        viewport: CGRect,
+        margin: CGFloat = 80
+    ) -> Bool {
+        guard viewport.width > 0, viewport.height > 0,
+              elementFrame.width > 0, elementFrame.height > 0
+        else {
+            return true
+        }
+        return elementFrame.intersects(viewport.insetBy(dx: -margin, dy: -margin))
+    }
+
+    internal static func webContentTextFingerprint(url: String?, texts: [String]) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        let fnvPrime: UInt64 = 1_099_511_628_211
+        @inline(__always)
+        func mix(_ str: String) {
+            for byte in str.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= fnvPrime
+            }
+            hash ^= 0x1F
+            hash &*= fnvPrime
+        }
+        mix(url ?? "")
+        for item in texts {
+            mix(item)
+        }
+        return hash
     }
 
     private static let appleSignatureCache = OSAllocatedUnfairLock(initialState: [String: Bool]())
@@ -3948,6 +4158,7 @@ public enum ContentKeywordScanner {
         let runningApps = NSWorkspace.shared.runningApplications
         let runningPIDs = Set(runningApps.map(\.processIdentifier))
         manualAXEnabledPIDs.formIntersection(runningPIDs)
+        lastCleanWebContentScanByPID = lastCleanWebContentScanByPID.filter { runningPIDs.contains($0.key) }
 
         let normalizedTrusted = Set(trustedBundleIdentifiers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
         var matches: [KeywordWindowMatch] = []
@@ -3988,7 +4199,14 @@ public enum ContentKeywordScanner {
             let pid = app.processIdentifier
             let appName = app.localizedName ?? "PID \(pid)"
             let isManagedBrowser = isManagedBrowserBundleID(app.bundleIdentifier)
+            let canScanWebContent = canScanWebAreaContent(bundleIdentifier: app.bundleIdentifier)
+            let isAXManualBrowser = isChromiumBrowserOrShimBundleID(app.bundleIdentifier)
+                || app.bundleIdentifier?.lowercased() == "org.mozilla.firefox"
             let axApp = AXUIElementCreateApplication(pid)
+
+            if scanActiveBrowserWebContent && app.isActive && canScanWebContent && isAXManualBrowser && !manualAXEnabledPIDs.contains(pid) {
+                _ = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            }
 
             var windowsToScan: [AXUIElement] = []
             var focusedWindowRef: CFTypeRef?
@@ -4021,10 +4239,21 @@ public enum ContentKeywordScanner {
                 windowsToScan = Array(windowsToScan.prefix(1))
             }
 
-            let activeWebArea: AXUIElement? = (isManagedBrowser && app.isActive)
-                ? windowsToScan.first.flatMap { findWebArea(in: $0, axApp: axApp) }
-                : nil
-            let activeTabURL: String? = isManagedBrowser
+            var focusedElem: AXUIElement?
+            if (!isManagedBrowser || app.isActive) && (scanTypedTextFields || (scanActiveBrowserWebContent && canScanWebContent)) {
+                var focusedElemRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedElemRef) == .success,
+                   let rawFocused = focusedElemRef
+                {
+                    focusedElem = (rawFocused as! AXUIElement)
+                }
+            }
+
+            let activeWebAreas: [AXUIElement] = (canScanWebContent && app.isActive)
+                ? (windowsToScan.first.map { findWebAreas(in: $0, axApp: axApp, focusedElement: focusedElem) } ?? [])
+                : []
+            let activeWebArea = activeWebAreas.first
+            let activeTabURL: String? = canScanWebContent
                 ? windowsToScan.first.flatMap { extractActiveBrowserTabURL(from: $0, webArea: activeWebArea) }
                 : nil
 
@@ -4036,14 +4265,15 @@ public enum ContentKeywordScanner {
                 if !isManagedBrowser, let name = app.localizedName {
                     focusedTexts.append(name)
                 }
-                var focusedElemRef: CFTypeRef?
-                if scanTypedTextFields,
-                   AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedElemRef) == .success,
-                   let focusedElem = focusedElemRef
-                {
-                    collectElementStrings(from: focusedElem as! AXUIElement, into: &focusedTexts)
+                if scanTypedTextFields, let focusedElem {
+                    collectElementStrings(from: focusedElem, into: &focusedTexts)
                 }
-                if let matchedKeyword = matcher.findMatch(in: focusedTexts) {
+                if let matchedKeyword = matcher.findMatch(
+                    in: focusedTexts,
+                    browserTabURL: activeTabURL,
+                    restrictAllowlistToBrowserURL: true
+                ) {
+                    lastCleanWebContentScanByPID.removeValue(forKey: pid)
                     matches.append(
                         KeywordWindowMatch(
                             pid: pid,
@@ -4060,12 +4290,14 @@ public enum ContentKeywordScanner {
             var matchedWindow = false
             for (idx, window) in windowsToScan.enumerated() {
                 var windowTexts: [String] = []
+                let windowTabURL: String?
                 if isManagedBrowser {
-                    let windowTabURL = (idx == 0)
+                    windowTabURL = (idx == 0)
                         ? activeTabURL
                         : extractActiveBrowserTabURL(from: window, webArea: nil)
                     collectManagedBrowserWindowTexts(from: window, activeTabURL: windowTabURL, into: &windowTexts)
                 } else {
+                    windowTabURL = (idx == 0) ? activeTabURL : nil
                     collectTexts(
                         from: window,
                         into: &windowTexts,
@@ -4074,7 +4306,12 @@ public enum ContentKeywordScanner {
                         includeTextInputValues: scanTypedTextFields
                     )
                 }
-                if let matchedKeyword = matcher.findMatch(in: windowTexts) {
+                if let matchedKeyword = matcher.findMatch(
+                    in: windowTexts,
+                    browserTabURL: windowTabURL,
+                    restrictAllowlistToBrowserURL: true
+                ) {
+                    lastCleanWebContentScanByPID.removeValue(forKey: pid)
                     matches.append(
                         KeywordWindowMatch(
                             pid: pid,
@@ -4092,22 +4329,49 @@ public enum ContentKeywordScanner {
 
             if scanActiveBrowserWebContent,
                app.isActive,
-               isManagedBrowser,
-               windowsToScan.first != nil
+               canScanWebContent,
+               let firstWindow = windowsToScan.first
             {
-                if (isChromiumBrowserBundleID(app.bundleIdentifier) || app.bundleIdentifier?.lowercased() == "org.mozilla.firefox") && !manualAXEnabledPIDs.contains(pid) {
-                    _ = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-                }
-                if let webArea = activeWebArea ?? windowsToScan.first.flatMap({ findWebArea(in: $0, axApp: axApp) }) {
-                    if isChromiumBrowserBundleID(app.bundleIdentifier) || app.bundleIdentifier?.lowercased() == "org.mozilla.firefox" {
-                        manualAXEnabledPIDs.insert(pid)
+                let webAreas = !activeWebAreas.isEmpty
+                    ? activeWebAreas
+                    : findWebAreas(in: firstWindow, axApp: axApp, focusedElement: focusedElem)
+                var extractedAnyWebText = false
+                var foundWebMatch = false
+                var primaryCleanCandidate: (url: String, fingerprint: UInt64)?
+
+                for (waIndex, webArea) in webAreas.enumerated() {
+                    let resolvedURL = extractActiveBrowserTabURL(from: firstWindow, webArea: webArea) ?? activeTabURL
+                    let extractedTexts = collectWebAreaTexts(
+                        from: webArea,
+                        focusedElement: focusedElem,
+                        includeTextInputValues: scanTypedTextFields
+                    )
+                    if !extractedTexts.isEmpty {
+                        extractedAnyWebText = true
                     }
+                    let fingerprint = webContentTextFingerprint(url: resolvedURL, texts: extractedTexts)
+                    if waIndex == 0 {
+                        if let cached = lastCleanWebContentScanByPID[pid],
+                           cached.url == (resolvedURL ?? ""),
+                           cached.textFingerprint == fingerprint,
+                           cached.matcherFingerprint == matcher.contentFingerprint
+                        {
+                            continue
+                        }
+                        primaryCleanCandidate = (resolvedURL ?? "", fingerprint)
+                    }
+
                     var webAreaTexts: [String] = []
-                    if let resolvedURL = extractActiveBrowserTabURL(from: windowsToScan.first!, webArea: webArea) ?? activeTabURL {
+                    if let resolvedURL {
                         webAreaTexts.append(resolvedURL)
                     }
-                    webAreaTexts.append(contentsOf: collectWebAreaTexts(from: webArea))
-                    if let matchedKeyword = matcher.findMatch(in: webAreaTexts) {
+                    webAreaTexts.append(contentsOf: extractedTexts)
+                    if let matchedKeyword = matcher.findMatch(
+                        in: webAreaTexts,
+                        browserTabURL: resolvedURL,
+                        restrictAllowlistToBrowserURL: true
+                    ) {
+                        lastCleanWebContentScanByPID.removeValue(forKey: pid)
                         matches.append(
                             KeywordWindowMatch(
                                 pid: pid,
@@ -4117,9 +4381,25 @@ public enum ContentKeywordScanner {
                                 isFrontmost: app.isActive
                             )
                         )
+                        foundWebMatch = true
+                        break
+                    }
+                }
+
+                if extractedAnyWebText {
+                    if isAXManualBrowser {
+                        manualAXEnabledPIDs.insert(pid)
+                    }
+                    if !foundWebMatch, let primaryCleanCandidate {
+                        lastCleanWebContentScanByPID[pid] = (
+                            primaryCleanCandidate.url,
+                            primaryCleanCandidate.fingerprint,
+                            matcher.contentFingerprint
+                        )
                     }
                 } else {
                     manualAXEnabledPIDs.remove(pid)
+                    lastCleanWebContentScanByPID.removeValue(forKey: pid)
                 }
             }
         }
@@ -4128,38 +4408,76 @@ public enum ContentKeywordScanner {
     }
 
     private static func findWebArea(in window: AXUIElement, axApp: AXUIElement? = nil) -> AXUIElement? {
-        if let axApp {
+        findWebAreas(in: window, axApp: axApp, focusedElement: nil).first
+    }
+
+    private static func readRawAXURLString(from element: AXUIElement) -> String? {
+        var urlRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &urlRef) == .success {
+            if let url = urlRef as? URL {
+                return url.absoluteString
+            }
+            if let str = urlRef as? String, !str.isEmpty {
+                return str
+            }
+        }
+        return readAXURL(from: element)
+    }
+
+    private static func findWebAreas(
+        in window: AXUIElement,
+        axApp: AXUIElement? = nil,
+        focusedElement: AXUIElement? = nil
+    ) -> [AXUIElement] {
+        var candidates: [WebAreaCandidate<AXUIElement>] = []
+        var focusedWebArea: AXUIElement?
+
+        var focusedToWalk = focusedElement
+        if focusedToWalk == nil, let axApp {
             var focusedRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-               let focused = focusedRef
+               let rawFocused = focusedRef
             {
-                var current = (focused as! AXUIElement)
-                for _ in 0 ..< 25 {
-                    var roleRef: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(current, kAXRoleAttribute as CFString, &roleRef) == .success,
-                       let role = roleRef as? String,
-                       role == "AXWebArea"
-                    {
-                        return current
-                    }
-                    var parentRef: CFTypeRef?
-                    guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
-                          let parent = parentRef
-                    else {
-                        break
-                    }
-                    let parentElem = (parent as! AXUIElement)
-                    if CFEqual(parentElem, current) {
-                        break
-                    }
-                    current = parentElem
+                focusedToWalk = (rawFocused as! AXUIElement)
+            }
+        }
+        if let startFocused = focusedToWalk {
+            var current = startFocused
+            for _ in 0 ..< 60 {
+                var roleRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(current, kAXRoleAttribute as CFString, &roleRef) == .success,
+                   let role = roleRef as? String,
+                   role == "AXWebArea"
+                {
+                    focusedWebArea = current
+                    let sz = elementSize(of: current) ?? .zero
+                    candidates.append(
+                        WebAreaCandidate(
+                            element: current,
+                            url: readRawAXURLString(from: current),
+                            area: Double(max(0, sz.width) * max(0, sz.height)),
+                            containsFocus: true
+                        )
+                    )
+                    break
                 }
+                var parentRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
+                      let parent = parentRef
+                else {
+                    break
+                }
+                let parentElem = (parent as! AXUIElement)
+                if CFEqual(parentElem, current) {
+                    break
+                }
+                current = parentElem
             }
         }
 
         var queue: [(element: AXUIElement, depth: Int)] = [(window, 0)]
         var visited = 0
-        while !queue.isEmpty && visited < 300 {
+        while !queue.isEmpty && visited < 400 {
             let (elem, depth) = queue.removeFirst()
             visited += 1
 
@@ -4167,14 +4485,26 @@ public enum ContentKeywordScanner {
             _ = AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef)
             if let role = roleRef as? String {
                 if role == "AXWebArea" {
-                    return elem
+                    let isFocusedMatch = focusedWebArea.map { CFEqual($0, elem) } ?? false
+                    if !isFocusedMatch && !candidates.contains(where: { CFEqual($0.element, elem) }) {
+                        let sz = elementSize(of: elem) ?? .zero
+                        candidates.append(
+                            WebAreaCandidate(
+                                element: elem,
+                                url: readRawAXURLString(from: elem),
+                                area: Double(max(0, sz.width) * max(0, sz.height)),
+                                containsFocus: false
+                            )
+                        )
+                    }
+                    continue
                 }
                 if nonWebAreaChromeContainerRoles.contains(role) {
                     continue
                 }
             }
 
-            guard depth < 16 else { continue }
+            guard depth < 20 else { continue }
             var childrenRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                let children = childrenRef as? [AXUIElement]
@@ -4184,55 +4514,295 @@ public enum ContentKeywordScanner {
                 }
             }
         }
-        return nil
+
+        return selectPrimaryWebAreas(candidates, maxCount: 2)
     }
 
-    private static func collectWebAreaTexts(from webArea: AXUIElement) -> [String] {
-        var texts: [String] = []
-        collectElementStrings(from: webArea, into: &texts, maxLength: 512)
+    private struct WebNodeSnapshot {
+        var role: String?
+        var subrole: String?
+        var title: String?
+        var value: String?
+        var description: String?
+        var position: CGPoint?
+        var size: CGSize?
+        var visibleChildren: [AXUIElement]?
+        var children: [AXUIElement]?
+    }
 
-        var mainQueue: [(element: AXUIElement, depth: Int)] = []
-        var regularQueue: [(element: AXUIElement, depth: Int)] = [(webArea, 0)]
-        var visited = 0
+    private static let webNodeAttributeNames: [String] = [
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        kAXTitleAttribute,
+        kAXValueAttribute,
+        kAXDescriptionAttribute,
+        kAXPositionAttribute,
+        kAXSizeAttribute,
+        "AXVisibleChildren",
+        kAXChildrenAttribute,
+    ]
 
-        while visited < 320 && (!mainQueue.isEmpty || !regularQueue.isEmpty) {
-            let fromMain = !mainQueue.isEmpty
-            let (elem, depth) = fromMain ? mainQueue.removeFirst() : regularQueue.removeFirst()
-            visited += 1
+    private static func readWebNodeSnapshot(of elem: AXUIElement) -> WebNodeSnapshot {
+        var valuesRef: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(
+            elem,
+            webNodeAttributeNames as CFArray,
+            AXCopyMultipleAttributeOptions(rawValue: 0),
+            &valuesRef
+        )
+        var snapshot = WebNodeSnapshot()
+        guard status == .success, let values = valuesRef else {
+            return snapshot
+        }
+        let count = CFArrayGetCount(values)
+        func slot(_ idx: Int) -> AnyObject? {
+            guard idx < count, let ptr = CFArrayGetValueAtIndex(values, idx) else {
+                return nil
+            }
+            return Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
+        }
 
+        snapshot.role = slot(0) as? String
+        snapshot.subrole = slot(1) as? String
+        snapshot.title = slot(2) as? String
+        snapshot.value = slot(3) as? String
+        snapshot.description = slot(4) as? String
+
+        if let posObj = slot(5), CFGetTypeID(posObj) == AXValueGetTypeID() {
+            let axVal = posObj as! AXValue
+            if AXValueGetType(axVal) == .cgPoint {
+                var pt = CGPoint.zero
+                if AXValueGetValue(axVal, .cgPoint, &pt) {
+                    snapshot.position = pt
+                }
+            }
+        }
+        if let sizeObj = slot(6), CFGetTypeID(sizeObj) == AXValueGetTypeID() {
+            let axVal = sizeObj as! AXValue
+            if AXValueGetType(axVal) == .cgSize {
+                var sz = CGSize.zero
+                if AXValueGetValue(axVal, .cgSize, &sz) {
+                    snapshot.size = sz
+                }
+            }
+        }
+        snapshot.visibleChildren = slot(7) as? [AXUIElement]
+        snapshot.children = slot(8) as? [AXUIElement]
+        return snapshot
+    }
+
+    private static func extractTextMarkerString(from webArea: AXUIElement, targetElement: AXUIElement?) -> String? {
+        var rangeRef: CFTypeRef?
+        if let targetElement {
+            guard AXUIElementCopyParameterizedAttributeValue(
+                webArea,
+                "AXTextMarkerRangeForUIElement" as CFString,
+                targetElement,
+                &rangeRef
+            ) == .success else {
+                return nil
+            }
+        } else {
+            var startRef: CFTypeRef?
+            var endRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(webArea, "AXStartTextMarker" as CFString, &startRef) == .success,
+                  AXUIElementCopyAttributeValue(webArea, "AXEndTextMarker" as CFString, &endRef) == .success,
+                  let startMarker = startRef,
+                  let endMarker = endRef
+            else {
+                return nil
+            }
+            let pair: CFArray = [startMarker, endMarker] as CFArray
+            guard AXUIElementCopyParameterizedAttributeValue(
+                webArea,
+                "AXTextMarkerRangeForUnorderedTextMarkers" as CFString,
+                pair,
+                &rangeRef
+            ) == .success else {
+                return nil
+            }
+        }
+        guard let markerRange = rangeRef else {
+            return nil
+        }
+        var textRef: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(
+            webArea,
+            "AXStringForTextMarkerRange" as CFString,
+            markerRange,
+            &textRef
+        ) == .success,
+              let text = textRef as? String,
+              !text.isEmpty
+        else {
+            return nil
+        }
+        return text
+    }
+
+    private static func findEnclosingWebPane(
+        from focusedElement: AXUIElement?,
+        inside webArea: AXUIElement,
+        webAreaSize: CGSize
+    ) -> AXUIElement? {
+        guard let start = focusedElement else { return nil }
+        var chain: [AXUIElement] = []
+        var current = start
+        var reachedWebArea = false
+        for _ in 0 ..< 40 {
+            if CFEqual(current, webArea) {
+                reachedWebArea = true
+                break
+            }
+            chain.append(current)
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let rawParent = parentRef
+            else {
+                break
+            }
+            let parent = rawParent as! AXUIElement
+            if CFEqual(parent, current) {
+                break
+            }
+            current = parent
+        }
+        guard reachedWebArea, !chain.isEmpty else { return nil }
+
+        let minW = max(200, webAreaSize.width * 0.25)
+        let minH = max(200, webAreaSize.height * 0.35)
+        var bestContainer: AXUIElement?
+
+        for elem in chain {
             var roleRef: CFTypeRef?
             _ = AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef)
             let role = roleRef as? String
-
-            if let role, role == "AXMenu" || role == "AXMenuBar" || role == "AXScrollBar" {
-                continue
-            }
 
             var subroleRef: CFTypeRef?
             _ = AXUIElementCopyAttributeValue(elem, kAXSubroleAttribute as CFString, &subroleRef)
             let subrole = subroleRef as? String
 
+            if subrole == "AXLandmarkMain" || role == "AXScrollArea" || subrole == "AXLandmarkRegion" {
+                let sz = elementSize(of: elem) ?? .zero
+                if sz.width == 0 || sz.height == 0 || (sz.width >= minW && sz.height >= minH) {
+                    return elem
+                }
+            }
+            if bestContainer == nil && role == "AXGroup", let sz = elementSize(of: elem), sz.width >= minW && sz.height >= minH {
+                bestContainer = elem
+            }
+        }
+        return bestContainer
+    }
+
+    private static func collectWebAreaTexts(
+        from webArea: AXUIElement,
+        focusedElement: AXUIElement? = nil,
+        includeTextInputValues: Bool = true
+    ) -> [String] {
+        var texts: [String] = []
+        collectElementStrings(from: webArea, into: &texts, maxLength: 1_024, includeTextInputValues: includeTextInputValues)
+
+        let webAreaPos = elementPosition(of: webArea)
+        let webAreaSize = elementSize(of: webArea) ?? .zero
+        let webAreaViewport: CGRect = (webAreaPos != nil && webAreaSize.width > 0 && webAreaSize.height > 0)
+            ? CGRect(origin: webAreaPos!, size: webAreaSize)
+            : .zero
+
+        let focusedPane = findEnclosingWebPane(from: focusedElement, inside: webArea, webAreaSize: webAreaSize)
+
+        var markerCharCount = 0
+        if includeTextInputValues {
+            if let focusedPane,
+               let paneText = extractTextMarkerString(from: webArea, targetElement: focusedPane)
+            {
+                let sampled = sampleLongWebText(paneText, maxChars: 16_384, chunkSize: 8_192)
+                for chunk in sampled {
+                    markerCharCount += chunk.count
+                    texts.append(chunk)
+                }
+            }
+            if let wholeText = extractTextMarkerString(from: webArea, targetElement: nil) {
+                let sampled = sampleLongWebText(wholeText, maxChars: 32_768, chunkSize: 8_192)
+                for chunk in sampled {
+                    markerCharCount += chunk.count
+                    texts.append(chunk)
+                }
+            }
+            if markerCharCount >= 128 {
+                return texts
+            }
+        }
+
+        var priorityQueue: [(element: AXUIElement, depth: Int)] = []
+        if let focusedPane {
+            priorityQueue.append((focusedPane, 1))
+        }
+        var regularQueue: [(element: AXUIElement, depth: Int)] = [(webArea, 0)]
+        var visited = 0
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.045
+
+        while visited < 900 && (!priorityQueue.isEmpty || !regularQueue.isEmpty) {
+            if visited > 0 && (visited % 32 == 0) && ProcessInfo.processInfo.systemUptime >= deadline {
+                break
+            }
+            let fromPriority = !priorityQueue.isEmpty
+            let (elem, depth) = fromPriority ? priorityQueue.removeFirst() : regularQueue.removeFirst()
+            if !fromPriority, let focusedPane, CFEqual(elem, focusedPane) {
+                continue
+            }
+            visited += 1
+
+            let snapshot = readWebNodeSnapshot(of: elem)
+            let role = snapshot.role
+            if let role, role == "AXMenu" || role == "AXMenuBar" || role == "AXScrollBar" {
+                continue
+            }
+            let subrole = snapshot.subrole
             if let subrole, subrole == "AXLandmarkNavigation" || subrole == "AXLandmarkContentInfo" {
                 continue
             }
 
-            let isMainLandmark = fromMain || subrole == "AXLandmarkMain"
-
-            if visited > 1 {
-                collectElementStrings(from: elem, into: &texts, maxLength: 512)
+            if visited > 1 && !(fromPriority && depth == 1) {
+                if let pos = snapshot.position, let sz = snapshot.size {
+                    let elemFrame = CGRect(origin: pos, size: sz)
+                    if !intersectsViewport(elementFrame: elemFrame, viewport: webAreaViewport, margin: 80) {
+                        continue
+                    }
+                }
             }
 
-            guard depth < 18 else { continue }
-            var childrenRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-               let children = childrenRef as? [AXUIElement]
-            {
-                for child in children.prefix(40) {
-                    if isMainLandmark {
-                        mainQueue.append((child, depth + 1))
-                    } else {
-                        regularQueue.append((child, depth + 1))
+            if visited > 1 {
+                let isTextInput = role == (kAXTextFieldRole as String)
+                    || role == (kAXComboBoxRole as String)
+                    || role == (kAXTextAreaRole as String)
+                for candidate in [snapshot.title, snapshot.description] {
+                    if let s = candidate, !s.isEmpty {
+                        texts.append(s.count > 1_024 ? String(s.prefix(1_024)) : s)
                     }
+                }
+                if (includeTextInputValues || !isTextInput), let val = snapshot.value, !val.isEmpty {
+                    texts.append(val.count > 1_024 ? String(val.prefix(1_024)) : val)
+                }
+            }
+
+            guard depth < 36 else { continue }
+            let rawChildren: [AXUIElement]? = (snapshot.visibleChildren?.isEmpty == false)
+                ? snapshot.visibleChildren
+                : snapshot.children
+            guard let children = rawChildren, !children.isEmpty else { continue }
+
+            let isPriorityBranch = fromPriority
+                || subrole == "AXLandmarkMain"
+                || role == "AXScrollArea"
+                || subrole == "AXLandmarkRegion"
+            let indices = selectBalancedChildIndices(count: children.count, maxTotal: 80, tailBias: 50)
+            for idx in indices {
+                let child = children[idx]
+                if isPriorityBranch {
+                    priorityQueue.append((child, depth + 1))
+                } else {
+                    regularQueue.append((child, depth + 1))
                 }
             }
         }

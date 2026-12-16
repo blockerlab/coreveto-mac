@@ -1,3 +1,4 @@
+import CoreGraphics
 import CorePolicy
 import Foundation
 import Testing
@@ -1349,5 +1350,55 @@ struct ViewModelAndIPCTests {
 
         await viewModel.removeAppTrustRule(id: trustRule.id)
         #expect(viewModel.appTrustRules.isEmpty)
+    }
+
+    @Test("ContentKeywordScanner web-area selection, tail-first chat slicing, viewport culling, and Edge shims work reliably")
+    func webAreaSelectionAndChatSamplingHelpers() {
+        #expect(ContentKeywordScanner.isChromiumBrowserOrShimBundleID("com.microsoft.edgemac") == true)
+        #expect(ContentKeywordScanner.isChromiumBrowserOrShimBundleID("com.microsoft.edgemac.app.telegramweb") == true)
+        #expect(ContentKeywordScanner.isChromiumBrowserOrShimBundleID("com.google.Chrome.canary") == true)
+        #expect(ContentKeywordScanner.isChromiumBrowserOrShimBundleID("com.apple.TextEdit") == false)
+
+        // Edge multi-AXWebArea: prefers focused/http(s) main viewport over edge:// sidebar/WebUI panes, keeps 2nd Split-Screen web pane.
+        let candidates = [
+            ContentKeywordScanner.WebAreaCandidate(element: "edge-sidebar", url: "edge://sidebar", area: 400_000, containsFocus: false),
+            ContentKeywordScanner.WebAreaCandidate(element: "tiny-copilot", url: "https://web.telegram.org/widget", area: 8_000, containsFocus: false),
+            ContentKeywordScanner.WebAreaCandidate(element: "split-secondary", url: "https://news.example.com", area: 500_000, containsFocus: false),
+            ContentKeywordScanner.WebAreaCandidate(element: "telegram-main", url: "https://web.telegram.org/a/", area: 900_000, containsFocus: true),
+        ]
+        let picked = ContentKeywordScanner.selectPrimaryWebAreas(candidates, maxCount: 2)
+        #expect(picked == ["telegram-main", "split-secondary"])
+
+        // Long chat list: newest tail messages (indices 119 down to 70) are visited before older head messages (0..29).
+        let indices = ContentKeywordScanner.selectBalancedChildIndices(count: 120, maxTotal: 80, tailBias: 50)
+        #expect(indices.count == 80)
+        #expect(indices.first == 119)
+        #expect(indices.contains(70))
+        #expect(indices.contains(0))
+        #expect(!indices.contains(45))
+
+        // Long text sampling preserves tail (newest bottom chat), middle (#column-center), and head.
+        let head = String(repeating: "H", count: 20_000)
+        let middle = "MIDDLE_TELEGRAM_CHAT_MARKER"
+        let tail = "TAIL_NEWEST_MESSAGE_MARKER"
+        let hugeDoc = head + middle + String(repeating: "B", count: 20_000) + tail
+        let chunks = ContentKeywordScanner.sampleLongWebText(hugeDoc, maxChars: 16_000, chunkSize: 8_000)
+        let joined = chunks.joined(separator: "\n")
+        #expect(joined.contains(tail))
+        #expect(joined.contains(middle))
+        #expect(joined.hasSuffix(String(repeating: "H", count: 200)))
+
+        // Viewport culling discards off-screen chat bubbles while conservatively keeping empty frames.
+        let viewport = CGRect(x: 100, y: 100, width: 1000, height: 800)
+        #expect(ContentKeywordScanner.intersectsViewport(elementFrame: CGRect(x: 200, y: 300, width: 300, height: 40), viewport: viewport) == true)
+        #expect(ContentKeywordScanner.intersectsViewport(elementFrame: CGRect(x: 200, y: -5_000, width: 300, height: 40), viewport: viewport) == false)
+        #expect(ContentKeywordScanner.intersectsViewport(elementFrame: .zero, viewport: viewport) == true)
+
+        // Web content fingerprint is deterministic and reacts to text or URL changes.
+        let fp1 = ContentKeywordScanner.webContentTextFingerprint(url: "https://web.telegram.org/a/", texts: ["hello"])
+        let fp2 = ContentKeywordScanner.webContentTextFingerprint(url: "https://web.telegram.org/a/", texts: ["hello"])
+        let fp3 = ContentKeywordScanner.webContentTextFingerprint(url: "https://web.telegram.org/a/", texts: ["hello world"])
+        #expect(fp1 == fp2)
+        #expect(fp1 != fp3)
     }
 }
