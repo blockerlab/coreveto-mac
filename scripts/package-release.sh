@@ -74,13 +74,14 @@ rm -f "$ZIP_PATH" "$DMG_PATH" "$SIG_PATH" "$SUMS_PATH"
 
 if [[ -f "$KEY_FILE" ]]; then
   echo "4. Creating & verifying Ed25519 ReleaseSignature.json..."
-  SWIFTC_BIN="/Library/Developer/CommandLineTools/usr/bin/swiftc"
-  if [[ ! -x "$SWIFTC_BIN" ]]; then
-    SWIFTC_BIN="swiftc"
+  if [[ -x "/Library/Developer/CommandLineTools/usr/bin/swiftc" && -d "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" ]]; then
+    SWIFTC_CMD=(/Library/Developer/CommandLineTools/usr/bin/swiftc -sdk /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk)
+  else
+    SWIFTC_CMD=(swiftc)
   fi
   mkdir -p "$REPO_ROOT/.build"
   SIGNER_BIN="$REPO_ROOT/.build/coreguard-sign-release"
-  "$SWIFTC_BIN" ./scripts/sign-release.swift -o "$SIGNER_BIN"
+  "${SWIFTC_CMD[@]}" ./scripts/sign-release.swift -o "$SIGNER_BIN"
   "$SIGNER_BIN" \
     --sign-bundle "$APP_PATH" \
     --out "$SIG_PATH" \
