@@ -985,6 +985,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let allowSafari: Bool
         let blockEmbeddedWebViewApps: Bool
         let newAppGuardMode: NewAppGuardMode
+        let effectiveProtectionMode: AppProtectionMode
         let approvedAppIdentifiers: Set<String>
         let appTrustRules: [AppTrustRule]
         let alwaysBlockedAppIdentifiers: Set<String>
@@ -1242,6 +1243,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
             allowSafari: config.browserHardening.allowSafari,
             blockEmbeddedWebViewApps: config.browserHardening.blockEmbeddedWebViewApps,
             newAppGuardMode: config.appBlocker.newAppGuardMode,
+            effectiveProtectionMode: config.appBlocker.effectiveProtectionMode,
             approvedAppIdentifiers: config.appBlocker.approvedAppIdentifiers,
             appTrustRules: config.appBlocker.appTrustRules,
             alwaysBlockedAppIdentifiers: config.appBlocker.alwaysBlockedAppIdentifiers,
@@ -1418,7 +1420,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
             let isAppleSigned = hasTrustedSig && proc.trustOrigin == .applePlatform
 
             let isAuthenticManagedBrowserIdentity: Bool = {
-                guard hasTrustedSig, proc.hardlinkCount == 1, let sidLower = verifiedIDLower else {
+                guard hasTrustedSig, let sidLower = verifiedIDLower else {
                     return false
                 }
                 guard allManagedBrowserIDs.contains(sidLower) else {
@@ -1457,16 +1459,17 @@ public final class ProcessEnforcer: @unchecked Sendable {
             let isTrustedScannerApp = hasTrustedSig && Self.matchesVerifiedIdentity(process: proc, targets: normalizedTrustedScannerApps)
             let isSafeAppleApp = config.webFilter.autoTrustSafeAppleApps
                 && isAppleSigned
-                && proc.hardlinkCount == 1
                 && AppBundleInspector.isSystemLocation(proc.executablePath)
                 && (verifiedIDLower.map { safeAppleAppIDs.contains($0) } ?? false)
+            let resolvedExecPath = AppBundleInspector.canonicalResolvedPath(proc.executablePath)
             let isAppleDeveloperTool = isAppleSigned
-                && proc.hardlinkCount == 1
+                && !AppBundleInspector.isTransientDownloadLocation(resolvedExecPath)
                 && ((proc.signingIdentifier?.hasPrefix("com.apple.dt.") == true
-                        && (AppBundleInspector.isSystemLocation(proc.executablePath) || proc.executablePath.hasPrefix("/Applications/Xcode.app/")))
-                    || (proc.executablePath.hasPrefix("/Applications/Xcode.app/Contents/Developer/")
+                        && (AppBundleInspector.isSystemLocation(resolvedExecPath) || resolvedExecPath.hasPrefix("/Applications/Xcode.app/")))
+                    || ((resolvedExecPath.hasPrefix("/Applications/Xcode.app/Contents/Developer/")
+                            || resolvedExecPath.hasPrefix("/Library/Developer/CommandLineTools/"))
                         && proc.signingIdentifier?.hasPrefix("com.apple.") == true))
-            let isVerifiedAppleSystemLocation = (isAppleSigned && proc.hardlinkCount == 1 && AppBundleInspector.isSystemLocation(proc.executablePath))
+            let isVerifiedAppleSystemLocation = (isAppleSigned && AppBundleInspector.isSystemLocation(proc.executablePath))
                 || isAppleDeveloperTool
 
             let underAllowanceBreak: Bool
@@ -1542,7 +1545,16 @@ public final class ProcessEnforcer: @unchecked Sendable {
                     parent: proc.ppid > 1 ? procByPIDForSelfUpdate[proc.ppid] : nil,
                     config: config
                 ) != nil
+            let isTransientLocation = AppBundleInspector.isTransientDownloadLocation(proc.executablePath)
+            let isStrictLockdownMode = config.appBlocker.effectiveProtectionMode == .strictLockdown
+            let isNewAppGuardTarget = proc.isInsideAppBundle
+                || isTransientLocation
+                || proc.hasQuarantineXattr
+                || proc.declaresHTTPHandler
+                || proc.hasEmbeddedWebEngine
+                || isStrictLockdownMode
             let hitNewAppGuard = newAppGuard
+                && isNewAppGuardTarget
                 && !installWindowActive
                 && !isDevWorkspaceExempt
                 && !isSafeSelfUpdate

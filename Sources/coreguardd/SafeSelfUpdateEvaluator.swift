@@ -26,7 +26,6 @@ public enum SafeSelfUpdateEvaluator {
         config: PolicyConfiguration
     ) -> SafeSelfUpdateChannel? {
         guard proc.codeSignatureStatus == .validTrusted,
-              proc.hardlinkCount == 1,
               !proc.hasQuarantineXattr
         else {
             return nil
@@ -52,6 +51,7 @@ public enum SafeSelfUpdateEvaluator {
                 return .inPlaceTrustedBundleOrFolder
             }
             for rule in config.appBlocker.appTrustRules where rule.scope == .installFolder && rule.overridesNewAppGuard {
+                guard proc.hardlinkCount == 1 else { continue }
                 let rootLower = AppGroupKeyBuilder.normalizeLexicalPath(rule.value).lowercased()
                 if AppGroupKeyBuilder.isSafeInstallFolderRuleValue(rootLower),
                    pathLower.hasPrefix(rootLower + "/")
@@ -65,7 +65,6 @@ public enum SafeSelfUpdateEvaluator {
         // rejecting generic shells/browsers, transient drop zones, and cross-product mega-publisher swaps.
         if let parent,
            parent.codeSignatureStatus == .validTrusted,
-           parent.hardlinkCount == 1,
            !parent.hasQuarantineXattr,
            !isGenericLauncher(parent),
            !isGenericLauncher(proc),

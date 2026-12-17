@@ -126,24 +126,46 @@ struct BatchM1SecurityHardeningTests {
             codeSignatureStatus: .indeterminateIoError,
             trustOrigin: .untrusted
         )
-        // 4. Standalone Mach-O binary in /usr/local/bin triggers New App Guard
-        let standalone = RunningProcessInfo(
+        // 4. Quarantined standalone Mach-O binary in /usr/local/bin triggers New App Guard under Smart Protection,
+        // while pre-existing non-quarantined CLI tools (e.g. Homebrew node) do NOT flood Smart Protection,
+        // and non-quarantined standalone tools ARE blocked under Strict Lockdown.
+        let standaloneQuarantined = RunningProcessInfo(
             pid: 5004,
             startSec: 100,
             startUsec: 4,
             executablePath: "/usr/local/bin/rogue-proxy",
             hasValidCodeSignature: true,
             codeSignatureStatus: .validTrusted,
-            trustOrigin: .developerID(teamID: "ROGUE12345")
+            trustOrigin: .developerID(teamID: "ROGUE12345"),
+            hasQuarantineXattr: true
+        )
+        let homebrewNode = RunningProcessInfo(
+            pid: 5005,
+            startSec: 100,
+            startUsec: 5,
+            executablePath: "/opt/homebrew/bin/node",
+            hasValidCodeSignature: false,
+            codeSignatureStatus: .unsignedOrUntrusted,
+            trustOrigin: .untrusted,
+            hasQuarantineXattr: false
         )
 
-        controller.processes = [tildeSpoof, fakeSafari, ioErrorProc, standalone]
+        controller.processes = [tildeSpoof, fakeSafari, ioErrorProc, standaloneQuarantined, homebrewNode]
         let outcome = enforcer.enforce(with: config, at: Date())
         let killed = Set(outcome.sentSIGTERM).union(outcome.sentSIGKILL)
         #expect(killed.contains(5001))
         #expect(killed.contains(5002))
         #expect(!killed.contains(5003))
         #expect(killed.contains(5004))
+        #expect(!killed.contains(5005))
+
+        // Under Strict Lockdown, unapproved non-quarantined standalone binaries ARE also blocked.
+        var strictConfig = config
+        strictConfig.appBlocker.newAppGuardMode = .lockCompletely
+        strictConfig.appBlocker.protectionMode = .strictLockdown
+        controller.processes = [homebrewNode]
+        let strictOutcome = enforcer.enforce(with: strictConfig, at: Date())
+        #expect(Set(strictOutcome.sentSIGTERM).union(strictOutcome.sentSIGKILL).contains(5005))
 
         // 5. PID reuse check: different startSec/startUsec must NOT inherit prior grace expiry
         let graceController = M1MockProcessController()
@@ -445,5 +467,128 @@ struct BatchM1SecurityHardeningTests {
         #expect(throws: EnforcementError.self) {
             _ = try LocalMachineSigner.formatInteractiveSecurityCommand(["unlock-keychain", "-p", "bad\nline"])
         }
+    }
+
+    @Test("Hardlinked Microsoft Edge, Apple /usr/bin & CLT tools are spared while Dev Workspace hardlinks & rogue CLT binaries are blocked")
+    func hardlinkedEdgeAppleToolsAndStandaloneRegression() {
+        var config = PolicyConfiguration.recommendedHardened
+        config.browserHardening.allowedManagedBrowsers = [.edge, .chrome, .brave, .firefox]
+        config.browserHardening.blockUnmanagedBrowsers = true
+        config.browserHardening.autoDetectHeuristicBrowsers = true
+        config.browserHardening.blockEmbeddedWebViewApps = true
+        config.appBlocker.newAppGuardMode = .lockCompletely
+        config.appBlocker.protectionMode = .strictLockdown
+        config.appBlocker.approvedAppIdentifiers = ["com.microsoft.edgemac"]
+        config.appBlocker.developerWorkspaces = [DeveloperWorkspaceEntry(folderPath: "/Users/dev/workspace")]
+
+        // 1. Real macOS Microsoft Edge has st_nlink=21 on disk; it must remain allowed whenever Edge is enabled.
+        let hardlinkedEdge = RunningProcessInfo(
+            pid: 7001,
+            startSec: 200,
+            startUsec: 1,
+            executablePath: "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            bundleName: "Microsoft Edge",
+            bundleIdentifier: "com.microsoft.edgemac",
+            signingIdentifier: "com.microsoft.edgemac",
+            teamIdentifier: "UBF8T346G9",
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .developerID(teamID: "UBF8T346G9"),
+            declaresHTTPHandler: true,
+            hasEmbeddedWebEngine: true,
+            hardlinkCount: 21,
+            hasQuarantineXattr: false
+        )
+
+        // 2. Real Apple /usr/bin/git (st_nlink=78) and CommandLineTools Apple-signed git are spared even under Strict Lockdown.
+        let appleUsrBinGit = RunningProcessInfo(
+            pid: 7002,
+            startSec: 200,
+            startUsec: 2,
+            executablePath: "/usr/bin/git",
+            signingIdentifier: "com.apple.git",
+            teamIdentifier: "59GAB85EFG",
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .applePlatform,
+            hardlinkCount: 78
+        )
+        let appleCltGit = RunningProcessInfo(
+            pid: 7003,
+            startSec: 200,
+            startUsec: 3,
+            executablePath: "/Library/Developer/CommandLineTools/usr/bin/git",
+            signingIdentifier: "com.apple.git",
+            teamIdentifier: "59GAB85EFG",
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .applePlatform,
+            hardlinkCount: 1
+        )
+
+        // 3. Unsigned or third-party binary dropped into CommandLineTools is STILL blocked.
+        let rogueCltBinary = RunningProcessInfo(
+            pid: 7004,
+            startSec: 200,
+            startUsec: 4,
+            executablePath: "/Library/Developer/CommandLineTools/usr/bin/rogue",
+            signingIdentifier: "com.evil.rogue",
+            hasValidCodeSignature: false,
+            hasTrustedSigningAuthority: false,
+            codeSignatureStatus: .unsignedOrUntrusted,
+            trustOrigin: .untrusted,
+            hardlinkCount: 1
+        )
+
+        // 4. Hardlinked binary inside a Developer Workspace MUST still be blocked (prevents cross-folder hardlink escapes).
+        let hardlinkedWorkspaceBinary = RunningProcessInfo(
+            pid: 7005,
+            startSec: 200,
+            startUsec: 5,
+            executablePath: "/Users/dev/workspace/tool",
+            hasValidCodeSignature: false,
+            hasTrustedSigningAuthority: false,
+            codeSignatureStatus: .unsignedOrUntrusted,
+            trustOrigin: .untrusted,
+            hardlinkCount: 2
+        )
+
+        let controller = M1MockProcessController()
+        controller.processes = [hardlinkedEdge, appleUsrBinGit, appleCltGit, rogueCltBinary, hardlinkedWorkspaceBinary]
+        let enforcer = ProcessEnforcer(controller: controller, gracePeriod: 0, tamperGracePeriod: 0)
+        let outcome = enforcer.enforce(with: config, at: Date())
+        let killed = Set(outcome.sentSIGTERM).union(outcome.sentSIGKILL)
+
+        #expect(!killed.contains(7001))
+        #expect(!killed.contains(7002))
+        #expect(!killed.contains(7003))
+        #expect(killed.contains(7004))
+        #expect(killed.contains(7005))
+
+        // Rogue quarantined binary inside CommandLineTools is also blocked under Smart Protection (.delayBeforeLaunch).
+        var smartConfig = config
+        smartConfig.appBlocker.newAppGuardMode = .delayBeforeLaunch
+        smartConfig.appBlocker.protectionMode = .smartProtection
+        let rogueQuarantined = RunningProcessInfo(
+            pid: 7006,
+            startSec: 200,
+            startUsec: 6,
+            executablePath: "/Library/Developer/CommandLineTools/usr/bin/rogue",
+            hasValidCodeSignature: false,
+            codeSignatureStatus: .unsignedOrUntrusted,
+            trustOrigin: .untrusted,
+            hardlinkCount: 1,
+            hasQuarantineXattr: true
+        )
+        controller.processes = [rogueQuarantined]
+        let smartOutcome = enforcer.enforce(with: smartConfig, at: Date())
+        #expect(Set(smartOutcome.sentSIGTERM).union(smartOutcome.sentSIGKILL).contains(7006))
+
+        // 5. Hardlinked Edge passes SafeSelfUpdateEvaluator Channel 2 when approved.
+        let updateChannel = SafeSelfUpdateEvaluator.matchChannel(for: hardlinkedEdge, parent: nil, config: config)
+        #expect(updateChannel == .inPlaceTrustedBundleOrFolder)
     }
 }
