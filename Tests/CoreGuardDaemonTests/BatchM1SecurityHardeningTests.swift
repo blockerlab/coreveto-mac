@@ -252,6 +252,84 @@ struct BatchM1SecurityHardeningTests {
         )
         #expect(dyldHit?.contains("DYLD_INSERT_LIBRARIES") == true)
 
+        // Non-high-risk CLI/test processes spare DYLD_LIBRARY_PATH / DYLD_FRAMEWORK_PATH & CS_DEBUGGED
+        // (e.g. swiftpm-testing-helper / lldb), while DYLD_INSERT_LIBRARIES & cleared CS_VALID still block.
+        #expect(
+            ProcessArgsInspector.detectSuspiciousDyldEnv(
+                env: ["DYLD_LIBRARY_PATH": "/tmp/lib", "DYLD_FRAMEWORK_PATH": "/tmp/fw"],
+                dynamicCSFlags: ProcessArgsInspector.csValid | ProcessArgsInspector.csDebugged,
+                isHighRiskTarget: false
+            ) == nil
+        )
+        #expect(
+            ProcessArgsInspector.detectSuspiciousDyldEnv(
+                env: ["DYLD_INSERT_LIBRARIES": "/tmp/hook.dylib"],
+                dynamicCSFlags: ProcessArgsInspector.csValid,
+                isHighRiskTarget: false
+            )?.contains("DYLD_INSERT_LIBRARIES") == true
+        )
+        #expect(
+            ProcessArgsInspector.detectSuspiciousDyldEnv(
+                env: [:],
+                dynamicCSFlags: 0,
+                isHighRiskTarget: false
+            ) != nil
+        )
+        // High-risk targets (managed browsers / WebView apps) still block DYLD_LIBRARY_PATH & CS_DEBUGGED.
+        #expect(
+            ProcessArgsInspector.detectSuspiciousDyldEnv(
+                env: ["DYLD_FRAMEWORK_PATH": "/tmp/fw"],
+                dynamicCSFlags: ProcessArgsInspector.csValid,
+                isHighRiskTarget: true
+            )?.contains("DYLD_FRAMEWORK_PATH") == true
+        )
+        #expect(
+            ProcessArgsInspector.detectSuspiciousDyldEnv(
+                env: [:],
+                dynamicCSFlags: ProcessArgsInspector.csValid | ProcessArgsInspector.csDebugged,
+                isHighRiskTarget: true
+            ) != nil
+        )
+
+        // ProcessEnforcer spares Apple CLT swiftpm-testing-helper even if suspiciousDyldReason is set,
+        // while terminating a managed browser with suspiciousDyldReason.
+        let cltHelper = RunningProcessInfo(
+            pid: 5501,
+            startSec: 150,
+            startUsec: 1,
+            executablePath: "/Library/Developer/CommandLineTools/usr/libexec/swift/pm/swiftpm-testing-helper",
+            signingIdentifier: "com.apple.swiftpm-testing-helper",
+            teamIdentifier: "59GAB85EFG",
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .applePlatform,
+            suspiciousDyldReason: "Blocked DYLD_FRAMEWORK_PATH environment injection"
+        )
+        let injectedBrowser = RunningProcessInfo(
+            pid: 5502,
+            startSec: 150,
+            startUsec: 2,
+            executablePath: "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            bundleIdentifier: "com.microsoft.edgemac",
+            signingIdentifier: "com.microsoft.edgemac",
+            teamIdentifier: "UBF8T346G9",
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .developerID(teamID: "UBF8T346G9"),
+            suspiciousDyldReason: "Blocked DYLD_LIBRARY_PATH environment injection"
+        )
+        let dyldController = M1MockProcessController()
+        dyldController.processes = [cltHelper, injectedBrowser]
+        let dyldEnforcer = ProcessEnforcer(controller: dyldController, gracePeriod: 0, tamperGracePeriod: 0)
+        var dyldConfig = PolicyConfiguration.recommendedHardened
+        dyldConfig.shields.blockTerminalAndActivityMonitorWhenLocked = false
+        let dyldOutcome = dyldEnforcer.enforce(with: dyldConfig, at: Date())
+        let dyldKilled = Set(dyldOutcome.sentSIGTERM).union(dyldOutcome.sentSIGKILL)
+        #expect(!dyldKilled.contains(5501))
+        #expect(dyldKilled.contains(5502))
+
         // parseProcArgs2Buffer parses argc, skips exec_path + NUL padding, reads argv & env
         var raw = [UInt8]()
         raw += [2, 0, 0, 0] // argc = 2

@@ -401,24 +401,38 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         let hardlinkCount = AppBundleInspector.fileHardlinkCount(atPath: path)
         let isApplePlatform = inspection?.status == .validTrusted && inspection?.trustOrigin == .applePlatform
         let isAppleSystemDaemon = isApplePlatform && AppBundleInspector.isSystemLocation(path)
+        let resolvedPath = AppBundleInspector.canonicalResolvedPath(path)
+        let isAppleDeveloperCLI = isApplePlatform
+            && !AppBundleInspector.isTransientDownloadLocation(resolvedPath)
+            && (resolvedPath.hasPrefix("/Library/Developer/CommandLineTools/")
+                || resolvedPath.hasPrefix("/Applications/Xcode.app/"))
+            && (inspection?.signingIdentifier?.hasPrefix("com.apple.") == true)
         let quarantined = isAppleSystemDaemon ? false : AppBundleInspector.hasQuarantineAttribute(at: path)
 
         var args: [String] = []
         var suspiciousDyld: String? = nil
         var csFlags: UInt32? = nil
 
-        if !isAppleSystemDaemon {
+        if !isAppleSystemDaemon && !isAppleDeveloperCLI {
             let sidLower = (inspection?.signingIdentifier ?? inspection?.bundleIdentifier)?.lowercased() ?? ""
             let isManagedBrowser = AppBundleInspector.expectedManagedBrowserTeamID(forSigningIdentifier: sidLower) != nil
                 || sidLower == "com.apple.safari"
                 || (inspection?.declaresHTTPHandler ?? false)
+            let isHighRiskTarget = isManagedBrowser
+                || (inspection?.hasEmbeddedWebEngine ?? false)
+                || sidLower == "com.blockerlab.coreguard"
+                || sidLower == "com.blockerlab.coreguard.app"
             let isNonHardenedOrGuarded = !(inspection?.hasValidCodeSignature ?? false) || isManagedBrowser || !(inspection?.isIOSAppWrapper ?? false)
             if isManagedBrowser || isNonHardenedOrGuarded {
                 csFlags = ProcessArgsInspector.readDynamicCSFlags(pid: pid)
                 if isManagedBrowser || csFlags == nil || ((csFlags ?? 0) & ProcessArgsInspector.csRuntime) == 0 || ((csFlags ?? 0) & ProcessArgsInspector.csValid) == 0 {
                     if let parsed = ProcessArgsInspector.readProcessArgsAndEnv(pid: pid) {
                         args = parsed.args
-                        suspiciousDyld = ProcessArgsInspector.detectSuspiciousDyldEnv(env: parsed.env, dynamicCSFlags: csFlags)
+                        suspiciousDyld = ProcessArgsInspector.detectSuspiciousDyldEnv(
+                            env: parsed.env,
+                            dynamicCSFlags: csFlags,
+                            isHighRiskTarget: isHighRiskTarget
+                        )
                     } else if let csFlags, (csFlags & ProcessArgsInspector.csValid) == 0 {
                         suspiciousDyld = "Blocked process with invalidated kernel CS_VALID flag"
                     }
@@ -1487,7 +1501,9 @@ public final class ProcessEnforcer: @unchecked Sendable {
             }
 
             let hitTamperedSignature = proc.codeSignatureStatus == .tampered
-            let hitDyldTamper = proc.suspiciousDyldReason != nil && config.hasActiveRestrictions
+            let hitDyldTamper = proc.suspiciousDyldReason != nil
+                && config.hasActiveRestrictions
+                && !isVerifiedAppleSystemLocation
             let launchFlagViolation: String? = {
                 guard launchFlagGuardActive, !proc.commandLineArgs.isEmpty else { return nil }
                 if lazyProcByPID == nil {
