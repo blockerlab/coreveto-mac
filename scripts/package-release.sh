@@ -74,16 +74,24 @@ rm -f "$ZIP_PATH" "$DMG_PATH" "$SIG_PATH" "$SUMS_PATH"
 
 if [[ -f "$KEY_FILE" ]]; then
   echo "4. Creating & verifying Ed25519 ReleaseSignature.json..."
-  swift ./scripts/sign-release.swift \
+  SWIFTC_BIN="/Library/Developer/CommandLineTools/usr/bin/swiftc"
+  if [[ ! -x "$SWIFTC_BIN" ]]; then
+    SWIFTC_BIN="swiftc"
+  fi
+  mkdir -p "$REPO_ROOT/.build"
+  SIGNER_BIN="$REPO_ROOT/.build/coreguard-sign-release"
+  "$SWIFTC_BIN" ./scripts/sign-release.swift -o "$SIGNER_BIN"
+  "$SIGNER_BIN" \
     --sign-bundle "$APP_PATH" \
     --out "$SIG_PATH" \
     --key-file "$KEY_FILE" \
     --version "$VERSION" \
     --build "$BUILD_NUM"
-  swift ./scripts/sign-release.swift \
+  "$SIGNER_BIN" \
     --verify-bundle "$APP_PATH" \
     --signature "$SIG_PATH" \
     --public-key "$PUB_KEY"
+  rm -f "$SIGNER_BIN"
 elif [[ "${COREGUARD_SKIP_RELEASE_SIG:-0}" == "1" ]]; then
   echo "4. Skipping ReleaseSignature.json (COREGUARD_SKIP_RELEASE_SIG=1)."
 else
