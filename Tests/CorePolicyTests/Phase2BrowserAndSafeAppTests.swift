@@ -239,4 +239,99 @@ struct Phase2BrowserAndSafeAppTests {
         let decoded = try CoreGuardCodec.makeDecoder().decode(WebFilterPolicy.self, from: Data(legacyJSON.utf8))
         #expect(decoded.nonBrowserKeywordAction == .gracePeriodThenClose)
     }
+
+    @Test("BrowserProtectionLevel and UnmanagedBrowserBundle enforce asymmetric cooldowns and preserve managedBrowsersEnabled dependencies")
+    func browserProtectionLevelAndUnmanagedBundle() throws {
+        var engine = PolicyEngine()
+        let t0 = Date(timeIntervalSince1970: 1_760_100_000)
+        _ = try engine.submit(.setPasscode(newPasscode: "browser-pass-9", currentPasscode: nil), at: t0)
+
+        // 1. Standard applies all 8 standard locks immediately
+        let stdOutcome = try engine.submit(.setBrowserProtectionLevel(.standard), at: t0.addingTimeInterval(1))
+        guard case .appliedImmediately = stdOutcome else {
+            Issue.record("Expected immediate apply for Standard browser protection")
+            return
+        }
+        #expect(engine.configuration.browserHardening.effectiveProtectionLevel == .standard)
+        #expect(engine.configuration.browserHardening.isFullStandardProtectionActive == true)
+        #expect(engine.configuration.browserHardening.disableHistoryDeletion == false)
+
+        // 2. Strict escalates immediately without touching textOnlyNoImagesMode
+        let strictOutcome = try engine.submit(.setBrowserProtectionLevel(.strict), at: t0.addingTimeInterval(2))
+        guard case .appliedImmediately = strictOutcome else {
+            Issue.record("Expected immediate escalation to Strict")
+            return
+        }
+        #expect(engine.configuration.browserHardening.effectiveProtectionLevel == .strict)
+        #expect(engine.configuration.browserHardening.isFullStrictProtectionActive == true)
+        #expect(engine.configuration.browserHardening.textOnlyNoImagesMode == false)
+
+        // 3. Stepping down Strict -> Standard queues 1 Critical cooldown (because blockInstallerDownloads is critical)
+        let stepDownOutcome = try engine.submit(.setBrowserProtectionLevel(.standard), at: t0.addingTimeInterval(3))
+        guard case let .queuedPending(stepDownChange) = stepDownOutcome else {
+            Issue.record("Expected Critical cooldown stepping down Strict -> Standard")
+            return
+        }
+        #expect(stepDownChange.tier == .critical)
+        #expect(stepDownChange.mutation.isBrowserHardeningRelated == true)
+        try engine.confirmPendingChange(id: stepDownChange.id, at: stepDownChange.readyAt)
+        #expect(engine.configuration.browserHardening.effectiveProtectionLevel == .standard)
+        #expect(engine.configuration.browserHardening.disableHistoryDeletion == false)
+        #expect(engine.configuration.browserHardening.disableDeveloperTools == false)
+        #expect(engine.configuration.browserHardening.blockInstallerDownloads == false)
+
+        // 4. Adding disableDeveloperTools only (without blockInstallerDownloads) -> stepping down to Standard uses .standard tier
+        _ = try engine.submit(.setDisableDeveloperTools(true), at: stepDownChange.readyAt.addingTimeInterval(5))
+        #expect(engine.configuration.browserHardening.effectiveProtectionLevel == nil)
+        let stdStepOutcome = try engine.submit(.setBrowserProtectionLevel(.standard), at: stepDownChange.readyAt.addingTimeInterval(10))
+        guard case let .queuedPending(stdStepChange) = stdStepOutcome else {
+            Issue.record("Expected Standard cooldown removing DevTools only")
+            return
+        }
+        #expect(stdStepChange.tier == .standard)
+        try engine.confirmPendingChange(id: stdStepChange.id, at: stdStepChange.readyAt)
+        #expect(engine.configuration.browserHardening.effectiveProtectionLevel == .standard)
+
+        // 5. Turning .off while SafeSearch is ON respects Commitment Lock, supports passcode override, and keeps managedBrowsersEnabled == true
+        _ = try engine.submit(.setSafeSearchEnforced(true), at: stdStepChange.readyAt.addingTimeInterval(5))
+        let lockUntil = stdStepChange.readyAt.addingTimeInterval(86_400)
+        _ = try engine.submit(.lockFocusSession(until: lockUntil), at: stdStepChange.readyAt.addingTimeInterval(6))
+        let offWithSafeSearch = try engine.submit(.setBrowserProtectionLevel(.off), at: stdStepChange.readyAt.addingTimeInterval(10))
+        guard case let .queuedPending(offChange) = offWithSafeSearch else {
+            Issue.record("Expected Critical cooldown for turning browser hardening off")
+            return
+        }
+        #expect(offChange.tier == .critical)
+        #expect(offChange.readyAt >= lockUntil)
+        try engine.overridePendingChange(id: offChange.id, passcode: "browser-pass-9", at: stdStepChange.readyAt.addingTimeInterval(15))
+        #expect(engine.configuration.browserHardening.effectiveProtectionLevel == .off)
+        #expect(engine.configuration.browserHardening.managedBrowsersEnabled == true)
+
+        // 6. Turning .off with NO other managed-browser consumers sets managedBrowsersEnabled = false
+        var cleanEngine = PolicyEngine()
+        _ = try cleanEngine.submit(.setBrowserProtectionLevel(.standard), at: t0)
+        let cleanOff = try cleanEngine.submit(.setBrowserProtectionLevel(.off), at: t0.addingTimeInterval(1))
+        guard case let .queuedPending(cleanOffChange) = cleanOff else {
+            Issue.record("Expected cooldown on clean off")
+            return
+        }
+        try cleanEngine.confirmPendingChange(id: cleanOffChange.id, at: cleanOffChange.readyAt)
+        #expect(cleanEngine.configuration.browserHardening.managedBrowsersEnabled == false)
+
+        // 7. Unmanaged browsers bundle tightens immediately and loosens with 1 Critical cooldown
+        let blockUnmanaged = try cleanEngine.submit(.setBlockUnmanagedBrowsersBundle(true), at: cleanOffChange.readyAt.addingTimeInterval(5))
+        guard case .appliedImmediately = blockUnmanaged else {
+            Issue.record("Expected immediate apply for setBlockUnmanagedBrowsersBundle(true)")
+            return
+        }
+        #expect(cleanEngine.configuration.browserHardening.isFullUnmanagedBrowserBlockActive == true)
+        let unblockUnmanaged = try cleanEngine.submit(.setBlockUnmanagedBrowsersBundle(false), at: cleanOffChange.readyAt.addingTimeInterval(10))
+        guard case let .queuedPending(unblockChange) = unblockUnmanaged else {
+            Issue.record("Expected Critical cooldown for setBlockUnmanagedBrowsersBundle(false)")
+            return
+        }
+        #expect(unblockChange.tier == .critical)
+        try cleanEngine.confirmPendingChange(id: unblockChange.id, at: unblockChange.readyAt)
+        #expect(cleanEngine.configuration.browserHardening.hasAnyUnmanagedBrowserBlockActive == false)
+    }
 }

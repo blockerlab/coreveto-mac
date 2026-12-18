@@ -1401,4 +1401,191 @@ struct ViewModelAndIPCTests {
         #expect(fp1 == fp2)
         #expect(fp1 != fp3)
     }
+
+    @Test("SidebarTab grouping, display titles, PolicyActionDTO Phase 1 bundle/QUIC round-trip, and ViewModel DNS cooldown filtering")
+    @MainActor
+    func phase1SidebarGroupingAndViewModelDNSCooldowns() async throws {
+        // 1. Primary (8) + Advanced (4) partition SidebarTab.allCases cleanly without changing rawValues
+        #expect(SidebarTab.primaryTabs.count == 8)
+        #expect(SidebarTab.advancedTabs.count == 4)
+        let combined = Set(SidebarTab.primaryTabs + SidebarTab.advancedTabs)
+        #expect(combined == Set(SidebarTab.allCases))
+        #expect(Set(SidebarTab.primaryTabs).isDisjoint(with: Set(SidebarTab.advancedTabs)))
+        #expect(SidebarTab.cooldownShield.displayTitle == "Protection & Cooldown")
+        #expect(SidebarTab.webFilter.displayTitle == "Web & Keywords")
+        #expect(SidebarTab.screenTimeLocks.isAdvancedTool == true)
+        #expect(SidebarTab.dnsPresets.isAdvancedTool == false)
+
+        // 2. PolicyActionDTO round-trip for Phase 1 actions
+        let actions: [PolicyAction] = [
+            .setDNSProtectionBundle(true),
+            .setDNSProtectionBundle(false),
+            .setAllowQUICCompatibilityOptOut(true),
+            .setAllowQUICCompatibilityOptOut(false),
+        ]
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        for original in actions {
+            let dto = PolicyActionDTO(original)
+            let data = try encoder.encode(dto)
+            let decoded = try decoder.decode(PolicyActionDTO.self, from: data)
+            #expect(PolicyActionDTO(decoded.policyAction) == dto)
+        }
+
+        // 3. ViewModel filters pendingDNSChanges cleanly via daemon IPC
+        let shortID = String(UUID().uuidString.prefix(8))
+        let tempRoot = URL(fileURLWithPath: "/tmp/cg-p1-\(shortID)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let socketPath = tempRoot.appendingPathComponent("cg.sock").path
+        let stateDir = tempRoot.appendingPathComponent("state", isDirectory: true).path
+        let coordinator = EnforcementCoordinator(
+            environment: .testing(rootURL: tempRoot),
+            runner: HermeticCommandRunner(),
+            captivePortalChecker: HermeticPortalChecker(),
+            profileInspector: HermeticProfileInspector(),
+            processController: HermeticProcessController()
+        )
+        let stateActor = try DaemonStateActor(
+            stateDirectoryPath: stateDir,
+            coordinator: coordinator,
+            profileInspector: HermeticProfileInspector(),
+            enableFileTamperWatcher: false
+        )
+        let server = UnixSocketServer(socketPath: socketPath, stateActor: stateActor)
+        try server.start()
+        defer { server.stop() }
+
+        let viewModel = CoreGuardViewModel(client: DaemonClient(socketPath: socketPath), startBackgroundSync: false)
+        await viewModel.refresh()
+        #expect(viewModel.pendingDNSChanges.isEmpty)
+        #expect(viewModel.activeAdvancedToolsCount == 0)
+
+        await viewModel.submit(.setDNSProtectionBundle(true))
+        #expect(viewModel.configuration.dns.isFullAntiBypassActive == true)
+        #expect(viewModel.pendingDNSChanges.isEmpty)
+
+        // Submit non-DNS loosening + DNS bundle loosening; pendingDNSChanges must surface only the DNS item
+        await viewModel.submit(.setSafeSearchEnforced(true))
+        await viewModel.submit(.setSafeSearchEnforced(false))
+        await viewModel.submit(.setDNSProtectionBundle(false))
+        #expect(viewModel.pendingChanges.count == 2)
+        #expect(viewModel.pendingDNSChanges.count == 1)
+        #expect(viewModel.pendingDNSChanges.first?.mutation.summary == "Disable DNS Filtering & Firewall")
+    }
+
+    @Test("Phase 2 PolicyActionDTO round-trip and ViewModel pendingBrowserChanges vs pendingWebFilterChanges isolation")
+    @MainActor
+    func phase2BrowserAndWebFilterCooldownFiltering() async throws {
+        let actions: [PolicyAction] = [
+            .setBrowserProtectionLevel(.off),
+            .setBrowserProtectionLevel(.standard),
+            .setBrowserProtectionLevel(.strict),
+            .setBlockUnmanagedBrowsersBundle(true),
+            .setBlockUnmanagedBrowsersBundle(false),
+        ]
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        for original in actions {
+            let dto = PolicyActionDTO(original)
+            let data = try encoder.encode(dto)
+            let decoded = try decoder.decode(PolicyActionDTO.self, from: data)
+            #expect(PolicyActionDTO(decoded.policyAction) == dto)
+        }
+
+        let shortID = String(UUID().uuidString.prefix(8))
+        let tempRoot = URL(fileURLWithPath: "/tmp/cg-p2-\(shortID)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let socketPath = tempRoot.appendingPathComponent("cg.sock").path
+        let stateDir = tempRoot.appendingPathComponent("state", isDirectory: true).path
+        let coordinator = EnforcementCoordinator(
+            environment: .testing(rootURL: tempRoot),
+            runner: HermeticCommandRunner(),
+            captivePortalChecker: HermeticPortalChecker(),
+            profileInspector: HermeticProfileInspector(),
+            processController: HermeticProcessController()
+        )
+        let stateActor = try DaemonStateActor(
+            stateDirectoryPath: stateDir,
+            coordinator: coordinator,
+            profileInspector: HermeticProfileInspector(),
+            enableFileTamperWatcher: false
+        )
+        let server = UnixSocketServer(socketPath: socketPath, stateActor: stateActor)
+        try server.start()
+        defer { server.stop() }
+
+        let viewModel = CoreGuardViewModel(client: DaemonClient(socketPath: socketPath), startBackgroundSync: false)
+        await viewModel.refresh()
+
+        await viewModel.submit(.setBrowserProtectionLevel(.standard))
+        await viewModel.submit(.setSafeSearchEnforced(true))
+        #expect(viewModel.pendingBrowserChanges.isEmpty)
+        #expect(viewModel.pendingWebFilterChanges.isEmpty)
+
+        await viewModel.submit(.setBrowserProtectionLevel(.off))
+        await viewModel.submit(.setSafeSearchEnforced(false))
+        #expect(viewModel.pendingBrowserChanges.count == 1)
+        #expect(viewModel.pendingWebFilterChanges.count == 1)
+        #expect(viewModel.pendingDNSChanges.isEmpty)
+        #expect(viewModel.pendingBrowserChanges.first?.mutation.summary == "Turn Off Browser Hardening Protections")
+        #expect(viewModel.pendingWebFilterChanges.first?.mutation.summary == "Disable SafeSearch")
+    }
+
+    @Test("Phase 3 PolicyActionDTO round-trip for TamperProtectionTier and ViewModel IPC escalation/step-down")
+    @MainActor
+    func phase3TamperProtectionTierIPCRoundTrip() async throws {
+        let actions: [PolicyAction] = [
+            .setTamperProtectionTier(.off),
+            .setTamperProtectionTier(.standard),
+            .setTamperProtectionTier(.strict),
+        ]
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        for original in actions {
+            let dto = PolicyActionDTO(original)
+            let data = try encoder.encode(dto)
+            let decoded = try decoder.decode(PolicyActionDTO.self, from: data)
+            #expect(PolicyActionDTO(decoded.policyAction) == dto)
+        }
+
+        let shortID = String(UUID().uuidString.prefix(8))
+        let tempRoot = URL(fileURLWithPath: "/tmp/cg-p3-\(shortID)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let socketPath = tempRoot.appendingPathComponent("cg.sock").path
+        let stateDir = tempRoot.appendingPathComponent("state", isDirectory: true).path
+        let coordinator = EnforcementCoordinator(
+            environment: .testing(rootURL: tempRoot),
+            runner: HermeticCommandRunner(),
+            captivePortalChecker: HermeticPortalChecker(),
+            profileInspector: HermeticProfileInspector(),
+            processController: HermeticProcessController()
+        )
+        let stateActor = try DaemonStateActor(
+            stateDirectoryPath: stateDir,
+            coordinator: coordinator,
+            profileInspector: HermeticProfileInspector(),
+            enableFileTamperWatcher: false
+        )
+        let server = UnixSocketServer(socketPath: socketPath, stateActor: stateActor)
+        try server.start()
+        defer { server.stop() }
+
+        let viewModel = CoreGuardViewModel(client: DaemonClient(socketPath: socketPath), startBackgroundSync: false)
+        await viewModel.refresh()
+
+        await viewModel.submit(.setTamperProtectionTier(.strict))
+        #expect(viewModel.configuration.shields.effectiveTamperProtectionTier == .strict)
+        #expect(viewModel.pendingChanges.isEmpty)
+
+        await viewModel.submit(.setTamperProtectionTier(.standard))
+        #expect(viewModel.pendingChanges.count == 1)
+        #expect(viewModel.pendingChanges.first?.tier == .critical)
+        #expect(viewModel.pendingChanges.first?.mutation.summary == "Lower Tamper Protection Tier to Standard")
+    }
 }

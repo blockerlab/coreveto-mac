@@ -67,6 +67,65 @@ public enum DNSProvider: Codable, Equatable, Hashable, Sendable {
         }
     }
 
+    /// Official NextDNS anycast IPv4 and IPv6 endpoints for direct-IP DoH transport.
+    public static let nextDNSServerAddresses: [String] = [
+        "45.90.28.0",
+        "45.90.30.0",
+        "2a07:a8c0::",
+        "2a07:a8c1::",
+    ]
+
+    /// Normalizes a 6-character hex NextDNS profile ID or pasted `dns.nextdns.io/<id>` URL.
+    public static func normalizeNextDNSProfileID(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let candidate: String
+        let lower = trimmed.lowercased()
+        if lower.contains("://") || lower.hasPrefix("dns.nextdns.io") {
+            let normalizedURLString = lower.contains("://") ? trimmed : "https://\(trimmed)"
+            guard let url = URL(string: normalizedURLString),
+                  url.host?.lowercased() == "dns.nextdns.io",
+                  let pathPart = url.pathComponents.first(where: { $0 != "/" && !$0.isEmpty })
+            else {
+                return nil
+            }
+            candidate = pathPart.lowercased()
+        } else {
+            candidate = lower
+        }
+
+        guard candidate.count == 6,
+              candidate.unicodeScalars.allSatisfy({ scalar in
+                  (scalar >= "0" && scalar <= "9") || (scalar >= "a" && scalar <= "f")
+              })
+        else {
+            return nil
+        }
+        return candidate
+    }
+
+    /// Builds a `customDoH` provider configured for NextDNS using a validated 6-char hex profile ID.
+    public static func nextDNS(profileID raw: String) -> DNSProvider? {
+        guard let id = normalizeNextDNSProfileID(raw) else { return nil }
+        return .customDoH(
+            displayName: "NextDNS (\(id))",
+            serverURL: "https://dns.nextdns.io/\(id)",
+            serverAddresses: nextDNSServerAddresses
+        )
+    }
+
+    /// Extracts the normalized 6-char hex NextDNS profile ID if this provider points to `dns.nextdns.io`.
+    public var extractedNextDNSProfileID: String? {
+        guard case let .customDoH(_, serverURL, _) = self,
+              let url = URL(string: serverURL),
+              url.host?.lowercased() == "dns.nextdns.io"
+        else {
+            return nil
+        }
+        return Self.normalizeNextDNSProfileID(serverURL)
+    }
+
     /// Validates custom DoH settings before accepting them into policy state.
     public func validate() throws {
         guard case let .customDoH(displayName, serverURL, serverAddresses) = self else {
@@ -558,6 +617,7 @@ public struct DNSPolicy: Codable, Equatable, Sendable {
     public var firewallMode: FirewallMode
     public var blockQUICAndDoHBypassIPs: Bool
     public var allowedDomains: Set<String>
+    public var allowQUICCompatibilityOptOut: Bool
 
     public init(
         enforcementEnabled: Bool = false,
@@ -566,7 +626,8 @@ public struct DNSPolicy: Codable, Equatable, Sendable {
         captivePortalBypassAllowed: Bool = true,
         firewallMode: FirewallMode = .standard,
         blockQUICAndDoHBypassIPs: Bool = false,
-        allowedDomains: Set<String> = []
+        allowedDomains: Set<String> = [],
+        allowQUICCompatibilityOptOut: Bool = false
     ) {
         self.enforcementEnabled = enforcementEnabled
         self.provider = provider
@@ -575,6 +636,7 @@ public struct DNSPolicy: Codable, Equatable, Sendable {
         self.firewallMode = firewallMode
         self.blockQUICAndDoHBypassIPs = blockQUICAndDoHBypassIPs
         self.allowedDomains = allowedDomains
+        self.allowQUICCompatibilityOptOut = allowQUICCompatibilityOptOut
     }
 
     public init(from decoder: Decoder) throws {
@@ -586,6 +648,7 @@ public struct DNSPolicy: Codable, Equatable, Sendable {
         self.firewallMode = try c.decodeIfPresent(FirewallMode.self, forKey: .firewallMode) ?? .standard
         self.blockQUICAndDoHBypassIPs = try c.decodeIfPresent(Bool.self, forKey: .blockQUICAndDoHBypassIPs) ?? false
         self.allowedDomains = try c.decodeIfPresent(Set<String>.self, forKey: .allowedDomains) ?? []
+        self.allowQUICCompatibilityOptOut = try c.decodeIfPresent(Bool.self, forKey: .allowQUICCompatibilityOptOut) ?? false
     }
 
     public var hasActiveRestrictions: Bool {
@@ -593,6 +656,20 @@ public struct DNSPolicy: Codable, Equatable, Sendable {
             || pfPortBlockEnabled
             || firewallMode != .standard
             || blockQUICAndDoHBypassIPs
+    }
+
+    /// True when the full anti-bypass DNS + firewall stack is active without QUIC compatibility opt-out.
+    public var isFullAntiBypassActive: Bool {
+        enforcementEnabled
+            && pfPortBlockEnabled
+            && blockQUICAndDoHBypassIPs
+            && firewallMode.strictnessRank >= FirewallMode.strictAntiBypass.strictnessRank
+            && !allowQUICCompatibilityOptOut
+    }
+
+    /// True when Emergency Internet Lockdown (`allowlistOnly` or `internetBlackout`) is active.
+    public var isEmergencyLockdownActive: Bool {
+        firewallMode == .allowlistOnly || firewallMode == .internetBlackout
     }
 }
 
@@ -938,6 +1015,40 @@ public enum ManagedBrowserKind: String, Codable, CaseIterable, Identifiable, Has
     }
 }
 
+/// High-level browser hardening preset tier presented in the Browsers view.
+public enum BrowserProtectionLevel: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case off
+    case standard
+    case strict
+
+    public var displayTitle: String {
+        switch self {
+        case .off: return "Off"
+        case .standard: return "Standard (Recommended)"
+        case .strict: return "Strict"
+        }
+    }
+
+    public var shortDescription: String {
+        switch self {
+        case .off:
+            return "No extra browser restrictions beyond your website/keyword filters."
+        case .standard:
+            return "Blocks Incognito, Guest & new profiles, unapproved extensions, browser escape pages, SafeSearch opt-outs, and iCloud Private Relay."
+        case .strict:
+            return "Everything in Standard, plus blocks history deletion, Developer Tools, and .dmg / .pkg downloads."
+        }
+    }
+
+    public var strictnessRank: Int {
+        switch self {
+        case .off: return 0
+        case .standard: return 1
+        case .strict: return 2
+        }
+    }
+}
+
 /// Native browser enterprise policies, heuristic browser detection, and media controls.
 public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
     /// Approved managed browsers supported by native enterprise policies, including their signed macOS helper IDs.
@@ -1036,6 +1147,73 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
 
     public var isSingleBrowserMode: Bool {
         allowedManagedBrowsers.count == 1 && !allowSafari
+    }
+
+    public var isFullStandardProtectionActive: Bool {
+        managedBrowsersEnabled
+            && disableIncognito
+            && disableGuestAndProfileCreation
+            && blockUnapprovedExtensions
+            && protectForcedExtensionSettingsOnDisk
+            && blockInternalBrowserEscapeRoutes
+            && lockSafeSearchURLParameters
+            && blockICloudPrivateRelay
+    }
+
+    public var isFullStrictProtectionActive: Bool {
+        isFullStandardProtectionActive
+            && disableHistoryDeletion
+            && disableDeveloperTools
+            && blockInstallerDownloads
+    }
+
+    public var hasAnyHardeningLockActive: Bool {
+        disableIncognito
+            || disableGuestAndProfileCreation
+            || blockUnapprovedExtensions
+            || protectForcedExtensionSettingsOnDisk
+            || blockInternalBrowserEscapeRoutes
+            || lockSafeSearchURLParameters
+            || blockICloudPrivateRelay
+            || disableHistoryDeletion
+            || disableDeveloperTools
+            || blockInstallerDownloads
+            || textOnlyNoImagesMode
+    }
+
+    public var hasCriticalHardeningLockActive: Bool {
+        disableIncognito
+            || disableGuestAndProfileCreation
+            || blockUnapprovedExtensions
+            || protectForcedExtensionSettingsOnDisk
+            || blockInternalBrowserEscapeRoutes
+            || blockICloudPrivateRelay
+            || blockInstallerDownloads
+    }
+
+    public var effectiveProtectionLevel: BrowserProtectionLevel? {
+        if !hasAnyHardeningLockActive {
+            return .off
+        }
+        if isFullStrictProtectionActive {
+            return .strict
+        }
+        if isFullStandardProtectionActive
+            && !disableHistoryDeletion
+            && !disableDeveloperTools
+            && !blockInstallerDownloads
+        {
+            return .standard
+        }
+        return nil
+    }
+
+    public var isFullUnmanagedBrowserBlockActive: Bool {
+        blockUnmanagedBrowsers && autoDetectHeuristicBrowsers
+    }
+
+    public var hasAnyUnmanagedBrowserBlockActive: Bool {
+        blockUnmanagedBrowsers || autoDetectHeuristicBrowsers
     }
 
     public init(
@@ -1545,6 +1723,40 @@ public enum CLISelfProtectionLevel: String, Codable, CaseIterable, Identifiable,
             return "Blocks tampering with CoreGuard, DNS/firewall rules, system time, profiles, Screen Time, and protected apps while letting normal Terminal workflows, package managers, and other app installers run cleanly."
         case .strict:
             return "Also restricts elevated shell escapes, scripting runtimes, and broad file utilities so administrative sessions cannot bypass protection."
+        }
+    }
+}
+
+/// High-level tamper-protection preset tier presented in Protection & Cooldown.
+public enum TamperProtectionTier: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case off
+    case standard
+    case strict
+
+    public var displayTitle: String {
+        switch self {
+        case .off: return "Off"
+        case .standard: return "Standard (Recommended)"
+        case .strict: return "Strict"
+        }
+    }
+
+    public var shortDescription: String {
+        switch self {
+        case .off:
+            return "No anti-tamper protections active."
+        case .standard:
+            return "Keeps CoreGuard running continuously, blocks clock rollback and tamper tools, and locks config files. Terminal keeps working."
+        case .strict:
+            return "Everything in Standard, plus Strict CLI tamper shield and blocks Terminal, shell apps, and Activity Monitor while shielded."
+        }
+    }
+
+    public var strictnessRank: Int {
+        switch self {
+        case .off: return 0
+        case .standard: return 1
+        case .strict: return 2
         }
     }
 }
@@ -2118,6 +2330,43 @@ public struct ShieldProtectionPolicy: Codable, Equatable, Sendable {
 
     public func effectiveDemoteAdmin(at now: Date = Date()) -> Bool {
         demoteAdminWhileLocked && !isTemporaryAdminWindowActive(at: now)
+    }
+
+    public var isFullStandardTamperActive: Bool {
+        daemonProtectionEnabled
+            && systemTimeAndAuthProtectionEnabled
+            && lockEnforcementFilesImmutable
+    }
+
+    public var isFullStrictTamperActive: Bool {
+        isFullStandardTamperActive
+            && cliSelfProtectionLevel == .strict
+            && blockTerminalAndActivityMonitorWhenLocked
+    }
+
+    public var hasAnyTamperShieldActive: Bool {
+        daemonProtectionEnabled
+            || systemTimeAndAuthProtectionEnabled
+            || lockEnforcementFilesImmutable
+            || blockTerminalAndActivityMonitorWhenLocked
+            || cliSelfProtectionLevel == .strict
+            || demoteAdminWhileLocked
+    }
+
+    public var effectiveTamperProtectionTier: TamperProtectionTier? {
+        if !hasAnyTamperShieldActive {
+            return .off
+        }
+        if isFullStrictTamperActive {
+            return .strict
+        }
+        if isFullStandardTamperActive
+            && !blockTerminalAndActivityMonitorWhenLocked
+            && cliSelfProtectionLevel == .balanced
+        {
+            return .standard
+        }
+        return nil
     }
 
     public init(

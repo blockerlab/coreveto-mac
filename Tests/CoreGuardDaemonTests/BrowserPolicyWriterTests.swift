@@ -591,4 +591,69 @@ struct BrowserPolicyWriterTests {
         #expect(customChromeBlocks.contains("dns.nextdns.io"))
         #expect(customChromeBlocks.contains("freedns.controld.com"))
     }
+
+    @Test("QUIC compatibility opt-out unlocks browser HTTP/3 and CLI QUIC flag only outside Emergency Lockdown while keeping ECH locked")
+    func quicCompatibilityOptOutPreservesECHAndEmergencyLockdown() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-quic-optout-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = EnforcementEnvironment.testing(rootURL: root)
+        var config = PolicyConfiguration.recommendedHardened
+        config.dns.allowQUICCompatibilityOptOut = true
+        config.dns.firewallMode = .strictAntiBypass
+
+        try BrowserPolicyWriter().sync(config: config, in: env, writeFirefoxIfMissingBundle: true)
+
+        let chromeData = try Data(contentsOf: env.managedPreferencesDirectory.appendingPathComponent("com.google.Chrome.plist"))
+        let chromePlist = try #require(PropertyListSerialization.propertyList(from: chromeData, format: nil) as? [String: Any])
+        #expect(chromePlist["QuicAllowed"] == nil)
+        #expect(chromePlist["EncryptedClientHelloEnabled"] as? Bool == false)
+
+        let ffData = try Data(contentsOf: env.firefoxPoliciesURL)
+        let ffJSON = try #require(JSONSerialization.jsonObject(with: ffData) as? [String: Any])
+        let policies = try #require(ffJSON["policies"] as? [String: Any])
+        let prefs = try #require(policies["Preferences"] as? [String: Any])
+        #expect(prefs["network.http.http3.enable"] == nil)
+        #expect(prefs["network.dns.echconfig.enabled"] != nil)
+
+        // BrowserLaunchFlagGuard allows --enable-quic when opt-out is active, but still blocks DoH/ECH feature overrides
+        let quicArgCheck = BrowserLaunchFlagGuard.evaluate(
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            bundleIdentifier: "com.google.Chrome",
+            signingIdentifier: "com.google.Chrome",
+            args: ["Google Chrome", "--enable-quic"],
+            parentExecutablePath: "/sbin/launchd",
+            config: config
+        )
+        #expect(quicArgCheck == nil)
+
+        let dohArgCheck = BrowserLaunchFlagGuard.evaluate(
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            bundleIdentifier: "com.google.Chrome",
+            signingIdentifier: "com.google.Chrome",
+            args: ["Google Chrome", "--enable-features=DnsOverHttps"],
+            parentExecutablePath: "/sbin/launchd",
+            config: config
+        )
+        #expect(dohArgCheck != nil)
+
+        // Under Allowlist-Only Emergency Lockdown, QUIC/HTTP3 locks re-engage automatically
+        config.dns.firewallMode = .allowlistOnly
+        try BrowserPolicyWriter().sync(config: config, in: env, writeFirefoxIfMissingBundle: true)
+        let lockedChromeData = try Data(contentsOf: env.managedPreferencesDirectory.appendingPathComponent("com.google.Chrome.plist"))
+        let lockedChromePlist = try #require(PropertyListSerialization.propertyList(from: lockedChromeData, format: nil) as? [String: Any])
+        #expect(lockedChromePlist["QuicAllowed"] as? Bool == false)
+
+        let lockedQuicArgCheck = BrowserLaunchFlagGuard.evaluate(
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            bundleIdentifier: "com.google.Chrome",
+            signingIdentifier: "com.google.Chrome",
+            args: ["Google Chrome", "--enable-quic"],
+            parentExecutablePath: "/sbin/launchd",
+            config: config
+        )
+        #expect(lockedQuicArgCheck != nil)
+    }
 }

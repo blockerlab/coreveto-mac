@@ -75,15 +75,29 @@ public struct PFAnchorManager: Sendable {
 
     /// Validates that `address` is a well-formed IPv4 or IPv6 literal before embedding in a pf rule.
     public static func isValidIPAddress(_ address: String) -> Bool {
+        canonicalIPAddress(address) != nil
+    }
+
+    /// Returns a canonical IPv4/IPv6 representation (`inet_pton` + `inet_ntop`) for exact comparison.
+    public static func canonicalIPAddress(_ address: String) -> String? {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
         var ipv4 = in_addr()
-        if address.withCString({ inet_pton(AF_INET, $0, &ipv4) }) == 1 {
-            return true
+        if trimmed.withCString({ inet_pton(AF_INET, $0, &ipv4) }) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            if inet_ntop(AF_INET, &ipv4, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil {
+                let bytes = buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+                return String(decoding: bytes, as: UTF8.self)
+            }
         }
         var ipv6 = in6_addr()
-        if address.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 {
-            return true
+        if trimmed.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            if inet_ntop(AF_INET6, &ipv6, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                let bytes = buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+                return String(decoding: bytes, as: UTF8.self).lowercased()
+            }
         }
-        return false
+        return nil
     }
 
     /// Builds the baseline pf anchor ruleset allowing port 53/853 only to loopback and `allowedIPs`.
@@ -129,6 +143,7 @@ public struct PFAnchorManager: Sendable {
 
         let antiBypassActive = dnsPolicy.blockQUICAndDoHBypassIPs || dnsPolicy.firewallMode != .standard
         if antiBypassActive {
+            let allowedCanonical = Set(cleaned.compactMap { Self.canonicalIPAddress($0) })
             if let tablePath = dohBypassTableFilePath,
                !tablePath.isEmpty,
                !tablePath.contains("\""),
@@ -138,14 +153,21 @@ public struct PFAnchorManager: Sendable {
                 lines.append("table <coreguard_doh_bypass_ips> persist file \"\(tablePath)\"")
                 lines.append("block return out quick proto { tcp, udp } from any to <coreguard_doh_bypass_ips> port 443")
             } else {
-                let allowedSet = Set(cleaned)
-                let rogueDoH = Self.knownUnfilteredDoHIPs.filter { !allowedSet.contains($0) }
+                let rogueDoH = Self.knownUnfilteredDoHIPs.filter { ip in
+                    guard let canonical = Self.canonicalIPAddress(ip) else { return false }
+                    return !allowedCanonical.contains(canonical)
+                }
                 if !rogueDoH.isEmpty {
                     lines.append("table <coreguard_doh_bypass> persist { \(rogueDoH.joined(separator: ", ")) }")
                     lines.append("block return out quick proto { tcp, udp } from any to <coreguard_doh_bypass> port 443")
                 }
             }
-            lines.append("block return out quick proto udp from any to any port 443")
+            let allowQUICOptOut = dnsPolicy.allowQUICCompatibilityOptOut
+                && !dnsPolicy.isEmergencyLockdownActive
+                && !scheduleActiveBlackout
+            if !allowQUICOptOut {
+                lines.append("block return out quick proto udp from any to any port 443")
+            }
 
             if scopeActiveDoHToSystemResolver {
                 lines.append("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443 user root")
@@ -224,10 +246,10 @@ public struct PFAnchorManager: Sendable {
             var resolvedTablePath: String?
             var dohTableChanged = false
             if antiBypassActive && !dynamicDoHBypassIPs.isEmpty {
-                let allowedSet = Set(dnsPolicy.provider.serverAddresses.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                let allowedCanonical = Set(dnsPolicy.provider.serverAddresses.compactMap { Self.canonicalIPAddress($0) })
                 let mergedIPs = Array(
-                    Set(Self.knownUnfilteredDoHIPs + dynamicDoHBypassIPs)
-                        .filter { Self.isValidIPAddress($0) && !allowedSet.contains($0) }
+                    Set((Self.knownUnfilteredDoHIPs + dynamicDoHBypassIPs).compactMap { Self.canonicalIPAddress($0) })
+                        .filter { !allowedCanonical.contains($0) }
                 ).sorted()
                 if !mergedIPs.isEmpty {
                     let tableDir = env.dohBypassTableFileURL.deletingLastPathComponent()

@@ -235,6 +235,8 @@ public enum BrowserLaunchFlagGuard {
             || config.dns.blockQUICAndDoHBypassIPs
             || config.dns.firewallMode != .standard
             || bh.forceBrowserDoH
+        let enforceQuicCLIBlock = enforceQuicAndDohFlags
+            && !(config.dns.allowQUICCompatibilityOptOut && !config.dns.isEmergencyLockdownActive)
         let enforceDevToolsFlags = bh.managedBrowsersEnabled
             && (bh.disableDeveloperTools || bh.blockInternalBrowserEscapeRoutes)
 
@@ -266,7 +268,7 @@ public enum BrowserLaunchFlagGuard {
             if enforceExtensionFlags && extensionBypassChromiumFlags.contains(flagName) {
                 return "Browser extension-override CLI flag blocked (\(flagName))"
             }
-            if enforceQuicAndDohFlags && quicBypassChromiumFlags.contains(flagName) {
+            if enforceQuicCLIBlock && quicBypassChromiumFlags.contains(flagName) {
                 return "Browser QUIC-override CLI flag blocked (\(flagName))"
             }
             if enforceQuicAndDohFlags && flagName == "--enable-features" {

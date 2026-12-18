@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Bindable var viewModel: CoreGuardViewModel
+    @AppStorage("coreguard.sidebar.showAdvancedTools") private var showAdvancedTools: Bool = false
 
     var body: some View {
         Group {
@@ -11,14 +12,36 @@ struct ContentView: View {
             } else {
                 NavigationSplitView {
                     List(selection: sidebarSelection) {
-                        ForEach(SidebarTab.allCases, id: \.self) { tab in
-                            Label(tab.rawValue, systemImage: tab.systemImage)
-                                .tag(tab)
-                                .badge(tab == .cooldownShield ? viewModel.pendingChanges.count : 0)
+                        Section {
+                            ForEach(SidebarTab.primaryTabs, id: \.self) { tab in
+                                Label(tab.displayTitle, systemImage: tab.systemImage)
+                                    .tag(tab)
+                                    .badge(tab == .cooldownShield ? viewModel.pendingChanges.count : 0)
+                            }
+                        }
+
+                        Section(isExpanded: $showAdvancedTools) {
+                            ForEach(SidebarTab.advancedTabs, id: \.self) { tab in
+                                Label(tab.displayTitle, systemImage: tab.systemImage)
+                                    .tag(tab)
+                                    .badge(advancedTabBadge(for: tab))
+                            }
+                        } header: {
+                            HStack(spacing: 6) {
+                                Text("Advanced Tools")
+                                if !showAdvancedTools && viewModel.activeAdvancedToolsCount > 0 {
+                                    Text("\(viewModel.activeAdvancedToolsCount) active")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(Color.orange.opacity(0.16), in: Capsule())
+                                        .foregroundStyle(.orange)
+                                }
+                            }
                         }
                     }
                     .listStyle(.sidebar)
-                    .navigationSplitViewColumnWidth(min: 205, ideal: 230)
+                    .navigationSplitViewColumnWidth(min: 205, ideal: 235)
                 } detail: {
                     VStack(spacing: 0) {
                         connectionBanner
@@ -30,6 +53,16 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 920, minHeight: 620)
+        .onAppear {
+            if viewModel.selectedTab.isAdvancedTool {
+                showAdvancedTools = true
+            }
+        }
+        .onChange(of: viewModel.selectedTab) { _, newTab in
+            if newTab.isAdvancedTool {
+                showAdvancedTools = true
+            }
+        }
         .task {
             await viewModel.refresh()
         }
@@ -113,6 +146,21 @@ struct ContentView: View {
                 .stroke(Color.orange.opacity(0.35), lineWidth: 1)
         )
         .shadow(radius: 6)
+    }
+
+    private func advancedTabBadge(for tab: SidebarTab) -> Int {
+        switch tab {
+        case .screenTimeLocks:
+            return (viewModel.configuration.shields.protectSensitiveSettingsPanesWhenLocked
+                && !viewModel.configuration.shields.blockedSettingsItems.isEmpty) ? 1 : 0
+        case .systemProfiles:
+            return viewModel.hasInstalledCoreGuardProfiles ? 1 : 0
+        case .protector:
+            return viewModel.configuration.resourceProtection.protectedApps.count
+                + viewModel.configuration.resourceProtection.protectedFolders.count
+        default:
+            return 0
+        }
     }
 
     private var sidebarSelection: Binding<SidebarTab?> {

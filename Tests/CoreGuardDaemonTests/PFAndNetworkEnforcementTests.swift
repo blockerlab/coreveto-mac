@@ -670,4 +670,86 @@ struct PFAndNetworkEnforcementTests {
         }.count
         #expect(loadCountAfter4 == 3)
     }
+
+    @Test("PFAnchorManager NextDNS IPs are never blocked by doh_bypass and QUIC opt-out respects Emergency Lockdown")
+    func nextDNSBypassExclusionAndQuicOptOutLockdownSafety() throws {
+        let manager = PFAnchorManager(runner: MockCommandRunner())
+        let nextDNSProvider = try #require(DNSProvider.nextDNS(profileID: "a1b2c3"))
+
+        // 1. Check #3: fallback table excludes all 4 NextDNS IPs while keeping other DoH IPs blocked
+        let strictPolicy = DNSPolicy(
+            enforcementEnabled: true,
+            provider: nextDNSProvider,
+            pfPortBlockEnabled: true,
+            firewallMode: .strictAntiBypass,
+            blockQUICAndDoHBypassIPs: true,
+            allowQUICCompatibilityOptOut: true
+        )
+        let strictRules = try manager.generateAnchorRules(dnsPolicy: strictPolicy, scheduleActiveBlackout: false)
+        let allowedLine = try #require(strictRules.split(separator: "\n").first(where: { $0.contains("<coreguard_allowed_dns> persist") }))
+        for ip in DNSProvider.nextDNSServerAddresses {
+            #expect(allowedLine.contains(ip))
+        }
+        let bypassLine = try #require(strictRules.split(separator: "\n").first(where: { $0.contains("<coreguard_doh_bypass> persist") }))
+        for ip in DNSProvider.nextDNSServerAddresses {
+            #expect(!bypassLine.contains(ip))
+        }
+        #expect(bypassLine.contains("8.8.8.8"))
+        // allowQUICCompatibilityOptOut in strictAntiBypass omits blanket UDP 443 block
+        #expect(!strictRules.contains("block return out quick proto udp from any to any port 443"))
+
+        // 2. Check #3: sync() dynamic table also excludes NextDNS IPs (including uppercase/expanded IPv6)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-nextdns-pf-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = EnforcementEnvironment.testing(rootURL: root)
+
+        try manager.sync(
+            active: true,
+            dnsPolicy: strictPolicy,
+            dynamicDoHBypassIPs: [
+                "45.90.28.0",
+                "45.90.30.0",
+                "2a07:a8c0::",
+                "2A07:A8C1:0:0:0:0:0:0",
+                "8.8.8.8",
+            ],
+            in: env
+        )
+        let bypassTableText = try String(contentsOf: env.dohBypassTableFileURL, encoding: .utf8)
+        let bypassLines = Set(bypassTableText.split(whereSeparator: \.isNewline).map(String.init))
+        #expect(!bypassLines.contains("45.90.28.0"))
+        #expect(!bypassLines.contains("45.90.30.0"))
+        #expect(!bypassLines.contains("2a07:a8c0::"))
+        #expect(!bypassLines.contains("2a07:a8c1::"))
+        #expect(bypassLines.contains("8.8.8.8"))
+
+        // 3. Check #1: allowQUICCompatibilityOptOut NEVER weakens allowlistOnly, internetBlackout, or scheduleActiveBlackout
+        let allowlistPolicy = DNSPolicy(
+            enforcementEnabled: true,
+            provider: nextDNSProvider,
+            pfPortBlockEnabled: true,
+            firewallMode: .allowlistOnly,
+            blockQUICAndDoHBypassIPs: true,
+            allowQUICCompatibilityOptOut: true
+        )
+        let allowlistRules = try manager.generateAnchorRules(dnsPolicy: allowlistPolicy, scheduleActiveBlackout: false)
+        #expect(allowlistRules.contains("block return out quick proto udp from any to any port 443"))
+        #expect(allowlistRules.contains("block return out quick proto { tcp, udp } from any to any port { 80, 443 }"))
+
+        let blackoutPolicy = DNSPolicy(
+            enforcementEnabled: true,
+            provider: nextDNSProvider,
+            pfPortBlockEnabled: true,
+            firewallMode: .internetBlackout,
+            blockQUICAndDoHBypassIPs: true,
+            allowQUICCompatibilityOptOut: true
+        )
+        let blackoutRules = try manager.generateAnchorRules(dnsPolicy: blackoutPolicy, scheduleActiveBlackout: false)
+        #expect(blackoutRules.contains("block return out quick proto udp from any to any port 443"))
+
+        let scheduledBlackoutRules = try manager.generateAnchorRules(dnsPolicy: strictPolicy, scheduleActiveBlackout: true)
+        #expect(scheduledBlackoutRules.contains("block return out quick proto udp from any to any port 443"))
+    }
 }

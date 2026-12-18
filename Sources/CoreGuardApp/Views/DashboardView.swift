@@ -4,36 +4,15 @@ import SwiftUI
 struct DashboardView: View {
     @Bindable var viewModel: CoreGuardViewModel
     @State private var encryptedBackupPassphrase: String = ""
+    @State private var showBackupsSection: Bool = false
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 16) {
                 heroCard
 
                 if viewModel.bootCircuitBreakerTripped {
-                    GroupBox {
-                        HStack(spacing: 12) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.title3)
-                                .foregroundStyle(.orange)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Safe Mode Fallback Active (Boot Health Circuit Breaker)")
-                                    .font(.subheadline.weight(.semibold))
-                                Text((viewModel.bootCircuitBreakerReason ?? "CoreGuard paused heuristic new-app blocks after repeated boot/desktop instability.") + " Core DNS, Firewall, Cooldowns, and explicit blocks stay 100% enforced.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("Re-arm Full Protection") {
-                                Task { await viewModel.rearmBootCircuitBreaker() }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.orange)
-                            .controlSize(.small)
-                            .disabled(viewModel.isRearmingBootCircuitBreaker)
-                        }
-                        .padding(.vertical, 2)
-                    }
+                    bootCircuitBreakerBanner
                 }
 
                 if shouldShowUpdateCard {
@@ -45,83 +24,26 @@ struct DashboardView: View {
                 }
 
                 if let learningStatus = viewModel.auditLearningStatusText() {
-                    GroupBox {
-                        HStack(spacing: 12) {
-                            Image(systemName: "sparkles.rectangle.stack")
-                                .font(.title3)
-                                .foregroundStyle(.blue)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(learningStatus)
-                                    .font(.subheadline.weight(.semibold))
-                                Text("Unapproved apps and developer tools are logged cleanly in the Unified App Inbox for 1-click review.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("Review Inbox") {
-                                viewModel.selectedTab = .appBlocker
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                        }
-                        .padding(.vertical, 2)
-                    }
+                    auditLearningBanner(learningStatus: learningStatus)
                 }
 
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
-                    StatusCard(
-                        title: "Cooldown & Anti-Tampering",
-                        value: "\(CoreGuardFormatters.formatDelay(viewModel.cooldown.standardDelay)) / \(CoreGuardFormatters.formatDelay(viewModel.cooldown.effectiveDelay(for: .critical)))",
-                        subtitle: viewModel.hasPasscodeConfigured ? "Override Passcode Active" : "No Emergency Passcode",
-                        isActive: viewModel.configuration.shields.daemonProtectionEnabled
-                    ) {
-                        viewModel.selectedTab = .cooldownShield
-                    }
-
-                    StatusCard(
-                        title: "DNS Presets & PF",
-                        value: viewModel.configuration.dns.enforcementEnabled ? viewModel.configuration.dns.provider.displayName : "Inactive",
-                        subtitle: viewModel.configuration.dns.pfPortBlockEnabled ? "DNS Firewall Active" : "DNS Firewall Inactive",
-                        isActive: viewModel.configuration.dns.enforcementEnabled
-                    ) {
-                        viewModel.selectedTab = .dnsPresets
-                    }
-
-                    StatusCard(
-                        title: "Web & Keyword Filter",
-                        value: "\(viewModel.configuration.webFilter.blockedDomains.count) domains • \(viewModel.configuration.webFilter.blockedKeywords.count) keywords",
-                        subtitle: viewModel.configuration.webFilter.safeSearchEnforced ? "SafeSearch Enforced" : "SafeSearch Off",
-                        isActive: viewModel.configuration.webFilter.hasActiveRestrictions
-                    ) {
-                        viewModel.selectedTab = .webFilter
-                    }
-
-                    StatusCard(
-                        title: "Browser Hardening",
-                        value: viewModel.configuration.browserHardening.managedBrowsersEnabled ? "Enterprise Policies Active" : "Inactive",
-                        subtitle: viewModel.configuration.browserHardening.blockUnmanagedBrowsers ? "Blocking \(viewModel.configuration.browserHardening.blockedBrowserNames.count) unmanaged browsers" : "Unmanaged browsers allowed",
-                        isActive: viewModel.configuration.browserHardening.hasActiveRestrictions
-                    ) {
-                        viewModel.selectedTab = .browserHardening
-                    }
-
-                    StatusCard(
-                        title: "App Blocker",
-                        value: viewModel.configuration.appBlocker.focusModeEnabled ? "Focus Mode On" : "Focus Mode Off",
-                        subtitle: "\(viewModel.configuration.appBlocker.blockedAppIdentifiers.count) blocked apps",
-                        isActive: viewModel.configuration.appBlocker.hasActiveRestrictions
-                    ) {
-                        viewModel.selectedTab = .appBlocker
-                    }
+                if !viewModel.pendingChanges.isEmpty {
+                    InlinePendingCooldownsCard(
+                        title: "Pending Cooldowns (\(viewModel.pendingChanges.count))",
+                        changes: Array(viewModel.pendingChanges.prefix(3)),
+                        viewModel: viewModel
+                    )
                 }
 
-                statisticsAndBackupSection
-
-                recentAuditSection
+                activeShieldsGrid
+                activityAndStatsCard
+                backupsCard
             }
             .padding()
         }
     }
+
+    // MARK: - Hero Card
 
     private var heroCard: some View {
         GroupBox {
@@ -138,9 +60,9 @@ struct DashboardView: View {
     private var sandboxHeroContent: some View {
         HStack(alignment: .center, spacing: 16) {
             Image(systemName: "testtube.2")
-                .font(.system(size: 36))
+                .font(.system(size: 34))
                 .foregroundStyle(.blue)
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     Text("Local Policy Preview (Not Enforced)")
                         .font(.title3.bold())
@@ -148,11 +70,10 @@ struct DashboardView: View {
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
-                        .background(Color.blue.opacity(0.14))
+                        .background(Color.blue.opacity(0.14), in: Capsule())
                         .foregroundStyle(.blue)
-                        .clipShape(Capsule())
                 }
-                Text("Rules in sandbox mode are local previews only. Reconnect to the CoreGuard Background Service to enforce shields.")
+                Text("Reconnect to the CoreGuard Background Service to enforce shields.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -168,25 +89,24 @@ struct DashboardView: View {
     private func disconnectedHeroContent(reason: String) -> some View {
         HStack(alignment: .center, spacing: 16) {
             Image(systemName: "exclamationmark.shield.fill")
-                .font(.system(size: 36))
+                .font(.system(size: 34))
                 .foregroundStyle(.orange)
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    Text("Daemon Disconnected")
+                    Text("Background Service Disconnected")
                         .font(.title3.bold())
-                    Text("Saved Policies Preserved")
+                    Text("Saved Rules Intact")
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
-                        .background(Color.orange.opacity(0.14))
+                        .background(Color.orange.opacity(0.14), in: Capsule())
                         .foregroundStyle(.orange)
-                        .clipShape(Capsule())
                 }
                 Text(
                     viewModel.isOSProtectionInstalled
-                        ? "The CoreGuard Background Service is not running yet (\(reason)). Your saved rules remain intact on disk; start or repair the service to resume enforcement."
-                        : "OS Protection is not active yet (\(reason)). Enable OS Protection to install and start the CoreGuard Background Service."
+                        ? "Service is stopped (\(reason)). Start or repair it to resume enforcement."
+                        : "OS Protection is not active yet (\(reason)). Enable OS Protection to start."
                 )
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -195,7 +115,7 @@ struct DashboardView: View {
             Spacer()
 
             if viewModel.isOSProtectionInstalled {
-                Button(viewModel.isInstallingOSProtection ? "Repairing Helper..." : "Start / Repair Helper") {
+                Button(viewModel.isInstallingOSProtection ? "Repairing..." : "Start / Repair Helper") {
                     Task { await viewModel.updateHelperDaemon() }
                 }
                 .buttonStyle(.borderedProminent)
@@ -213,7 +133,7 @@ struct DashboardView: View {
     private var connectedHeroContent: some View {
         HStack(alignment: .center, spacing: 16) {
             Image(systemName: viewModel.activeShieldCount == viewModel.totalShieldCount ? "checkmark.shield.fill" : "shield.lefthalf.filled")
-                .font(.system(size: 36))
+                .font(.system(size: 34))
                 .foregroundStyle(postureColor)
 
             VStack(alignment: .leading, spacing: 6) {
@@ -224,11 +144,10 @@ struct DashboardView: View {
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
-                        .background(postureColor.opacity(0.14))
+                        .background(postureColor.opacity(0.14), in: Capsule())
                         .foregroundStyle(postureColor)
-                        .clipShape(Capsule())
                 }
-                Text("Asymmetric policy engine: tightening applies immediately; loosening waits out your cooldown and confirms within 30 minutes.")
+                Text("Tightening applies immediately; loosening waits out your cooldown.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 ProgressView(value: Double(viewModel.activeShieldCount), total: Double(viewModel.totalShieldCount))
@@ -238,11 +157,19 @@ struct DashboardView: View {
             Spacer()
 
             VStack(alignment: .trailing, spacing: 8) {
-                Button("Quick Setup & Recommended Hardening...") {
-                    viewModel.showQuickSetupSheet = true
+                HStack(spacing: 8) {
+                    if !viewModel.pendingChanges.isEmpty {
+                        Button("\(viewModel.pendingChanges.count) Cooldown\(viewModel.pendingChanges.count == 1 ? "" : "s") →") {
+                            viewModel.selectedTab = .cooldownShield
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    Button("Quick Setup...") {
+                        viewModel.showQuickSetupSheet = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(viewModel.isBusy)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(viewModel.isBusy)
 
                 HStack(spacing: 8) {
                     Text("v\(CoreGuardPaths.daemonVersion)")
@@ -254,7 +181,7 @@ struct DashboardView: View {
                         if viewModel.isCheckingForUpdates {
                             Label("Checking...", systemImage: "arrow.triangle.2.circlepath")
                         } else {
-                            Label("Check for Updates", systemImage: "arrow.down.circle")
+                            Label("Check Updates", systemImage: "arrow.down.circle")
                         }
                     }
                     .buttonStyle(.bordered)
@@ -266,6 +193,34 @@ struct DashboardView: View {
         .padding(.vertical, 4)
     }
 
+    // MARK: - Conditional Action Cards
+
+    private var bootCircuitBreakerBanner: some View {
+        GroupBox {
+            HStack(spacing: 12) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Safe Mode Fallback Active (Boot Health Circuit Breaker)")
+                        .font(.subheadline.weight(.semibold))
+                    Text((viewModel.bootCircuitBreakerReason ?? "Paused heuristic new-app blocks after repeated instability.") + " Core DNS, Firewall, Cooldowns, and explicit blocks stay active.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Re-arm Full Protection") {
+                    Task { await viewModel.rearmBootCircuitBreaker() }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.small)
+                .disabled(viewModel.isRearmingBootCircuitBreaker)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
     private var shouldShowUpdateCard: Bool {
         viewModel.appUpdateStatus?.updateAvailable == true
             || viewModel.appUpdateMessage != nil
@@ -274,27 +229,27 @@ struct DashboardView: View {
 
     private var updateBannerCard: some View {
         GroupBox {
-            HStack(alignment: .center, spacing: 14) {
+            HStack(alignment: .center, spacing: 12) {
                 Image(systemName: viewModel.pendingAppRelaunchVersion != nil ? "checkmark.circle.fill" : "arrow.down.app.fill")
                     .font(.title2)
                     .foregroundStyle(viewModel.pendingAppRelaunchVersion != nil ? .green : .blue)
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 2) {
                     if let newVer = viewModel.pendingAppRelaunchVersion {
                         Text("CoreGuard v\(newVer) Installed")
-                            .font(.headline)
+                            .font(.subheadline.weight(.semibold))
                     } else if viewModel.appUpdateStatus?.updateAvailable == true,
                               let latest = viewModel.appUpdateStatus?.latestVersion
                     {
                         Text("Update Available: CoreGuard v\(latest)")
-                            .font(.headline)
+                            .font(.subheadline.weight(.semibold))
                     } else {
-                        Text("Software Update Status")
-                            .font(.headline)
+                        Text("Software Update")
+                            .font(.subheadline.weight(.semibold))
                     }
 
-                    Text(viewModel.appUpdateMessage ?? "Ed25519-verified universal updates upgrade cleanly without resetting macOS permissions.")
-                        .font(.subheadline)
+                    Text(viewModel.appUpdateMessage ?? "Verified update ready without resetting macOS permissions.")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
@@ -305,31 +260,34 @@ struct DashboardView: View {
                         viewModel.relaunchInstalledApp()
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 } else if viewModel.appUpdateStatus?.updateAvailable == true {
                     Button(viewModel.isInstallingAppUpdate ? "Installing Update..." : "Install Verified Update") {
                         Task { await viewModel.installVerifiedUpdate() }
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                     .disabled(viewModel.isInstallingAppUpdate)
                 } else {
                     Button("Check Again") {
                         Task { await viewModel.checkForUpdates() }
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(viewModel.isCheckingForUpdates)
                 }
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, 2)
         }
     }
 
     private var permissionsChecklistCard: some View {
         GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "hand.raised.square.fill")
                         .foregroundStyle(.orange)
-                    Text("macOS Privacy Permissions Setup")
+                    Text("macOS Permissions Needed")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     Button("Check Now") {
@@ -343,7 +301,7 @@ struct DashboardView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.circle.fill")
                             .foregroundStyle(.orange)
-                        Text("Full Disk Access is off for CoreGuard Background Service — required to lock protected applications and folders.")
+                        Text("Full Disk Access is off for CoreGuard Background Service.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -364,14 +322,9 @@ struct DashboardView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.circle.fill")
                             .foregroundStyle(.orange)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Accessibility is off for `CoreGuard` — required for Safari URL guard, window keyword scanning, and Settings pane tamper guard.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text("If CoreGuard is already toggled ON, select it in Accessibility, click − to remove the stale entry, then click + to re-add /Applications/CoreGuardApp.app.")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
+                        Text("Accessibility is off for CoreGuard (needed for Safari URL guard, keyword scanning, and Settings locks).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Spacer()
                         Button("Open Accessibility") {
                             viewModel.openAccessibilitySettings()
@@ -385,107 +338,148 @@ struct DashboardView: View {
         }
     }
 
-    private var statisticsAndBackupSection: some View {
+    private func auditLearningBanner(learningStatus: String) -> some View {
+        GroupBox {
+            HStack(spacing: 12) {
+                Image(systemName: "sparkles.rectangle.stack")
+                    .font(.title3)
+                    .foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(learningStatus)
+                        .font(.subheadline.weight(.semibold))
+                    Text("Review newly observed apps in the Unified App Inbox.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Review Inbox") {
+                    viewModel.selectedTab = .appBlocker
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    // MARK: - Active Shields Grid
+
+    private var activeShieldsGrid: some View {
+        let dns = viewModel.configuration.dns
+        let wf = viewModel.configuration.webFilter
+        let bh = viewModel.configuration.browserHardening
+        let ab = viewModel.configuration.appBlocker
+        let shields = viewModel.configuration.shields
+
+        let dnsSubtitle: String
+        if dns.isEmergencyLockdownActive {
+            dnsSubtitle = dns.firewallMode.displayName
+        } else if dns.isFullAntiBypassActive {
+            dnsSubtitle = "Full Anti-Bypass Active"
+        } else if dns.hasActiveRestrictions && dns.allowQUICCompatibilityOptOut {
+            dnsSubtitle = "QUIC Allowed (Compatibility)"
+        } else if dns.hasActiveRestrictions {
+            dnsSubtitle = "Partial DNS Protection"
+        } else {
+            dnsSubtitle = "Filtering Off"
+        }
+
+        let totalAllowedBrowsers = bh.allowedManagedBrowsers.count + (bh.allowSafari ? 1 : 0)
+        let browserSubtitle: String
+        if bh.isSingleBrowserMode, let only = bh.allowedManagedBrowsers.first {
+            browserSubtitle = "Single-Browser: \(only.displayName)"
+        } else {
+            browserSubtitle = "\(totalAllowedBrowsers)/5 browsers allowed"
+        }
+
+        let appsSubtitle: String
+        if let until = ab.lockedUntil, ab.isLocked(at: viewModel.now) {
+            let remaining = max(0, until.timeIntervalSince(viewModel.now))
+            appsSubtitle = "Commitment Lock (\(CoreGuardFormatters.formatCountdown(remaining)))"
+        } else {
+            let blockedTotal = ab.alwaysBlockedAppIdentifiers.count + ab.blockedAppIdentifiers.count
+            appsSubtitle = "\(blockedTotal) blocked app\(blockedTotal == 1 ? "" : "s")"
+        }
+
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
+            StatusCard(
+                title: "DNS & Firewall",
+                value: dns.hasActiveRestrictions ? dns.provider.displayName : "Off",
+                subtitle: dnsSubtitle,
+                isActive: dns.hasActiveRestrictions
+            ) {
+                viewModel.selectedTab = .dnsPresets
+            }
+
+            StatusCard(
+                title: "Web & Keywords",
+                value: "\(wf.blockedDomains.count) sites · \(wf.blockedKeywords.count) keywords",
+                subtitle: wf.safeSearchEnforced ? "SafeSearch On" : "SafeSearch Off",
+                isActive: wf.hasActiveRestrictions || viewModel.configuration.remoteLists.enabled
+            ) {
+                viewModel.selectedTab = .webFilter
+            }
+
+            StatusCard(
+                title: "Browsers",
+                value: bh.effectiveProtectionLevel?.displayTitle ?? "Custom Locks",
+                subtitle: browserSubtitle,
+                isActive: bh.hasActiveRestrictions
+            ) {
+                viewModel.selectedTab = .browserHardening
+            }
+
+            StatusCard(
+                title: "Apps",
+                value: ab.effectiveProtectionMode.displayTitle,
+                subtitle: appsSubtitle,
+                isActive: ab.hasActiveRestrictions
+            ) {
+                viewModel.selectedTab = .appBlocker
+            }
+
+            StatusCard(
+                title: "Protection & Cooldown",
+                value: shields.effectiveTamperProtectionTier?.displayTitle ?? "Custom Tamper",
+                subtitle: "\(CoreGuardFormatters.formatDelay(viewModel.cooldown.standardDelay)) / \(CoreGuardFormatters.formatDelay(viewModel.cooldown.effectiveDelay(for: .critical))) cooldown",
+                isActive: shields.hasAnyTamperShieldActive
+            ) {
+                viewModel.selectedTab = .cooldownShield
+            }
+        }
+    }
+
+    // MARK: - Activity & Stats Card
+
+    private var activityAndStatsCard: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    PolicySectionHeader(
-                        "Protection Statistics, Blocked Verdicts & Backups",
-                        systemImage: "chart.bar.doc.horizontal",
-                        help: PolicyHelpContent(
-                            title: "Statistics, Blocked Verdicts & Backups",
-                            summary: "Tracks how many distraction apps and window keyword hits CoreGuard intercepted, and lets you save or restore `.json` backups locally or via iCloud Drive.",
-                            howToUse: "Use 'Save to iCloud Drive...' to sync your policy across Macs or recover after a wipe. Restoring a backup applies tighter protections immediately and queues any looser settings under Cooldown."
-                        )
-                    )
+                    Label("Activity & Stats", systemImage: "chart.bar.doc.horizontal")
+                        .font(.headline)
                     Spacer()
-                    Button("Save to iCloud Drive...") {
-                        viewModel.presentICloudBackupSavePanel()
+                    Button("View Activity Log →") {
+                        viewModel.selectedTab = .auditLog
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(!viewModel.isICloudDriveAvailable)
-                    Button("Restore from iCloud Drive...") {
-                        viewModel.presentICloudBackupRestorePanel()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!viewModel.isICloudDriveAvailable)
-                    Button("Export JSON...") {
-                        viewModel.presentBackupExportPanel()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    Button("Import JSON...") {
-                        viewModel.presentBackupImportPanel()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.link)
                 }
-
-                Text(
-                    viewModel.isICloudDriveAvailable
-                        ? "iCloud Drive backups sync across your Macs and exclude override passcodes so restoring onto a locked Mac never bypasses active cooldowns."
-                        : "Export and import portable JSON backups locally (iCloud Drive is unavailable or signed out on this Mac)."
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
 
                 HStack(spacing: 12) {
-                    Toggle("Auto-Sync Policy Backup to iCloud Drive", isOn: $viewModel.autoSyncICloudBackupEnabled)
-                        .toggleStyle(.checkbox)
-                        .disabled(!viewModel.isICloudDriveAvailable)
-                        .font(.caption)
-                    Spacer()
-                    if let syncedAt = viewModel.lastICloudAutoBackupAt {
-                        Text("Last auto-synced: \(syncedAt.formatted(date: .omitted, time: .shortened))")
-                            .font(.caption2)
-                            .foregroundStyle(.green)
-                    } else if viewModel.isICloudDriveAvailable && viewModel.autoSyncICloudBackupEnabled {
-                        Text("Auto-syncs on policy updates")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    SecureField("Encrypted iCloud Backup passphrase (min 6 chars)", text: $encryptedBackupPassphrase)
-                        .textFieldStyle(.roundedBorder)
-                    Button("Save Encrypted") {
-                        let pass = encryptedBackupPassphrase
-                        encryptedBackupPassphrase = ""
-                        _ = viewModel.exportEncryptedICloudBackup(passphrase: pass)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(encryptedBackupPassphrase.count < CloudBackupCrypto.minimumPassphraseLength)
-                    Button("Restore Encrypted") {
-                        let pass = encryptedBackupPassphrase
-                        encryptedBackupPassphrase = ""
-                        Task { _ = await viewModel.restoreEncryptedICloudBackup(passphrase: pass) }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(encryptedBackupPassphrase.count < CloudBackupCrypto.minimumPassphraseLength)
-                }
-
-                HStack(spacing: 16) {
                     statPill(title: "Processes Stopped", count: viewModel.stats.totalProcessBlocks, color: .orange)
-                    statPill(title: "Keyword Hits Closed", count: viewModel.stats.totalKeywordBlocks, color: .red)
+                    statPill(title: "Keyword Hits", count: viewModel.stats.totalKeywordBlocks, color: .red)
                     statPill(title: "Tamper Defenses", count: viewModel.stats.totalTamperBlocks, color: .purple)
-                    statPill(title: "Website Exceptions", count: viewModel.configuration.webFilter.allowedWebPatterns.count, color: .green)
-                    statPill(title: "Pending Requests", count: viewModel.pendingChanges.count, color: .blue)
+                    statPill(title: "Allowed Sites", count: viewModel.configuration.webFilter.allowedWebPatterns.count, color: .green)
+                    statPill(title: "Pending", count: viewModel.pendingChanges.count, color: .blue)
                 }
 
-                if viewModel.stats.recentBlockedEvents.isEmpty {
-                    Text("No process or keyword interceptions recorded yet.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
+                if !viewModel.stats.recentBlockedEvents.isEmpty {
                     Divider()
-                    ForEach(Array(viewModel.stats.recentBlockedEvents.suffix(5).reversed())) { event in
+                    Text("Recent Blocks")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(Array(viewModel.stats.recentBlockedEvents.suffix(4).reversed())) { event in
                         HStack(spacing: 8) {
-                            Text(event.timestamp.formatted(date: .omitted, time: .standard))
+                            Text(event.timestamp.formatted(date: .omitted, time: .shortened))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                             Text(event.target)
@@ -509,48 +503,15 @@ struct DashboardView: View {
                         }
                     }
                 }
-            }
-            .padding(.vertical, 4)
-        }
-    }
 
-    private func statPill(title: String, count: Int, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("\(count)")
-                .font(.title3.bold().monospacedDigit())
-                .foregroundStyle(color)
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(color.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-    }
-
-    private var recentAuditSection: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("Recent Audit Events", systemImage: "list.bullet.clipboard")
-                        .font(.headline)
-                    Spacer()
-                    Button("View Full Audit Log") {
-                        viewModel.selectedTab = .auditLog
-                    }
-                    .buttonStyle(.link)
-                }
-
-                if viewModel.auditLog.isEmpty {
-                    Text("No audit events recorded yet.")
-                        .font(.caption)
+                if !viewModel.auditLog.isEmpty {
+                    Divider()
+                    Text("Recent Policy Events")
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                } else {
-                    ForEach(Array(viewModel.auditLog.suffix(5).reversed())) { entry in
+                    ForEach(Array(viewModel.auditLog.suffix(4).reversed())) { entry in
                         HStack(spacing: 10) {
-                            Text(entry.timestamp.formatted(date: .omitted, time: .standard))
+                            Text(entry.timestamp.formatted(date: .omitted, time: .shortened))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                             Text(entry.summary)
@@ -568,14 +529,125 @@ struct DashboardView: View {
         }
     }
 
+    // MARK: - Collapsed Backups & iCloud Sync Card
+
+    private var backupsCard: some View {
+        GroupBox {
+            DisclosureGroup(isExpanded: $showBackupsSection) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Button("Save to iCloud Drive...") {
+                            viewModel.presentICloudBackupSavePanel()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(!viewModel.isICloudDriveAvailable)
+
+                        Button("Restore from iCloud Drive...") {
+                            viewModel.presentICloudBackupRestorePanel()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!viewModel.isICloudDriveAvailable)
+
+                        Button("Export JSON...") {
+                            viewModel.presentBackupExportPanel()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("Import JSON...") {
+                            viewModel.presentBackupImportPanel()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Text(
+                        viewModel.isICloudDriveAvailable
+                            ? "Backups exclude override passcodes so restoring onto a locked Mac never bypasses active cooldowns."
+                            : "Export and import portable JSON backups locally (iCloud Drive unavailable on this Mac)."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                    HStack(spacing: 12) {
+                        Toggle("Auto-Sync Policy Backup to iCloud Drive", isOn: $viewModel.autoSyncICloudBackupEnabled)
+                            .toggleStyle(.checkbox)
+                            .disabled(!viewModel.isICloudDriveAvailable)
+                            .font(.caption)
+                        Spacer()
+                        if let syncedAt = viewModel.lastICloudAutoBackupAt {
+                            Text("Last auto-synced: \(syncedAt.formatted(date: .omitted, time: .shortened))")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        SecureField("Encrypted iCloud Backup passphrase (min 6 chars)", text: $encryptedBackupPassphrase)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Save Encrypted") {
+                            let pass = encryptedBackupPassphrase
+                            encryptedBackupPassphrase = ""
+                            _ = viewModel.exportEncryptedICloudBackup(passphrase: pass)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(encryptedBackupPassphrase.count < CloudBackupCrypto.minimumPassphraseLength)
+                        Button("Restore Encrypted") {
+                            let pass = encryptedBackupPassphrase
+                            encryptedBackupPassphrase = ""
+                            Task { _ = await viewModel.restoreEncryptedICloudBackup(passphrase: pass) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(encryptedBackupPassphrase.count < CloudBackupCrypto.minimumPassphraseLength)
+                    }
+                }
+                .padding(.top, 8)
+            } label: {
+                HStack(spacing: 8) {
+                    Label("Backups & iCloud Sync", systemImage: "icloud.and.arrow.up")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if viewModel.isICloudDriveAvailable && viewModel.autoSyncICloudBackupEnabled {
+                        Text("iCloud Auto-Sync On")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.green)
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func statPill(title: String, count: Int, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("\(count)")
+                .font(.title3.bold().monospacedDigit())
+                .foregroundStyle(color)
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+
     private var postureTitle: String {
         if viewModel.activeShieldCount == viewModel.totalShieldCount {
-            return "Full Shield Protection Active"
+            return "Full Protection Active"
         }
         if viewModel.activeShieldCount > 0 {
-            return "Partial Shield Protection"
+            return "Partial Protection"
         }
-        return "Shields Unconfigured"
+        return "Setup Needed"
     }
 
     private var postureColor: Color {

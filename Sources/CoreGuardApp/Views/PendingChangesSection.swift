@@ -98,6 +98,128 @@ struct PendingChangesSection: View {
     }
 }
 
+/// Compact inline cooldown card used at the top of feature screens so pending changes are immediately actionable.
+struct InlinePendingCooldownsCard: View {
+    let title: String
+    let changes: [PendingChange]
+    @Bindable var viewModel: CoreGuardViewModel
+
+    @State private var overrideTarget: PendingChange?
+    @State private var overridePasscode: String = ""
+
+    var body: some View {
+        if !changes.isEmpty {
+            GroupBox {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let now = max(context.date, viewModel.now)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label(title, systemImage: "hourglass.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button("Protection & Cooldown →") {
+                                viewModel.selectedTab = .cooldownShield
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                        }
+
+                        ForEach(changes) { change in
+                            let status = change.status(at: now)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Text(change.mutation.summary)
+                                        .font(.subheadline.weight(.medium))
+                                    TierBadge(tier: change.tier)
+                                    Spacer()
+                                    if case .readyToConfirm = status {
+                                        Button("Confirm Change") {
+                                            Task { await viewModel.confirmPendingChange(change.id) }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.green)
+                                        .controlSize(.small)
+                                    }
+                                    if viewModel.hasPasscodeConfigured, status != .expired {
+                                        Button("Override...") {
+                                            overridePasscode = ""
+                                            overrideTarget = change
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                    Button("Cancel", role: .destructive) {
+                                        Task { await viewModel.cancelPendingChange(change.id) }
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .controlSize(.small)
+                                }
+
+                                switch status {
+                                case let .coolingDown(remaining):
+                                    Text("Cooling down — ready to confirm in \(CoreGuardFormatters.formatCountdown(remaining))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                case let .readyToConfirm(expiresIn):
+                                    Text("Ready to confirm — window expires in \(CoreGuardFormatters.formatCountdown(expiresIn))")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.green)
+                                        .monospacedDigit()
+                                case .expired:
+                                    Text("Confirmation window expired")
+                                        .font(.caption)
+                                        .foregroundStyle(.red)
+                                }
+                            }
+                            .padding(8)
+                            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+            .sheet(item: $overrideTarget) { change in
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Emergency Passcode Override")
+                        .font(.headline)
+                    Text("Enter your emergency passcode to apply \"\(change.mutation.summary)\" immediately without waiting for the cooldown.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    SecureField("Emergency passcode", text: $overridePasscode)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            submitOverride(for: change)
+                        }
+                    HStack {
+                        Spacer()
+                        Button("Cancel") {
+                            overridePasscode = ""
+                            overrideTarget = nil
+                        }
+                        Button("Apply Override") {
+                            submitOverride(for: change)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(overridePasscode.isEmpty)
+                    }
+                }
+                .padding(20)
+                .frame(width: 420)
+            }
+        }
+    }
+
+    private func submitOverride(for change: PendingChange) {
+        guard !overridePasscode.isEmpty else { return }
+        let code = overridePasscode
+        overridePasscode = ""
+        overrideTarget = nil
+        Task { await viewModel.overridePendingChange(change.id, passcode: code) }
+    }
+}
+
 private struct PendingChangeRow: View {
     let change: PendingChange
     let now: Date

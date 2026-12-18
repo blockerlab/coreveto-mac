@@ -15,12 +15,14 @@ public enum PolicyAction: Equatable, Sendable {
     case clearPasscode(currentPasscode: String?)
 
     // Unified DNS & Network Firewall
+    case setDNSProtectionBundle(Bool)
     case setDNSEnforcement(Bool)
     case setDNSProvider(DNSProvider)
     case setPFPortBlock(Bool)
     case setCaptivePortalBypassAllowed(Bool)
     case setFirewallMode(FirewallMode)
     case setBlockQUICAndDoHBypassIPs(Bool)
+    case setAllowQUICCompatibilityOptOut(Bool)
     case addAllowedDomains([String])
     case removeAllowedDomains([String])
 
@@ -55,6 +57,8 @@ public enum PolicyAction: Equatable, Sendable {
     case setRemoteSearchEngineFeedMode(RemoteSearchEngineFeedMode)
 
     // Browser Hardening, Heuristic Detection & Media Controls
+    case setBrowserProtectionLevel(BrowserProtectionLevel)
+    case setBlockUnmanagedBrowsersBundle(Bool)
     case setManagedBrowsersEnabled(Bool)
     case setDisableIncognito(Bool)
     case setDisableHistoryDeletion(Bool)
@@ -115,6 +119,7 @@ public enum PolicyAction: Equatable, Sendable {
     case unprotectFolder(id: String)
 
     // Self-protection & Uninstall
+    case setTamperProtectionTier(TamperProtectionTier)
     case setDaemonProtectionEnabled(Bool)
     case setSystemTimeAndAuthProtectionEnabled(Bool)
     case setCLISelfProtectionLevel(CLISelfProtectionLevel)
@@ -141,12 +146,14 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setPasscodeDigest(PasscodeDigest)
     case clearPasscodeDigest
 
+    case setDNSProtectionBundle(enabled: Bool, includesEmergencyLockdown: Bool)
     case setDNSEnforcement(Bool)
     case setDNSProvider(DNSProvider)
     case setPFPortBlock(Bool)
     case setCaptivePortalBypassAllowed(Bool)
     case setFirewallMode(FirewallMode)
     case setBlockQUICAndDoHBypassIPs(Bool)
+    case setAllowQUICCompatibilityOptOut(Bool)
     case addAllowedDomains([String])
 
     case removeBlockedDomains([String])
@@ -173,6 +180,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setRemoteFeedGroup(RemoteFeedGroup, enabled: Bool)
     case setRemoteSearchEngineFeedMode(RemoteSearchEngineFeedMode)
 
+    case setBrowserProtectionLevel(BrowserProtectionLevel, includesTextOnly: Bool)
+    case setBlockUnmanagedBrowsersBundle(Bool)
     case setManagedBrowsersEnabled(Bool)
     case setDisableIncognito(Bool)
     case setDisableHistoryDeletion(Bool)
@@ -214,6 +223,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case unprotectFolder(id: String)
     case deferredTighten(action: PolicyActionDTO, summary: String, dedupeKey: String)
 
+    case setTamperProtectionTier(TamperProtectionTier, includesStandardUserLock: Bool)
     case setDaemonProtectionEnabled(Bool)
     case setSystemTimeAndAuthProtectionEnabled(Bool)
     case setCLISelfProtectionLevel(CLISelfProtectionLevel)
@@ -242,6 +252,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "passcode.set"
         case .clearPasscodeDigest:
             return "passcode.clear"
+        case .setDNSProtectionBundle:
+            return "dns.bundle"
         case .setDNSEnforcement:
             return "dns.enforcement"
         case .setDNSProvider:
@@ -254,6 +266,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "dns.firewallMode"
         case .setBlockQUICAndDoHBypassIPs:
             return "dns.blockQUICAndDoH"
+        case .setAllowQUICCompatibilityOptOut:
+            return "dns.allowQUICOptOut"
         case let .addAllowedDomains(domains):
             return "dns.addAllowedDomains:\(domains.sorted().joined(separator: ","))"
         case let .removeBlockedDomains(domains):
@@ -298,6 +312,10 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "remoteLists.group:\(group.rawValue)"
         case .setRemoteSearchEngineFeedMode:
             return "remoteLists.searchEngineMode"
+        case .setBrowserProtectionLevel:
+            return "browser.protectionLevel"
+        case .setBlockUnmanagedBrowsersBundle:
+            return "browser.unmanagedBundle"
         case .setManagedBrowsersEnabled:
             return "browser.managed"
         case .setDisableIncognito:
@@ -376,6 +394,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "protector.unprotectFolder:\(id)"
         case let .deferredTighten(_, _, dedupeKey):
             return dedupeKey
+        case .setTamperProtectionTier:
+            return "shields.tamperTier"
         case .setDaemonProtectionEnabled:
             return "shields.daemonProtection"
         case .setSystemTimeAndAuthProtectionEnabled:
@@ -420,6 +440,13 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Configure SHA-256 emergency override passcode"
         case .clearPasscodeDigest:
             return "Remove SHA-256 emergency override passcode"
+        case let .setDNSProtectionBundle(enabled, includesEmergencyLockdown):
+            if enabled {
+                return "Enable DNS Filtering & Full Anti-Bypass"
+            }
+            return includesEmergencyLockdown
+                ? "Disable DNS Filtering, Firewall & Emergency Lockdown"
+                : "Disable DNS Filtering & Firewall"
         case let .setDNSEnforcement(enabled):
             return enabled ? "Enable DNS enforcement" : "Disable DNS enforcement"
         case let .setDNSProvider(provider):
@@ -432,6 +459,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Change firewall mode to \(mode.displayName)"
         case let .setBlockQUICAndDoHBypassIPs(enabled):
             return enabled ? "Block QUIC & rogue DoH IPs" : "Allow QUIC & external DoH IPs"
+        case let .setAllowQUICCompatibilityOptOut(allowed):
+            return allowed ? "Allow QUIC / HTTP3 (Compatibility Opt-Out)" : "Block QUIC / HTTP3 bypasses"
         case let .addAllowedDomains(domains):
             return "Allow domains in Allowlist firewall: \(domains.joined(separator: ", "))"
         case let .removeBlockedDomains(domains):
@@ -479,6 +508,19 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return enabled ? "Enable remote feed: \(group.displayName)" : "Disable remote feed: \(group.displayName)"
         case let .setRemoteSearchEngineFeedMode(mode):
             return "Set remote search-engine feed to \(mode.displayName)"
+        case let .setBrowserProtectionLevel(level, includesTextOnly):
+            switch level {
+            case .strict:
+                return "Set Browser Protection Level to Strict"
+            case .standard:
+                return "Lower Browser Protection Level to Standard"
+            case .off:
+                return includesTextOnly
+                    ? "Turn Off Browser Hardening & Text-Only Mode"
+                    : "Turn Off Browser Hardening Protections"
+            }
+        case let .setBlockUnmanagedBrowsersBundle(blocked):
+            return blocked ? "Block Unmanaged & Unknown Browsers" : "Allow Unmanaged & Unknown Browsers"
         case let .setManagedBrowsersEnabled(enabled):
             return enabled ? "Enable managed browser policies" : "Disable managed browser policies"
         case let .setDisableIncognito(disabled):
@@ -561,6 +603,17 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Remove Folder Protector lock: \(id)"
         case let .deferredTighten(_, summary, _):
             return summary
+        case let .setTamperProtectionTier(tier, includesStandardUserLock):
+            switch tier {
+            case .strict:
+                return "Set Tamper Protection Tier to Strict"
+            case .standard:
+                return "Lower Tamper Protection Tier to Standard"
+            case .off:
+                return includesStandardUserLock
+                    ? "Turn Off Tamper Protection & Standard-User Lock"
+                    : "Turn Off Tamper Protection"
+            }
         case let .setDaemonProtectionEnabled(enabled):
             return enabled ? "Enable daemon protection" : "Disable daemon protection"
         case let .setSystemTimeAndAuthProtectionEnabled(enabled):
@@ -600,6 +653,171 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
         }
     }
 
+    /// Whether this pending mutation belongs to DNS, Firewall, VPN blocking, or Browser DoH.
+    public var isDNSOrFirewallRelated: Bool {
+        switch self {
+        case .setDNSProtectionBundle,
+             .setDNSEnforcement,
+             .setDNSProvider,
+             .setPFPortBlock,
+             .setCaptivePortalBypassAllowed,
+             .setFirewallMode,
+             .setBlockQUICAndDoHBypassIPs,
+             .setAllowQUICCompatibilityOptOut,
+             .addAllowedDomains,
+             .setBlockVPNAndProxyApps,
+             .setForceBrowserDoH:
+            return true
+        case let .deferredTighten(actionDTO, _, _):
+            switch actionDTO.policyAction {
+            case .setDNSProtectionBundle,
+                 .setDNSEnforcement,
+                 .setDNSProvider,
+                 .setPFPortBlock,
+                 .setCaptivePortalBypassAllowed,
+                 .setFirewallMode,
+                 .setBlockQUICAndDoHBypassIPs,
+                 .setAllowQUICCompatibilityOptOut,
+                 .addAllowedDomains,
+                 .removeAllowedDomains,
+                 .setBlockVPNAndProxyApps,
+                 .setForceBrowserDoH:
+                return true
+            default:
+                return false
+            }
+        default:
+            return false
+        }
+    }
+
+    /// Whether this pending mutation belongs to Browser Hardening.
+    public var isBrowserHardeningRelated: Bool {
+        switch self {
+        case .setBrowserProtectionLevel,
+             .setBlockUnmanagedBrowsersBundle,
+             .setManagedBrowsersEnabled,
+             .setDisableIncognito,
+             .setDisableHistoryDeletion,
+             .setDisableGuestAndProfileCreation,
+             .setDisableDeveloperTools,
+             .setTextOnlyNoImagesMode,
+             .removeForcedExtensions,
+             .setForceBrowserDoH,
+             .setBlockUnmanagedBrowsers,
+             .setAutoDetectHeuristicBrowsers,
+             .setAllowSafari,
+             .setBlockEmbeddedWebViewApps,
+             .removeBlockedBrowserNames,
+             .setBlockInternalBrowserEscapeRoutes,
+             .setBlockInstallerDownloads,
+             .setStrictYouTubeRestrict,
+             .setYouTubeMode,
+             .setLockSafeSearchURLParameters,
+             .setBlockICloudPrivateRelay,
+             .setAllowedManagedBrowsers,
+             .setBlockUnapprovedExtensions,
+             .setProtectForcedExtensionSettingsOnDisk:
+            return true
+        case let .deferredTighten(actionDTO, _, _):
+            switch actionDTO.policyAction {
+            case .setBrowserProtectionLevel,
+                 .setBlockUnmanagedBrowsersBundle,
+                 .setManagedBrowsersEnabled,
+                 .setDisableIncognito,
+                 .setDisableHistoryDeletion,
+                 .setDisableGuestAndProfileCreation,
+                 .setDisableDeveloperTools,
+                 .setTextOnlyNoImagesMode,
+                 .addForcedExtensions,
+                 .removeForcedExtensions,
+                 .setForceBrowserDoH,
+                 .setBlockUnmanagedBrowsers,
+                 .setAutoDetectHeuristicBrowsers,
+                 .setAllowSafari,
+                 .setBlockEmbeddedWebViewApps,
+                 .addBlockedBrowserNames,
+                 .removeBlockedBrowserNames,
+                 .setBlockInternalBrowserEscapeRoutes,
+                 .setBlockInstallerDownloads,
+                 .setStrictYouTubeRestrict,
+                 .setYouTubeMode,
+                 .setLockSafeSearchURLParameters,
+                 .setBlockICloudPrivateRelay,
+                 .setAllowedManagedBrowsers,
+                 .setBlockUnapprovedExtensions,
+                 .setProtectForcedExtensionSettingsOnDisk:
+                return true
+            default:
+                return false
+            }
+        default:
+            return false
+        }
+    }
+
+    /// Whether this pending mutation belongs to Web & Keyword Filtering or Remote Blocklists.
+    public var isWebFilterRelated: Bool {
+        switch self {
+        case .removeBlockedDomains,
+             .addAllowedWebPatterns,
+             .removeBlockedKeywords,
+             .addIgnoredKeywords,
+             .setAllowlistExemptsKeywords,
+             .setAutoTrustSafeAppleApps,
+             .addTrustedScannerApps,
+             .setSafeSearchEnforced,
+             .setHostsProtectionEnabled,
+             .setCategoryPack,
+             .setMixedServiceBlock,
+             .setKeywordScope,
+             .setScanTypedTextFields,
+             .setNonBrowserKeywordAction,
+             .setSearchEngineMode,
+             .setApprovedSearchEngines,
+             .setRemoteListsEnabled,
+             .setRemoteListsBaseURL,
+             .setRemoteAutoSync,
+             .setRemoteFeedGroup,
+             .setRemoteSearchEngineFeedMode:
+            return true
+        case let .deferredTighten(actionDTO, _, _):
+            switch actionDTO.policyAction {
+            case .addBlockedDomains,
+                 .removeBlockedDomains,
+                 .addAllowedWebPatterns,
+                 .removeAllowedWebPatterns,
+                 .addBlockedKeywords,
+                 .removeBlockedKeywords,
+                 .addIgnoredKeywords,
+                 .removeIgnoredKeywords,
+                 .setAllowlistExemptsKeywords,
+                 .setAutoTrustSafeAppleApps,
+                 .addTrustedScannerApps,
+                 .removeTrustedScannerApps,
+                 .setSafeSearchEnforced,
+                 .setHostsProtectionEnabled,
+                 .setCategoryPack,
+                 .setMixedServiceBlock,
+                 .setKeywordScope,
+                 .setScanTypedTextFields,
+                 .setNonBrowserKeywordAction,
+                 .setSearchEngineMode,
+                 .setApprovedSearchEngines,
+                 .setRemoteListsEnabled,
+                 .setRemoteListsBaseURL,
+                 .setRemoteAutoSync,
+                 .setRemoteFeedGroup,
+                 .setRemoteSearchEngineFeedMode:
+                return true
+            default:
+                return false
+            }
+        default:
+            return false
+        }
+    }
+
     static func formatDuration(_ seconds: TimeInterval) -> String {
         let totalMinutes = Int(round(seconds / 60))
         if totalMinutes % 60 == 0, totalMinutes >= 60 {
@@ -628,15 +846,18 @@ public extension PolicyAction {
 
     var tighteningDeferredTier: DelayTier {
         switch self {
-        case .setDNSEnforcement, .setDNSProvider, .setPFPortBlock, .setCaptivePortalBypassAllowed,
-             .setFirewallMode, .setBlockQUICAndDoHBypassIPs,
+        case .setDNSProtectionBundle,
+             .setDNSEnforcement, .setDNSProvider, .setPFPortBlock, .setCaptivePortalBypassAllowed,
+             .setFirewallMode, .setBlockQUICAndDoHBypassIPs, .setAllowQUICCompatibilityOptOut,
              .setRemoteListsEnabled, .setRemoteListsBaseURL, .setRemoteAutoSync,
              .setRemoteFeedGroup, .setRemoteSearchEngineFeedMode,
+             .setBrowserProtectionLevel, .setBlockUnmanagedBrowsersBundle,
              .setManagedBrowsersEnabled, .setDisableIncognito, .setDisableGuestAndProfileCreation,
              .setForceBrowserDoH, .setBlockUnmanagedBrowsers, .setAutoDetectHeuristicBrowsers,
              .setAllowSafari, .setBlockEmbeddedWebViewApps, .setBlockICloudPrivateRelay,
              .setAllowedManagedBrowsers, .setBlockUnapprovedExtensions,
              .setProtectForcedExtensionSettingsOnDisk,
+             .setTamperProtectionTier,
              .setDaemonProtectionEnabled, .setSystemTimeAndAuthProtectionEnabled,
              .setCLISelfProtectionLevel,
              .setBlockTerminalAndActivityMonitor, .setLockEnforcementFilesImmutable,

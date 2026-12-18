@@ -9,17 +9,20 @@ struct CooldownShieldView: View {
     @State private var newPasscode: String = ""
     @State private var confirmNewPasscode: String = ""
     @State private var currentPasscode: String = ""
+    @State private var showPasscodeEditor: Bool = false
+    @State private var showTamperDetails: Bool = false
+    @State private var showAdvancedTamper: Bool = false
     @State private var showUninstallConfirmation: Bool = false
     @State private var showAdminDemotionConfirmation: Bool = false
 
     private static let adminDelayPresets: [(label: String, seconds: TimeInterval?)] = [
         ("Critical Default", nil),
-        ("15m", 15 * 60),
+        ("15m", 900),
         ("1h", 3600),
-        ("3h", 3 * 3600),
-        ("6h", 6 * 3600),
-        ("12h", 12 * 3600),
-        ("24h", 24 * 3600),
+        ("3h", 10800),
+        ("6h", 21600),
+        ("12h", 43200),
+        ("24h", 86400),
     ]
 
     private static let presetsMinutes: [(label: String, minutes: Int)] = [
@@ -34,474 +37,34 @@ struct CooldownShieldView: View {
     ]
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Cooldown & Anti-Tampering")
-                    .font(.title2.bold())
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Protection & Cooldown")
+                        .font(.title2.bold())
 
-                PendingChangesSection(viewModel: viewModel)
-
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 12) {
-                        PolicySectionHeader(
-                            "Two-Tier Cooldown Delays (0m – 48h)",
-                            systemImage: "hourglass.circle",
-                            help: PolicyHelpContent(
-                                title: "Asymmetric Two-Tier Cooldown Delays",
-                                summary: "Tightening or adding blocks applies immediately, while weakening any protection must wait out a cooldown and then be confirmed within 30 minutes.",
-                                howToUse: "• Standard Tier Delay applies to removing domains, keywords, forced extensions, or Focus Mode.\n• Critical Shield Floor applies to DNS enforcement, PF firewall, unmanaged browsers, daemon shields, `.mobileconfig` password reveal, and Uninstall (and automatically stays >= Standard Delay).",
-                                cooldownNote: "Raising delays takes effect immediately; lowering either delay must wait out its current delay."
-                            )
-                        )
-                        delaySelectorRow(
-                            title: "Standard Tier Delay:",
-                            minutes: $standardMinutes,
-                            actionTitle: standardButtonTitle,
-                            currentConfiguredSeconds: viewModel.cooldown.standardDelay
-                        ) { seconds in
-                            Task { await viewModel.submit(.setStandardDelay(seconds)) }
-                        }
-
-                        Divider()
-
-                        delaySelectorRow(
-                            title: "Critical Shield Minimum Delay Floor:",
-                            minutes: $criticalMinutes,
-                            actionTitle: criticalButtonTitle,
-                            currentConfiguredSeconds: viewModel.cooldown.criticalMinimumDelay
-                        ) { seconds in
-                            Task { await viewModel.submit(.setCriticalMinimumDelay(seconds)) }
-                        }
-                        Text("Effective critical shield delay: \(CoreGuardFormatters.formatDelay(max(TimeInterval(standardMinutes * 60), TimeInterval(criticalMinutes * 60)))) (enforced on DNS, Network Firewall, unmanaged browsers, system shields, profile unlock, and uninstall).")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-
-                        Divider()
-
-                        PolicyToggleRow(
-                            title: "Permit Tightening Changes Immediately Without Cooldown",
-                            isOn: Binding(
-                                get: { viewModel.cooldown.permitDirectTightening },
-                                set: { newValue in
-                                    Task { await viewModel.submit(.setPermitDirectTightening(newValue)) }
-                                }
-                            ),
-                            help: PolicyHelpContent(
-                                title: "Permit Direct Tightening Changes",
-                                summary: "When ON (default), adding blocked websites/apps, raising delays, and enabling shields apply immediately while loosening waits out Cooldown. When OFF, even new tightening additions queue behind Cooldown.",
-                                howToUse: "Keep ON for everyday self-control. CoreGuard keeps itself and your App Protector apps protected automatically so tightening rules can never disable active protection.",
-                                cooldownNote: "Re-enabling instant tightening after turning it OFF waits out Critical Minimum Delay."
-                            )
-                        )
-                    }
-                    .padding(.vertical, 4)
+                    activeAdvancedChipsBar(proxy: proxy)
+                    pendingSection
+                    cooldownDurationCard
+                    commitmentAndPasscodeCard
+                    tamperProtectionTierCard(proxy: proxy)
+                    advancedTamperCard
+                    uninstallCard
                 }
-
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 10) {
-                        PolicySectionHeader(
-                            "Emergency Override Passcode",
-                            systemImage: "key.fill",
-                            help: PolicyHelpContent(
-                                title: "Emergency Override Passcode",
-                                summary: "Optional accountability or emergency recovery key. Let a trusted person hold this passcode (or store it safely offline) so you can unlock a pending cooldown or reveal a profile removal password immediately in a genuine emergency. Leave it empty for pure time-based discipline with zero instant override.",
-                                howToUse: "Security: Your passcode is never stored in plain text — it is one-way hashed (salted SHA-256) so nobody, including CoreGuard, can read it back.",
-                                cooldownNote: "Adding or changing a passcode without supplying the old one while shields are active requires Critical Cooldown."
-                            )
-                        )
-                        HStack {
-                            Label(
-                                viewModel.hasPasscodeConfigured ? "Override Passcode Active" : "No Override Passcode Set",
-                                systemImage: viewModel.hasPasscodeConfigured ? "key.fill" : "key"
-                            )
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(viewModel.hasPasscodeConfigured ? .blue : .secondary)
-                            Spacer()
-                        }
-
-                        Text(viewModel.hasPasscodeConfigured
-                            ? "Supply the current passcode to update/remove immediately, or leave blank to queue a critical-tier cooldown."
-                            : "If restrictions are already active, configuring a new emergency passcode queues a critical-tier cooldown.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-
-                        if viewModel.hasPasscodeConfigured {
-                            SecureField("Current passcode (optional — blank queues cooldown)", text: $currentPasscode)
-                                .textFieldStyle(.roundedBorder)
-                        }
-                        SecureField("New override passcode", text: $newPasscode)
-                            .textFieldStyle(.roundedBorder)
-                        SecureField("Confirm new override passcode", text: $confirmNewPasscode)
-                            .textFieldStyle(.roundedBorder)
-
-                        if !confirmNewPasscode.isEmpty, newPasscode != confirmNewPasscode {
-                            Text("Passcodes do not match.")
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-
-                        HStack {
-                            Button(viewModel.hasPasscodeConfigured ? "Update Passcode" : "Set Passcode") {
-                                let newCode = newPasscode
-                                let oldCode = currentPasscode.isEmpty ? nil : currentPasscode
-                                newPasscode = ""
-                                confirmNewPasscode = ""
-                                currentPasscode = ""
-                                Task {
-                                    await viewModel.submit(.setPasscode(newPasscode: newCode, currentPasscode: oldCode))
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(newPasscode.isEmpty || newPasscode != confirmNewPasscode)
-
-                            if viewModel.hasPasscodeConfigured {
-                                Button("Remove Passcode", role: .destructive) {
-                                    let oldCode = currentPasscode.isEmpty ? nil : currentPasscode
-                                    currentPasscode = ""
-                                    Task {
-                                        await viewModel.submit(.clearPasscode(currentPasscode: oldCode))
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 10) {
-                        PolicySectionHeader(
-                            "CoreGuard Anti-Tampering",
-                            systemImage: "lock.shield.fill",
-                            help: PolicyHelpContent(
-                                title: "CoreGuard Anti-Tampering",
-                                summary: "Protects CoreGuard's background enforcement service, system clock integrity, and administrative safeguards.",
-                                howToUse: "Keep the first two shields ON for persistent protection across reboots and clock consistency.",
-                                cooldownNote: "Critical Shields — disabling requires Critical Minimum Delay."
-                            )
-                        )
-                        PolicyToggleRow(
-                            title: "Background Service Protection (Always-On Enforcement)",
-                            isOn: Binding(
-                                get: { viewModel.configuration.shields.daemonProtectionEnabled },
-                                set: { newValue in
-                                    Task { await viewModel.submit(.setDaemonProtectionEnabled(newValue)) }
-                                }
-                            ),
-                            help: PolicyHelpContent(
-                                title: "Background Service Protection",
-                                summary: "Protects CoreGuard's background protection service and keeps enforcement active continuously across restarts.",
-                                howToUse: "Keep ON at all times for persistent background enforcement.",
-                                cooldownNote: "Critical Shield — turning OFF waits out Critical Minimum Delay."
-                            )
-                        )
-                        PolicyToggleRow(
-                            title: "System Time & Administrative Lock",
-                            isOn: Binding(
-                                get: { viewModel.configuration.shields.systemTimeAndAuthProtectionEnabled },
-                                set: { newValue in
-                                    Task { await viewModel.submit(.setSystemTimeAndAuthProtectionEnabled(newValue)) }
-                                }
-                            ),
-                            help: PolicyHelpContent(
-                                title: "System Time & Administrative Lock",
-                                summary: "Enforces OS-level administrative restrictions preventing elevated command-line edits to CoreGuard services, network rules, and system clock commands.",
-                                howToUse: "Keep ON so schedules, DNS filtering, permissions, and system clock rules remain protected against administrative shell overrides.",
-                                cooldownNote: "Critical Shield — turning OFF waits out Critical Minimum Delay."
-                            )
-                        )
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 8) {
-                                Text("Command-Line Tamper Shield Mode")
-                                    .font(.subheadline)
-                                PolicyHelpButton(
-                                    content: PolicyHelpContent(
-                                        title: "Command-Line Tamper Shield Mode",
-                                        summary: "Controls how broadly elevated Terminal sessions are restricted while Administrative Lock is active.",
-                                        howToUse: "Use Balanced (Recommended) for everyday development, package managers, and app installers while still blocking commands that tamper with CoreGuard, DNS/firewall rules, system time, profiles, Screen Time, or protected apps. Use Strict for maximum elevated-shell restriction.",
-                                        cooldownNote: "Upgrading to Strict applies immediately. Stepping down to Balanced waits out Critical Minimum Delay."
-                                    )
-                                )
-                                Spacer()
-                                Picker(
-                                    "Command-Line Tamper Shield Mode",
-                                    selection: Binding(
-                                        get: { viewModel.configuration.shields.cliSelfProtectionLevel },
-                                        set: { newValue in
-                                            Task { await viewModel.setCLISelfProtectionLevel(newValue) }
-                                        }
-                                    )
-                                ) {
-                                    ForEach(CLISelfProtectionLevel.allCases) { level in
-                                        Text(level.displayName).tag(level)
-                                    }
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.menu)
-                                .frame(maxWidth: 220)
-                            }
-                            Text(viewModel.configuration.shields.cliSelfProtectionLevel.summary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            if !viewModel.configuration.shields.systemTimeAndAuthProtectionEnabled {
-                                Text("Applies whenever System Time & Administrative Lock is enabled.")
-                                    .font(.caption2)
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                        .padding(.leading, 16)
-                        .padding(.vertical, 2)
-                        PolicyToggleRow(
-                            title: "Lock Configuration Files",
-                            isOn: Binding(
-                                get: { viewModel.configuration.shields.lockEnforcementFilesImmutable },
-                                set: { newValue in
-                                    Task { await viewModel.submit(.setLockEnforcementFilesImmutable(newValue)) }
-                                }
-                            ),
-                            help: PolicyHelpContent(
-                                title: "Lock Configuration Files",
-                                summary: "Applies system-level read-only locks to active CoreGuard firewall, host, and browser policy configurations whenever shields are active.",
-                                howToUse: "Turn ON for maximum tamper resistance. CoreGuard automatically manages these locks during rule updates or uninstall.",
-                                cooldownNote: "Critical Shield — unlocking requires Critical Minimum Delay."
-                            )
-                        )
-                        PolicyToggleRow(
-                            title: "Block Terminal, Shells & System Inspectors While Shielded",
-                            isOn: Binding(
-                                get: { viewModel.configuration.shields.blockTerminalAndActivityMonitorWhenLocked },
-                                set: { newValue in
-                                    Task { await viewModel.submit(.setBlockTerminalAndActivityMonitor(newValue)) }
-                                }
-                            ),
-                            help: PolicyHelpContent(
-                                title: "Block Terminal, Shells & Inspectors",
-                                summary: "Restricts terminal emulators, script editors, and system inspection utilities whenever any shield or restriction is active.",
-                                howToUse: "Leave OFF if you use Terminal daily for coding or work. Turn ON only for strict focus setups where you don't need shell or inspector access.",
-                                cooldownNote: "Critical Shield — disabling requires Critical Minimum Delay."
-                            )
-                        )
-                        Divider()
-
-                        HStack(spacing: 10) {
-                            Image(systemName: "network.badge.shield.half.filled")
-                                .foregroundStyle(.secondary)
-                            Text("VPN, Tunnel App Blocking & Network Firewall settings live in DNS & Firewall.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Configure in DNS & Firewall →") {
-                                viewModel.selectedTab = .dnsPresets
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-
-                        HStack(spacing: 10) {
-                            Image(systemName: "switch.2")
-                                .foregroundStyle(.secondary)
-                            Text("Screen Time locks, automatic Date & Time protection, and System Settings controls live in Screen Time & Settings.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Configure in Screen Time & Settings →") {
-                                viewModel.selectedTab = .screenTimeLocks
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-
-                        Divider()
-
-                        PolicyToggleRow(
-                            title: "Temporary Standard-User Lock While Shielded (Opt-In)",
-                            isOn: Binding(
-                                get: { viewModel.configuration.shields.demoteAdminWhileLocked },
-                                set: { newValue in
-                                    if newValue {
-                                        showAdminDemotionConfirmation = true
-                                    } else {
-                                        Task { await viewModel.submit(.setDemoteAdminWhileLocked(false)) }
-                                    }
-                                }
-                            ),
-                            help: PolicyHelpContent(
-                                title: "Temporary Standard-User Lock",
-                                summary: "Temporarily switches your macOS account from Admin to Standard while shields are active, and restores Admin automatically upon unlock or uninstall.",
-                                howToUse: "Off by default. When ON, you can request a temporary 15m or 30m Admin window via Cooldown without turning the whole lock off.",
-                                cooldownNote: "Critical Shield — requesting a temporary Admin window or turning this off requires Critical Minimum Delay (or your Custom Admin Switch Delay)."
-                            )
-                        )
-                        .disabled(!viewModel.isConnectedAsRootDaemon && !viewModel.configuration.shields.demoteAdminWhileLocked)
-
-                        if !viewModel.isConnectedAsRootDaemon && !viewModel.configuration.shields.demoteAdminWhileLocked {
-                            Text("Requires CoreGuard Protection to be enabled to safely restore Admin privileges on unlock.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .padding(.leading, 4)
-                        }
-
-                        if !viewModel.demotedAdminUsers.isEmpty {
-                            Text("Temporarily Standard: \(viewModel.demotedAdminUsers.sorted().joined(separator: ", ")). Admin access restores automatically when disabled, overridden with passcode, or uninstalled.")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                                .padding(.leading, 4)
-                        }
-
-                        if viewModel.configuration.shields.demoteAdminWhileLocked {
-                            VStack(alignment: .leading, spacing: 8) {
-                                if viewModel.configuration.shields.isTemporaryAdminWindowActive(at: viewModel.now) {
-                                    let remaining = viewModel.configuration.shields.temporaryAdminWindowRemainingSeconds(at: viewModel.now)
-                                    HStack(spacing: 8) {
-                                        Label(
-                                            "Temporary Admin Window active — re-locks in \(CoreGuardFormatters.formatCountdown(remaining))",
-                                            systemImage: "person.badge.key.fill"
-                                        )
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.orange)
-                                        .monospacedDigit()
-                                        Spacer()
-                                        Button("Re-Lock Standard User Now") {
-                                            Task { await viewModel.submit(.endTemporaryAdminWindow) }
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.small)
-                                    }
-                                } else {
-                                    HStack(spacing: 8) {
-                                        Text("Need temporary Admin access for software installs?")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                        Spacer()
-                                        Button("Request Admin for 15m") {
-                                            Task { await viewModel.submit(.requestTemporaryAdminWindow(durationMinutes: 15)) }
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
-                                        Button("Request Admin for 30m") {
-                                            Task { await viewModel.submit(.requestTemporaryAdminWindow(durationMinutes: 30)) }
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
-                                    }
-                                }
-
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("Custom Delay for Temporary Admin Switch")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                    HStack(spacing: 6) {
-                                        ForEach(Self.adminDelayPresets, id: \.label) { preset in
-                                            let current = viewModel.configuration.shields.adminPrivilegeCustomDelay
-                                            let isSelected: Bool = {
-                                                switch (preset.seconds, current) {
-                                                case (.none, .none): return true
-                                                case let (.some(a), .some(b)): return abs(a - b) < 1
-                                                default: return false
-                                                }
-                                            }()
-                                            if isSelected {
-                                                Button(preset.label) {
-                                                    Task { await viewModel.submit(.setAdminPrivilegeCustomDelay(preset.seconds)) }
-                                                }
-                                                .buttonStyle(.borderedProminent)
-                                                .controlSize(.mini)
-                                            } else {
-                                                Button(preset.label) {
-                                                    Task { await viewModel.submit(.setAdminPrivilegeCustomDelay(preset.seconds)) }
-                                                }
-                                                .buttonStyle(.bordered)
-                                                .controlSize(.mini)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(10)
-                            .background(Color.secondary.opacity(0.06))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                            .padding(.leading, 4)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 10) {
-                        PolicySectionHeader(
-                            "Uninstall CoreGuard",
-                            systemImage: "trash",
-                            help: PolicyHelpContent(
-                                title: "Uninstall CoreGuard",
-                                summary: "Safely stops CoreGuard background protection, clears locks, and restores your original system network and browser settings.",
-                                howToUse: "Click 'Request Uninstall', wait out the Critical Cooldown (or override with your Emergency Override Passcode), then confirm within the 30-minute window. If `.mobileconfig` profiles are installed, CoreGuard shows their removal password before completing.",
-                                cooldownNote: "Always enforces Critical Minimum Delay."
-                            )
-                        )
-                        HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            if let authorizedAt = viewModel.uninstallAuthorizedAt {
-                                Text("Uninstall authorized at \(authorizedAt.formatted(date: .abbreviated, time: .standard)).")
-                                    .foregroundStyle(.red)
-                                    .fontWeight(.semibold)
-                            } else if let pendingUninstall = pendingUninstallChange {
-                                switch pendingUninstall.status(at: viewModel.now) {
-                                case let .coolingDown(remaining):
-                                    Text("Uninstall cooling down — ready in \(CoreGuardFormatters.formatCountdown(remaining))\(viewModel.hasPasscodeConfigured ? " (or override via Emergency Passcode above)" : "").")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.orange)
-                                case let .readyToConfirm(expiresIn):
-                                    Text("Uninstall ready to confirm — 30m window expires in \(CoreGuardFormatters.formatCountdown(expiresIn)).")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.green)
-                                case .expired:
-                                    Text("Previous uninstall window expired.")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.red)
-                                }
-                            } else {
-                                Text("Requesting uninstall waits out the effective critical delay (\(CoreGuardFormatters.formatDelay(viewModel.cooldown.effectiveDelay(for: .critical)))) and requires confirmation within 30 minutes (or emergency passcode) before removing CoreGuard protection.")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                            if viewModel.hasInstalledCoreGuardProfiles {
-                                Text("Installed password-locked .mobileconfig profile(s) detected: you will be shown their removal password(s) to copy and remove in System Settings before final uninstall.")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                        Spacer()
-                        if viewModel.uninstallAuthorizedAt != nil, viewModel.isConnectedToDaemon {
-                            Button(viewModel.isExecutingUninstall ? "Removing..." : "Complete Uninstall & Remove Protection", role: .destructive) {
-                                Task { await viewModel.completeAuthorizedUninstall() }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(viewModel.isExecutingUninstall)
-                        } else if let pendingUninstall = pendingUninstallChange,
-                                  case .readyToConfirm = pendingUninstall.status(at: viewModel.now)
-                        {
-                            Button("Confirm Uninstall", role: .destructive) {
-                                Task { await viewModel.confirmPendingChange(pendingUninstall.id) }
-                            }
-                            .buttonStyle(.borderedProminent)
-                        } else {
-                            Button("Request Uninstall", role: .destructive) {
-                                showUninstallConfirmation = true
-                            }
-                            .disabled(viewModel.uninstallAuthorizedAt != nil || pendingUninstallChange != nil)
-                        }
-                    }
-                    }
-                    .padding(.vertical, 4)
-                }
+                .padding()
             }
-            .padding()
         }
-        .onAppear(perform: syncDelayDrafts)
+        .onAppear {
+            syncDelayDrafts()
+            if !viewModel.hasPasscodeConfigured {
+                showPasscodeEditor = true
+            }
+        }
         .onChange(of: viewModel.cooldown) { _, _ in
             syncDelayDrafts()
+        }
+        .onChange(of: viewModel.hasPasscodeConfigured) { _, configured in
+            showPasscodeEditor = !configured
         }
         .alert("Request CoreGuard Uninstall?", isPresented: $showUninstallConfirmation) {
             Button("Cancel", role: .cancel) {}
@@ -518,6 +81,772 @@ struct CooldownShieldView: View {
             }
         } message: {
             Text("Your macOS account will be temporarily switched from Admin to Standard while shields are locked. CoreGuard automatically restores Admin after waiting \(CoreGuardFormatters.formatDelay(viewModel.cooldown.effectiveDelay(for: .critical))), entering your Emergency Passcode, or uninstalling CoreGuard.")
+        }
+    }
+
+    // MARK: - Zero-Silent-Locks Chips & Pending Queue
+
+    @ViewBuilder
+    private func activeAdvancedChipsBar(proxy: ScrollViewProxy) -> some View {
+        let shields = viewModel.configuration.shields
+        let isCommitted = viewModel.configuration.appBlocker.isLocked(at: viewModel.now)
+        let showChips = isCommitted
+            || shields.demoteAdminWhileLocked
+            || !viewModel.cooldown.permitDirectTightening
+            || shields.effectiveTamperProtectionTier == nil
+
+        if showChips {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if isCommitted {
+                        advancedChip(
+                            title: "Commitment Lock Active",
+                            systemImage: "lock.fill",
+                            tint: .red
+                        ) {
+                            viewModel.selectedTab = .focusSchedules
+                        }
+                    }
+                    if shields.demoteAdminWhileLocked {
+                        advancedChip(
+                            title: "Standard-User Lock Active",
+                            systemImage: "person.badge.shield.checkmark",
+                            tint: .orange
+                        ) {
+                            jumpToAdvanced(anchor: "tamper-advanced-admin", proxy: proxy)
+                        }
+                    }
+                    if !viewModel.cooldown.permitDirectTightening {
+                        advancedChip(
+                            title: "Tightening Cooldown On",
+                            systemImage: "hourglass",
+                            tint: .blue
+                        ) {
+                            jumpToAdvanced(anchor: "tamper-advanced-cooldown", proxy: proxy)
+                        }
+                    }
+                    if shields.effectiveTamperProtectionTier == nil {
+                        advancedChip(
+                            title: "Custom Tamper Settings",
+                            systemImage: "slider.horizontal.3",
+                            tint: .orange
+                        ) {
+                            jumpToAdvanced(anchor: "tamper-advanced-switches", proxy: proxy)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func advancedChip(
+        title: String,
+        systemImage: String,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.caption2)
+                Text("\(title) · Manage")
+                    .font(.caption2.weight(.semibold))
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(tint.opacity(0.14), in: Capsule())
+            .foregroundStyle(tint)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func jumpToAdvanced(anchor: String, proxy: ScrollViewProxy) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            showAdvancedTamper = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                proxy.scrollTo(anchor, anchor: .top)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var pendingSection: some View {
+        if !viewModel.pendingChanges.isEmpty {
+            PendingChangesSection(viewModel: viewModel)
+        } else {
+            GroupBox {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .foregroundStyle(.green)
+                    Text("No active cooldowns — tightening applies immediately; loosening waits for your cooldown delay.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    // MARK: - Block 1: Cooldown Duration
+
+    private var cooldownDurationCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 14) {
+                PolicySectionHeader(
+                    "Cooldown Duration (0m – 48h)",
+                    systemImage: "hourglass.circle",
+                    help: PolicyHelpContent(
+                        title: "Cooldown Delays",
+                        summary: "Makes turning protections OFF require waiting out a delay plus confirming inside a 30-minute window.",
+                        howToUse: "Set Standard Delay for everyday filter tweaks and Critical Floor for core shields, DNS, browsers, tamper locks, and uninstall.",
+                        cooldownNote: "Raising delays applies immediately; lowering delays waits out the current delay."
+                    )
+                )
+
+                delaySelectorRow(
+                    title: "Standard Tier Delay:",
+                    minutes: $standardMinutes,
+                    actionTitle: standardButtonTitle,
+                    currentConfiguredSeconds: viewModel.cooldown.standardDelay
+                ) { newDelay in
+                    Task { await viewModel.submit(.setStandardDelay(newDelay)) }
+                }
+
+                Divider()
+
+                delaySelectorRow(
+                    title: "Critical Shield Floor:",
+                    minutes: $criticalMinutes,
+                    actionTitle: criticalButtonTitle,
+                    currentConfiguredSeconds: viewModel.cooldown.criticalMinimumDelay
+                ) { newFloor in
+                    Task { await viewModel.submit(.setCriticalMinimumDelay(newFloor)) }
+                }
+
+                Text("Effective Critical Shield Delay: \(CoreGuardFormatters.formatDelay(TimeInterval(max(standardMinutes * 60, criticalMinutes * 60)))) (minimum of Critical Floor and Standard Delay).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    // MARK: - Block 2: Commitment Lock & Emergency Passcode
+
+    private var commitmentAndPasscodeCard: some View {
+        let lockedUntil = viewModel.configuration.appBlocker.lockedUntil
+        let isCommitted = viewModel.configuration.appBlocker.isLocked(at: viewModel.now)
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                PolicySectionHeader(
+                    "Commitment Lock & Emergency Passcode",
+                    systemImage: "key.fill",
+                    help: PolicyHelpContent(
+                        title: "Commitment Lock & Emergency Passcode",
+                        summary: "Commitment Lock blocks confirming any loosening change until a chosen date/time. Emergency Passcode lets a trusted accountability partner override a cooldown.",
+                        howToUse: "Set a Commitment Lock in Focus & Schedules, or give an Emergency Passcode to someone you trust.",
+                        cooldownNote: "Changing or removing an existing passcode without entering the current one waits out Critical Minimum Delay."
+                    )
+                )
+
+                if let until = lockedUntil, isCommitted {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let remaining = max(0, until.timeIntervalSince(max(context.date, viewModel.now)))
+                        HStack(spacing: 10) {
+                            Image(systemName: "lock.fill")
+                                .foregroundStyle(.red)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Commitment Lock Active — \(CoreGuardFormatters.formatCountdown(remaining)) remaining")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.red)
+                                    .monospacedDigit()
+                                Text("Locked until \(until.formatted(date: .abbreviated, time: .shortened)). Cooldowns cannot be confirmed early unless overridden by Emergency Passcode.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Manage →") {
+                                viewModel.selectedTab = .focusSchedules
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .padding(10)
+                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        Image(systemName: "lock.open")
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Commitment Lock: Off")
+                                .font(.subheadline.weight(.medium))
+                            Text("Lock all protections until a chosen future date & time.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Set Commitment Lock →") {
+                            viewModel.selectedTab = .focusSchedules
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                Divider()
+
+                HStack(spacing: 8) {
+                    Label(
+                        viewModel.hasPasscodeConfigured ? "Emergency Override Passcode: Active" : "Emergency Override Passcode: Not Set",
+                        systemImage: viewModel.hasPasscodeConfigured ? "checkmark.seal.fill" : "exclamationmark.circle"
+                    )
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(viewModel.hasPasscodeConfigured ? .green : .secondary)
+
+                    Spacer()
+
+                    if viewModel.hasPasscodeConfigured {
+                        Button(showPasscodeEditor ? "Hide" : "Change / Remove...") {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                showPasscodeEditor.toggle()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                if showPasscodeEditor || !viewModel.hasPasscodeConfigured {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if viewModel.hasPasscodeConfigured {
+                            SecureField("Current passcode (optional — blank queues cooldown)", text: $currentPasscode)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        SecureField("New override passcode", text: $newPasscode)
+                            .textFieldStyle(.roundedBorder)
+                        SecureField("Confirm new override passcode", text: $confirmNewPasscode)
+                            .textFieldStyle(.roundedBorder)
+
+                        if !confirmNewPasscode.isEmpty && newPasscode != confirmNewPasscode {
+                            Text("Passcodes do not match.")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+
+                        HStack {
+                            Button(viewModel.hasPasscodeConfigured ? "Update Passcode" : "Set Passcode") {
+                                let newCode = newPasscode
+                                let oldCode = currentPasscode.isEmpty ? nil : currentPasscode
+                                newPasscode = ""
+                                confirmNewPasscode = ""
+                                currentPasscode = ""
+                                Task { await viewModel.submit(.setPasscode(newPasscode: newCode, currentPasscode: oldCode)) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(newPasscode.isEmpty || newPasscode != confirmNewPasscode)
+
+                            if viewModel.hasPasscodeConfigured {
+                                Button("Remove Passcode", role: .destructive) {
+                                    let oldCode = currentPasscode.isEmpty ? nil : currentPasscode
+                                    currentPasscode = ""
+                                    Task { await viewModel.submit(.clearPasscode(currentPasscode: oldCode)) }
+                                }
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    // MARK: - Block 3: Tamper Protection Tier
+
+    private func tamperProtectionTierCard(proxy: ScrollViewProxy) -> some View {
+        let shields = viewModel.configuration.shields
+        let activeTier = shields.effectiveTamperProtectionTier
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                PolicySectionHeader(
+                    "Tamper Protection Tier",
+                    systemImage: "shield.lefthalf.filled.badge.checkmark",
+                    help: PolicyHelpContent(
+                        title: "Tamper Protection Tier",
+                        summary: "Protects CoreGuard's background service, clock integrity, and config files against bypassing or deletion.",
+                        howToUse: "Choose Standard for most users (Terminal keeps working), or Strict to block Terminal, shells, and Activity Monitor while shielded.",
+                        cooldownNote: "Lowering tamper protections requires Critical Minimum Delay."
+                    )
+                )
+
+                VStack(spacing: 8) {
+                    ForEach(TamperProtectionTier.allCases, id: \.self) { tier in
+                        tamperTierRow(tier: tier, isSelected: activeTier == tier)
+                    }
+                }
+
+                if activeTier == nil {
+                    HStack(spacing: 8) {
+                        Image(systemName: "slider.horizontal.3")
+                            .foregroundStyle(.orange)
+                        Text("Custom combination of individual tamper switches is active.")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Apply Standard") {
+                            Task { await viewModel.submit(.setTamperProtectionTier(.standard)) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                        Button("Inspect") {
+                            jumpToAdvanced(anchor: "tamper-advanced-switches", proxy: proxy)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                }
+
+                if shields.demoteAdminWhileLocked {
+                    activeStandardUserQuickStrip(shields: shields)
+                }
+
+                DisclosureGroup("What this enforces", isExpanded: $showTamperDetails) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        detailRow(
+                            title: "Standard tier",
+                            detail: "Enables KeepAlive LaunchDaemon + LaunchAgent watchdog (daemonProtectionEnabled), OnlineClockVerifier NTP rollback defense & visudo-validated sudoers protections (systemTimeAndAuthProtectionEnabled, CLI Balanced), and chflags schg immutable enforcement files (lockEnforcementFilesImmutable)."
+                        )
+                        detailRow(
+                            title: "Strict tier additions",
+                            detail: "Raises CLI self-protection to Strict (restricts sudo shell escapes, scripting runtimes, and broad file utilities) and terminates Terminal, iTerm2, Warp, Alacritty, Kitty, and Activity Monitor while shielded (blockTerminalAndActivityMonitorWhenLocked)."
+                        )
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.caption.weight(.medium))
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func tamperTierRow(tier: TamperProtectionTier, isSelected: Bool) -> some View {
+        let iconName = isSelected ? "largecircle.fill.circle" : "circle"
+        let iconColor: Color = isSelected ? Color.accentColor : .secondary
+        let fillColor: Color = isSelected ? Color.accentColor.opacity(0.10) : Color.secondary.opacity(0.05)
+        let strokeColor: Color = isSelected ? Color.accentColor.opacity(0.5) : Color.clear
+
+        return Button {
+            Task { await viewModel.submit(.setTamperProtectionTier(tier)) }
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: iconName)
+                    .font(.body)
+                    .foregroundStyle(iconColor)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(tier.displayTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        if isSelected {
+                            Text("Active")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.16), in: Capsule())
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    Text(tier.shortDescription)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+            }
+            .padding(9)
+            .background(fillColor, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(strokeColor, lineWidth: 1.5)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func activeStandardUserQuickStrip(shields: ShieldProtectionPolicy) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if shields.isTemporaryAdminWindowActive(at: viewModel.now) {
+                let remaining = shields.temporaryAdminWindowRemainingSeconds(at: viewModel.now)
+                HStack(spacing: 8) {
+                    Label("Temporary Admin Window active — re-locks in \(CoreGuardFormatters.formatCountdown(remaining))", systemImage: "key.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.green)
+                    Spacer()
+                    Button("Re-Lock Standard User Now") {
+                        Task { await viewModel.submit(.endTemporaryAdminWindow) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Label("Standard-User Lock active", systemImage: "person.badge.shield.checkmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Request Admin (15m)") {
+                        Task { await viewModel.submit(.requestTemporaryAdminWindow(durationMinutes: 15)) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button("Request Admin (30m)") {
+                        Task { await viewModel.submit(.requestTemporaryAdminWindow(durationMinutes: 30)) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            if !viewModel.demotedAdminUsers.isEmpty {
+                Text("Standard-mode user(s): \(viewModel.demotedAdminUsers.sorted().joined(separator: ", "))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(8)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - Block 4: Advanced & Individual Tamper Controls
+
+    private var advancedTamperCard: some View {
+        GroupBox {
+            DisclosureGroup("Advanced & Individual Tamper Controls", isExpanded: $showAdvancedTamper) {
+                VStack(alignment: .leading, spacing: 14) {
+                    individualTamperSwitchesSection
+                    Divider()
+                    temporaryStandardUserSection
+                    Divider()
+                    cooldownBehaviorAndLinksSection
+                }
+                .padding(.top, 10)
+            }
+            .font(.subheadline.weight(.semibold))
+            .padding(.vertical, 2)
+        }
+    }
+
+    private var individualTamperSwitchesSection: some View {
+        let shields = viewModel.configuration.shields
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Individual Tamper Switches")
+                .font(.subheadline.weight(.semibold))
+                .id("tamper-advanced-switches")
+
+            PolicyToggleRow(
+                title: "Background Service Protection (Always-On Enforcement)",
+                subtitle: "Keeps CoreGuard running continuously via LaunchDaemon KeepAlive + LaunchAgent watchdog.",
+                isOn: Binding(
+                    get: { shields.daemonProtectionEnabled },
+                    set: { value in Task { await viewModel.submit(.setDaemonProtectionEnabled(value)) } }
+                ),
+                help: PolicyHelpContent(
+                    title: "Background Service Protection",
+                    summary: "Keeps CoreGuard's background service alive and automatically restarts it if killed.",
+                    howToUse: "Included in Standard and Strict tiers.",
+                    cooldownNote: "Critical cooldown to disable."
+                )
+            )
+
+            PolicyToggleRow(
+                title: "System Time & Administrative Lock",
+                subtitle: "Blocks clock rollback and protects CoreGuard via sudoers + tamper checks.",
+                isOn: Binding(
+                    get: { shields.systemTimeAndAuthProtectionEnabled },
+                    set: { value in Task { await viewModel.submit(.setSystemTimeAndAuthProtectionEnabled(value)) } }
+                ),
+                help: PolicyHelpContent(
+                    title: "System Time & Auth Lock",
+                    summary: "Detects clock rollback via NTP (OnlineClockVerifier) and protects CoreGuard directories/daemons from CLI tampering.",
+                    howToUse: "Included in Standard and Strict tiers.",
+                    cooldownNote: "Critical cooldown to disable."
+                )
+            )
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Command-Line Tamper Shield Mode")
+                            .font(.subheadline.weight(.medium))
+                        Text(shields.cliSelfProtectionLevel.summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker(
+                        "Command-Line Tamper Shield",
+                        selection: Binding(
+                            get: { shields.cliSelfProtectionLevel },
+                            set: { level in Task { await viewModel.setCLISelfProtectionLevel(level) } }
+                        )
+                    ) {
+                        ForEach(CLISelfProtectionLevel.allCases, id: \.self) { level in
+                            Text(level.displayName).tag(level)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 240)
+                }
+
+                if !shields.systemTimeAndAuthProtectionEnabled {
+                    Text("Applies whenever System Time & Administrative Lock is enabled.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+            .padding(.leading, 20)
+
+            PolicyToggleRow(
+                title: "Lock Configuration Files (chflags schg)",
+                subtitle: "Applies macOS system immutable flag to hosts, pf anchor, and browser policies.",
+                isOn: Binding(
+                    get: { shields.lockEnforcementFilesImmutable },
+                    set: { value in Task { await viewModel.submit(.setLockEnforcementFilesImmutable(value)) } }
+                ),
+                help: PolicyHelpContent(
+                    title: "Lock Configuration Files",
+                    summary: "Sets chflags schg on managed enforcement files so they cannot be edited directly.",
+                    howToUse: "Included in Standard and Strict tiers.",
+                    cooldownNote: "Critical cooldown to disable."
+                )
+            )
+
+            PolicyToggleRow(
+                title: "Block Terminal, Shells & System Inspectors While Shielded",
+                subtitle: "Closes Terminal, iTerm2, Warp, Alacritty, Kitty, and Activity Monitor.",
+                isOn: Binding(
+                    get: { shields.blockTerminalAndActivityMonitorWhenLocked },
+                    set: { value in Task { await viewModel.submit(.setBlockTerminalAndActivityMonitor(value)) } }
+                ),
+                help: PolicyHelpContent(
+                    title: "Block Terminal & Activity Monitor",
+                    summary: "Terminates terminal and process-inspector apps while protections are active.",
+                    howToUse: "Included in Strict tier.",
+                    cooldownNote: "Critical cooldown to disable."
+                )
+            )
+        }
+    }
+
+    private var temporaryStandardUserSection: some View {
+        let shields = viewModel.configuration.shields
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Temporary Standard-User Lock (Opt-In)")
+                .font(.subheadline.weight(.semibold))
+                .id("tamper-advanced-admin")
+
+            PolicyToggleRow(
+                title: "Temporary Standard-User Lock While Shielded (Opt-In)",
+                subtitle: "Switches your macOS account from Admin to Standard while shields are locked so macOS asks for an Admin password before system changes.",
+                isOn: Binding(
+                    get: { shields.demoteAdminWhileLocked },
+                    set: { newValue in
+                        if newValue {
+                            showAdminDemotionConfirmation = true
+                        } else {
+                            Task { await viewModel.submit(.setDemoteAdminWhileLocked(false)) }
+                        }
+                    }
+                ),
+                help: PolicyHelpContent(
+                    title: "Temporary Standard-User Lock (Opt-In)",
+                    summary: "Temporarily removes your user from the macOS admin group via dseditgroup while protections are active.",
+                    howToUse: "Only enable if you want macOS to block system-wide Admin prompts without waiting out a cooldown.",
+                    cooldownNote: "Disabling requires Critical Minimum Delay (or Emergency Passcode)."
+                )
+            )
+            .disabled(!viewModel.isConnectedAsRootDaemon && !shields.demoteAdminWhileLocked)
+
+            if !viewModel.isConnectedAsRootDaemon {
+                Text("Requires the root background service to be installed and running.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 20)
+            }
+
+            if shields.demoteAdminWhileLocked {
+                VStack(alignment: .leading, spacing: 8) {
+                    activeStandardUserQuickStrip(shields: shields)
+
+                    Text("Custom Delay for Temporary Admin Switch")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 6) {
+                        ForEach(Self.adminDelayPresets, id: \.label) { preset in
+                            let current = shields.adminPrivilegeCustomDelay
+                            let isSelected = (preset.seconds == nil && current == nil)
+                                || (preset.seconds != nil && current != nil && abs(preset.seconds! - current!) < 1)
+                            if isSelected {
+                                Button(preset.label) {
+                                    Task { await viewModel.submit(.setAdminPrivilegeCustomDelay(preset.seconds)) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            } else {
+                                Button(preset.label) {
+                                    Task { await viewModel.submit(.setAdminPrivilegeCustomDelay(preset.seconds)) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+                .padding(.leading, 20)
+            }
+        }
+    }
+
+    private var cooldownBehaviorAndLinksSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Cooldown Behavior & Related Protections")
+                .font(.subheadline.weight(.semibold))
+                .id("tamper-advanced-cooldown")
+
+            PolicyToggleRow(
+                title: "Permit Tightening Changes Immediately Without Cooldown",
+                subtitle: "Recommended ON. Turning OFF forces every tightening change to wait out a cooldown too.",
+                isOn: Binding(
+                    get: { viewModel.cooldown.permitDirectTightening },
+                    set: { newValue in Task { await viewModel.submit(.setPermitDirectTightening(newValue)) } }
+                ),
+                help: PolicyHelpContent(
+                    title: "Permit Direct Tightening",
+                    summary: "Allows adding blocks and strengthening shields immediately while keeping loosening gated behind cooldowns.",
+                    howToUse: "Leave ON unless you want even tightening edits delayed.",
+                    cooldownNote: "Re-enabling after turning OFF requires Standard Delay."
+                )
+            )
+
+            HStack(spacing: 10) {
+                Button("Configure VPN & Firewall →") {
+                    viewModel.selectedTab = .dnsPresets
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("Configure Screen Time & Settings →") {
+                    viewModel.selectedTab = .screenTimeLocks
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    // MARK: - Block 5: Uninstall CoreGuard
+
+    private var uninstallCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                PolicySectionHeader(
+                    "Uninstall CoreGuard",
+                    systemImage: "trash",
+                    help: PolicyHelpContent(
+                        title: "Uninstall CoreGuard",
+                        summary: "Safely stops CoreGuard background protection, clears locks, and restores your original system network and browser settings.",
+                        howToUse: "Click 'Request Uninstall', wait out the Critical Cooldown (or override with your Emergency Override Passcode), then confirm within the 30-minute window. If `.mobileconfig` profiles are installed, CoreGuard shows their removal password before completing.",
+                        cooldownNote: "Always enforces Critical Minimum Delay."
+                    )
+                )
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let authorizedAt = viewModel.uninstallAuthorizedAt {
+                            Text("Uninstall authorized at \(authorizedAt.formatted(date: .abbreviated, time: .standard)).")
+                                .foregroundStyle(.red)
+                                .fontWeight(.semibold)
+                        } else if let pendingUninstall = pendingUninstallChange {
+                            switch pendingUninstall.status(at: viewModel.now) {
+                            case let .coolingDown(remaining):
+                                Text("Uninstall cooling down — ready in \(CoreGuardFormatters.formatCountdown(remaining))\(viewModel.hasPasscodeConfigured ? " (or override via Emergency Passcode above)" : "").")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.orange)
+                            case let .readyToConfirm(expiresIn):
+                                Text("Uninstall ready to confirm — 30m window expires in \(CoreGuardFormatters.formatCountdown(expiresIn)).")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.green)
+                            case .expired:
+                                Text("Previous uninstall window expired.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.red)
+                            }
+                        } else {
+                            Text("Safely stops protection and restores network/browser settings after the \(CoreGuardFormatters.formatDelay(viewModel.cooldown.effectiveDelay(for: .critical))) critical cooldown.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        if viewModel.hasInstalledCoreGuardProfiles {
+                            Text("Installed password-locked .mobileconfig profile(s) detected: removal password(s) will be shown before uninstall finishes.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    Spacer()
+                    if viewModel.uninstallAuthorizedAt != nil, viewModel.isConnectedToDaemon {
+                        Button(viewModel.isExecutingUninstall ? "Removing..." : "Complete Uninstall & Remove Protection", role: .destructive) {
+                            Task { await viewModel.completeAuthorizedUninstall() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(viewModel.isExecutingUninstall)
+                    } else if let pendingUninstall = pendingUninstallChange,
+                              case .readyToConfirm = pendingUninstall.status(at: viewModel.now)
+                    {
+                        Button("Confirm Uninstall", role: .destructive) {
+                            Task { await viewModel.confirmPendingChange(pendingUninstall.id) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Button("Request Uninstall", role: .destructive) {
+                            showUninstallConfirmation = true
+                        }
+                        .disabled(viewModel.uninstallAuthorizedAt != nil || pendingUninstallChange != nil)
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func detailRow(title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text("•")
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -542,9 +871,8 @@ struct CooldownShieldView: View {
                     .fontWeight(.semibold)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.12))
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
                     .foregroundStyle(.tint)
-                    .clipShape(Capsule())
             }
 
             HStack(spacing: 6) {

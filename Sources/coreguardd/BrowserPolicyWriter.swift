@@ -271,7 +271,10 @@ public struct BrowserPolicyWriter: Sendable {
 
         if scope == .staticStructuralLocks || scope == .all {
             if config.dns.blockQUICAndDoHBypassIPs || config.dns.enforcementEnabled {
-                policy["QuicAllowed"] = false
+                let quicOptOutEffective = config.dns.allowQUICCompatibilityOptOut && !config.dns.isEmergencyLockdownActive
+                if !quicOptOutEffective {
+                    policy["QuicAllowed"] = false
+                }
                 policy["EncryptedClientHelloEnabled"] = false
             }
             if config.dns.enforcementEnabled {
@@ -522,10 +525,13 @@ public struct BrowserPolicyWriter: Sendable {
             ]
         }
         if config.dns.blockQUICAndDoHBypassIPs || config.dns.enforcementEnabled {
-            preferences["network.http.http3.enable"] = [
-                "Value": false,
-                "Status": "locked",
-            ]
+            let quicOptOutEffective = config.dns.allowQUICCompatibilityOptOut && !config.dns.isEmergencyLockdownActive
+            if !quicOptOutEffective {
+                preferences["network.http.http3.enable"] = [
+                    "Value": false,
+                    "Status": "locked",
+                ]
+            }
             preferences["network.dns.echconfig.enabled"] = [
                 "Value": false,
                 "Status": "locked",

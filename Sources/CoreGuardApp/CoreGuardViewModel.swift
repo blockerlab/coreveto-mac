@@ -24,6 +24,45 @@ public enum SidebarTab: String, CaseIterable, Identifiable, Sendable {
 
     public var id: SidebarTab { self }
 
+    public var displayTitle: String {
+        switch self {
+        case .dashboard: return "Dashboard"
+        case .dnsPresets: return "DNS & Firewall"
+        case .webFilter: return "Web & Keywords"
+        case .browserHardening: return "Browsers"
+        case .appBlocker: return "Apps"
+        case .focusSchedules: return "Focus & Schedules"
+        case .cooldownShield: return "Protection & Cooldown"
+        case .auditLog: return "Activity Log"
+        case .screenTimeLocks: return "Screen Time & Settings"
+        case .elementPicker: return "Element Picker"
+        case .systemProfiles: return "System Profiles"
+        case .protector: return "App & Folder Protector"
+        }
+    }
+
+    public static let primaryTabs: [SidebarTab] = [
+        .dashboard,
+        .dnsPresets,
+        .webFilter,
+        .browserHardening,
+        .appBlocker,
+        .focusSchedules,
+        .cooldownShield,
+        .auditLog,
+    ]
+
+    public static let advancedTabs: [SidebarTab] = [
+        .screenTimeLocks,
+        .elementPicker,
+        .systemProfiles,
+        .protector,
+    ]
+
+    public var isAdvancedTool: Bool {
+        Self.advancedTabs.contains(self)
+    }
+
     public var systemImage: String {
         switch self {
         case .dashboard: return "shield.lefthalf.filled"
@@ -406,6 +445,36 @@ public final class CoreGuardViewModel {
 
     public var activeShieldCount: Int {
         activeShieldStates.filter { $0 }.count
+    }
+
+    public var pendingDNSChanges: [PendingChange] {
+        pendingChanges.filter { $0.mutation.isDNSOrFirewallRelated }
+    }
+
+    public var pendingBrowserChanges: [PendingChange] {
+        pendingChanges.filter { $0.mutation.isBrowserHardeningRelated }
+    }
+
+    public var pendingWebFilterChanges: [PendingChange] {
+        pendingChanges.filter { $0.mutation.isWebFilterRelated }
+    }
+
+    public var activeAdvancedToolsCount: Int {
+        var count = 0
+        if configuration.shields.protectSensitiveSettingsPanesWhenLocked
+            && !configuration.shields.blockedSettingsItems.isEmpty
+        {
+            count += 1
+        }
+        if hasInstalledCoreGuardProfiles {
+            count += 1
+        }
+        if !configuration.resourceProtection.protectedApps.isEmpty
+            || !configuration.resourceProtection.protectedFolders.isEmpty
+        {
+            count += 1
+        }
+        return count
     }
 
     public var totalShieldCount: Int {

@@ -669,6 +669,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .setPFPortBlock(target.dns.pfPortBlockEnabled),
             .setCaptivePortalBypassAllowed(target.dns.captivePortalBypassAllowed),
             .setBlockQUICAndDoHBypassIPs(target.dns.blockQUICAndDoHBypassIPs),
+            .setAllowQUICCompatibilityOptOut(target.dns.allowQUICCompatibilityOptOut),
             .setFirewallMode(target.dns.firewallMode),
             .addAllowedDomains(Array(target.dns.allowedDomains.subtracting(configuration.dns.allowedDomains))),
             .removeAllowedDomains(Array(configuration.dns.allowedDomains.subtracting(target.dns.allowedDomains))),
@@ -1035,6 +1036,65 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             }
             return .loosening(tier: .critical, mutation: .clearPasscodeDigest)
 
+        case let .setDNSProtectionBundle(enabled):
+            if enabled {
+                let previousMode = configuration.dns.firewallMode
+                let targetMode: FirewallMode = previousMode.strictnessRank >= FirewallMode.strictAntiBypass.strictnessRank
+                    ? previousMode
+                    : .strictAntiBypass
+                let alreadyFull = configuration.dns.enforcementEnabled
+                    && configuration.dns.pfPortBlockEnabled
+                    && configuration.dns.blockQUICAndDoHBypassIPs
+                    && configuration.dns.firewallMode == targetMode
+                    && !configuration.dns.allowQUICCompatibilityOptOut
+                if alreadyFull {
+                    return .noOp
+                }
+                let summary: String
+                if configuration.dns.enforcementEnabled
+                    && configuration.dns.pfPortBlockEnabled
+                    && configuration.dns.blockQUICAndDoHBypassIPs
+                    && configuration.dns.firewallMode == targetMode
+                    && configuration.dns.allowQUICCompatibilityOptOut
+                {
+                    summary = "Restored full DNS anti-bypass (re-blocked QUIC / HTTP3)"
+                } else {
+                    summary = "Enabled DNS filtering and full anti-bypass"
+                }
+                return .immediate(summary: summary) {
+                    $0.configuration.dns.enforcementEnabled = true
+                    $0.configuration.dns.pfPortBlockEnabled = true
+                    $0.configuration.dns.blockQUICAndDoHBypassIPs = true
+                    $0.configuration.dns.firewallMode = targetMode
+                    $0.configuration.dns.allowQUICCompatibilityOptOut = false
+                    $0.cancelPendingChanges(matchingKey: "dns.bundle", at: now)
+                    $0.cancelPendingChanges(matchingKey: "dns.enforcement", at: now)
+                    $0.cancelPendingChanges(matchingKey: "dns.pfPortBlock", at: now)
+                    $0.cancelPendingChanges(matchingKey: "dns.blockQUICAndDoH", at: now)
+                    $0.cancelPendingChanges(matchingKey: "dns.allowQUICOptOut", at: now)
+                    if previousMode == .standard {
+                        $0.cancelPendingChanges(matchingKey: "dns.firewallMode", at: now)
+                    }
+                }
+            }
+
+            let alreadyOff = !configuration.dns.enforcementEnabled
+                && !configuration.dns.pfPortBlockEnabled
+                && !configuration.dns.blockQUICAndDoHBypassIPs
+                && configuration.dns.firewallMode == .standard
+                && !configuration.dns.allowQUICCompatibilityOptOut
+            if alreadyOff {
+                return .noOp
+            }
+            let includesEmergencyLockdown = configuration.dns.isEmergencyLockdownActive
+            return .loosening(
+                tier: .critical,
+                mutation: .setDNSProtectionBundle(
+                    enabled: false,
+                    includesEmergencyLockdown: includesEmergencyLockdown
+                )
+            )
+
         case let .setDNSEnforcement(enabled):
             return evaluateBooleanShield(
                 current: configuration.dns.enforcementEnabled,
@@ -1043,7 +1103,10 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 tier: .critical,
                 immediateSummary: "Enabled DNS enforcement",
                 mutation: .setDNSEnforcement(enabled)
-            ) { $0.configuration.dns.enforcementEnabled = enabled }
+            ) {
+                $0.configuration.dns.enforcementEnabled = enabled
+                $0.cancelPendingChanges(matchingKey: "dns.enforcement", at: now)
+            }
 
         case let .setDNSProvider(provider):
             try provider.validate()
@@ -1098,7 +1161,23 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 tier: .critical,
                 immediateSummary: "Enabled QUIC & rogue DoH IP blocking",
                 mutation: .setBlockQUICAndDoHBypassIPs(enabled)
-            ) { $0.configuration.dns.blockQUICAndDoHBypassIPs = enabled }
+            ) {
+                $0.configuration.dns.blockQUICAndDoHBypassIPs = enabled
+                $0.cancelPendingChanges(matchingKey: "dns.blockQUICAndDoH", at: now)
+            }
+
+        case let .setAllowQUICCompatibilityOptOut(allowed):
+            return evaluateBooleanShield(
+                current: configuration.dns.allowQUICCompatibilityOptOut,
+                target: allowed,
+                tightenIsTrue: false,
+                tier: .critical,
+                immediateSummary: "Blocked QUIC / HTTP3 bypasses",
+                mutation: .setAllowQUICCompatibilityOptOut(allowed)
+            ) {
+                $0.configuration.dns.allowQUICCompatibilityOptOut = allowed
+                $0.cancelPendingChanges(matchingKey: "dns.allowQUICOptOut", at: now)
+            }
 
         case let .addAllowedDomains(rawDomains):
             let tokens = Self.normalizeLowercaseDomains(rawDomains)
@@ -1429,6 +1508,62 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 }
             }
             return .loosening(tier: .critical, mutation: .setRemoteSearchEngineFeedMode(mode))
+
+        case let .setBrowserProtectionLevel(level):
+            let bh = configuration.browserHardening
+            switch level {
+            case .strict:
+                if bh.isFullStrictProtectionActive {
+                    return .noOp
+                }
+                return .immediate(summary: "Enabled Strict browser protection") {
+                    $0.applyBrowserProtectionLevel(.strict, at: now)
+                }
+
+            case .standard:
+                let hasStrictExtras = bh.disableHistoryDeletion || bh.disableDeveloperTools || bh.blockInstallerDownloads
+                if !hasStrictExtras {
+                    if bh.isFullStandardProtectionActive {
+                        return .noOp
+                    }
+                    return .immediate(summary: "Enabled Standard browser protection") {
+                        $0.applyBrowserProtectionLevel(.standard, at: now)
+                    }
+                }
+                let tier: DelayTier = bh.blockInstallerDownloads ? .critical : .standard
+                return .loosening(
+                    tier: tier,
+                    mutation: .setBrowserProtectionLevel(.standard, includesTextOnly: false)
+                )
+
+            case .off:
+                if !bh.hasAnyHardeningLockActive {
+                    return .noOp
+                }
+                let tier: DelayTier = bh.hasCriticalHardeningLockActive ? .critical : .standard
+                return .loosening(
+                    tier: tier,
+                    mutation: .setBrowserProtectionLevel(.off, includesTextOnly: bh.textOnlyNoImagesMode)
+                )
+            }
+
+        case let .setBlockUnmanagedBrowsersBundle(blocked):
+            if blocked {
+                if configuration.browserHardening.isFullUnmanagedBrowserBlockActive {
+                    return .noOp
+                }
+                return .immediate(summary: "Blocked unmanaged & unknown browsers") {
+                    $0.configuration.browserHardening.blockUnmanagedBrowsers = true
+                    $0.configuration.browserHardening.autoDetectHeuristicBrowsers = true
+                    $0.cancelPendingChanges(matchingKey: "browser.unmanagedBundle", at: now)
+                    $0.cancelPendingChanges(matchingKey: "browser.blockUnmanaged", at: now)
+                    $0.cancelPendingChanges(matchingKey: "browser.heuristicDetection", at: now)
+                }
+            }
+            if !configuration.browserHardening.hasAnyUnmanagedBrowserBlockActive {
+                return .noOp
+            }
+            return .loosening(tier: .critical, mutation: .setBlockUnmanagedBrowsersBundle(false))
 
         case let .setManagedBrowsersEnabled(enabled):
             return evaluateBooleanShield(
@@ -2352,6 +2487,42 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             }
             return .loosening(tier: .critical, mutation: .unprotectFolder(id: existing.id))
 
+        case let .setTamperProtectionTier(tier):
+            let s = configuration.shields
+            switch tier {
+            case .strict:
+                if s.isFullStrictTamperActive {
+                    return .noOp
+                }
+                return .immediate(summary: "Enabled Strict tamper protection") {
+                    $0.applyTamperProtectionTier(.strict, at: now)
+                }
+
+            case .standard:
+                let hasStrictExtras = s.blockTerminalAndActivityMonitorWhenLocked || s.cliSelfProtectionLevel == .strict
+                if !hasStrictExtras {
+                    if s.isFullStandardTamperActive {
+                        return .noOp
+                    }
+                    return .immediate(summary: "Enabled Standard tamper protection") {
+                        $0.applyTamperProtectionTier(.standard, at: now)
+                    }
+                }
+                return .loosening(
+                    tier: .critical,
+                    mutation: .setTamperProtectionTier(.standard, includesStandardUserLock: false)
+                )
+
+            case .off:
+                if !s.hasAnyTamperShieldActive {
+                    return .noOp
+                }
+                return .loosening(
+                    tier: .critical,
+                    mutation: .setTamperProtectionTier(.off, includesStandardUserLock: s.demoteAdminWhileLocked)
+                )
+            }
+
         case let .setDaemonProtectionEnabled(enabled):
             return evaluateBooleanShield(
                 current: configuration.shields.daemonProtectionEnabled,
@@ -2649,6 +2820,32 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             passcodeDigest = digest
         case .clearPasscodeDigest:
             passcodeDigest = nil
+        case let .setDNSProtectionBundle(enabled, _):
+            if enabled {
+                configuration.dns.enforcementEnabled = true
+                configuration.dns.pfPortBlockEnabled = true
+                configuration.dns.blockQUICAndDoHBypassIPs = true
+                if configuration.dns.firewallMode.strictnessRank < FirewallMode.strictAntiBypass.strictnessRank {
+                    configuration.dns.firewallMode = .strictAntiBypass
+                }
+                configuration.dns.allowQUICCompatibilityOptOut = false
+            } else {
+                configuration.dns.enforcementEnabled = false
+                configuration.dns.pfPortBlockEnabled = false
+                configuration.dns.blockQUICAndDoHBypassIPs = false
+                configuration.dns.firewallMode = .standard
+                configuration.dns.allowQUICCompatibilityOptOut = false
+                let supersededKeys: Set<String> = [
+                    "dns.enforcement",
+                    "dns.pfPortBlock",
+                    "dns.blockQUICAndDoH",
+                    "dns.allowQUICOptOut",
+                    "dns.firewallMode",
+                ]
+                for key in supersededKeys {
+                    cancelPendingChanges(matchingKey: key, at: now)
+                }
+            }
         case let .setDNSEnforcement(enabled):
             configuration.dns.enforcementEnabled = enabled
         case let .setDNSProvider(provider):
@@ -2661,6 +2858,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.dns.firewallMode = mode
         case let .setBlockQUICAndDoHBypassIPs(enabled):
             configuration.dns.blockQUICAndDoHBypassIPs = enabled
+        case let .setAllowQUICCompatibilityOptOut(allowed):
+            configuration.dns.allowQUICCompatibilityOptOut = allowed
         case let .addAllowedDomains(domains):
             configuration.dns.allowedDomains.formUnion(domains)
         case let .removeBlockedDomains(domains):
@@ -2710,6 +2909,15 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.remoteLists.setGroup(group, enabled: enabled)
         case let .setRemoteSearchEngineFeedMode(mode):
             configuration.remoteLists.searchEngineFeedMode = mode
+        case let .setBrowserProtectionLevel(level, _):
+            applyBrowserProtectionLevel(level, at: now)
+        case let .setBlockUnmanagedBrowsersBundle(blocked):
+            configuration.browserHardening.blockUnmanagedBrowsers = blocked
+            configuration.browserHardening.autoDetectHeuristicBrowsers = blocked
+            if !blocked {
+                cancelPendingChanges(matchingKey: "browser.blockUnmanaged", at: now)
+                cancelPendingChanges(matchingKey: "browser.heuristicDetection", at: now)
+            }
         case let .setManagedBrowsersEnabled(enabled):
             configuration.browserHardening.managedBrowsersEnabled = enabled
         case let .setDisableIncognito(disabled):
@@ -2858,6 +3066,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             if case let .immediate(_, apply) = try? evaluateAction(dto.policyAction, at: now) {
                 apply(&self)
             }
+        case let .setTamperProtectionTier(tier, _):
+            applyTamperProtectionTier(tier, at: now)
         case let .setDaemonProtectionEnabled(enabled):
             configuration.shields.daemonProtectionEnabled = enabled
         case let .setSystemTimeAndAuthProtectionEnabled(enabled):
@@ -2947,6 +3157,136 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         }
 
         throw PolicyError.profileRemovalPasscodeLocked
+    }
+
+    private var shouldKeepManagedBrowsersEnabledWithoutHardening: Bool {
+        !configuration.webFilter.blockedDomains.isEmpty
+            || !configuration.webFilter.allowedWebPatterns.isEmpty
+            || configuration.webFilter.safeSearchEnforced
+            || configuration.webFilter.searchEngineMode != .unrestricted
+            || configuration.browserHardening.youtubeMode != .unrestricted
+            || !configuration.browserHardening.forceExtensions.isEmpty
+            || configuration.browserHardening.forceBrowserDoH
+            || configuration.dns.enforcementEnabled
+    }
+
+    private mutating func applyBrowserProtectionLevel(_ level: BrowserProtectionLevel, at now: Date) {
+        let standardKeys = [
+            "browser.protectionLevel",
+            "browser.managed",
+            "browser.incognito",
+            "browser.guestAndProfile",
+            "browser.blockUnapprovedExtensions",
+            "browser.protectExtensionSettingsOnDisk",
+            "browser.blockInternalEscapes",
+            "browser.lockSafeSearchParams",
+            "browser.blockICloudPrivateRelay",
+        ]
+        let strictKeys = [
+            "browser.historyDeletion",
+            "browser.devTools",
+            "browser.blockInstallers",
+        ]
+
+        switch level {
+        case .strict:
+            configuration.browserHardening.managedBrowsersEnabled = true
+            configuration.browserHardening.disableIncognito = true
+            configuration.browserHardening.disableGuestAndProfileCreation = true
+            configuration.browserHardening.blockUnapprovedExtensions = true
+            configuration.browserHardening.protectForcedExtensionSettingsOnDisk = true
+            configuration.browserHardening.blockInternalBrowserEscapeRoutes = true
+            configuration.browserHardening.lockSafeSearchURLParameters = true
+            configuration.browserHardening.blockICloudPrivateRelay = true
+            configuration.browserHardening.disableHistoryDeletion = true
+            configuration.browserHardening.disableDeveloperTools = true
+            configuration.browserHardening.blockInstallerDownloads = true
+            for key in standardKeys + strictKeys {
+                cancelPendingChanges(matchingKey: key, at: now)
+            }
+
+        case .standard:
+            configuration.browserHardening.managedBrowsersEnabled = true
+            configuration.browserHardening.disableIncognito = true
+            configuration.browserHardening.disableGuestAndProfileCreation = true
+            configuration.browserHardening.blockUnapprovedExtensions = true
+            configuration.browserHardening.protectForcedExtensionSettingsOnDisk = true
+            configuration.browserHardening.blockInternalBrowserEscapeRoutes = true
+            configuration.browserHardening.lockSafeSearchURLParameters = true
+            configuration.browserHardening.blockICloudPrivateRelay = true
+            configuration.browserHardening.disableHistoryDeletion = false
+            configuration.browserHardening.disableDeveloperTools = false
+            configuration.browserHardening.blockInstallerDownloads = false
+            for key in standardKeys + strictKeys {
+                cancelPendingChanges(matchingKey: key, at: now)
+            }
+
+        case .off:
+            configuration.browserHardening.disableIncognito = false
+            configuration.browserHardening.disableGuestAndProfileCreation = false
+            configuration.browserHardening.blockUnapprovedExtensions = false
+            configuration.browserHardening.protectForcedExtensionSettingsOnDisk = false
+            configuration.browserHardening.blockInternalBrowserEscapeRoutes = false
+            configuration.browserHardening.lockSafeSearchURLParameters = false
+            configuration.browserHardening.blockICloudPrivateRelay = false
+            configuration.browserHardening.disableHistoryDeletion = false
+            configuration.browserHardening.disableDeveloperTools = false
+            configuration.browserHardening.blockInstallerDownloads = false
+            configuration.browserHardening.textOnlyNoImagesMode = false
+            if !shouldKeepManagedBrowsersEnabledWithoutHardening {
+                configuration.browserHardening.managedBrowsersEnabled = false
+            }
+            for key in standardKeys + strictKeys + ["browser.noImages"] {
+                cancelPendingChanges(matchingKey: key, at: now)
+            }
+        }
+    }
+
+    private mutating func applyTamperProtectionTier(_ tier: TamperProtectionTier, at now: Date) {
+        let standardKeys = [
+            "shields.tamperTier",
+            "shields.daemonProtection",
+            "shields.systemTimeAuth",
+            "shields.lockEnforcementFilesImmutable",
+        ]
+        let strictKeys = [
+            "shields.terminalAndActivityMonitor",
+            "shield.cliProtectionLevel",
+        ]
+
+        switch tier {
+        case .strict:
+            configuration.shields.daemonProtectionEnabled = true
+            configuration.shields.systemTimeAndAuthProtectionEnabled = true
+            configuration.shields.lockEnforcementFilesImmutable = true
+            configuration.shields.cliSelfProtectionLevel = .strict
+            configuration.shields.blockTerminalAndActivityMonitorWhenLocked = true
+            for key in standardKeys + strictKeys {
+                cancelPendingChanges(matchingKey: key, at: now)
+            }
+
+        case .standard:
+            configuration.shields.daemonProtectionEnabled = true
+            configuration.shields.systemTimeAndAuthProtectionEnabled = true
+            configuration.shields.lockEnforcementFilesImmutable = true
+            configuration.shields.cliSelfProtectionLevel = .balanced
+            configuration.shields.blockTerminalAndActivityMonitorWhenLocked = false
+            for key in standardKeys + strictKeys {
+                cancelPendingChanges(matchingKey: key, at: now)
+            }
+
+        case .off:
+            configuration.shields.daemonProtectionEnabled = false
+            configuration.shields.systemTimeAndAuthProtectionEnabled = false
+            configuration.shields.lockEnforcementFilesImmutable = false
+            configuration.shields.cliSelfProtectionLevel = .balanced
+            configuration.shields.blockTerminalAndActivityMonitorWhenLocked = false
+            configuration.shields.demoteAdminWhileLocked = false
+            configuration.shields.temporaryAdminWindowUntil = nil
+            for key in standardKeys + strictKeys + ["shields.demoteAdminWhileLocked", "shields.tempAdminWindow"] {
+                cancelPendingChanges(matchingKey: key, at: now)
+            }
+        }
     }
 
     private mutating func cancelPendingChanges(matchingKey key: String, at timestamp: Date) {

@@ -156,4 +156,110 @@ struct BatchM2PolicyAndDNSTests {
         #expect(decodedUpdate.state == "Idle")
         #expect(decodedUpdate.downloadedBytes == nil)
     }
+
+    @Test("DNSPolicy legacy decode, NextDNS profile ID normalization, and DNS bundle + QUIC opt-out cooldowns")
+    func dnsSimplificationBundleQuicOptOutAndNextDNS() throws {
+        // 1. Legacy DNSPolicy JSON without allowQUICCompatibilityOptOut decodes with false
+        let legacyDNSJSON = """
+        {
+          "enforcementEnabled": true,
+          "provider": { "cleanBrowsingFamily": {} },
+          "pfPortBlockEnabled": true,
+          "captivePortalBypassAllowed": true,
+          "firewallMode": "strictAntiBypass",
+          "blockQUICAndDoHBypassIPs": true
+        }
+        """
+        let decodedDNS = try CoreGuardCodec.makeDecoder().decode(DNSPolicy.self, from: Data(legacyDNSJSON.utf8))
+        #expect(decodedDNS.allowQUICCompatibilityOptOut == false)
+        #expect(decodedDNS.isFullAntiBypassActive == true)
+        #expect(decodedDNS.isEmergencyLockdownActive == false)
+
+        // 2. NextDNS profile ID validation & URL normalization
+        #expect(DNSProvider.normalizeNextDNSProfileID("A1B2C3") == "a1b2c3")
+        #expect(DNSProvider.normalizeNextDNSProfileID("https://dns.nextdns.io/A1B2C3") == "a1b2c3")
+        #expect(DNSProvider.normalizeNextDNSProfileID("https://dns.nextdns.io/a1b2c3/MacBook-Pro") == "a1b2c3")
+        #expect(DNSProvider.normalizeNextDNSProfileID("dns.nextdns.io/deadbf") == "deadbf")
+        #expect(DNSProvider.normalizeNextDNSProfileID("12345") == nil)
+        #expect(DNSProvider.normalizeNextDNSProfileID("zzzzzz") == nil)
+        #expect(DNSProvider.normalizeNextDNSProfileID("https://dns.example/a1b2c3") == nil)
+        #expect(DNSProvider.normalizeNextDNSProfileID("") == nil)
+
+        let nextDNS = try #require(DNSProvider.nextDNS(profileID: "https://dns.nextdns.io/A1B2C3/Device"))
+        #expect(nextDNS.serverURL == "https://dns.nextdns.io/a1b2c3")
+        #expect(nextDNS.serverAddresses == DNSProvider.nextDNSServerAddresses)
+        #expect(nextDNS.extractedNextDNSProfileID == "a1b2c3")
+
+        // 3. Bundle enable applies full anti-bypass immediately; bundle disable queues 1 Critical cooldown
+        var engine = PolicyEngine()
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+
+        // Configure emergency passcode while no restrictions are active yet (immediate)
+        _ = try engine.submit(.setPasscode(newPasscode: "secret123", currentPasscode: nil), at: t0)
+
+        let enableOutcome = try engine.submit(.setDNSProtectionBundle(true), at: t0.addingTimeInterval(1))
+        guard case .appliedImmediately = enableOutcome else {
+            Issue.record("Expected immediate apply for setDNSProtectionBundle(true)")
+            return
+        }
+        #expect(engine.configuration.dns.enforcementEnabled == true)
+        #expect(engine.configuration.dns.pfPortBlockEnabled == true)
+        #expect(engine.configuration.dns.blockQUICAndDoHBypassIPs == true)
+        #expect(engine.configuration.dns.firewallMode == .strictAntiBypass)
+        #expect(engine.configuration.dns.allowQUICCompatibilityOptOut == false)
+        #expect(engine.configuration.dns.isFullAntiBypassActive == true)
+
+        // Enabling QUIC compatibility opt-out requires Critical cooldown
+        let quicOptOutOutcome = try engine.submit(.setAllowQUICCompatibilityOptOut(true), at: t0.addingTimeInterval(5))
+        guard case let .queuedPending(quicChange) = quicOptOutOutcome else {
+            Issue.record("Expected Critical cooldown for setAllowQUICCompatibilityOptOut(true)")
+            return
+        }
+        #expect(quicChange.tier == .critical)
+        #expect(quicChange.mutation.isDNSOrFirewallRelated == true)
+        try engine.confirmPendingChange(id: quicChange.id, at: quicChange.readyAt)
+        #expect(engine.configuration.dns.allowQUICCompatibilityOptOut == true)
+        #expect(engine.configuration.dns.isFullAntiBypassActive == false)
+
+        // Check #2: setDNSProtectionBundle(true) when allowQUICCompatibilityOptOut == true is a real tightening change (NOT .noOp)
+        let restoreOutcome = try engine.submit(.setDNSProtectionBundle(true), at: quicChange.readyAt.addingTimeInterval(5))
+        guard case .appliedImmediately = restoreOutcome else {
+            Issue.record("Expected setDNSProtectionBundle(true) to re-block QUIC immediately, not return .noOp")
+            return
+        }
+        #expect(engine.configuration.dns.allowQUICCompatibilityOptOut == false)
+
+        // Check #2: setDNSProtectionBundle(true) preserves active Allowlist-Only lockdown without downgrading or loosening
+        let lockOutcome = try engine.submit(.setFirewallMode(.allowlistOnly), at: quicChange.readyAt.addingTimeInterval(10))
+        guard case .appliedImmediately = lockOutcome else {
+            Issue.record("Expected immediate escalation to allowlistOnly")
+            return
+        }
+        let bundleWhileLocked = try engine.submit(.setDNSProtectionBundle(true), at: quicChange.readyAt.addingTimeInterval(15))
+        #expect(bundleWhileLocked == .noOp)
+        #expect(engine.configuration.dns.firewallMode == .allowlistOnly)
+
+        // Turning bundle OFF while Allowlist-Only is active queues 1 Critical cooldown naming Emergency Lockdown, respects Commitment Lock, and supports passcode override
+        let lockUntil = quicChange.readyAt.addingTimeInterval(86_400)
+        _ = try engine.submit(.lockFocusSession(until: lockUntil), at: quicChange.readyAt.addingTimeInterval(20))
+
+        let disableOutcome = try engine.submit(.setDNSProtectionBundle(false), at: quicChange.readyAt.addingTimeInterval(30))
+        guard case let .queuedPending(disableChange) = disableOutcome else {
+            Issue.record("Expected single Critical cooldown for setDNSProtectionBundle(false)")
+            return
+        }
+        #expect(engine.pendingChanges.count == 1)
+        #expect(disableChange.tier == .critical)
+        #expect(disableChange.readyAt >= lockUntil)
+        #expect(disableChange.mutation.summary == "Disable DNS Filtering, Firewall & Emergency Lockdown")
+        #expect(disableChange.mutation.isDNSOrFirewallRelated == true)
+
+        #expect(throws: PolicyError.self) {
+            try engine.confirmPendingChange(id: disableChange.id, at: quicChange.readyAt.addingTimeInterval(15_000))
+        }
+        try engine.overridePendingChange(id: disableChange.id, passcode: "secret123", at: quicChange.readyAt.addingTimeInterval(35))
+        #expect(engine.configuration.dns.hasActiveRestrictions == false)
+        #expect(engine.configuration.dns.firewallMode == .standard)
+        #expect(engine.configuration.dns.allowQUICCompatibilityOptOut == false)
+    }
 }

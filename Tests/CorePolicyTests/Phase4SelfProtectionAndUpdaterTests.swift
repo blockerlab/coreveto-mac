@@ -207,4 +207,71 @@ struct Phase4SelfProtectionAndUpdaterTests {
         let importedApp = try #require(freshEngine.configuration.resourceProtection.protectedApps.first)
         #expect(importedApp.updateWindowUntil == nil)
     }
+
+    @Test("TamperProtectionTier applies Standard/Strict immediately without auto-demoting admins and enforces Critical cooldown + Commitment Lock on step-down/off")
+    func tamperProtectionTierAsymmetryAndAdminOptInPreservation() throws {
+        var engine = PolicyEngine()
+        let t0 = Date(timeIntervalSince1970: 1_760_200_000)
+        _ = try engine.submit(.setPasscode(newPasscode: "tamper-secret-7", currentPasscode: nil), at: t0)
+
+        // 1. Standard applies 3 core shields immediately, keeps CLI Balanced, and leaves demoteAdminWhileLocked false
+        let stdOutcome = try engine.submit(.setTamperProtectionTier(.standard), at: t0.addingTimeInterval(1))
+        guard case .appliedImmediately = stdOutcome else {
+            Issue.record("Expected immediate apply for Standard tamper protection")
+            return
+        }
+        #expect(engine.configuration.shields.effectiveTamperProtectionTier == .standard)
+        #expect(engine.configuration.shields.daemonProtectionEnabled == true)
+        #expect(engine.configuration.shields.systemTimeAndAuthProtectionEnabled == true)
+        #expect(engine.configuration.shields.lockEnforcementFilesImmutable == true)
+        #expect(engine.configuration.shields.cliSelfProtectionLevel == .balanced)
+        #expect(engine.configuration.shields.blockTerminalAndActivityMonitorWhenLocked == false)
+        #expect(engine.configuration.shields.demoteAdminWhileLocked == false)
+
+        // 2. Strict escalates immediately while still keeping demoteAdminWhileLocked opt-in false
+        let strictOutcome = try engine.submit(.setTamperProtectionTier(.strict), at: t0.addingTimeInterval(2))
+        guard case .appliedImmediately = strictOutcome else {
+            Issue.record("Expected immediate escalation to Strict tamper protection")
+            return
+        }
+        #expect(engine.configuration.shields.effectiveTamperProtectionTier == .strict)
+        #expect(engine.configuration.shields.cliSelfProtectionLevel == .strict)
+        #expect(engine.configuration.shields.blockTerminalAndActivityMonitorWhenLocked == true)
+        #expect(engine.configuration.shields.demoteAdminWhileLocked == false)
+
+        // 3. Stepping down Strict -> Standard queues 1 Critical cooldown and preserves Standard shields
+        let stepDownOutcome = try engine.submit(.setTamperProtectionTier(.standard), at: t0.addingTimeInterval(3))
+        guard case let .queuedPending(stepDownChange) = stepDownOutcome else {
+            Issue.record("Expected Critical cooldown stepping down Strict -> Standard")
+            return
+        }
+        #expect(stepDownChange.tier == .critical)
+        try engine.confirmPendingChange(id: stepDownChange.id, at: stepDownChange.readyAt)
+        #expect(engine.configuration.shields.effectiveTamperProtectionTier == .standard)
+        #expect(engine.configuration.shields.blockTerminalAndActivityMonitorWhenLocked == false)
+        #expect(engine.configuration.shields.cliSelfProtectionLevel == .balanced)
+
+        // 4. Turning .off when user opted into demoteAdminWhileLocked queues 1 Critical cooldown naming Standard-User Lock, respects Commitment Lock, and supports override
+        _ = try engine.submit(.setDemoteAdminWhileLocked(true), at: stepDownChange.readyAt.addingTimeInterval(5))
+        let lockUntil = stepDownChange.readyAt.addingTimeInterval(86_400)
+        _ = try engine.submit(.lockFocusSession(until: lockUntil), at: stepDownChange.readyAt.addingTimeInterval(6))
+
+        let offOutcome = try engine.submit(.setTamperProtectionTier(.off), at: stepDownChange.readyAt.addingTimeInterval(10))
+        guard case let .queuedPending(offChange) = offOutcome else {
+            Issue.record("Expected Critical cooldown for turning off Tamper Protection")
+            return
+        }
+        #expect(offChange.tier == .critical)
+        #expect(offChange.readyAt >= lockUntil)
+        #expect(offChange.mutation.summary == "Turn Off Tamper Protection & Standard-User Lock")
+
+        #expect(throws: PolicyError.self) {
+            try engine.confirmPendingChange(id: offChange.id, at: stepDownChange.readyAt.addingTimeInterval(15_000))
+        }
+        try engine.overridePendingChange(id: offChange.id, passcode: "tamper-secret-7", at: stepDownChange.readyAt.addingTimeInterval(15))
+        #expect(engine.configuration.shields.effectiveTamperProtectionTier == .off)
+        #expect(engine.configuration.shields.hasAnyTamperShieldActive == false)
+        #expect(engine.configuration.shields.demoteAdminWhileLocked == false)
+        #expect(engine.configuration.shields.temporaryAdminWindowUntil == nil)
+    }
 }
