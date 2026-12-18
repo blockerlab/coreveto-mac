@@ -6,16 +6,20 @@ struct BrowserHardeningView: View {
     @Bindable var viewModel: CoreGuardViewModel
 
     @State private var newExtension: String = ""
-    @State private var newBrowserName: String = ""
     @State private var installedEmbeddedApps: [InstalledApplicationInfo] = []
 
     @State private var showUnmanagedDetails: Bool = false
     @State private var showProtectionDetails: Bool = false
     @State private var showAdvancedSection: Bool = false
     @State private var showEmbeddedAppsPreview: Bool = false
-    @State private var showUnmanagedBrowserList: Bool = false
 
-    private static let recommendedExtensions = ["uBlock Origin", "uBlock Origin Lite", "Plucky Lite"]
+    private static let recommendedExtensions = [
+        "uBlock Origin Lite",
+        "AdGuard AdBlocker",
+        "Blocksi",
+        "BlockSite",
+        "Plucky Lite",
+    ]
     private static let singleBrowserButtonOrder: [(kind: ManagedBrowserKind, label: String)] = [
         (.edge, "Edge Only"),
         (.chrome, "Chrome Only"),
@@ -61,28 +65,26 @@ struct BrowserHardeningView: View {
             || bh.blockEmbeddedWebViewApps
             || !bh.forceExtensions.isEmpty
             || bh.forceBrowserDoH
-            || bh.effectiveProtectionLevel == nil
 
         if showChips {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    if bh.effectiveProtectionLevel == nil {
-                        advancedJumpChip(
-                            title: "Custom Browser Locks",
-                            systemImage: "slider.horizontal.3",
-                            tint: .orange
-                        ) {
-                            jumpToAdvanced(anchor: "browser-advanced-granular", proxy: proxy)
-                        }
-                    }
                     if bh.textOnlyNoImagesMode {
-                        advancedJumpChip(
-                            title: "Text-Only / No-Images Active",
-                            systemImage: "photo.badge.minus",
-                            tint: .orange
-                        ) {
-                            jumpToAdvanced(anchor: "browser-advanced-media", proxy: proxy)
+                        Button {
+                            Task { await viewModel.submit(.setTextOnlyNoImagesMode(false)) }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "photo.badge.minus")
+                                    .font(.caption2)
+                                Text("Legacy Text-Only Mode Active · Turn Off")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.orange)
                         }
+                        .buttonStyle(.plain)
                     }
                     if bh.blockEmbeddedWebViewApps {
                         advancedJumpChip(
@@ -294,20 +296,22 @@ struct BrowserHardeningView: View {
                     .padding(.leading, 20)
                 }
 
-                DisclosureGroup("What this enforces", isExpanded: $showUnmanagedDetails) {
+                ClickableDisclosureGroup(isExpanded: $showUnmanagedDetails) {
                     VStack(alignment: .leading, spacing: 5) {
                         detailRow(
                             title: "Known unmanaged browser watchdog",
-                            detail: "ProcessEnforcer terminates \(bh.blockedBrowserNames.count) known unmanaged browser executables (Tor Browser, Arc, Opera, Vivaldi, Orion, DuckDuckGo, Chromium, etc.)."
+                            detail: "ProcessEnforcer automatically terminates known unmanaged browser executables (Tor Browser, Arc, Opera, Vivaldi, Orion, DuckDuckGo, Chromium, etc.)."
                         )
                         detailRow(
                             title: "Heuristic HTTP/HTTPS handler detection",
                             detail: "Inspects running app bundles for CFBundleURLTypes declaring http/https handlers and terminates unapproved browsers outside your Allowed Browsers list."
                         )
                     }
-                    .padding(.top, 6)
+                } label: {
+                    Text("What this enforces")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
                 }
-                .font(.caption.weight(.medium))
                 .padding(.leading, 20)
             }
             .padding(.vertical, 4)
@@ -352,147 +356,236 @@ struct BrowserHardeningView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Block 2: Browser Protection Level + YouTube Restricted Mode
+    // MARK: - Block 2: Browser Protections + YouTube Filtering
 
     private func browserProtectionLevelCard(proxy: ScrollViewProxy) -> some View {
         let bh = viewModel.configuration.browserHardening
-        let activeLevel = bh.effectiveProtectionLevel
+        let recommendedAllOn = bh.isFullStandardProtectionActive && bh.lockBrowserProxyDirect
 
         return GroupBox {
             VStack(alignment: .leading, spacing: 12) {
-                PolicySectionHeader(
-                    "Browser Protection Level",
-                    systemImage: "lock.shield",
+                HStack(alignment: .center, spacing: 8) {
+                    PolicySectionHeader(
+                        "Browser Protections",
+                        systemImage: "lock.shield",
+                        help: PolicyHelpContent(
+                            title: "Browser Protections",
+                            summary: "Directly toggle individual enterprise browser locks for Chrome, Edge, Brave, and Firefox. Every switch takes effect immediately when tightening.",
+                            howToUse: "Click Apply Recommended to enable all core anti-bypass browser protections in one step, then customize any individual switch below.",
+                            cooldownNote: "Turning off an active lock requires a cooldown."
+                        )
+                    )
+                    Spacer()
+                    if recommendedAllOn {
+                        Text("Recommended Active")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.green.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.green)
+                    } else {
+                        Button("Apply Recommended") {
+                            Task {
+                                await viewModel.submit(.setBrowserProtectionLevel(.standard))
+                                await viewModel.submit(.setLockBrowserProxyDirect(true))
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+
+                PolicyToggleRow(
+                    title: "Disable Incognito / Private Browsing",
+                    subtitle: "Closes private windows so browsing stays filtered.",
+                    isOn: Binding(
+                        get: { bh.disableIncognito },
+                        set: { value in Task { await viewModel.submit(.setDisableIncognito(value)) } }
+                    ),
                     help: PolicyHelpContent(
-                        title: "Browser Protection Level",
-                        summary: "Applies native browser enterprise locks to prevent private browsing bypasses, new profiles, extension tampering, and SafeSearch opt-outs.",
-                        howToUse: "Choose Standard for most people, or Strict to also lock history deletion, Developer Tools, and installer downloads.",
-                        cooldownNote: "Lowering protection level requires a Cooldown (Critical for Standard/Off)."
+                        title: "Disable Incognito",
+                        summary: "Blocks private browsing windows via enterprise policy.",
+                        howToUse: "Recommended ON for daily protection.",
+                        cooldownNote: "Critical cooldown to disable."
                     )
                 )
 
-                VStack(spacing: 8) {
-                    ForEach(BrowserProtectionLevel.allCases, id: \.self) { level in
-                        let isSelected = activeLevel == level
-                        Button {
-                            Task { await viewModel.submit(.setBrowserProtectionLevel(level)) }
-                        } label: {
-                            HStack(alignment: .top, spacing: 10) {
-                                Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
-                                    .font(.body)
-                                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-                                    .padding(.top, 1)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(level.displayTitle)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                        if isSelected {
-                                            Text("Active")
-                                                .font(.caption2.weight(.semibold))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1)
-                                                .background(Color.accentColor.opacity(0.16), in: Capsule())
-                                                .foregroundStyle(Color.accentColor)
-                                        }
-                                    }
-                                    Text(level.shortDescription)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer()
-                            }
-                            .padding(9)
-                            .background(
-                                isSelected ? Color.accentColor.opacity(0.10) : Color.secondary.opacity(0.05),
-                                in: RoundedRectangle(cornerRadius: 8)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .stroke(isSelected ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1.5)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
+                PolicyToggleRow(
+                    title: "Disable Guest Mode & New Browser Profiles",
+                    subtitle: "Stops creating fresh unconfigured profiles or Guest sessions.",
+                    isOn: Binding(
+                        get: { bh.disableGuestAndProfileCreation },
+                        set: { value in Task { await viewModel.submit(.setDisableGuestAndProfileCreation(value)) } }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Disable Guest Mode & Profiles",
+                        summary: "Prevents creating fresh profiles or using Guest sessions.",
+                        howToUse: "Recommended ON.",
+                        cooldownNote: "Critical cooldown to disable."
+                    )
+                )
+
+                PolicyToggleRow(
+                    title: "Block Browser Proxy Extensions & Custom Proxies",
+                    subtitle: "Locks browser proxy settings to direct connections so proxy extensions cannot bypass filtering.",
+                    isOn: Binding(
+                        get: { bh.lockBrowserProxyDirect },
+                        set: { value in Task { await viewModel.submit(.setLockBrowserProxyDirect(value)) } }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Lock Browser Proxy Mode to Direct",
+                        summary: "Sets Chromium ProxyMode=direct and Firefox Proxy.Mode=none (locked) so VPN/proxy extensions and PAC scripts cannot tunnel traffic around CoreGuard.",
+                        howToUse: "Recommended ON unless you specifically need a custom corporate HTTP proxy.",
+                        cooldownNote: "Critical cooldown to disable."
+                    )
+                )
+
+                PolicyToggleRow(
+                    title: "Block Unapproved Extensions (Allow Forced Only)",
+                    subtitle: "Stops installing unapproved VPN or bypass extensions.",
+                    isOn: Binding(
+                        get: { bh.blockUnapprovedExtensions },
+                        set: { value in Task { await viewModel.submit(.setBlockUnapprovedExtensions(value)) } }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Block Unapproved Extensions",
+                        summary: "Sets ExtensionInstallBlocklist=[\"*\"] and blocks developer mode.",
+                        howToUse: "Add any extensions you want to keep under Forced Extensions below first.",
+                        cooldownNote: "Critical cooldown to disable."
+                    )
+                )
+
+                PolicyToggleRow(
+                    title: "Block Internal Browser Escape Pages",
+                    subtitle: "Blocks chrome://extensions, chrome://flags, edge://settings, and about:config.",
+                    isOn: Binding(
+                        get: { bh.blockInternalBrowserEscapeRoutes },
+                        set: { value in Task { await viewModel.submit(.setBlockInternalBrowserEscapeRoutes(value)) } }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Block Internal Escape Pages",
+                        summary: "Blocks chrome://flags, chrome://extensions, edge://settings, and Firefox about:config.",
+                        howToUse: "Recommended ON.",
+                        cooldownNote: "Critical cooldown to disable."
+                    )
+                )
+
+                PolicyToggleRow(
+                    title: "Lock SafeSearch URL Bypass Parameters",
+                    subtitle: "Blocks query-string flags like safe=off, kp=-1, or adlt=off.",
+                    isOn: Binding(
+                        get: { bh.lockSafeSearchURLParameters },
+                        set: { value in Task { await viewModel.submit(.setLockSafeSearchURLParameters(value)) } }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Lock SafeSearch Parameters",
+                        summary: "Blocks query-string flags that try to opt out of SafeSearch.",
+                        howToUse: "Recommended ON.",
+                        cooldownNote: "Standard cooldown to disable."
+                    )
+                )
+
+                if bh.allowSafari {
+                    PolicyToggleRow(
+                        title: "Block iCloud Private Relay Canary Domains",
+                        subtitle: "Prevents Safari Private Relay from tunneling past your DNS filter.",
+                        isOn: Binding(
+                            get: { bh.blockICloudPrivateRelay },
+                            set: { value in Task { await viewModel.submit(.setBlockICloudPrivateRelay(value)) } }
+                        ),
+                        help: PolicyHelpContent(
+                            title: "Block iCloud Private Relay",
+                            summary: "Sinkholes Apple Private Relay canary domains so Safari cannot tunnel DNS/traffic past CoreGuard.",
+                            howToUse: "Recommended ON while Safari is allowed.",
+                            cooldownNote: "Critical cooldown to disable."
+                        )
+                    )
                 }
 
-                if activeLevel == nil {
-                    HStack(spacing: 8) {
-                        Image(systemName: "slider.horizontal.3")
-                            .foregroundStyle(.orange)
-                        Text("Custom combination of individual browser locks is active.")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.orange)
-                        Spacer()
-                        Button("Apply Standard") {
-                            Task { await viewModel.submit(.setBrowserProtectionLevel(.standard)) }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .controlSize(.small)
-                        Button("Inspect") {
-                            jumpToAdvanced(anchor: "browser-advanced-granular", proxy: proxy)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    .padding(8)
-                    .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
-                }
+                PolicyToggleRow(
+                    title: "Protect Forced Extension Settings on Disk",
+                    subtitle: "Tamper-locks extension preference folders against manual edits.",
+                    isOn: Binding(
+                        get: { bh.protectForcedExtensionSettingsOnDisk },
+                        set: { value in Task { await viewModel.submit(.setProtectForcedExtensionSettingsOnDisk(value)) } }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Protect Forced Extension Settings on Disk",
+                        summary: "Applies system tamper locks to browser extension storage folders.",
+                        howToUse: "Recommended ON when using forced extensions.",
+                        cooldownNote: "Critical cooldown to disable."
+                    )
+                )
 
-                DisclosureGroup("What this enforces", isExpanded: $showProtectionDetails) {
+                ClickableDisclosureGroup(isExpanded: $showProtectionDetails) {
                     VStack(alignment: .leading, spacing: 5) {
                         detailRow(
-                            title: "Standard policies",
-                            detail: "Writes Chromium MCX plists (/Library/Managed Preferences/com.{google.Chrome,microsoft.Edge,brave.Browser}.plist) and Firefox policies.json: IncognitoModeAvailability=1, BrowserGuestModeEnabled=false, ExtensionInstallBlocklist=[\"*\"], BlockAboutConfig/chrome://extensions escape blocks, URLBlocklist SafeSearch opt-out blocks, and iCloud Private Relay canary host blocks."
+                            title: "How these locks are enforced",
+                            detail: "Writes Chromium MCX plists (/Library/Managed Preferences/com.{google.Chrome,microsoft.Edge,brave.Browser}.plist) and Firefox policies.json: IncognitoModeAvailability=1, BrowserGuestModeEnabled=false, ProxyMode=direct, ExtensionInstallBlocklist=[\"*\"], internal escape URL blocks, SafeSearch opt-out blocks, and iCloud Private Relay canary host blocks."
                         )
                         detailRow(
-                            title: "Strict additions",
-                            detail: "Also locks AllowDeletingBrowserHistory=false, DeveloperToolsAvailability=2, DownloadRestrictions=4 (.dmg/.pkg), and blocks devtools/safe-mode CLI flags."
+                            title: "Extra strict locks",
+                            detail: "History deletion, Developer Tools, .dmg/.pkg download blocks, and Strict YouTube Mode are available in More Browser Locks & Extensions below."
                         )
                     }
-                    .padding(.top, 6)
+                } label: {
+                    Text("What this enforces")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
                 }
-                .font(.caption.weight(.medium))
 
                 Divider()
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .center, spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("YouTube Restricted Mode")
+                            Text("YouTube Filtering")
                                 .font(.subheadline.weight(.semibold))
-                            Text(bh.youtubeMode.displayName)
+                            Text(bh.youtubeMode == .unrestricted
+                                ? "Normal YouTube with comments enabled (uses Split-DNS when needed)."
+                                : bh.youtubeMode.displayName)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Picker(
-                            "YouTube Restricted Mode",
-                            selection: Binding(
-                                get: { viewModel.configuration.browserHardening.youtubeMode },
-                                set: { mode in
-                                    Task { await viewModel.submit(.setYouTubeMode(mode)) }
-                                }
-                            )
-                        ) {
-                            Text("Unrestricted").tag(YouTubeRestrictionMode.unrestricted)
-                            Text("Moderate").tag(YouTubeRestrictionMode.moderate)
-                            Text("Strict").tag(YouTubeRestrictionMode.strict)
+                        if bh.youtubeMode != .strict {
+                            Picker(
+                                "YouTube Filtering",
+                                selection: Binding(
+                                    get: { viewModel.configuration.browserHardening.youtubeMode },
+                                    set: { mode in
+                                        Task { await viewModel.submit(.setYouTubeMode(mode)) }
+                                    }
+                                )
+                            ) {
+                                Text("Normal").tag(YouTubeRestrictionMode.unrestricted)
+                                Text("Moderate").tag(YouTubeRestrictionMode.moderate)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(maxWidth: 220)
                         }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(maxWidth: 300)
                     }
 
                     if bh.youtubeMode == .strict {
-                        Label(
-                            "Strict mode hides comments and blocks many educational, news, or commentary videos. Moderate is recommended if you need normal tutorials.",
-                            systemImage: "exclamationmark.triangle.fill"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text("Strict mode (Kids Only) hides comments and blocks many normal videos.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button("Switch to Normal") {
+                                Task { await viewModel.submit(.setYouTubeMode(.unrestricted)) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            Button("Switch to Moderate") {
+                                Task { await viewModel.submit(.setYouTubeMode(.moderate)) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
                     }
                 }
             }
@@ -500,54 +593,32 @@ struct BrowserHardeningView: View {
         }
     }
 
-    // MARK: - Block 3: Advanced & Granular Controls
+    // MARK: - Block 3: More Browser Locks & Extensions
 
     private var advancedAndGranularCard: some View {
         GroupBox {
-            DisclosureGroup("Advanced & Granular Controls", isExpanded: $showAdvancedSection) {
+            ClickableDisclosureGroup(isExpanded: $showAdvancedSection) {
                 VStack(alignment: .leading, spacing: 14) {
-                    mediaAndContainmentSection
-                    Divider()
                     forcedExtensionsSection
                     Divider()
-                    granularPolicyOverridesSection
+                    moreBrowserLocksSection
                     Divider()
-                    SystemProfileStatusCard(
-                        viewModel: viewModel,
-                        kind: .browsers,
-                        title: "Managed Browsers Enterprise Lock Profile",
-                        subtitle: "Optional .mobileconfig profile reinforcing structural browser policies in macOS System Settings."
-                    )
+                    mediaAndContainmentSection
                 }
-                .padding(.top, 10)
+                .padding(.top, 4)
+            } label: {
+                Text("More Browser Locks & Extensions")
+                    .font(.subheadline.weight(.semibold))
             }
-            .font(.subheadline.weight(.semibold))
             .padding(.vertical, 2)
         }
     }
 
     private var mediaAndContainmentSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Media & Embedded App Containment")
+            Text("Embedded App Containment")
                 .font(.subheadline.weight(.semibold))
                 .id("browser-advanced-media")
-
-            PolicyToggleRow(
-                title: "Text-Only / No-Images Mode (Blocks Browser Images Except Allowed Domains)",
-                subtitle: "Sets DefaultImagesSetting=2 in managed browsers and blocks web images outside allowed exceptions.",
-                isOn: Binding(
-                    get: { viewModel.configuration.browserHardening.textOnlyNoImagesMode },
-                    set: { value in
-                        Task { await viewModel.submit(.setTextOnlyNoImagesMode(value)) }
-                    }
-                ),
-                help: PolicyHelpContent(
-                    title: "Text-Only / No-Images Mode",
-                    summary: "Disables image rendering across managed browsers unless the site is on your allowed list.",
-                    howToUse: "Enable only for extreme focus or visual distraction control.",
-                    cooldownNote: "Disabling requires a Standard cooldown."
-                )
-            )
 
             PolicyToggleRow(
                 title: "Block Unapproved Embedded Web-Engine Apps (Electron, CEF, NW.js, Qt)",
@@ -675,12 +746,12 @@ struct BrowserHardeningView: View {
         }
     }
 
-    private var granularPolicyOverridesSection: some View {
+    private var moreBrowserLocksSection: some View {
         let bh = viewModel.configuration.browserHardening
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Individual Policy Overrides")
+                Text("Strict & Troubleshooting Locks")
                     .font(.subheadline.weight(.semibold))
                     .id("browser-advanced-granular")
                 Spacer()
@@ -694,30 +765,19 @@ struct BrowserHardeningView: View {
             }
 
             PolicyToggleRow(
-                title: "Disable Incognito / Private Browsing",
+                title: "Strict YouTube Restricted Mode (Kids Only)",
+                subtitle: "Hides comments and blocks many normal educational, news, or commentary videos. Not recommended for most adults.",
                 isOn: Binding(
-                    get: { bh.disableIncognito },
-                    set: { value in Task { await viewModel.submit(.setDisableIncognito(value)) } }
+                    get: { bh.youtubeMode == .strict },
+                    set: { strict in
+                        Task { await viewModel.submit(.setYouTubeMode(strict ? .strict : .unrestricted)) }
+                    }
                 ),
                 help: PolicyHelpContent(
-                    title: "Disable Incognito",
-                    summary: "Blocks private browsing windows via enterprise policy.",
-                    howToUse: "Included in Standard & Strict levels.",
-                    cooldownNote: "Critical cooldown to disable."
-                )
-            )
-
-            PolicyToggleRow(
-                title: "Disable Guest Mode & New Browser Profiles",
-                isOn: Binding(
-                    get: { bh.disableGuestAndProfileCreation },
-                    set: { value in Task { await viewModel.submit(.setDisableGuestAndProfileCreation(value)) } }
-                ),
-                help: PolicyHelpContent(
-                    title: "Disable Guest Mode & Profiles",
-                    summary: "Prevents creating fresh profiles or using Guest sessions.",
-                    howToUse: "Included in Standard & Strict levels.",
-                    cooldownNote: "Critical cooldown to disable."
+                    title: "Strict YouTube Mode (Kids Only)",
+                    summary: "Rewrites YouTube to restrict.youtube.com, the strictest filter designed for young children.",
+                    howToUse: "Only enable for young kids. Use Normal or Moderate above for everyday viewing.",
+                    cooldownNote: "Disabling requires a cooldown."
                 )
             )
 
@@ -730,7 +790,7 @@ struct BrowserHardeningView: View {
                 help: PolicyHelpContent(
                     title: "Disable History Deletion",
                     summary: "Prevents clearing browsing history.",
-                    howToUse: "Included in Strict level.",
+                    howToUse: "Optional strict accountability lock.",
                     cooldownNote: "Standard cooldown to disable."
                 )
             )
@@ -744,22 +804,8 @@ struct BrowserHardeningView: View {
                 help: PolicyHelpContent(
                     title: "Disable Developer Tools",
                     summary: "Disables DevTools (Inspector/Console/Network) in managed browsers.",
-                    howToUse: "Included in Strict level.",
+                    howToUse: "Leave OFF if you do web development.",
                     cooldownNote: "Standard cooldown to disable."
-                )
-            )
-
-            PolicyToggleRow(
-                title: "Block Internal Browser Escape Pages (chrome://extensions, about:config)",
-                isOn: Binding(
-                    get: { bh.blockInternalBrowserEscapeRoutes },
-                    set: { value in Task { await viewModel.submit(.setBlockInternalBrowserEscapeRoutes(value)) } }
-                ),
-                help: PolicyHelpContent(
-                    title: "Block Internal Escape Pages",
-                    summary: "Blocks chrome://flags, chrome://extensions, edge://settings, and Firefox about:config.",
-                    howToUse: "Included in Standard & Strict levels.",
-                    cooldownNote: "Critical cooldown to disable."
                 )
             )
 
@@ -772,44 +818,14 @@ struct BrowserHardeningView: View {
                 help: PolicyHelpContent(
                     title: "Block Installer Downloads",
                     summary: "Blocks downloading macOS .dmg and .pkg files inside managed browsers.",
-                    howToUse: "Included in Strict level.",
+                    howToUse: "Optional strict lock to prevent downloading new apps/browsers.",
                     cooldownNote: "Critical cooldown to disable."
                 )
             )
 
             PolicyToggleRow(
-                title: "Lock SafeSearch URL Bypass Parameters (safe=off, kp=-1, adlt=off)",
-                isOn: Binding(
-                    get: { bh.lockSafeSearchURLParameters },
-                    set: { value in Task { await viewModel.submit(.setLockSafeSearchURLParameters(value)) } }
-                ),
-                help: PolicyHelpContent(
-                    title: "Lock SafeSearch Parameters",
-                    summary: "Blocks query-string flags that try to opt out of SafeSearch.",
-                    howToUse: "Included in Standard & Strict levels.",
-                    cooldownNote: "Standard cooldown to disable."
-                )
-            )
-
-            if bh.allowSafari {
-                PolicyToggleRow(
-                    title: "Block iCloud Private Relay Canary Domains",
-                    isOn: Binding(
-                        get: { bh.blockICloudPrivateRelay },
-                        set: { value in Task { await viewModel.submit(.setBlockICloudPrivateRelay(value)) } }
-                    ),
-                    help: PolicyHelpContent(
-                        title: "Block iCloud Private Relay",
-                        summary: "Sinkholes Apple Private Relay canary domains so Safari cannot tunnel DNS/traffic past CoreGuard.",
-                        howToUse: "Included in Standard & Strict levels while Safari is allowed.",
-                        cooldownNote: "Critical cooldown to disable."
-                    )
-                )
-            }
-
-            PolicyToggleRow(
                 title: "Force Direct Browser DoH",
-                subtitle: "Off by default so browsers use CoreGuard's local DNS proxy.",
+                subtitle: "Off by default so browsers use CoreGuard's local DNS proxy (required for YouTube Split-DNS).",
                 isOn: Binding(
                     get: { bh.forceBrowserDoH },
                     set: { value in Task { await viewModel.submit(.setForceBrowserDoH(value)) } }
@@ -830,8 +846,8 @@ struct BrowserHardeningView: View {
                 ),
                 help: PolicyHelpContent(
                     title: "Block Known Unmanaged Browsers",
-                    summary: "Terminates known unmanaged browsers listed below.",
-                    howToUse: "Controlled automatically by Block all other unmanaged browsers.",
+                    summary: "Automatically closes known unmanaged browsers (Tor, Arc, Opera, Vivaldi, Orion, Chromium, etc.).",
+                    howToUse: "Controlled automatically by Block all other unmanaged browsers above.",
                     cooldownNote: "Critical cooldown to disable."
                 )
             )
@@ -845,45 +861,10 @@ struct BrowserHardeningView: View {
                 help: PolicyHelpContent(
                     title: "Heuristic Browser Detection",
                     summary: "Detects newly downloaded browsers claiming http/https URL schemes.",
-                    howToUse: "Controlled automatically by Block all other unmanaged browsers.",
+                    howToUse: "Controlled automatically by Block all other unmanaged browsers above.",
                     cooldownNote: "Critical cooldown to disable."
                 )
             )
-
-            DisclosureGroup(
-                "Custom Unmanaged Browser List (\(bh.blockedBrowserNames.count))",
-                isExpanded: $showUnmanagedBrowserList
-            ) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        TextField("Add unmanaged browser process name", text: $newBrowserName)
-                            .textFieldStyle(.roundedBorder)
-                            .onSubmit(addBrowser)
-                        Button("Add Browser", action: addBrowser)
-                            .buttonStyle(.borderedProminent)
-                            .disabled(newBrowserName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        Button("Choose .app...") {
-                            chooseUnmanagedBrowserApp()
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    ForEach(bh.blockedBrowserNames.sorted(), id: \.self) { name in
-                        HStack {
-                            Text(name)
-                                .font(.caption)
-                            Spacer()
-                            Button("Allow", role: .destructive) {
-                                Task { await viewModel.submit(.removeBlockedBrowserNames([name])) }
-                            }
-                            .buttonStyle(.borderless)
-                            .controlSize(.small)
-                        }
-                    }
-                }
-                .padding(.top, 6)
-            }
-            .font(.caption.weight(.semibold))
         }
     }
 
@@ -891,10 +872,7 @@ struct BrowserHardeningView: View {
         let approvedLower = Set(viewModel.configuration.appBlocker.approvedAppIdentifiers.map { $0.lowercased() })
         let protectedLower = Set(viewModel.configuration.resourceProtection.protectedApps.map { $0.bundleIdentifier.lowercased() })
 
-        return DisclosureGroup(
-            "Installed Apps Affected by Embedded Web-Engine Rule (\(installedEmbeddedApps.count))",
-            isExpanded: $showEmbeddedAppsPreview
-        ) {
+        return ClickableDisclosureGroup(isExpanded: $showEmbeddedAppsPreview) {
             VStack(alignment: .leading, spacing: 6) {
                 if installedEmbeddedApps.isEmpty {
                     Text("No non-browser apps bundling Electron, CEF, NW.js, or Qt WebEngine were found in Applications.")
@@ -937,10 +915,11 @@ struct BrowserHardeningView: View {
                     }
                 }
             }
-            .padding(.top, 6)
             .padding(.leading, 8)
+        } label: {
+            Text("Installed Apps Affected by Embedded Web-Engine Rule (\(installedEmbeddedApps.count))")
+                .font(.caption.weight(.medium))
         }
-        .font(.caption.weight(.medium))
     }
 
     private func detailRow(title: String, detail: String) -> some View {
@@ -1002,38 +981,5 @@ struct BrowserHardeningView: View {
         let normalized = BrowserExtensionParser.parse(ext)?.normalizedRule ?? ext
         newExtension = ""
         Task { await viewModel.submit(.addForcedExtensions([normalized])) }
-    }
-
-    private func addBrowser() {
-        let name = newBrowserName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
-        newBrowserName = ""
-        Task { await viewModel.submit(.addBlockedBrowserNames([name])) }
-    }
-
-    private func chooseUnmanagedBrowserApp() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = true
-        panel.treatsFilePackagesAsDirectories = false
-        panel.title = "Choose Unmanaged Browser (.app or Executable)"
-        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
-        guard panel.runModal() == .OK else { return }
-
-        var names: [String] = []
-        for url in panel.urls {
-            if url.pathExtension.lowercased() == "app" {
-                let appName = url.deletingPathExtension().lastPathComponent
-                if !appName.isEmpty { names.append(appName) }
-                if let execName = Bundle(url: url)?.executableURL?.lastPathComponent, !execName.isEmpty {
-                    names.append(execName)
-                }
-            } else if !url.lastPathComponent.isEmpty {
-                names.append(url.lastPathComponent)
-            }
-        }
-        guard !names.isEmpty else { return }
-        Task { await viewModel.submit(.addBlockedBrowserNames(Array(Set(names)))) }
     }
 }

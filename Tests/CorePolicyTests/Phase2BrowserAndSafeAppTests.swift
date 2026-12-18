@@ -334,4 +334,48 @@ struct Phase2BrowserAndSafeAppTests {
         try cleanEngine.confirmPendingChange(id: unblockChange.id, at: unblockChange.readyAt)
         #expect(cleanEngine.configuration.browserHardening.hasAnyUnmanagedBrowserBlockActive == false)
     }
+
+    @Test("BrowserHardeningPolicy.lockBrowserProxyDirect supports legacy JSON decode, critical cooldown, and .off reset")
+    func lockBrowserProxyDirectLifecycle() throws {
+        // 1. Legacy JSON without lockBrowserProxyDirect decodes to false
+        let baseline = BrowserHardeningPolicy()
+        var json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(baseline)) as? [String: Any])
+        json.removeValue(forKey: "lockBrowserProxyDirect")
+        let decoded = try JSONDecoder().decode(BrowserHardeningPolicy.self, from: JSONSerialization.data(withJSONObject: json))
+        #expect(decoded.lockBrowserProxyDirect == false)
+
+        // 2. Enabling applies immediately and auto-sets managedBrowsersEnabled = true
+        var engine = PolicyEngine()
+        let t0 = Date(timeIntervalSince1970: 1_760_300_000)
+        let enableOutcome = try engine.submit(.setLockBrowserProxyDirect(true), at: t0)
+        guard case .appliedImmediately = enableOutcome else {
+            Issue.record("Expected immediate apply for setLockBrowserProxyDirect(true)")
+            return
+        }
+        #expect(engine.configuration.browserHardening.lockBrowserProxyDirect == true)
+        #expect(engine.configuration.browserHardening.managedBrowsersEnabled == true)
+        #expect(engine.configuration.browserHardening.hasCriticalHardeningLockActive == true)
+
+        // 3. Disabling queues a .critical cooldown
+        let disableOutcome = try engine.submit(.setLockBrowserProxyDirect(false), at: t0.addingTimeInterval(2))
+        guard case let .queuedPending(disableChange) = disableOutcome else {
+            Issue.record("Expected .critical cooldown for setLockBrowserProxyDirect(false)")
+            return
+        }
+        #expect(disableChange.tier == .critical)
+        #expect(disableChange.mutation.isBrowserHardeningRelated == true)
+        try engine.confirmPendingChange(id: disableChange.id, at: disableChange.readyAt)
+        #expect(engine.configuration.browserHardening.lockBrowserProxyDirect == false)
+
+        // 4. Turning browser protection level .off also resets lockBrowserProxyDirect
+        _ = try engine.submit(.setLockBrowserProxyDirect(true), at: disableChange.readyAt.addingTimeInterval(5))
+        let offOutcome = try engine.submit(.setBrowserProtectionLevel(.off), at: disableChange.readyAt.addingTimeInterval(10))
+        guard case let .queuedPending(offChange) = offOutcome else {
+            Issue.record("Expected .critical cooldown when turning .off with lockBrowserProxyDirect active")
+            return
+        }
+        #expect(offChange.tier == .critical)
+        try engine.confirmPendingChange(id: offChange.id, at: offChange.readyAt)
+        #expect(engine.configuration.browserHardening.lockBrowserProxyDirect == false)
+    }
 }

@@ -1405,23 +1405,28 @@ struct ViewModelAndIPCTests {
     @Test("SidebarTab grouping, display titles, PolicyActionDTO Phase 1 bundle/QUIC round-trip, and ViewModel DNS cooldown filtering")
     @MainActor
     func phase1SidebarGroupingAndViewModelDNSCooldowns() async throws {
-        // 1. Primary (8) + Advanced (4) partition SidebarTab.allCases cleanly without changing rawValues
-        #expect(SidebarTab.primaryTabs.count == 8)
-        #expect(SidebarTab.advancedTabs.count == 4)
-        let combined = Set(SidebarTab.primaryTabs + SidebarTab.advancedTabs)
-        #expect(combined == Set(SidebarTab.allCases))
+        // 1. Primary (9) + Advanced (2) partition active sidebar cleanly without changing rawValues
+        #expect(SidebarTab.primaryTabs.count == 9)
+        #expect(SidebarTab.primaryTabs.contains(.elementPicker))
+        #expect(SidebarTab.advancedTabs == [.systemProfiles, .protector])
         #expect(Set(SidebarTab.primaryTabs).isDisjoint(with: Set(SidebarTab.advancedTabs)))
         #expect(SidebarTab.cooldownShield.displayTitle == "Protection & Cooldown")
         #expect(SidebarTab.webFilter.displayTitle == "Web & Keywords")
-        #expect(SidebarTab.screenTimeLocks.isAdvancedTool == true)
+        #expect(SidebarTab.elementPicker.displayTitle == "Settings & Element Picker")
+        #expect(SidebarTab.elementPicker.isAdvancedTool == false)
+        #expect(SidebarTab.systemProfiles.isAdvancedTool == true)
+        #expect(SidebarTab.protector.isAdvancedTool == true)
         #expect(SidebarTab.dnsPresets.isAdvancedTool == false)
 
-        // 2. PolicyActionDTO round-trip for Phase 1 actions
+        // 2. PolicyActionDTO round-trip for Phase 1 + UX refinement actions
         let actions: [PolicyAction] = [
             .setDNSProtectionBundle(true),
             .setDNSProtectionBundle(false),
             .setAllowQUICCompatibilityOptOut(true),
             .setAllowQUICCompatibilityOptOut(false),
+            .setUnifiedCooldownDelay(1_800),
+            .setLockBrowserProxyDirect(true),
+            .setLockBrowserProxyDirect(false),
         ]
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()

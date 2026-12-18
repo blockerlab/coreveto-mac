@@ -656,4 +656,30 @@ struct BrowserPolicyWriterTests {
         )
         #expect(lockedQuicArgCheck != nil)
     }
+
+    @Test("BrowserPolicyWriter locks Chromium ProxyMode=direct and Firefox Proxy.Mode=none when lockBrowserProxyDirect is enabled alone")
+    func lockBrowserProxyDirectWritesBrowserPolicies() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-proxy-direct-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = EnforcementEnvironment.testing(rootURL: root)
+        var config = PolicyConfiguration.default
+        config.shields.blockVPNAndProxyAppsWhenLocked = false
+        config.browserHardening.lockBrowserProxyDirect = true
+
+        try BrowserPolicyWriter().sync(config: config, in: env, writeFirefoxIfMissingBundle: true)
+
+        let chromeData = try Data(contentsOf: env.managedPreferencesDirectory.appendingPathComponent("com.google.Chrome.plist"))
+        let chromePlist = try #require(PropertyListSerialization.propertyList(from: chromeData, format: nil) as? [String: Any])
+        #expect(chromePlist["ProxyMode"] as? String == "direct")
+
+        let ffData = try Data(contentsOf: env.firefoxPoliciesURL)
+        let ffJSON = try #require(JSONSerialization.jsonObject(with: ffData) as? [String: Any])
+        let policies = try #require(ffJSON["policies"] as? [String: Any])
+        let proxyDict = try #require(policies["Proxy"] as? [String: Any])
+        #expect(proxyDict["Mode"] as? String == "none")
+        #expect(proxyDict["Locked"] as? Bool == true)
+    }
 }

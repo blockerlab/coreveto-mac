@@ -218,6 +218,7 @@ public struct AppUpdateStatus: Codable, Equatable, Sendable {
 public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case setStandardDelay(TimeInterval)
     case setCriticalMinimumDelay(TimeInterval)
+    case setUnifiedCooldownDelay(TimeInterval)
     case setPermitDirectTightening(Bool)
     case setPasscode(newPasscode: String, currentPasscode: String?)
     case clearPasscode(currentPasscode: String?)
@@ -283,6 +284,7 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case setAllowedManagedBrowsers(Set<ManagedBrowserKind>)
     case setBlockUnapprovedExtensions(Bool)
     case setProtectForcedExtensionSettingsOnDisk(Bool)
+    case setLockBrowserProxyDirect(Bool)
     case setFocusModeEnabled(Bool)
     case addAlwaysBlockedApps([String])
     case removeAlwaysBlockedApps([String])
@@ -335,6 +337,7 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         switch action {
         case let .setStandardDelay(value): self = .setStandardDelay(value)
         case let .setCriticalMinimumDelay(value): self = .setCriticalMinimumDelay(value)
+        case let .setUnifiedCooldownDelay(value): self = .setUnifiedCooldownDelay(value)
         case let .setPermitDirectTightening(value): self = .setPermitDirectTightening(value)
         case let .setPasscode(newPasscode, currentPasscode):
             self = .setPasscode(newPasscode: newPasscode, currentPasscode: currentPasscode)
@@ -402,6 +405,7 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .setAllowedManagedBrowsers(value): self = .setAllowedManagedBrowsers(value)
         case let .setBlockUnapprovedExtensions(value): self = .setBlockUnapprovedExtensions(value)
         case let .setProtectForcedExtensionSettingsOnDisk(value): self = .setProtectForcedExtensionSettingsOnDisk(value)
+        case let .setLockBrowserProxyDirect(value): self = .setLockBrowserProxyDirect(value)
         case let .setFocusModeEnabled(value): self = .setFocusModeEnabled(value)
         case let .addAlwaysBlockedApps(value): self = .addAlwaysBlockedApps(value)
         case let .removeAlwaysBlockedApps(value): self = .removeAlwaysBlockedApps(value)
@@ -485,6 +489,7 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         switch self {
         case let .setStandardDelay(value): return .setStandardDelay(value)
         case let .setCriticalMinimumDelay(value): return .setCriticalMinimumDelay(value)
+        case let .setUnifiedCooldownDelay(value): return .setUnifiedCooldownDelay(value)
         case let .setPermitDirectTightening(value): return .setPermitDirectTightening(value)
         case let .setPasscode(newPasscode, currentPasscode):
             return .setPasscode(newPasscode: newPasscode, currentPasscode: currentPasscode)
@@ -552,6 +557,7 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .setAllowedManagedBrowsers(value): return .setAllowedManagedBrowsers(value)
         case let .setBlockUnapprovedExtensions(value): return .setBlockUnapprovedExtensions(value)
         case let .setProtectForcedExtensionSettingsOnDisk(value): return .setProtectForcedExtensionSettingsOnDisk(value)
+        case let .setLockBrowserProxyDirect(value): return .setLockBrowserProxyDirect(value)
         case let .setFocusModeEnabled(value): return .setFocusModeEnabled(value)
         case let .addAlwaysBlockedApps(value): return .addAlwaysBlockedApps(value)
         case let .removeAlwaysBlockedApps(value): return .removeAlwaysBlockedApps(value)

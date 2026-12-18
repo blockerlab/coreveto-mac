@@ -158,3 +158,90 @@ struct PolicySectionHeader: View {
         }
     }
 }
+
+/// Full-row clickable disclosure group replacing native macOS `DisclosureGroup`,
+/// whose hit target is limited to the tiny disclosure chevron.
+struct ClickableDisclosureGroup<Label: View, Content: View>: View {
+    private let externalExpanded: Binding<Bool>?
+    @State private var localExpanded: Bool = false
+    private let content: () -> Content
+    private let label: () -> Label
+
+    init(
+        isExpanded: Binding<Bool>,
+        @ViewBuilder content: @escaping () -> Content,
+        @ViewBuilder label: @escaping () -> Label
+    ) {
+        self.externalExpanded = isExpanded
+        self.content = content
+        self.label = label
+    }
+
+    init(
+        initiallyExpanded: Bool = false,
+        @ViewBuilder content: @escaping () -> Content,
+        @ViewBuilder label: @escaping () -> Label
+    ) {
+        self.externalExpanded = nil
+        self._localExpanded = State(initialValue: initiallyExpanded)
+        self.content = content
+        self.label = label
+    }
+
+    private var isExpandedBinding: Binding<Bool> {
+        externalExpanded ?? $localExpanded
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isExpandedBinding.wrappedValue.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpandedBinding.wrappedValue ? 90 : 0))
+                        .frame(width: 12, alignment: .center)
+                    label()
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpandedBinding.wrappedValue {
+                content()
+                    .padding(.top, 6)
+            }
+        }
+    }
+}
+
+extension ClickableDisclosureGroup where Label == Text {
+    init(
+        _ title: String,
+        isExpanded: Binding<Bool>,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.init(isExpanded: isExpanded, content: content) {
+            Text(title)
+                .font(.subheadline.weight(.medium))
+        }
+    }
+
+    init(
+        _ title: String,
+        initiallyExpanded: Bool = false,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.init(initiallyExpanded: initiallyExpanded, content: content) {
+            Text(title)
+                .font(.subheadline.weight(.medium))
+        }
+    }
+}

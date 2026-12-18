@@ -719,6 +719,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .setAllowedManagedBrowsers(target.browserHardening.allowedManagedBrowsers),
             .setBlockUnapprovedExtensions(target.browserHardening.blockUnapprovedExtensions),
             .setProtectForcedExtensionSettingsOnDisk(target.browserHardening.protectForcedExtensionSettingsOnDisk),
+            .setLockBrowserProxyDirect(target.browserHardening.lockBrowserProxyDirect),
             .setFocusModeEnabled(target.appBlocker.focusModeEnabled),
             .addAlwaysBlockedApps(Array(target.appBlocker.alwaysBlockedAppIdentifiers.subtracting(configuration.appBlocker.alwaysBlockedAppIdentifiers))),
             .removeAlwaysBlockedApps(Array(configuration.appBlocker.alwaysBlockedAppIdentifiers.subtracting(target.appBlocker.alwaysBlockedAppIdentifiers))),
@@ -969,6 +970,27 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 }
             }
             return .loosening(tier: .critical, mutation: .setCriticalMinimumDelay(newDelay))
+
+        case let .setUnifiedCooldownDelay(newDelay):
+            try CooldownConstants.validateDelay(newDelay)
+            if newDelay == cooldown.standardDelay && newDelay == cooldown.criticalMinimumDelay {
+                return .noOp
+            }
+            if !configuration.hasActiveRestrictions
+                || (newDelay >= cooldown.standardDelay && newDelay >= cooldown.criticalMinimumDelay)
+            {
+                let increased = newDelay > cooldown.standardDelay || newDelay > cooldown.criticalMinimumDelay
+                let verb = increased ? "Increased" : "Configured"
+                return .immediate(summary: "\(verb) cooldown delay to \(QueuedPolicyMutation.formatDuration(newDelay))") {
+                    try? $0.cooldown.setStandardDelay(newDelay)
+                    try? $0.cooldown.setCriticalMinimumDelay(newDelay)
+                    $0.cancelPendingChanges(matchingKey: "cooldown.standardDelay", at: now)
+                    $0.cancelPendingChanges(matchingKey: "cooldown.criticalMinimumDelay", at: now)
+                    $0.cancelPendingChanges(matchingKey: "cooldown.unifiedDelay", at: now)
+                }
+            }
+            let tier: DelayTier = newDelay < cooldown.criticalMinimumDelay ? .critical : .standard
+            return .loosening(tier: tier, mutation: .setUnifiedCooldownDelay(newDelay))
 
         case let .setPermitDirectTightening(allow):
             if allow == cooldown.permitDirectTightening {
@@ -1845,6 +1867,19 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 mutation: .setProtectForcedExtensionSettingsOnDisk(enabled)
             ) {
                 $0.configuration.browserHardening.protectForcedExtensionSettingsOnDisk = enabled
+            }
+
+        case let .setLockBrowserProxyDirect(locked):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.lockBrowserProxyDirect,
+                target: locked,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Locked browser proxy mode to direct (blocks proxy extensions)",
+                mutation: .setLockBrowserProxyDirect(locked)
+            ) {
+                $0.configuration.browserHardening.lockBrowserProxyDirect = locked
+                if locked { $0.configuration.browserHardening.managedBrowsersEnabled = true }
             }
 
         case let .setFocusModeEnabled(enabled):
@@ -2814,6 +2849,11 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             try? cooldown.setStandardDelay(seconds)
         case let .setCriticalMinimumDelay(seconds):
             try? cooldown.setCriticalMinimumDelay(seconds)
+        case let .setUnifiedCooldownDelay(seconds):
+            try? cooldown.setStandardDelay(seconds)
+            try? cooldown.setCriticalMinimumDelay(seconds)
+            cancelPendingChanges(matchingKey: "cooldown.standardDelay", at: now)
+            cancelPendingChanges(matchingKey: "cooldown.criticalMinimumDelay", at: now)
         case let .setPermitDirectTightening(allow):
             cooldown.setPermitDirectTightening(allow)
         case let .setPasscodeDigest(digest):
@@ -2972,6 +3012,9 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             if blocked { configuration.browserHardening.managedBrowsersEnabled = true }
         case let .setProtectForcedExtensionSettingsOnDisk(enabled):
             configuration.browserHardening.protectForcedExtensionSettingsOnDisk = enabled
+        case let .setLockBrowserProxyDirect(locked):
+            configuration.browserHardening.lockBrowserProxyDirect = locked
+            if locked { configuration.browserHardening.managedBrowsersEnabled = true }
         case let .setFocusModeEnabled(enabled):
             configuration.appBlocker.focusModeEnabled = enabled
         case let .removeAlwaysBlockedApps(apps):
@@ -3233,10 +3276,11 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.browserHardening.disableDeveloperTools = false
             configuration.browserHardening.blockInstallerDownloads = false
             configuration.browserHardening.textOnlyNoImagesMode = false
+            configuration.browserHardening.lockBrowserProxyDirect = false
             if !shouldKeepManagedBrowsersEnabledWithoutHardening {
                 configuration.browserHardening.managedBrowsersEnabled = false
             }
-            for key in standardKeys + strictKeys + ["browser.noImages"] {
+            for key in standardKeys + strictKeys + ["browser.noImages", "browser.lockProxyDirect"] {
                 cancelPendingChanges(matchingKey: key, at: now)
             }
         }

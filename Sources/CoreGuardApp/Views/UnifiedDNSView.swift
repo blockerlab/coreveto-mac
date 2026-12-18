@@ -6,11 +6,11 @@ struct UnifiedDNSView: View {
 
     @State private var selectedPreset: DNSPreset = .cleanBrowsingFamily
     @State private var pendingProviderSwitch: DNSPreset?
+    @State private var pendingTurnOff: Bool = false
     @State private var nextDNSInput: String = ""
     @State private var customName: String = "Custom DoH"
     @State private var customURL: String = "https://"
     @State private var customAddresses: String = ""
-    @State private var newAllowedDomainOrIP: String = ""
 
     @State private var showMorePresets: Bool = false
     @State private var showWhatItEnforces: Bool = false
@@ -19,6 +19,7 @@ struct UnifiedDNSView: View {
     @State private var overridePasscode: String = ""
 
     private enum DNSPreset: String, CaseIterable, Identifiable {
+        case off = "Off (System Default)"
         case cleanBrowsingFamily = "CleanBrowsing Family"
         case cloudflareFamily = "Cloudflare Family"
         case nextDNS = "NextDNS"
@@ -31,6 +32,7 @@ struct UnifiedDNSView: View {
         var id: String { rawValue }
 
         static let primaryPresets: [DNSPreset] = [
+            .off,
             .cleanBrowsingFamily,
             .cloudflareFamily,
             .nextDNS,
@@ -46,6 +48,8 @@ struct UnifiedDNSView: View {
 
         var summary: String {
             switch self {
+            case .off:
+                return "Uses your Mac's normal network DNS without CoreGuard filtering or firewall locks."
             case .cleanBrowsingFamily:
                 return "Blocks adult sites, mixed adult platforms, proxies, and enforces SafeSearch."
             case .cloudflareFamily:
@@ -73,12 +77,8 @@ struct UnifiedDNSView: View {
             case .adGuardFamily: return .adGuardFamily
             case .controlDFamily: return .controlDFamily
             case .quad9: return .quad9
-            case .nextDNS, .custom: return nil
+            case .off, .nextDNS, .custom: return nil
             }
-        }
-
-        var isBuiltInPreset: Bool {
-            defaultProvider != nil
         }
     }
 
@@ -93,14 +93,19 @@ struct UnifiedDNSView: View {
                         captivePortalBanner
                     }
 
+                    if viewModel.configuration.dns.isEmergencyLockdownActive {
+                        legacyEmergencyLockdownBanner
+                    }
+
                     activeAdvancedChipsBar(proxy: proxy)
 
                     if !viewModel.pendingDNSChanges.isEmpty {
                         inlinePendingCooldownsCard
                     }
 
-                    providerSelectionCard
-                    dnsAndVPNProtectionCard(proxy: proxy)
+                    providerSelectionCard(proxy: proxy)
+                    youtubeSplitDNSCard
+                    vpnProtectionCard
                     advancedAndCompatibilityCard
                 }
                 .padding()
@@ -110,6 +115,9 @@ struct UnifiedDNSView: View {
             syncFromProvider()
         }
         .onChange(of: viewModel.configuration.dns.provider) { _, _ in
+            syncFromProvider()
+        }
+        .onChange(of: viewModel.configuration.dns.enforcementEnabled) { _, _ in
             syncFromProvider()
         }
         .sheet(item: $overrideTarget) { change in
@@ -169,26 +177,43 @@ struct UnifiedDNSView: View {
         }
     }
 
+    private var legacyEmergencyLockdownBanner: some View {
+        let modeName = viewModel.configuration.dns.firewallMode.displayName
+        return GroupBox {
+            HStack(spacing: 12) {
+                Image(systemName: "flame.fill")
+                    .font(.title3)
+                    .foregroundStyle(.red)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Legacy Emergency Lockdown Active (\(modeName))")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.red)
+                    Text("This older lockdown mode blocks general internet traffic. Switch back to normal DNS filtering to restore normal browsing while staying protected.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Turn Off Lockdown") {
+                    Task { await viewModel.submit(.setFirewallMode(.strictAntiBypass)) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
     @ViewBuilder
     private func activeAdvancedChipsBar(proxy: ScrollViewProxy) -> some View {
         let dns = viewModel.configuration.dns
-        let showChips = dns.isEmergencyLockdownActive
-            || dns.allowQUICCompatibilityOptOut
+        let showChips = dns.allowQUICCompatibilityOptOut
             || viewModel.configuration.browserHardening.forceBrowserDoH
             || !dns.captivePortalBypassAllowed
 
         if showChips {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    if dns.isEmergencyLockdownActive {
-                        advancedJumpChip(
-                            title: "Emergency Lockdown: \(dns.firewallMode.displayName)",
-                            systemImage: "flame.fill",
-                            tint: .red
-                        ) {
-                            jumpToAdvanced(anchor: "emergency-lockdown-anchor", proxy: proxy)
-                        }
-                    }
                     if dns.allowQUICCompatibilityOptOut {
                         advancedJumpChip(
                             title: "QUIC / HTTP3 Allowed",
@@ -329,10 +354,14 @@ struct UnifiedDNSView: View {
         }
     }
 
-    // MARK: - Card 1: Filtering DNS Provider
+    // MARK: - Card 1: Filtering DNS Provider (One-Click Enforce)
 
-    private var providerSelectionCard: some View {
-        GroupBox {
+    private func providerSelectionCard(proxy: ScrollViewProxy) -> some View {
+        let dns = viewModel.configuration.dns
+        let activeBadgeText = dns.enforcementEnabled ? dns.provider.displayName : "Off (System Default)"
+        let activeBadgeColor: Color = dns.enforcementEnabled ? .green : .secondary
+
+        return GroupBox {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 8) {
                     PolicySectionHeader(
@@ -340,37 +369,58 @@ struct UnifiedDNSView: View {
                         systemImage: "server.rack",
                         help: PolicyHelpContent(
                             title: "Filtering DNS Provider",
-                            summary: "Choose which encrypted DNS service filters websites, adult content, and malware across your entire Mac.",
-                            howToUse: "Pick a provider before turning DNS Filtering on for 1-click setup. CleanBrowsing Family is recommended for most users.",
-                            cooldownNote: "Switching DNS providers while DNS Filtering is already active requires a Critical cooldown."
+                            summary: "Clicking any DNS provider immediately activates system-wide encrypted DNS filtering and all anti-bypass firewall locks in one step.",
+                            howToUse: "Choose CleanBrowsing Family for balanced family filtering, Cloudflare Family for lighter adult/malware filtering, or pick Off (System Default) to disable DNS filtering.",
+                            cooldownNote: "Switching DNS providers or turning DNS Filtering off while active requires a cooldown."
                         )
                     )
                     Spacer()
-                    Text(viewModel.configuration.dns.provider.displayName)
+                    Text(activeBadgeText)
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(
-                            (viewModel.configuration.dns.enforcementEnabled ? Color.green : Color.secondary).opacity(0.14),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(viewModel.configuration.dns.enforcementEnabled ? .green : .secondary)
+                        .background(activeBadgeColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(activeBadgeColor)
                 }
 
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 10)], spacing: 10) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], spacing: 10) {
                     ForEach(DNSPreset.primaryPresets) { preset in
                         presetCard(preset)
                     }
                 }
 
-                if let pendingSwitch = pendingProviderSwitch,
-                   let targetProvider = pendingSwitch.defaultProvider,
-                   targetProvider != viewModel.configuration.dns.provider
+                if pendingTurnOff && dns.hasActiveRestrictions {
+                    HStack(spacing: 10) {
+                        Image(systemName: "clock.badge.exclamationmark")
+                            .foregroundStyle(.orange)
+                        Text("Turning off DNS Filtering & Firewall requires a critical cooldown.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Cancel") {
+                            pendingTurnOff = false
+                            syncFromProvider()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Button("Request Turn Off") {
+                            pendingTurnOff = false
+                            Task { await viewModel.submit(.setDNSProtectionBundle(false)) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                } else if let pendingSwitch = pendingProviderSwitch,
+                          let targetProvider = pendingSwitch.defaultProvider,
+                          targetProvider != dns.provider
                 {
                     HStack(spacing: 10) {
                         Image(systemName: "clock.badge.exclamationmark")
                             .foregroundStyle(.orange)
-                        Text("Switching from \(viewModel.configuration.dns.provider.displayName) to \(pendingSwitch.rawValue) requires a critical cooldown.")
+                        Text("Switching from \(dns.provider.displayName) to \(pendingSwitch.rawValue) requires a critical cooldown.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -397,15 +447,47 @@ struct UnifiedDNSView: View {
                     customDoHEditor
                 }
 
-                DisclosureGroup("More Filtering Presets", isExpanded: $showMorePresets) {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 10)], spacing: 10) {
+                if dns.hasActiveRestrictions && !dns.isFullAntiBypassActive {
+                    partialProtectionBanner(dns: dns, proxy: proxy)
+                }
+
+                ClickableDisclosureGroup("More Filtering Presets", isExpanded: $showMorePresets) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], spacing: 10) {
                         ForEach(DNSPreset.secondaryPresets) { preset in
                             presetCard(preset)
                         }
                     }
-                    .padding(.top, 8)
+                    .padding(.top, 2)
                 }
-                .font(.subheadline.weight(.medium))
+
+                ClickableDisclosureGroup(isExpanded: $showWhatItEnforces) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        enforcementDetailRow(
+                            title: "System-wide encrypted DNS",
+                            detail: "Runs a local filtering DNS proxy on 127.0.0.1:53 and ::1:53 forwarding directly to your provider's DoH IPs over TLS."
+                        )
+                        enforcementDetailRow(
+                            title: "Direct DNS port block",
+                            detail: "pf firewall blocks outbound TCP/UDP port 53, DNS-over-TLS (853), and DNS-over-QUIC (784, 8853) to all other servers."
+                        )
+                        enforcementDetailRow(
+                            title: "Encrypted DoH bypass block",
+                            detail: "pf firewall blocks TCP/UDP port 443 to known unfiltered DoH resolver IPs (<coreguard_doh_bypass_ips>) and scopes active provider DoH to CoreGuard."
+                        )
+                        enforcementDetailRow(
+                            title: "QUIC / HTTP3 & ECH block",
+                            detail: "pf blocks UDP port 443, browsers enforce QuicAllowed=false / network.http.http3.enable=false & EncryptedClientHelloEnabled=false, and HTTPS/SVCB DNS records are stripped."
+                        )
+                        enforcementDetailRow(
+                            title: "Managed browser DNS lock",
+                            detail: "Sets Chromium BuiltInDnsClientEnabled=false and routes browsers through CoreGuard's local filtering proxy."
+                        )
+                    }
+                } label: {
+                    Text("What selecting a DNS provider enforces")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(.vertical, 4)
         }
@@ -429,9 +511,14 @@ struct UnifiedDNSView: View {
                             Task { await viewModel.submit(.setDNSProvider(provider)) }
                         }
                     }
-                Button(viewModel.configuration.dns.enforcementEnabled ? "Request Switch" : "Save NextDNS") {
+                Button(viewModel.configuration.dns.enforcementEnabled ? "Request Switch" : "Save & Enforce NextDNS") {
                     if let provider = candidateProvider {
-                        Task { await viewModel.submit(.setDNSProvider(provider)) }
+                        Task {
+                            await viewModel.submit(.setDNSProvider(provider))
+                            if !viewModel.configuration.dns.enforcementEnabled {
+                                await viewModel.submit(.setDNSProtectionBundle(true))
+                            }
+                        }
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -475,8 +562,13 @@ struct UnifiedDNSView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button(viewModel.configuration.dns.enforcementEnabled ? "Request Switch" : "Save Custom DNS") {
-                    Task { await viewModel.submit(.setDNSProvider(candidate)) }
+                Button(viewModel.configuration.dns.enforcementEnabled ? "Request Switch" : "Save & Enforce Custom DNS") {
+                    Task {
+                        await viewModel.submit(.setDNSProvider(candidate))
+                        if !viewModel.configuration.dns.enforcementEnabled {
+                            await viewModel.submit(.setDNSProtectionBundle(true))
+                        }
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!isChanged)
@@ -486,92 +578,113 @@ struct UnifiedDNSView: View {
         .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    // MARK: - Card 2: DNS & VPN Protection
+    // MARK: - Card 2: YouTube Filtering (Split-DNS)
 
-    private func dnsAndVPNProtectionCard(proxy: ScrollViewProxy) -> some View {
+    private var youtubeSplitDNSCard: some View {
+        let bh = viewModel.configuration.browserHardening
         let dns = viewModel.configuration.dns
+        let splitDNSActive = dns.enforcementEnabled
+            && bh.youtubeMode == .unrestricted
+            && SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(dns.provider)
+            && !bh.forceBrowserDoH
 
         return GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
-                PolicySectionHeader(
-                    "DNS & VPN Protection",
-                    systemImage: "network.badge.shield.half.filled",
-                    help: PolicyHelpContent(
-                        title: "DNS & VPN Protection",
-                        summary: "Routes all Mac DNS traffic through your chosen filtering DNS and automatically blocks common app, browser, and VPN bypass tricks.",
-                        howToUse: "Turn on Enforce DNS Filtering and Block Third-Party VPN & Proxy Apps for complete protection.",
-                        cooldownNote: "Turning protection off or loosening firewall shields requires a Critical cooldown."
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    PolicySectionHeader(
+                        "YouTube Filtering (Split-DNS)",
+                        systemImage: "play.rectangle.on.rectangle",
+                        help: PolicyHelpContent(
+                            title: "YouTube Filtering & Split-DNS",
+                            summary: "Family DNS providers like CleanBrowsing Family, AdGuard Family, and Control D Family force YouTube Restricted Mode (which hides comments and many normal videos). Keeping this on Normal / Unrestricted routes YouTube domains through a safe family-filtered resolver that preserves normal YouTube.",
+                            howToUse: "Choose Normal / Unrestricted for everyday YouTube with comments enabled, or Moderate to filter mature videos.",
+                            cooldownNote: "Loosening from Moderate or Strict back to Normal requires a cooldown."
+                        )
                     )
-                )
-
-                PolicyToggleRow(
-                    title: "Enforce DNS Filtering",
-                    subtitle: "Routes all traffic through your filtering DNS and automatically blocks common bypass tricks.",
-                    isOn: Binding(
-                        get: { viewModel.configuration.dns.hasActiveRestrictions },
-                        set: { value in
-                            Task { await viewModel.submit(.setDNSProtectionBundle(value)) }
-                        }
-                    ),
-                    help: PolicyHelpContent(
-                        title: "Enforce DNS Filtering",
-                        summary: "Single master switch that activates CoreGuard's encrypted DNS proxy plus full anti-bypass firewall and browser locks.",
-                        howToUse: "Keep this ON. Turning it OFF queues a single Critical cooldown to disable DNS filtering and firewall locks.",
-                        cooldownNote: "Turning OFF requires a Critical cooldown (including any active Emergency Lockdown)."
-                    )
-                )
-
-                if dns.hasActiveRestrictions && !dns.isFullAntiBypassActive {
-                    partialProtectionBanner(dns: dns, proxy: proxy)
-                }
-
-                DisclosureGroup("What this enforces", isExpanded: $showWhatItEnforces) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        enforcementDetailRow(
-                            title: "System-wide encrypted DNS",
-                            detail: "Runs a local filtering DNS proxy on 127.0.0.1:53 and ::1:53 forwarding directly to your provider's DoH IPs over TLS."
-                        )
-                        enforcementDetailRow(
-                            title: "Direct DNS port block",
-                            detail: "pf firewall blocks outbound TCP/UDP port 53, DNS-over-TLS (853), and DNS-over-QUIC (784, 8853) to all other servers."
-                        )
-                        enforcementDetailRow(
-                            title: "Encrypted DoH bypass block",
-                            detail: "pf firewall blocks TCP/UDP port 443 to known unfiltered DoH resolver IPs (<coreguard_doh_bypass_ips>) and scopes active provider DoH to CoreGuard."
-                        )
-                        enforcementDetailRow(
-                            title: "QUIC / HTTP3 & ECH block",
-                            detail: "pf blocks UDP port 443, browsers enforce QuicAllowed=false / network.http.http3.enable=false & EncryptedClientHelloEnabled=false, and HTTPS/SVCB DNS records are stripped."
-                        )
-                        enforcementDetailRow(
-                            title: "Managed browser DNS lock",
-                            detail: "Sets Chromium BuiltInDnsClientEnabled=false and routes browsers through CoreGuard's local filtering proxy."
-                        )
+                    Spacer()
+                    if splitDNSActive {
+                        Text("Split-DNS Active")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.green)
                     }
-                    .padding(.top, 6)
                 }
-                .font(.caption.weight(.medium))
-                .padding(.leading, 20)
 
-                Divider()
+                Text("Keep normal YouTube videos and comments working even while using a family-filtering DNS provider.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
-                PolicyToggleRow(
-                    title: "Block Third-Party VPN & Proxy Apps",
-                    subtitle: "Stops third-party VPN apps and tunnel ports from bypassing your DNS filter.",
-                    isOn: Binding(
-                        get: { viewModel.configuration.shields.blockVPNAndProxyAppsWhenLocked },
-                        set: { value in
-                            Task { await viewModel.submit(.setBlockVPNAndProxyApps(value)) }
+                if bh.youtubeMode == .strict {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Legacy Strict Mode (Kids Only) is currently active.")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Switch to Normal") {
+                            Task { await viewModel.submit(.setYouTubeMode(.unrestricted)) }
                         }
-                    ),
-                    help: PolicyHelpContent(
-                        title: "Block Third-Party VPN & Proxy Apps",
-                        summary: "Prevents VPN apps and proxy tunnels from routing around CoreGuard's DNS and domain filters.",
-                        howToUse: "Recommended whenever DNS Filtering is ON.",
-                        cooldownNote: "Terminates VPN/proxy apps, blocks pf ports 500/1194/1701/1723/4500/51820, and sets ProxyMode=direct in managed browsers. Disabling requires a Critical cooldown."
-                    )
-                )
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Button("Switch to Moderate") {
+                            Task { await viewModel.submit(.setYouTubeMode(.moderate)) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                } else {
+                    Picker("YouTube Filtering", selection: Binding(
+                        get: { bh.youtubeMode },
+                        set: { mode in
+                            Task { await viewModel.submit(.setYouTubeMode(mode)) }
+                        }
+                    )) {
+                        Text("Normal / Unrestricted").tag(YouTubeRestrictionMode.unrestricted)
+                        Text("Moderate (Filter Mature Videos)").tag(YouTubeRestrictionMode.moderate)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+
+                if bh.forceBrowserDoH && bh.youtubeMode == .unrestricted && SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(dns.provider) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Direct Browser DoH is ON in Advanced — turn it off so YouTube Split-DNS can apply.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
             }
+            .padding(.vertical, 4)
+        }
+    }
+
+    // MARK: - Card 3: VPN & Proxy Blocking
+
+    private var vpnProtectionCard: some View {
+        GroupBox {
+            PolicyToggleRow(
+                title: "Block Third-Party VPN & Proxy Apps",
+                subtitle: "Stops third-party VPN apps and tunnel ports from bypassing your DNS filter.",
+                isOn: Binding(
+                    get: { viewModel.configuration.shields.blockVPNAndProxyAppsWhenLocked },
+                    set: { value in
+                        Task { await viewModel.submit(.setBlockVPNAndProxyApps(value)) }
+                    }
+                ),
+                help: PolicyHelpContent(
+                    title: "Block Third-Party VPN & Proxy Apps",
+                    summary: "Prevents VPN apps and proxy tunnels from routing around CoreGuard's DNS and domain filters.",
+                    howToUse: "Recommended whenever DNS Filtering is ON.",
+                    cooldownNote: "Terminates VPN/proxy apps, blocks pf ports 500/1194/1701/1723/4500/51820, and sets ProxyMode=direct in managed browsers. Disabling requires a Critical cooldown."
+                )
+            )
             .padding(.vertical, 4)
         }
     }
@@ -635,11 +748,11 @@ struct UnifiedDNSView: View {
         }
     }
 
-    // MARK: - Card 3: Advanced & Compatibility
+    // MARK: - Card 4: Advanced & Compatibility
 
     private var advancedAndCompatibilityCard: some View {
         GroupBox {
-            DisclosureGroup("Advanced & Compatibility", isExpanded: $showAdvancedSection) {
+            ClickableDisclosureGroup(isExpanded: $showAdvancedSection) {
                 VStack(alignment: .leading, spacing: 14) {
                     // 1. Compatibility
                     VStack(alignment: .leading, spacing: 10) {
@@ -725,7 +838,7 @@ struct UnifiedDNSView: View {
 
                         PolicyToggleRow(
                             title: "Force Direct Browser DoH",
-                            subtitle: "Off by default so browsers use CoreGuard's local 127.0.0.1:53 proxy (needed for custom blocks & Allowlist-Only).",
+                            subtitle: "Off by default so browsers use CoreGuard's local 127.0.0.1:53 proxy (needed for custom blocks & YouTube Split-DNS).",
                             isOn: Binding(
                                 get: { viewModel.configuration.browserHardening.forceBrowserDoH },
                                 set: { value in
@@ -734,93 +847,18 @@ struct UnifiedDNSView: View {
                             ),
                             help: PolicyHelpContent(
                                 title: "Force Direct Browser DoH",
-                                summary: "When OFF (default), managed browsers set DnsOverHttpsMode=off and send DNS through CoreGuard's local DoH proxy so custom blocked domains, SafeSearch rewrites, and Allowlist-Only dynamic IPs work.",
+                                summary: "When OFF (default), managed browsers set DnsOverHttpsMode=off and send DNS through CoreGuard's local DoH proxy so custom blocked domains, SafeSearch rewrites, and YouTube Split-DNS work.",
                                 howToUse: "Only turn ON if you intentionally want browsers to speak DoH directly to your DNS provider instead of CoreGuard's local proxy.",
                                 cooldownNote: "Disabling after enabling requires a Critical cooldown."
                             )
                         )
                     }
-
-                    Divider()
-
-                    // 3. Emergency Internet Lockdown
-                    VStack(alignment: .leading, spacing: 10) {
-                        PolicySectionHeader(
-                            "Emergency Internet Lockdown",
-                            systemImage: "flame.fill",
-                            help: PolicyHelpContent(
-                                title: "Emergency Internet Lockdown",
-                                summary: "Restricts outbound internet beyond normal DNS filtering: Allowlist-Only blocks every website except your list, and Internet Blackout cuts all web traffic.",
-                                howToUse: "Only enable when you intentionally want strict lock-down mode. Turning it off requires a Critical cooldown.",
-                                cooldownNote: "Adding allowed domains while Allowlist-Only is active also requires a Critical cooldown."
-                            )
-                        )
-                        .id("emergency-lockdown-anchor")
-
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: 10)], spacing: 10) {
-                            firewallModeCard(.strictAntiBypass, titleOverride: "Normal Anti-Bypass")
-                            firewallModeCard(.allowlistOnly)
-                            firewallModeCard(.internetBlackout)
-                        }
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Allowed Domains & Resolver IPs (\(viewModel.configuration.dns.allowedDomains.count))")
-                                .font(.caption.weight(.semibold))
-                            HStack {
-                                TextField("Allowed domain or IP (e.g. canvas.instructure.com)", text: $newAllowedDomainOrIP)
-                                    .textFieldStyle(.roundedBorder)
-                                    .onSubmit(addAllowedEntry)
-                                Button("Allow", action: addAllowedEntry)
-                                    .buttonStyle(.borderedProminent)
-                                    .disabled(newAllowedDomainOrIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            }
-                            if viewModel.configuration.dns.allowedDomains.isEmpty {
-                                Text("No allowlist entries yet. Add domains or IPs here before turning on Allowlist-Only.")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                ForEach(viewModel.configuration.dns.allowedDomains.sorted(), id: \.self) { entry in
-                                    HStack {
-                                        Text(entry)
-                                            .font(.system(.caption, design: .monospaced))
-                                        Spacer()
-                                        Button("Remove", role: .destructive) {
-                                            Task { await viewModel.submit(.removeAllowedDomains([entry])) }
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .controlSize(.small)
-                                    }
-                                    .padding(.vertical, 2)
-                                }
-                            }
-                        }
-
-                        HStack {
-                            Text("Need scheduled daily Internet Blackout curfews?")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Open Focus & Schedules →") {
-                                viewModel.selectedTab = .focusSchedules
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-
-                    Divider()
-
-                    // 4. Optional Safari / System DoH Profile
-                    SystemProfileStatusCard(
-                        viewModel: viewModel,
-                        kind: .dns,
-                        title: "System & Safari Encrypted DoH Profile",
-                        subtitle: "Optional macOS .mobileconfig profile locking Safari native DoH in System Settings."
-                    )
                 }
-                .padding(.top, 10)
+                .padding(.top, 4)
+            } label: {
+                Text("Advanced & Compatibility")
+                    .font(.subheadline.weight(.semibold))
             }
-            .font(.subheadline.weight(.semibold))
             .padding(.vertical, 2)
         }
     }
@@ -829,9 +867,10 @@ struct UnifiedDNSView: View {
 
     private func presetCard(_ preset: DNSPreset) -> some View {
         let isActive = isPresetCurrentlySaved(preset)
-        let isPendingSelection = pendingProviderSwitch == preset
+        let isPendingSelection = (preset == .off && pendingTurnOff) || pendingProviderSwitch == preset
         let isSelectedEditor = selectedPreset == preset && (preset == .nextDNS || preset == .custom)
         let highlighted = isActive || isPendingSelection || isSelectedEditor
+        let activeColor: Color = preset == .off ? .secondary : .green
 
         return Button {
             handlePresetTap(preset)
@@ -839,7 +878,7 @@ struct UnifiedDNSView: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
                     Image(systemName: isActive ? "checkmark.circle.fill" : (isSelectedEditor || isPendingSelection ? "largecircle.fill.circle" : "circle"))
-                        .foregroundStyle(isActive ? .green : (highlighted ? Color.accentColor : .secondary))
+                        .foregroundStyle(isActive ? activeColor : (highlighted ? Color.accentColor : .secondary))
                     Text(preset.rawValue)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
@@ -849,8 +888,8 @@ struct UnifiedDNSView: View {
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.16), in: Capsule())
-                            .foregroundStyle(.green)
+                            .background(activeColor.opacity(0.16), in: Capsule())
+                            .foregroundStyle(activeColor)
                     }
                 }
                 Text(preset.summary)
@@ -862,14 +901,14 @@ struct UnifiedDNSView: View {
             .padding(10)
             .background(
                 isActive
-                    ? Color.green.opacity(0.08)
+                    ? activeColor.opacity(0.08)
                     : (highlighted ? Color.accentColor.opacity(0.09) : Color.secondary.opacity(0.05)),
                 in: RoundedRectangle(cornerRadius: 8)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
                     .stroke(
-                        isActive ? Color.green.opacity(0.45) : (highlighted ? Color.accentColor.opacity(0.55) : Color.clear),
+                        isActive ? activeColor.opacity(0.45) : (highlighted ? Color.accentColor.opacity(0.55) : Color.clear),
                         lineWidth: 1.5
                     )
             )
@@ -877,79 +916,32 @@ struct UnifiedDNSView: View {
         .buttonStyle(.plain)
     }
 
-    private func firewallModeCard(_ mode: FirewallMode, titleOverride: String? = nil) -> some View {
-        let isActive = viewModel.configuration.dns.firewallMode == mode
-            && (mode != .strictAntiBypass || viewModel.configuration.dns.hasActiveRestrictions)
-        let isEmergency = mode == .allowlistOnly || mode == .internetBlackout
-
-        return Button {
-            activateFirewallMode(mode)
-        } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Image(systemName: isActive ? "largecircle.fill.circle" : "circle")
-                        .foregroundStyle(isActive ? (isEmergency ? .red : .accentColor) : .secondary)
-                    Text(titleOverride ?? mode.displayName)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if isActive {
-                        Text("Active")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background((isEmergency ? Color.red : Color.green).opacity(0.16), in: Capsule())
-                            .foregroundStyle(isEmergency ? .red : .green)
-                    }
-                }
-                Text(mode.summary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
-            .background(
-                isActive
-                    ? (isEmergency ? Color.red : Color.accentColor).opacity(0.10)
-                    : Color.secondary.opacity(0.05),
-                in: RoundedRectangle(cornerRadius: 8)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(isActive ? (isEmergency ? Color.red.opacity(0.5) : Color.accentColor) : Color.clear, lineWidth: 1.5)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
     private func handlePresetTap(_ preset: DNSPreset) {
         selectedPreset = preset
-        if let targetProvider = preset.defaultProvider {
-            if targetProvider == viewModel.configuration.dns.provider {
-                pendingProviderSwitch = nil
-                return
+        if preset == .off {
+            pendingProviderSwitch = nil
+            if viewModel.configuration.dns.hasActiveRestrictions {
+                pendingTurnOff = true
+            } else {
+                pendingTurnOff = false
             }
+            return
+        }
+        pendingTurnOff = false
+        if let targetProvider = preset.defaultProvider {
             if !viewModel.configuration.dns.enforcementEnabled {
                 pendingProviderSwitch = nil
-                Task { await viewModel.submit(.setDNSProvider(targetProvider)) }
+                Task {
+                    await viewModel.submit(.setDNSProvider(targetProvider))
+                    await viewModel.submit(.setDNSProtectionBundle(true))
+                }
+            } else if targetProvider == viewModel.configuration.dns.provider {
+                pendingProviderSwitch = nil
             } else {
                 pendingProviderSwitch = preset
             }
         } else {
             pendingProviderSwitch = nil
-        }
-    }
-
-    private func activateFirewallMode(_ mode: FirewallMode) {
-        Task {
-            if (mode == .allowlistOnly || mode == .internetBlackout)
-                && !viewModel.configuration.dns.enforcementEnabled
-            {
-                await viewModel.submit(.setDNSEnforcement(true))
-                await viewModel.submit(.setPFPortBlock(true))
-            }
-            await viewModel.submit(.setFirewallMode(mode))
         }
     }
 
@@ -960,15 +952,13 @@ struct UnifiedDNSView: View {
         Task { await viewModel.overridePendingChange(change.id, passcode: code) }
     }
 
-    private func addAllowedEntry() {
-        let trimmed = newAllowedDomainOrIP.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        newAllowedDomainOrIP = ""
-        Task { await viewModel.submit(.addAllowedDomains([trimmed])) }
-    }
-
     private func isPresetCurrentlySaved(_ preset: DNSPreset) -> Bool {
-        let current = viewModel.configuration.dns.provider
+        let dns = viewModel.configuration.dns
+        if preset == .off {
+            return !dns.enforcementEnabled
+        }
+        guard dns.enforcementEnabled else { return false }
+        let current = dns.provider
         if let defaultProvider = preset.defaultProvider {
             return current == defaultProvider
         }
@@ -994,6 +984,12 @@ struct UnifiedDNSView: View {
     }
 
     private func syncFromProvider() {
+        if !viewModel.configuration.dns.enforcementEnabled {
+            selectedPreset = .off
+            pendingProviderSwitch = nil
+            pendingTurnOff = false
+            return
+        }
         let provider = viewModel.configuration.dns.provider
         switch provider {
         case .cleanBrowsingFamily:
@@ -1024,5 +1020,6 @@ struct UnifiedDNSView: View {
             }
         }
         pendingProviderSwitch = nil
+        pendingTurnOff = false
     }
 }

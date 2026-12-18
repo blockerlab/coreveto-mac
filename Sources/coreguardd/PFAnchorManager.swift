@@ -118,7 +118,8 @@ public struct PFAnchorManager: Sendable {
         scheduleActiveBlackout: Bool = false,
         dohBypassTableFilePath: String? = nil,
         scopeActiveDoHToSystemResolver: Bool = false,
-        blockVPNTunnelPorts: Bool = false
+        blockVPNTunnelPorts: Bool = false,
+        youtubeOverrideDNSIPs: [String] = []
     ) throws -> String {
         let cleaned = dnsPolicy.provider.serverAddresses.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         guard !cleaned.isEmpty else {
@@ -143,6 +144,16 @@ public struct PFAnchorManager: Sendable {
 
         let antiBypassActive = dnsPolicy.blockQUICAndDoHBypassIPs || dnsPolicy.firewallMode != .standard
         if antiBypassActive {
+            let allowYouTubeOverride = !dnsPolicy.isEmergencyLockdownActive && !scheduleActiveBlackout
+            if allowYouTubeOverride {
+                let validOverrideIPs = Array(
+                    Set(youtubeOverrideDNSIPs.compactMap { Self.canonicalIPAddress($0) })
+                ).sorted()
+                if !validOverrideIPs.isEmpty {
+                    lines.append("table <coreguard_yt_override_dns> persist { \(validOverrideIPs.joined(separator: ", ")) }")
+                    lines.append("pass out quick proto tcp from any to <coreguard_yt_override_dns> port 443 user root")
+                }
+            }
             let allowedCanonical = Set(cleaned.compactMap { Self.canonicalIPAddress($0) })
             if let tablePath = dohBypassTableFilePath,
                !tablePath.isEmpty,
@@ -232,6 +243,7 @@ public struct PFAnchorManager: Sendable {
         lockImmutable: Bool = false,
         scopeActiveDoHToSystemResolver: Bool = false,
         blockVPNTunnelPorts: Bool = false,
+        youtubeOverrideDNSIPs: [String] = [],
         skipReloadIfUnchangedAndEnabled: Bool = false,
         in env: EnforcementEnvironment
     ) throws -> Bool {
@@ -271,7 +283,8 @@ public struct PFAnchorManager: Sendable {
                 scheduleActiveBlackout: scheduleActiveBlackout,
                 dohBypassTableFilePath: resolvedTablePath,
                 scopeActiveDoHToSystemResolver: scopeActiveDoHToSystemResolver,
-                blockVPNTunnelPorts: blockVPNTunnelPorts
+                blockVPNTunnelPorts: blockVPNTunnelPorts,
+                youtubeOverrideDNSIPs: youtubeOverrideDNSIPs
             )
             let anchorDir = env.pfAnchorURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: anchorDir, withIntermediateDirectories: true)

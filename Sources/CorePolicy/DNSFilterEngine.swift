@@ -73,8 +73,12 @@ public enum SafeSearchDNSCatalog {
     }
 
     /// When YouTube is explicitly set to `.unrestricted`, family-filtering providers that force YouTube
-    /// Restricted Mode upstream route YouTube queries to their matching non-YouTube-restricted endpoint,
-    /// while non-forcing providers (Cloudflare Family, AdGuard Family, Quad9, CustomDoH) are respected.
+    /// Restricted Mode upstream route YouTube queries to a non-YouTube-restricted family endpoint,
+    /// while non-forcing providers (Cloudflare Family, CleanBrowsing Adult, Quad9, CustomDoH) are respected.
+    public static func forcesUpstreamYouTubeRestriction(_ provider: DNSProvider) -> Bool {
+        unrestrictedYouTubeUpstreamOverride(for: provider) != nil
+    }
+
     public static func unrestrictedYouTubeUpstreamOverride(
         for provider: DNSProvider
     ) -> (url: String, addresses: [String])? {
@@ -84,7 +88,10 @@ public enum SafeSearchDNSCatalog {
             return (adult.serverURL, adult.serverAddresses)
         case .controlDFamily:
             return ("https://freedns.controld.com/p2", provider.serverAddresses)
-        case .cleanBrowsingAdult, .cloudflareFamily, .adGuardFamily, .quad9, .customDoH:
+        case .adGuardFamily:
+            let cf = DNSProvider.cloudflareFamily
+            return (cf.serverURL, cf.serverAddresses)
+        case .cleanBrowsingAdult, .cloudflareFamily, .quad9, .customDoH:
             return nil
         }
     }

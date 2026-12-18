@@ -158,9 +158,10 @@ public struct BrowserPolicyWriter: Sendable {
         lockImmutable: Bool = false
     ) throws {
         let managed = config.browserHardening.managedBrowsersEnabled
+        let lockProxyDirect = config.shields.blockVPNAndProxyAppsWhenLocked || config.browserHardening.lockBrowserProxyDirect
         let structuralDNSOrProxyActive = config.dns.enforcementEnabled
             || config.dns.blockQUICAndDoHBypassIPs
-            || config.shields.blockVPNAndProxyAppsWhenLocked
+            || lockProxyDirect
         let shouldEnforceChromium = managed || structuralDNSOrProxyActive
         let shouldEnforceFirefox = managed || structuralDNSOrProxyActive
 
@@ -280,8 +281,9 @@ public struct BrowserPolicyWriter: Sendable {
             if config.dns.enforcementEnabled {
                 policy["BuiltInDnsClientEnabled"] = false
             }
-            if managed || config.dns.enforcementEnabled || config.shields.blockVPNAndProxyAppsWhenLocked {
-                policy["ProxyMode"] = config.shields.blockVPNAndProxyAppsWhenLocked ? "direct" : "system"
+            let lockProxyDirect = config.shields.blockVPNAndProxyAppsWhenLocked || config.browserHardening.lockBrowserProxyDirect
+            if managed || config.dns.enforcementEnabled || lockProxyDirect {
+                policy["ProxyMode"] = lockProxyDirect ? "direct" : "system"
             }
             if config.browserHardening.forceBrowserDoH && config.dns.enforcementEnabled {
                 policy["DnsOverHttpsMode"] = "secure"
@@ -517,10 +519,11 @@ public struct BrowserPolicyWriter: Sendable {
         var policies: [String: Any] = [:]
         var preferences: [String: Any] = [:]
         let managed = config.browserHardening.managedBrowsersEnabled
+        let lockProxyDirect = config.shields.blockVPNAndProxyAppsWhenLocked || config.browserHardening.lockBrowserProxyDirect
 
-        if managed || config.dns.enforcementEnabled || config.shields.blockVPNAndProxyAppsWhenLocked {
+        if managed || config.dns.enforcementEnabled || lockProxyDirect {
             policies["Proxy"] = [
-                "Mode": config.shields.blockVPNAndProxyAppsWhenLocked ? "none" : "system",
+                "Mode": lockProxyDirect ? "none" : "system",
                 "Locked": true,
             ]
         }

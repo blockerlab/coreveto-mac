@@ -752,4 +752,82 @@ struct PFAndNetworkEnforcementTests {
         let scheduledBlackoutRules = try manager.generateAnchorRules(dnsPolicy: strictPolicy, scheduleActiveBlackout: true)
         #expect(scheduledBlackoutRules.contains("block return out quick proto udp from any to any port 443"))
     }
+
+    @Test("PFAnchorManager emits youtube override pass rule strictly before doh_bypass and omits it during lockdown/blackout")
+    func youtubeSplitDNSOverrideOrderingAndLockdownSafety() throws {
+        let manager = PFAnchorManager(runner: MockCommandRunner())
+        let cbPolicy = DNSPolicy(
+            enforcementEnabled: true,
+            provider: .cleanBrowsingFamily,
+            pfPortBlockEnabled: true,
+            firewallMode: .strictAntiBypass,
+            blockQUICAndDoHBypassIPs: true
+        )
+        let cbOverrideIPs = try #require(SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: .cleanBrowsingFamily)?.addresses)
+
+        // 1. Inline fallback table mode: youtube override table & root-only pass rule precede <coreguard_doh_bypass>
+        let inlineRules = try manager.generateAnchorRules(
+            dnsPolicy: cbPolicy,
+            scheduleActiveBlackout: false,
+            youtubeOverrideDNSIPs: cbOverrideIPs
+        )
+        let ytTableIdx = try #require(inlineRules.range(of: "table <coreguard_yt_override_dns> persist")?.lowerBound)
+        let ytPassRule = "pass out quick proto tcp from any to <coreguard_yt_override_dns> port 443 user root"
+        let ytPassIdx = try #require(inlineRules.range(of: ytPassRule)?.lowerBound)
+        let dohBlockIdx = try #require(inlineRules.range(of: "table <coreguard_doh_bypass> persist")?.lowerBound)
+        #expect(ytTableIdx < ytPassIdx)
+        #expect(ytPassIdx < dohBlockIdx)
+        #expect(inlineRules.contains("185.228.168.10"))
+
+        // 2. Dynamic file-table mode (AdGuard Family -> Cloudflare Family override): also precedes <coreguard_doh_bypass_ips>
+        let agPolicy = DNSPolicy(
+            enforcementEnabled: true,
+            provider: .adGuardFamily,
+            pfPortBlockEnabled: true,
+            firewallMode: .strictAntiBypass,
+            blockQUICAndDoHBypassIPs: true
+        )
+        let agOverrideIPs = try #require(SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: .adGuardFamily)?.addresses)
+        let fileTableRules = try manager.generateAnchorRules(
+            dnsPolicy: agPolicy,
+            scheduleActiveBlackout: false,
+            dohBypassTableFilePath: "/tmp/cg-test-doh-bypass.txt",
+            youtubeOverrideDNSIPs: agOverrideIPs
+        )
+        let agPassIdx = try #require(fileTableRules.range(of: ytPassRule)?.lowerBound)
+        let agDohIdx = try #require(fileTableRules.range(of: "table <coreguard_doh_bypass_ips> persist file")?.lowerBound)
+        #expect(agPassIdx < agDohIdx)
+        #expect(fileTableRules.contains("1.1.1.3"))
+
+        // 3. Omitted during allowlistOnly, internetBlackout, and scheduleActiveBlackout
+        let allowlistPolicy = DNSPolicy(
+            enforcementEnabled: true,
+            provider: .cleanBrowsingFamily,
+            pfPortBlockEnabled: true,
+            firewallMode: .allowlistOnly,
+            blockQUICAndDoHBypassIPs: true
+        )
+        #expect(!(try manager.generateAnchorRules(dnsPolicy: allowlistPolicy, youtubeOverrideDNSIPs: cbOverrideIPs)).contains("coreguard_yt_override_dns"))
+
+        let blackoutPolicy = DNSPolicy(
+            enforcementEnabled: true,
+            provider: .cleanBrowsingFamily,
+            pfPortBlockEnabled: true,
+            firewallMode: .internetBlackout,
+            blockQUICAndDoHBypassIPs: true
+        )
+        #expect(!(try manager.generateAnchorRules(dnsPolicy: blackoutPolicy, youtubeOverrideDNSIPs: cbOverrideIPs)).contains("coreguard_yt_override_dns"))
+        #expect(!(try manager.generateAnchorRules(dnsPolicy: cbPolicy, scheduleActiveBlackout: true, youtubeOverrideDNSIPs: cbOverrideIPs)).contains("coreguard_yt_override_dns"))
+
+        // 4. Validate PF syntax via pfctl -n -f when available
+        let pfctlPath = "/sbin/pfctl"
+        if FileManager.default.isExecutableFile(atPath: pfctlPath) {
+            let tmpRuleFile = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cg-yt-pf-\(UUID().uuidString.prefix(8)).conf")
+            try Data((inlineRules + "\n").utf8).write(to: tmpRuleFile, options: [.atomic])
+            defer { try? FileManager.default.removeItem(at: tmpRuleFile) }
+            let result = try ProcessCommandRunner().run(executable: pfctlPath, arguments: ["-n", "-f", tmpRuleFile.path])
+            #expect(result.exitCode == 0, "pfctl syntax check failed: \(result.stderr)")
+        }
+    }
 }

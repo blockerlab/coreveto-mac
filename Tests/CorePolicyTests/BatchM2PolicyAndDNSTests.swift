@@ -114,9 +114,18 @@ struct BatchM2PolicyAndDNSTests {
         // 6. Unrestricted YouTube provider override respects non-forcing providers and switches forcing providers.
         let cbOverride = SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: .cleanBrowsingFamily)
         #expect(cbOverride?.url.contains("adult-filter") == true)
+        #expect(SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(.cleanBrowsingFamily) == true)
         let cdOverride = SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: .controlDFamily)
         #expect(cdOverride?.url.contains("/p2") == true)
+        #expect(SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(.controlDFamily) == true)
+        let agOverride = SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: .adGuardFamily)
+        #expect(agOverride?.url == DNSProvider.cloudflareFamily.serverURL)
+        #expect(agOverride?.addresses == DNSProvider.cloudflareFamily.serverAddresses)
+        #expect(SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(.adGuardFamily) == true)
         #expect(SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: .cloudflareFamily) == nil)
+        #expect(SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(.cloudflareFamily) == false)
+        #expect(SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(.cleanBrowsingAdult) == false)
+        #expect(SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(.quad9) == false)
     }
 
     @Test("BootHealthCircuitBreakerState and AppUpdateStatus preserve backward-compatible decoding and clean lifecycle")
@@ -261,5 +270,61 @@ struct BatchM2PolicyAndDNSTests {
         #expect(engine.configuration.dns.hasActiveRestrictions == false)
         #expect(engine.configuration.dns.firewallMode == .standard)
         #expect(engine.configuration.dns.allowQUICCompatibilityOptOut == false)
+    }
+
+    @Test("setUnifiedCooldownDelay applies immediately when unrestricted or raising, and queues asymmetrically when lowering")
+    func unifiedCooldownDelayAsymmetricRules() throws {
+        let t0 = Date(timeIntervalSince1970: 1_760_200_000)
+        var engine = PolicyEngine()
+
+        // 1. With no active restrictions, setting unified delay applies immediately (both lower & raise)
+        let initialSet = try engine.submit(.setUnifiedCooldownDelay(1_800), at: t0)
+        guard case .appliedImmediately = initialSet else {
+            Issue.record("Expected immediate apply with no active restrictions")
+            return
+        }
+        #expect(engine.cooldown.standardDelay == 1_800)
+        #expect(engine.cooldown.criticalMinimumDelay == 1_800)
+
+        // 2. Enable a restriction; raising >= both delays still applies immediately
+        _ = try engine.submit(.setSafeSearchEnforced(true), at: t0.addingTimeInterval(1))
+        let raiseOutcome = try engine.submit(.setUnifiedCooldownDelay(7_200), at: t0.addingTimeInterval(2))
+        guard case .appliedImmediately = raiseOutcome else {
+            Issue.record("Expected immediate apply when raising unified delay")
+            return
+        }
+        #expect(engine.cooldown.standardDelay == 7_200)
+        #expect(engine.cooldown.criticalMinimumDelay == 7_200)
+
+        // 3. Lowering below criticalMinimumDelay while restricted queues at .critical
+        let lowerCritical = try engine.submit(.setUnifiedCooldownDelay(1_200), at: t0.addingTimeInterval(3))
+        guard case let .queuedPending(criticalChange) = lowerCritical else {
+            Issue.record("Expected .critical queued change when lowering below criticalMinimumDelay")
+            return
+        }
+        #expect(criticalChange.tier == .critical)
+        #expect(criticalChange.mutation == .setUnifiedCooldownDelay(1_200))
+        try engine.confirmPendingChange(id: criticalChange.id, at: criticalChange.readyAt)
+        #expect(engine.cooldown.standardDelay == 1_200)
+        #expect(engine.cooldown.criticalMinimumDelay == 1_200)
+
+        // 4. Lowering only standardDelay (criticalMinimumDelay <= newDelay < standardDelay) queues at .standard
+        let raiseStdOnly = try engine.submit(.setStandardDelay(3_600), at: criticalChange.readyAt.addingTimeInterval(5))
+        guard case .appliedImmediately = raiseStdOnly else {
+            Issue.record("Expected immediate standardDelay raise")
+            return
+        }
+        #expect(engine.cooldown.standardDelay == 3_600)
+        #expect(engine.cooldown.criticalMinimumDelay == 1_200)
+
+        let lowerStdOnly = try engine.submit(.setUnifiedCooldownDelay(1_800), at: criticalChange.readyAt.addingTimeInterval(10))
+        guard case let .queuedPending(stdChange) = lowerStdOnly else {
+            Issue.record("Expected .standard queued change when lowering only standardDelay")
+            return
+        }
+        #expect(stdChange.tier == .standard)
+        try engine.confirmPendingChange(id: stdChange.id, at: stdChange.readyAt)
+        #expect(engine.cooldown.standardDelay == 1_800)
+        #expect(engine.cooldown.criticalMinimumDelay == 1_800)
     }
 }

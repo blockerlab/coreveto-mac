@@ -1140,6 +1140,7 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
     public var allowedManagedBrowsers: Set<ManagedBrowserKind>
     public var blockUnapprovedExtensions: Bool
     public var protectForcedExtensionSettingsOnDisk: Bool
+    public var lockBrowserProxyDirect: Bool
 
     public var allowedManagedBrowserBundleIdentifiers: Set<String> {
         Set(allowedManagedBrowsers.flatMap(\.bundleIdentifiers))
@@ -1179,6 +1180,7 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
             || disableDeveloperTools
             || blockInstallerDownloads
             || textOnlyNoImagesMode
+            || lockBrowserProxyDirect
     }
 
     public var hasCriticalHardeningLockActive: Bool {
@@ -1189,6 +1191,7 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
             || blockInternalBrowserEscapeRoutes
             || blockICloudPrivateRelay
             || blockInstallerDownloads
+            || lockBrowserProxyDirect
     }
 
     public var effectiveProtectionLevel: BrowserProtectionLevel? {
@@ -1238,7 +1241,8 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
         blockICloudPrivateRelay: Bool = false,
         allowedManagedBrowsers: Set<ManagedBrowserKind> = Set(ManagedBrowserKind.allCases),
         blockUnapprovedExtensions: Bool = false,
-        protectForcedExtensionSettingsOnDisk: Bool = false
+        protectForcedExtensionSettingsOnDisk: Bool = false,
+        lockBrowserProxyDirect: Bool = false
     ) {
         self.managedBrowsersEnabled = managedBrowsersEnabled
         self.disableIncognito = disableIncognito
@@ -1263,6 +1267,7 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
         self.allowedManagedBrowsers = allowedManagedBrowsers
         self.blockUnapprovedExtensions = blockUnapprovedExtensions
         self.protectForcedExtensionSettingsOnDisk = protectForcedExtensionSettingsOnDisk
+        self.lockBrowserProxyDirect = lockBrowserProxyDirect
     }
 
     public init(from decoder: Decoder) throws {
@@ -1292,6 +1297,7 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
         self.allowedManagedBrowsers = try c.decodeIfPresent(Set<ManagedBrowserKind>.self, forKey: .allowedManagedBrowsers) ?? Set(ManagedBrowserKind.allCases)
         self.blockUnapprovedExtensions = try c.decodeIfPresent(Bool.self, forKey: .blockUnapprovedExtensions) ?? false
         self.protectForcedExtensionSettingsOnDisk = try c.decodeIfPresent(Bool.self, forKey: .protectForcedExtensionSettingsOnDisk) ?? false
+        self.lockBrowserProxyDirect = try c.decodeIfPresent(Bool.self, forKey: .lockBrowserProxyDirect) ?? false
     }
 
     public var hasAnyManagedBrowserRule: Bool {
@@ -1307,6 +1313,7 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
             || blockInternalBrowserEscapeRoutes
             || blockInstallerDownloads
             || youtubeMode != .unrestricted
+            || lockBrowserProxyDirect
     }
 
     public var hasActiveRestrictions: Bool {
@@ -1330,6 +1337,7 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
             || allowedManagedBrowsers.count < ManagedBrowserKind.allCases.count
             || blockUnapprovedExtensions
             || protectForcedExtensionSettingsOnDisk
+            || lockBrowserProxyDirect
     }
 }
 

@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ScreenTimeLocksView: View {
     @Bindable var viewModel: CoreGuardViewModel
+    var embedded: Bool = false
 
     @State private var expandedContentPrivacy: Bool = true
     @State private var expandedUsageSchedules: Bool = true
@@ -21,17 +22,29 @@ struct ScreenTimeLocksView: View {
     ]
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+        if embedded {
+            contentStack
+        } else {
+            ScrollView {
+                contentStack
+                    .padding()
+            }
+        }
+    }
+
+    private var contentStack: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if !embedded {
                 Text("Screen Time & System Locks")
                     .font(.title2.bold())
+            }
 
-                masterShieldCard
-                screenTimeGuardCard
-                systemSettingsTreeCard
+            masterShieldCard
+            screenTimeGuardCard
+            systemSettingsTreeCard
+            if !embedded {
                 elementPickerShortcutCard
             }
-            .padding()
         }
     }
 
@@ -354,7 +367,7 @@ struct ScreenTimeLocksView: View {
                     )
                 )
 
-                DisclosureGroup(isExpanded: $expandedRecommendedSettings) {
+                ClickableDisclosureGroup(isExpanded: $expandedRecommendedSettings) {
                     VStack(alignment: .leading, spacing: 8) {
                         presetSwitchList(ids: ["set time and date automatically"])
                         Text("Recommended: Keeps network time sync locked ON while allowing you to open and browse Date & Time normally.")
@@ -380,7 +393,7 @@ struct ScreenTimeLocksView: View {
 
                 Divider()
 
-                DisclosureGroup(isExpanded: $expandedSettingsSecurity) {
+                ClickableDisclosureGroup(isExpanded: $expandedSettingsSecurity) {
                     VStack(alignment: .leading, spacing: 8) {
                         presetSwitchList(ids: ["firewall", "filevault"])
                         Divider()
@@ -406,7 +419,7 @@ struct ScreenTimeLocksView: View {
 
                 Divider()
 
-                DisclosureGroup(isExpanded: $expandedSettingsSharing) {
+                ClickableDisclosureGroup(isExpanded: $expandedSettingsSharing) {
                     VStack(alignment: .leading, spacing: 8) {
                         presetSwitchList(ids: ["remote login", "screen sharing", "file sharing", "internet sharing"])
                     }
@@ -466,7 +479,7 @@ struct ScreenTimeLocksView: View {
             }
             return viewModel.configuration.shields.blockedSettingsItems.contains(item.encodedRule)
         }.count
-        DisclosureGroup(isExpanded: isExpanded) {
+        ClickableDisclosureGroup(isExpanded: isExpanded) {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(items) { item in
                     screenTimePresetRow(item)

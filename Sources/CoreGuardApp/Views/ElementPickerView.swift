@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ElementPickerView: View {
     @Bindable var viewModel: CoreGuardViewModel
+    var embedded: Bool = false
 
     @State private var targetInput: String = ""
     @State private var lockedValueInput: String = ""
@@ -13,22 +14,34 @@ struct ElementPickerView: View {
     @State private var hoverCaptureTask: Task<Void, Never>?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("Element Picker")
-                    .font(.title2.bold())
-
-                statusStripCard
-                liveElementLockerCard
-                customRulesCard
+        Group {
+            if embedded {
+                contentStack
+            } else {
+                ScrollView {
+                    contentStack
+                        .padding()
+                }
             }
-            .padding()
         }
         .onDisappear {
             hoverCaptureTask?.cancel()
             hoverCaptureTask = nil
             isCapturingHover = false
             hoverCaptureCountdown = 0
+        }
+    }
+
+    private var contentStack: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if !embedded {
+                Text("Element Picker")
+                    .font(.title2.bold())
+            }
+
+            statusStripCard
+            liveElementLockerCard
+            customRulesCard
         }
     }
 
@@ -53,8 +66,13 @@ struct ElementPickerView: View {
                         .tint(.orange)
                         .controlSize(.small)
 
-                        Button("Open Screen Time & Settings") {
-                            viewModel.selectedTab = .screenTimeLocks
+                        Button("Open 1-Click Presets") {
+                            if embedded {
+                                viewModel.settingsLockerSubTab = .presets
+                            } else {
+                                viewModel.settingsLockerSubTab = .presets
+                                viewModel.selectedTab = .elementPicker
+                            }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)

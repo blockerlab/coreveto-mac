@@ -8,6 +8,7 @@ public enum PolicyAction: Equatable, Sendable {
     // Cooldown configuration
     case setStandardDelay(TimeInterval)
     case setCriticalMinimumDelay(TimeInterval)
+    case setUnifiedCooldownDelay(TimeInterval)
     case setPermitDirectTightening(Bool)
 
     // Emergency SHA-256 passcode management
@@ -83,6 +84,7 @@ public enum PolicyAction: Equatable, Sendable {
     case setAllowedManagedBrowsers(Set<ManagedBrowserKind>)
     case setBlockUnapprovedExtensions(Bool)
     case setProtectForcedExtensionSettingsOnDisk(Bool)
+    case setLockBrowserProxyDirect(Bool)
 
     // App Blocker, Timed Lock, New-App Guard, Daily Schedule & Daily Allowances
     case setFocusModeEnabled(Bool)
@@ -142,6 +144,7 @@ public enum PolicyAction: Equatable, Sendable {
 public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setStandardDelay(TimeInterval)
     case setCriticalMinimumDelay(TimeInterval)
+    case setUnifiedCooldownDelay(TimeInterval)
     case setPermitDirectTightening(Bool)
     case setPasscodeDigest(PasscodeDigest)
     case clearPasscodeDigest
@@ -204,6 +207,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setAllowedManagedBrowsers(Set<ManagedBrowserKind>)
     case setBlockUnapprovedExtensions(Bool)
     case setProtectForcedExtensionSettingsOnDisk(Bool)
+    case setLockBrowserProxyDirect(Bool)
 
     case setFocusModeEnabled(Bool)
     case removeAlwaysBlockedApps([String])
@@ -246,6 +250,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "cooldown.standardDelay"
         case .setCriticalMinimumDelay:
             return "cooldown.criticalMinimumDelay"
+        case .setUnifiedCooldownDelay:
+            return "cooldown.unifiedDelay"
         case .setPermitDirectTightening:
             return "cooldown.permitDirectTightening"
         case .setPasscodeDigest:
@@ -360,6 +366,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "browser.blockUnapprovedExtensions"
         case .setProtectForcedExtensionSettingsOnDisk:
             return "browser.protectExtensionSettingsOnDisk"
+        case .setLockBrowserProxyDirect:
+            return "browser.lockProxyDirect"
         case .setFocusModeEnabled:
             return "app.focusMode"
         case let .removeAlwaysBlockedApps(apps):
@@ -434,6 +442,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Lower standard cooldown delay to \(Self.formatDuration(seconds))"
         case let .setCriticalMinimumDelay(seconds):
             return "Lower critical shield minimum delay to \(Self.formatDuration(seconds))"
+        case let .setUnifiedCooldownDelay(seconds):
+            return "Lower cooldown delay to \(Self.formatDuration(seconds))"
         case let .setPermitDirectTightening(allow):
             return allow ? "Permit immediate tightening changes without cooldown" : "Require cooldown before tightening protections"
         case .setPasscodeDigest:
@@ -569,6 +579,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return blocked ? "Block unapproved browser extensions" : "Allow non-forced browser extensions"
         case let .setProtectForcedExtensionSettingsOnDisk(enabled):
             return enabled ? "Protect forced browser extension settings on disk" : "Unlock forced browser extension settings on disk"
+        case let .setLockBrowserProxyDirect(locked):
+            return locked ? "Lock browser proxy mode to direct (block proxy extensions)" : "Allow custom browser proxy settings"
         case let .setFocusModeEnabled(enabled):
             return enabled ? "Enable Focus Mode" : "Disable Focus Mode"
         case let .removeAlwaysBlockedApps(apps):
@@ -717,7 +729,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
              .setBlockICloudPrivateRelay,
              .setAllowedManagedBrowsers,
              .setBlockUnapprovedExtensions,
-             .setProtectForcedExtensionSettingsOnDisk:
+             .setProtectForcedExtensionSettingsOnDisk,
+             .setLockBrowserProxyDirect:
             return true
         case let .deferredTighten(actionDTO, _, _):
             switch actionDTO.policyAction {
@@ -746,7 +759,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
                  .setBlockICloudPrivateRelay,
                  .setAllowedManagedBrowsers,
                  .setBlockUnapprovedExtensions,
-                 .setProtectForcedExtensionSettingsOnDisk:
+                 .setProtectForcedExtensionSettingsOnDisk,
+                 .setLockBrowserProxyDirect:
                 return true
             default:
                 return false
@@ -832,7 +846,7 @@ public extension PolicyAction {
     /// Delay-raising, disabling direct tightening, passcode configuration, and allowance breaks remain immediate.
     var canDeferWhenDirectTighteningDisabled: Bool {
         switch self {
-        case .setStandardDelay, .setCriticalMinimumDelay, .setPermitDirectTightening,
+        case .setStandardDelay, .setCriticalMinimumDelay, .setUnifiedCooldownDelay, .setPermitDirectTightening,
              .setPasscode, .clearPasscode,
              .startAllowanceBreak, .endAllowanceBreakEarly,
              .requestProfileRemovalPasscode, .requestUninstall,
@@ -857,6 +871,7 @@ public extension PolicyAction {
              .setAllowSafari, .setBlockEmbeddedWebViewApps, .setBlockICloudPrivateRelay,
              .setAllowedManagedBrowsers, .setBlockUnapprovedExtensions,
              .setProtectForcedExtensionSettingsOnDisk,
+             .setLockBrowserProxyDirect,
              .setTamperProtectionTier,
              .setDaemonProtectionEnabled, .setSystemTimeAndAuthProtectionEnabled,
              .setCLISelfProtectionLevel,

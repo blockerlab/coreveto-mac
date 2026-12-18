@@ -248,7 +248,7 @@ struct WebFilterView: View {
                         }
                     }
 
-                    DisclosureGroup("What this enforces", isExpanded: $showSafeSearchDetails) {
+                    ClickableDisclosureGroup("What this enforces", isExpanded: $showSafeSearchDetails) {
                         VStack(alignment: .leading, spacing: 5) {
                             detailRow(
                                 title: "SafeSearch enforcement",
@@ -920,7 +920,7 @@ struct WebFilterView: View {
                         )
                     )
 
-                    DisclosureGroup("View Auto-Trusted Apple Apps (\(WebFilterPolicy.autoTrustedSafeAppleAppCatalog.count))") {
+                    ClickableDisclosureGroup("View Auto-Trusted Apple Apps (\(WebFilterPolicy.autoTrustedSafeAppleAppCatalog.count))") {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 6)], alignment: .leading, spacing: 6) {
                             ForEach(WebFilterPolicy.autoTrustedSafeAppleAppCatalog) { app in
                                 HStack(spacing: 4) {
@@ -1041,7 +1041,7 @@ struct WebFilterView: View {
                         }
                     }
 
-                    DisclosureGroup("Rule Priority Hierarchy", isExpanded: $showPriorityHierarchy) {
+                    ClickableDisclosureGroup("Rule Priority Hierarchy", isExpanded: $showPriorityHierarchy) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("1. Explicit Element Locks & Self-Protection — highest priority; always enforced even inside safe or unblocked apps.")
                                 .font(.caption2)

@@ -422,7 +422,7 @@ struct DashboardView: View {
 
             StatusCard(
                 title: "Browsers",
-                value: bh.effectiveProtectionLevel?.displayTitle ?? "Custom Locks",
+                value: browserCardValue(bh),
                 subtitle: browserSubtitle,
                 isActive: bh.hasActiveRestrictions
             ) {
@@ -441,12 +441,45 @@ struct DashboardView: View {
             StatusCard(
                 title: "Protection & Cooldown",
                 value: shields.effectiveTamperProtectionTier?.displayTitle ?? "Custom Tamper",
-                subtitle: "\(CoreGuardFormatters.formatDelay(viewModel.cooldown.standardDelay)) / \(CoreGuardFormatters.formatDelay(viewModel.cooldown.effectiveDelay(for: .critical))) cooldown",
+                subtitle: cooldownSummarySubtitle,
                 isActive: shields.hasAnyTamperShieldActive
             ) {
                 viewModel.selectedTab = .cooldownShield
             }
         }
+    }
+
+    private var cooldownSummarySubtitle: String {
+        let std = viewModel.cooldown.standardDelay
+        let crit = viewModel.cooldown.effectiveDelay(for: .critical)
+        if std == crit {
+            return "\(CoreGuardFormatters.formatDelay(std)) cooldown"
+        }
+        return "\(CoreGuardFormatters.formatDelay(std)) / \(CoreGuardFormatters.formatDelay(crit)) cooldown"
+    }
+
+    private func browserCardValue(_ bh: BrowserHardeningPolicy) -> String {
+        if let level = bh.effectiveProtectionLevel, level == .off && !bh.lockBrowserProxyDirect {
+            return "Off"
+        }
+        let checks: [Bool] = [
+            bh.disableIncognito,
+            bh.disableGuestAndProfileCreation,
+            bh.lockBrowserProxyDirect,
+            bh.blockUnapprovedExtensions,
+            bh.blockInternalBrowserEscapeRoutes,
+            bh.lockSafeSearchURLParameters,
+            bh.blockICloudPrivateRelay,
+            bh.protectForcedExtensionSettingsOnDisk,
+            bh.disableHistoryDeletion,
+            bh.disableDeveloperTools,
+            bh.blockInstallerDownloads,
+        ]
+        let count = checks.filter { $0 }.count
+        if count == 0 {
+            return bh.hasActiveRestrictions ? "Managed" : "Off"
+        }
+        return "\(count) lock\(count == 1 ? "" : "s") active"
     }
 
     // MARK: - Activity & Stats Card
@@ -533,7 +566,7 @@ struct DashboardView: View {
 
     private var backupsCard: some View {
         GroupBox {
-            DisclosureGroup(isExpanded: $showBackupsSection) {
+            ClickableDisclosureGroup(isExpanded: $showBackupsSection) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         Button("Save to iCloud Drive...") {

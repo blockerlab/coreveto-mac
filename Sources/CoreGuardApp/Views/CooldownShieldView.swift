@@ -4,6 +4,7 @@ import SwiftUI
 struct CooldownShieldView: View {
     @Bindable var viewModel: CoreGuardViewModel
 
+    @State private var unifiedMinutes: Int = 15
     @State private var standardMinutes: Int = 15
     @State private var criticalMinutes: Int = 240
     @State private var newPasscode: String = ""
@@ -29,6 +30,7 @@ struct CooldownShieldView: View {
         ("0m", 0),
         ("5m", 5),
         ("15m", 15),
+        ("30m", 30),
         ("1h", 60),
         ("4h", 240),
         ("12h", 720),
@@ -45,7 +47,7 @@ struct CooldownShieldView: View {
 
                     activeAdvancedChipsBar(proxy: proxy)
                     pendingSection
-                    cooldownDurationCard
+                    cooldownDurationCard(proxy: proxy)
                     commitmentAndPasscodeCard
                     tamperProtectionTierCard(proxy: proxy)
                     advancedTamperCard
@@ -190,45 +192,54 @@ struct CooldownShieldView: View {
         }
     }
 
-    // MARK: - Block 1: Cooldown Duration
+    // MARK: - Block 1: Cooldown Delay
 
-    private var cooldownDurationCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 14) {
+    private func cooldownDurationCard(proxy: ScrollViewProxy) -> some View {
+        let hasSplitFloor = viewModel.cooldown.criticalMinimumDelay > viewModel.cooldown.standardDelay
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
                 PolicySectionHeader(
-                    "Cooldown Duration (0m – 48h)",
+                    "Cooldown Delay (0m – 48h)",
                     systemImage: "hourglass.circle",
                     help: PolicyHelpContent(
-                        title: "Cooldown Delays",
-                        summary: "Makes turning protections OFF require waiting out a delay plus confirming inside a 30-minute window.",
-                        howToUse: "Set Standard Delay for everyday filter tweaks and Critical Floor for core shields, DNS, browsers, tamper locks, and uninstall.",
-                        cooldownNote: "Raising delays applies immediately; lowering delays waits out the current delay."
+                        title: "Cooldown Delay",
+                        summary: "Makes turning any protection OFF or uninstalling CoreGuard wait out a delay plus confirm inside a 30-minute window.",
+                        howToUse: "Recommended: 15–30 minutes (under 1 hour) for everyday devices so you stay protected without getting locked out when troubleshooting.",
+                        cooldownNote: "Raising your delay applies immediately; lowering it waits out the current delay."
                     )
                 )
 
-                delaySelectorRow(
-                    title: "Standard Tier Delay:",
-                    minutes: $standardMinutes,
-                    actionTitle: standardButtonTitle,
-                    currentConfiguredSeconds: viewModel.cooldown.standardDelay
-                ) { newDelay in
-                    Task { await viewModel.submit(.setStandardDelay(newDelay)) }
-                }
-
-                Divider()
-
-                delaySelectorRow(
-                    title: "Critical Shield Floor:",
-                    minutes: $criticalMinutes,
-                    actionTitle: criticalButtonTitle,
-                    currentConfiguredSeconds: viewModel.cooldown.criticalMinimumDelay
-                ) { newFloor in
-                    Task { await viewModel.submit(.setCriticalMinimumDelay(newFloor)) }
-                }
-
-                Text("Effective Critical Shield Delay: \(CoreGuardFormatters.formatDelay(TimeInterval(max(standardMinutes * 60, criticalMinutes * 60)))) (minimum of Critical Floor and Standard Delay).")
+                Text("Recommended: 15–30 minutes (under 1 hour) so you stay protected from impulse changes without getting locked out during troubleshooting.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                delaySelectorRow(
+                    title: "Delay before turning protections off:",
+                    minutes: $unifiedMinutes,
+                    actionTitle: unifiedButtonTitle,
+                    currentConfiguredSeconds: hasSplitFloor ? -1 : viewModel.cooldown.standardDelay
+                ) { newDelay in
+                    Task { await viewModel.submit(.setUnifiedCooldownDelay(newDelay)) }
+                }
+
+                if hasSplitFloor {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Separate critical floor active: \(CoreGuardFormatters.formatDelay(viewModel.cooldown.standardDelay)) standard / \(CoreGuardFormatters.formatDelay(viewModel.cooldown.criticalMinimumDelay)) critical.")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Manage in Advanced") {
+                            jumpToAdvanced(anchor: "cooldown-split-floor", proxy: proxy)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                }
             }
             .padding(.vertical, 4)
         }
@@ -420,7 +431,7 @@ struct CooldownShieldView: View {
                     activeStandardUserQuickStrip(shields: shields)
                 }
 
-                DisclosureGroup("What this enforces", isExpanded: $showTamperDetails) {
+                ClickableDisclosureGroup(isExpanded: $showTamperDetails) {
                     VStack(alignment: .leading, spacing: 5) {
                         detailRow(
                             title: "Standard tier",
@@ -431,9 +442,11 @@ struct CooldownShieldView: View {
                             detail: "Raises CLI self-protection to Strict (restricts sudo shell escapes, scripting runtimes, and broad file utilities) and terminates Terminal, iTerm2, Warp, Alacritty, Kitty, and Activity Monitor while shielded (blockTerminalAndActivityMonitorWhenLocked)."
                         )
                     }
-                    .padding(.top, 6)
+                } label: {
+                    Text("What this enforces")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
                 }
-                .font(.caption.weight(.medium))
             }
             .padding(.vertical, 4)
         }
@@ -533,7 +546,7 @@ struct CooldownShieldView: View {
 
     private var advancedTamperCard: some View {
         GroupBox {
-            DisclosureGroup("Advanced & Individual Tamper Controls", isExpanded: $showAdvancedTamper) {
+            ClickableDisclosureGroup(isExpanded: $showAdvancedTamper) {
                 VStack(alignment: .leading, spacing: 14) {
                     individualTamperSwitchesSection
                     Divider()
@@ -541,9 +554,11 @@ struct CooldownShieldView: View {
                     Divider()
                     cooldownBehaviorAndLinksSection
                 }
-                .padding(.top, 10)
+                .padding(.top, 4)
+            } label: {
+                Text("Advanced & Individual Tamper Controls")
+                    .font(.subheadline.weight(.semibold))
             }
-            .font(.subheadline.weight(.semibold))
             .padding(.vertical, 2)
         }
     }
@@ -744,6 +759,35 @@ struct CooldownShieldView: View {
                 )
             )
 
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Separate Minimum Delay for Critical Shields & Uninstall (Optional)")
+                    .font(.subheadline.weight(.semibold))
+                    .id("cooldown-split-floor")
+                Text("By default, both everyday filters and critical shields share the single Cooldown Delay above. Use these only if you want a longer wait specifically for critical shields and uninstall.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                delaySelectorRow(
+                    title: "Standard Tier Delay:",
+                    minutes: $standardMinutes,
+                    actionTitle: standardButtonTitle,
+                    currentConfiguredSeconds: viewModel.cooldown.standardDelay
+                ) { newDelay in
+                    Task { await viewModel.submit(.setStandardDelay(newDelay)) }
+                }
+
+                delaySelectorRow(
+                    title: "Critical Shield Floor:",
+                    minutes: $criticalMinutes,
+                    actionTitle: criticalButtonTitle,
+                    currentConfiguredSeconds: viewModel.cooldown.criticalMinimumDelay
+                ) { newFloor in
+                    Task { await viewModel.submit(.setCriticalMinimumDelay(newFloor)) }
+                }
+            }
+
+            Divider()
+
             HStack(spacing: 10) {
                 Button("Configure VPN & Firewall →") {
                     viewModel.selectedTab = .dnsPresets
@@ -751,8 +795,9 @@ struct CooldownShieldView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Button("Configure Screen Time & Settings →") {
-                    viewModel.selectedTab = .screenTimeLocks
+                Button("Configure Settings & Element Picker →") {
+                    viewModel.settingsLockerSubTab = .presets
+                    viewModel.selectedTab = .elementPicker
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -939,6 +984,18 @@ struct CooldownShieldView: View {
         }
     }
 
+    private var unifiedButtonTitle: String {
+        let proposed = TimeInterval(unifiedMinutes * 60)
+        let currentMax = max(viewModel.cooldown.standardDelay, viewModel.cooldown.criticalMinimumDelay)
+        if proposed == viewModel.cooldown.standardDelay && proposed == viewModel.cooldown.criticalMinimumDelay {
+            return "Unchanged"
+        }
+        if proposed >= currentMax {
+            return "Apply Delay"
+        }
+        return "Queue Lowering"
+    }
+
     private var standardButtonTitle: String {
         let proposed = TimeInterval(standardMinutes * 60)
         if proposed > viewModel.cooldown.standardDelay {
@@ -966,7 +1023,10 @@ struct CooldownShieldView: View {
     }
 
     private func syncDelayDrafts() {
-        standardMinutes = max(0, min(2880, Int(round(viewModel.cooldown.standardDelay / 60))))
-        criticalMinutes = max(0, min(2880, Int(round(viewModel.cooldown.criticalMinimumDelay / 60))))
+        let stdMins = max(0, min(2880, Int(round(viewModel.cooldown.standardDelay / 60))))
+        let critMins = max(0, min(2880, Int(round(viewModel.cooldown.criticalMinimumDelay / 60))))
+        standardMinutes = stdMins
+        criticalMinutes = critMins
+        unifiedMinutes = max(stdMins, critMins)
     }
 }

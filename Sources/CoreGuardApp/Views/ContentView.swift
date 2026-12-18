@@ -54,12 +54,18 @@ struct ContentView: View {
         }
         .frame(minWidth: 920, minHeight: 620)
         .onAppear {
-            if viewModel.selectedTab.isAdvancedTool {
+            if viewModel.selectedTab == .screenTimeLocks {
+                viewModel.settingsLockerSubTab = .presets
+                viewModel.selectedTab = .elementPicker
+            } else if viewModel.selectedTab.isAdvancedTool {
                 showAdvancedTools = true
             }
         }
         .onChange(of: viewModel.selectedTab) { _, newTab in
-            if newTab.isAdvancedTool {
+            if newTab == .screenTimeLocks {
+                viewModel.settingsLockerSubTab = .presets
+                viewModel.selectedTab = .elementPicker
+            } else if newTab.isAdvancedTool {
                 showAdvancedTools = true
             }
         }
@@ -181,10 +187,8 @@ struct ContentView: View {
             DashboardView(viewModel: viewModel)
         case .cooldownShield:
             CooldownShieldView(viewModel: viewModel)
-        case .screenTimeLocks:
-            ScreenTimeLocksView(viewModel: viewModel)
-        case .elementPicker:
-            ElementPickerView(viewModel: viewModel)
+        case .screenTimeLocks, .elementPicker:
+            SettingsAndElementPickerView(viewModel: viewModel)
         case .systemProfiles:
             SystemProfilesView(viewModel: viewModel)
         case .dnsPresets:

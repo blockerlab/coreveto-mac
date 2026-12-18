@@ -35,7 +35,7 @@ public enum SidebarTab: String, CaseIterable, Identifiable, Sendable {
         case .cooldownShield: return "Protection & Cooldown"
         case .auditLog: return "Activity Log"
         case .screenTimeLocks: return "Screen Time & Settings"
-        case .elementPicker: return "Element Picker"
+        case .elementPicker: return "Settings & Element Picker"
         case .systemProfiles: return "System Profiles"
         case .protector: return "App & Folder Protector"
         }
@@ -48,13 +48,12 @@ public enum SidebarTab: String, CaseIterable, Identifiable, Sendable {
         .browserHardening,
         .appBlocker,
         .focusSchedules,
+        .elementPicker,
         .cooldownShield,
         .auditLog,
     ]
 
     public static let advancedTabs: [SidebarTab] = [
-        .screenTimeLocks,
-        .elementPicker,
         .systemProfiles,
         .protector,
     ]
@@ -79,6 +78,13 @@ public enum SidebarTab: String, CaseIterable, Identifiable, Sendable {
         case .auditLog: return "list.bullet.clipboard"
         }
     }
+}
+
+public enum SettingsLockerSubTab: String, CaseIterable, Identifiable, Sendable {
+    case elementPicker = "Element Picker"
+    case presets = "1-Click Presets (Screen Time & System)"
+
+    public var id: SettingsLockerSubTab { self }
 }
 
 public struct InstalledApplicationInfo: Identifiable, Hashable, Sendable {
@@ -233,6 +239,7 @@ public enum ConnectionMode: Equatable, Sendable {
 @MainActor
 public final class CoreGuardViewModel {
     public var selectedTab: SidebarTab = .dashboard
+    public var settingsLockerSubTab: SettingsLockerSubTab = .elementPicker
     public private(set) var connectionMode: ConnectionMode = .disconnected(reason: "Connecting...")
     public private(set) var configuration: PolicyConfiguration = .default
     public private(set) var cooldown: CooldownSettings = try! CooldownSettings()
@@ -461,11 +468,6 @@ public final class CoreGuardViewModel {
 
     public var activeAdvancedToolsCount: Int {
         var count = 0
-        if configuration.shields.protectSensitiveSettingsPanesWhenLocked
-            && !configuration.shields.blockedSettingsItems.isEmpty
-        {
-            count += 1
-        }
         if hasInstalledCoreGuardProfiles {
             count += 1
         }

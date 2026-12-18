@@ -117,6 +117,7 @@ public actor EnforcementCoordinator {
         let lockImmutable: Bool
         let scopeActiveDoHToSystemResolver: Bool
         let blockVPNTunnelPorts: Bool
+        let youtubeOverrideDNSIPs: [String]
     }
 
     private struct NetworkSetupCacheKey: Equatable {
@@ -394,6 +395,15 @@ public actor EnforcementCoordinator {
             && !inCaptiveGrace
         let scopeActiveDoH = config.dns.enforcementEnabled && !config.browserHardening.forceBrowserDoH
         let blockVPNPorts = config.shields.blockVPNAndProxyAppsWhenLocked && config.hasActiveRestrictions
+        let youtubeOverrideDNSIPs: [String]
+        if config.dns.enforcementEnabled,
+           config.browserHardening.youtubeMode == .unrestricted,
+           let override = SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: config.dns.provider)
+        {
+            youtubeOverrideDNSIPs = override.addresses
+        } else {
+            youtubeOverrideDNSIPs = []
+        }
         let pfKey = PFCacheKey(
             active: pfShouldEnforce,
             dnsPolicy: config.dns,
@@ -401,7 +411,8 @@ public actor EnforcementCoordinator {
             dynamicDoHBypassIPs: dynamicDoHBypassIPs,
             lockImmutable: lockImmutableFiles,
             scopeActiveDoHToSystemResolver: scopeActiveDoH,
-            blockVPNTunnelPorts: blockVPNPorts
+            blockVPNTunnelPorts: blockVPNPorts,
+            youtubeOverrideDNSIPs: youtubeOverrideDNSIPs
         )
         let currentPFAnchorStamp = Self.fileStatStamp(at: environment.pfAnchorURL)
         let currentPFConfStamp = Self.fileStatStamp(at: environment.pfConfURL)
@@ -431,6 +442,7 @@ public actor EnforcementCoordinator {
                     lockImmutable: lockImmutableFiles,
                     scopeActiveDoHToSystemResolver: scopeActiveDoH,
                     blockVPNTunnelPorts: blockVPNPorts,
+                    youtubeOverrideDNSIPs: youtubeOverrideDNSIPs,
                     skipReloadIfUnchangedAndEnabled: skipReloadIfUnchangedAndEnabled,
                     in: environment
                 )
