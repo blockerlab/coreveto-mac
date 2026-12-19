@@ -31,7 +31,7 @@ struct MixedServicesSection: View {
                     }
                 }
 
-                Text("Telegram's native apps connect directly to Telegram servers instead of using domain names, so the hosts file cannot see them. Telegram is therefore stopped by terminating the app itself. A fork with a different name or bundle ID is only caught by New-App Guard.")
+                Text("Telegram's native apps connect directly to Telegram servers instead of using domain names, so the hosts file cannot see them. Telegram is therefore stopped by terminating the app itself. For keyword filtering, native macOS Telegram and Telegram Web (web.telegram.org) expose visible chat text, whereas Qt Telegram Desktop custom-paints messages — blocking the native app and using Telegram Web gives the most reliable keyword filtering.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }

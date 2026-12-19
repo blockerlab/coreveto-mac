@@ -1402,6 +1402,86 @@ struct ViewModelAndIPCTests {
         #expect(fp1 != fp3)
     }
 
+    @Test("ContentKeywordScanner native deep chat helpers prioritize visible rows, probe chat panes, gate input values, and detect embedded web engines")
+    func nativeDeepChatScannerHelpers() throws {
+        // 1. selectPreferredNativeChildren priority: visibleRows > visibleChildren > rows > children
+        #expect(
+            ContentKeywordScanner.selectPreferredNativeChildren(
+                visibleRows: ["vr1"],
+                visibleChildren: ["vc1"],
+                rows: ["r1"],
+                children: ["c1"]
+            ) == ["vr1"]
+        )
+        #expect(
+            ContentKeywordScanner.selectPreferredNativeChildren(
+                visibleRows: [],
+                visibleChildren: ["vc1"],
+                rows: ["r1"],
+                children: ["c1"]
+            ) == ["vc1"]
+        )
+        #expect(
+            ContentKeywordScanner.selectPreferredNativeChildren(
+                visibleRows: nil,
+                visibleChildren: [],
+                rows: ["r1"],
+                children: ["c1"]
+            ) == ["r1"]
+        )
+        #expect(
+            ContentKeywordScanner.selectPreferredNativeChildren(
+                visibleRows: nil,
+                visibleChildren: nil,
+                rows: [],
+                children: ["c1"]
+            ) == ["c1"]
+        )
+        #expect(
+            ContentKeywordScanner.selectPreferredNativeChildren(
+                visibleRows: nil,
+                visibleChildren: [],
+                rows: nil,
+                children: []
+            ).isEmpty
+        )
+
+        // 2. activeContentPaneProbePoints returns 4 in-bounds points for normal windows and [] for tiny windows
+        let tinyPoints = ContentKeywordScanner.activeContentPaneProbePoints(for: CGRect(x: 0, y: 0, width: 280, height: 180))
+        #expect(tinyPoints.isEmpty)
+        let normalRect = CGRect(x: 100, y: 80, width: 1000, height: 700)
+        let normalPoints = ContentKeywordScanner.activeContentPaneProbePoints(for: normalRect)
+        #expect(normalPoints.count == 4)
+        for pt in normalPoints {
+            #expect(normalRect.contains(pt))
+        }
+
+        // 3. shouldCollectNodeValue reads static/label nodes even when typed-text scanning is off
+        #expect(ContentKeywordScanner.shouldCollectNodeValue(role: "AXStaticText", includeTextInputValues: false) == true)
+        #expect(ContentKeywordScanner.shouldCollectNodeValue(role: "AXGroup", includeTextInputValues: false) == true)
+        #expect(ContentKeywordScanner.shouldCollectNodeValue(role: nil, includeTextInputValues: false) == true)
+        #expect(ContentKeywordScanner.shouldCollectNodeValue(role: "AXTextField", includeTextInputValues: false) == false)
+        #expect(ContentKeywordScanner.shouldCollectNodeValue(role: "AXTextArea", includeTextInputValues: false) == false)
+        #expect(ContentKeywordScanner.shouldCollectNodeValue(role: "AXComboBox", includeTextInputValues: false) == false)
+        #expect(ContentKeywordScanner.shouldCollectNodeValue(role: "AXTextField", includeTextInputValues: true) == true)
+
+        // 4. hasEmbeddedWebEngineFramework detects Electron/CEF/NW.js/Qt bundles cleanly
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-native-scan-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let electronApp = root.appendingPathComponent("MockElectron.app", isDirectory: true)
+        let electronFW = electronApp
+            .appendingPathComponent("Contents/Frameworks/Electron Framework.framework", isDirectory: true)
+        let plainApp = root.appendingPathComponent("MockPlain.app", isDirectory: true)
+        let plainFW = plainApp.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+        try FileManager.default.createDirectory(at: electronFW, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: plainFW, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        #expect(ContentKeywordScanner.hasEmbeddedWebEngineFramework(bundleURL: electronApp) == true)
+        #expect(ContentKeywordScanner.hasEmbeddedWebEngineFramework(bundleURL: plainApp) == false)
+        #expect(ContentKeywordScanner.hasEmbeddedWebEngineFramework(bundleURL: nil) == false)
+    }
+
     @Test("SidebarTab grouping, display titles, PolicyActionDTO Phase 1 bundle/QUIC round-trip, and ViewModel DNS cooldown filtering")
     @MainActor
     func phase1SidebarGroupingAndViewModelDNSCooldowns() async throws {

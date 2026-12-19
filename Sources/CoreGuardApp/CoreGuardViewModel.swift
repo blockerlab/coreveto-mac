@@ -2544,8 +2544,8 @@ public final class CoreGuardViewModel {
                         trustedBundleIdentifiers: protectedAndTrusted,
                         autoTrustSafeAppleApps: self.configuration.webFilter.autoTrustSafeAppleApps,
                         onlyFrontmostAndManagedBrowsers: true,
-                        maxNodesPerWindow: 24,
-                        maxDepthPerWindow: 4,
+                        maxNodesPerWindow: 48,
+                        maxDepthPerWindow: 8,
                         scanActiveBrowserWebContent: (fastTick % 2 == 0),
                         scanTypedTextFields: self.configuration.webFilter.scanTypedTextFields
                     )

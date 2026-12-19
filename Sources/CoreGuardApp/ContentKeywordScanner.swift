@@ -3816,6 +3816,83 @@ public enum ContentKeywordScanner {
     @MainActor
     private static var lastCleanWebContentScanByPID: [pid_t: (url: String, textFingerprint: UInt64, matcherFingerprint: UInt64)] = [:]
 
+    @MainActor
+    private static var lastCleanNativeContentScanByPID: [pid_t: (title: String, textFingerprint: UInt64, matcherFingerprint: UInt64)] = [:]
+
+    @MainActor
+    private static var embeddedWebEngineByBundleID: [String: Bool] = [:]
+
+    internal static func selectPreferredNativeChildren<T>(
+        visibleRows: [T]?,
+        visibleChildren: [T]?,
+        rows: [T]?,
+        children: [T]?
+    ) -> [T] {
+        if let visibleRows, !visibleRows.isEmpty {
+            return visibleRows
+        }
+        if let visibleChildren, !visibleChildren.isEmpty {
+            return visibleChildren
+        }
+        if let rows, !rows.isEmpty {
+            return rows
+        }
+        if let children, !children.isEmpty {
+            return children
+        }
+        return []
+    }
+
+    internal static func activeContentPaneProbePoints(for windowRect: CGRect) -> [CGPoint] {
+        guard windowRect.width > 320, windowRect.height > 200 else {
+            return []
+        }
+        return [
+            CGPoint(x: windowRect.minX + windowRect.width * 0.65, y: windowRect.minY + windowRect.height * 0.30),
+            CGPoint(x: windowRect.minX + windowRect.width * 0.65, y: windowRect.minY + windowRect.height * 0.58),
+            CGPoint(x: windowRect.minX + windowRect.width * 0.65, y: windowRect.minY + windowRect.height * 0.80),
+            CGPoint(x: windowRect.minX + windowRect.width * 0.22, y: windowRect.minY + windowRect.height * 0.35),
+        ]
+    }
+
+    internal static func shouldCollectNodeValue(role: String?, includeTextInputValues: Bool) -> Bool {
+        if includeTextInputValues {
+            return true
+        }
+        guard let role else {
+            return true
+        }
+        return role != (kAXTextFieldRole as String)
+            && role != (kAXComboBoxRole as String)
+            && role != (kAXTextAreaRole as String)
+    }
+
+    internal static func hasEmbeddedWebEngineFramework(bundleURL: URL?) -> Bool {
+        guard let bundleURL else { return false }
+        let frameworksURL = bundleURL
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("Frameworks", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: frameworksURL.path) else {
+            return false
+        }
+        return items.contains { BrowserHardeningPolicy.embeddedWebEngineFrameworkNames.contains($0) }
+    }
+
+    @MainActor
+    private static func isEmbeddedWebEngineApp(_ app: NSRunningApplication) -> Bool {
+        guard let bid = app.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !bid.isEmpty
+        else {
+            return hasEmbeddedWebEngineFramework(bundleURL: app.bundleURL)
+        }
+        if let cached = embeddedWebEngineByBundleID[bid] {
+            return cached
+        }
+        let detected = hasEmbeddedWebEngineFramework(bundleURL: app.bundleURL)
+        embeddedWebEngineByBundleID[bid] = detected
+        return detected
+    }
+
     public static func isManagedBrowserBundleID(_ bundleIdentifier: String?) -> Bool {
         guard let raw = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !raw.isEmpty
@@ -4159,6 +4236,7 @@ public enum ContentKeywordScanner {
         let runningPIDs = Set(runningApps.map(\.processIdentifier))
         manualAXEnabledPIDs.formIntersection(runningPIDs)
         lastCleanWebContentScanByPID = lastCleanWebContentScanByPID.filter { runningPIDs.contains($0.key) }
+        lastCleanNativeContentScanByPID = lastCleanNativeContentScanByPID.filter { runningPIDs.contains($0.key) }
 
         let normalizedTrusted = Set(trustedBundleIdentifiers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
         var matches: [KeywordWindowMatch] = []
@@ -4200,11 +4278,12 @@ public enum ContentKeywordScanner {
             let appName = app.localizedName ?? "PID \(pid)"
             let isManagedBrowser = isManagedBrowserBundleID(app.bundleIdentifier)
             let canScanWebContent = canScanWebAreaContent(bundleIdentifier: app.bundleIdentifier)
+            let isEmbeddedWebApp = !isManagedBrowser && !canScanWebContent && isEmbeddedWebEngineApp(app)
             let isAXManualBrowser = isChromiumBrowserOrShimBundleID(app.bundleIdentifier)
                 || app.bundleIdentifier?.lowercased() == "org.mozilla.firefox"
             let axApp = AXUIElementCreateApplication(pid)
 
-            if scanActiveBrowserWebContent && app.isActive && canScanWebContent && isAXManualBrowser && !manualAXEnabledPIDs.contains(pid) {
+            if scanActiveBrowserWebContent && app.isActive && ((canScanWebContent && isAXManualBrowser) || isEmbeddedWebApp) && !manualAXEnabledPIDs.contains(pid) {
                 _ = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
             }
 
@@ -4240,7 +4319,7 @@ public enum ContentKeywordScanner {
             }
 
             var focusedElem: AXUIElement?
-            if (!isManagedBrowser || app.isActive) && (scanTypedTextFields || (scanActiveBrowserWebContent && canScanWebContent)) {
+            if (!isManagedBrowser || app.isActive) && (scanTypedTextFields || (scanActiveBrowserWebContent && (canScanWebContent || app.isActive))) {
                 var focusedElemRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedElemRef) == .success,
                    let rawFocused = focusedElemRef
@@ -4288,6 +4367,7 @@ public enum ContentKeywordScanner {
             }
 
             var matchedWindow = false
+            var nativeDiscoveredWebAreas: [AXUIElement] = []
             for (idx, window) in windowsToScan.enumerated() {
                 var windowTexts: [String] = []
                 let windowTabURL: String?
@@ -4296,6 +4376,56 @@ public enum ContentKeywordScanner {
                         ? activeTabURL
                         : extractActiveBrowserTabURL(from: window, webArea: nil)
                     collectManagedBrowserWindowTexts(from: window, activeTabURL: windowTabURL, into: &windowTexts)
+                } else if idx == 0 && app.isActive && scanActiveBrowserWebContent {
+                    windowTabURL = activeTabURL
+                    let scanResult = collectActiveNativeWindowTexts(
+                        from: window,
+                        axApp: axApp,
+                        pid: pid,
+                        focusedElement: focusedElem,
+                        includeTextInputValues: scanTypedTextFields
+                    )
+                    windowTexts = scanResult.texts
+                    nativeDiscoveredWebAreas = scanResult.discoveredWebAreas
+
+                    var titleRef: CFTypeRef?
+                    _ = AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRef)
+                    let windowTitle = (titleRef as? String) ?? ""
+                    let fingerprint = webContentTextFingerprint(url: windowTitle, texts: windowTexts)
+                    if nativeDiscoveredWebAreas.isEmpty,
+                       let cached = lastCleanNativeContentScanByPID[pid],
+                       cached.title == windowTitle,
+                       cached.textFingerprint == fingerprint,
+                       cached.matcherFingerprint == matcher.contentFingerprint
+                    {
+                        continue
+                    }
+                    if let matchedKeyword = matcher.findMatch(
+                        in: windowTexts,
+                        browserTabURL: windowTabURL,
+                        restrictAllowlistToBrowserURL: true
+                    ) {
+                        lastCleanNativeContentScanByPID.removeValue(forKey: pid)
+                        lastCleanWebContentScanByPID.removeValue(forKey: pid)
+                        matches.append(
+                            KeywordWindowMatch(
+                                pid: pid,
+                                processName: appName,
+                                keyword: matchedKeyword,
+                                bundleIdentifier: app.bundleIdentifier,
+                                isFrontmost: app.isActive
+                            )
+                        )
+                        matchedWindow = true
+                        break
+                    } else if nativeDiscoveredWebAreas.isEmpty && !isEmbeddedWebApp {
+                        lastCleanNativeContentScanByPID[pid] = (
+                            windowTitle,
+                            fingerprint,
+                            matcher.contentFingerprint
+                        )
+                    }
+                    continue
                 } else {
                     windowTabURL = (idx == 0) ? activeTabURL : nil
                     collectTexts(
@@ -4312,6 +4442,7 @@ public enum ContentKeywordScanner {
                     restrictAllowlistToBrowserURL: true
                 ) {
                     lastCleanWebContentScanByPID.removeValue(forKey: pid)
+                    lastCleanNativeContentScanByPID.removeValue(forKey: pid)
                     matches.append(
                         KeywordWindowMatch(
                             pid: pid,
@@ -4329,12 +4460,17 @@ public enum ContentKeywordScanner {
 
             if scanActiveBrowserWebContent,
                app.isActive,
-               canScanWebContent,
+               (canScanWebContent || !nativeDiscoveredWebAreas.isEmpty || isEmbeddedWebApp),
                let firstWindow = windowsToScan.first
             {
-                let webAreas = !activeWebAreas.isEmpty
-                    ? activeWebAreas
-                    : findWebAreas(in: firstWindow, axApp: axApp, focusedElement: focusedElem)
+                let webAreas: [AXUIElement]
+                if !nativeDiscoveredWebAreas.isEmpty {
+                    webAreas = nativeDiscoveredWebAreas
+                } else if !activeWebAreas.isEmpty {
+                    webAreas = activeWebAreas
+                } else {
+                    webAreas = findWebAreas(in: firstWindow, axApp: axApp, focusedElement: focusedElem)
+                }
                 var extractedAnyWebText = false
                 var foundWebMatch = false
                 var primaryCleanCandidate: (url: String, fingerprint: UInt64)?
@@ -4372,6 +4508,7 @@ public enum ContentKeywordScanner {
                         restrictAllowlistToBrowserURL: true
                     ) {
                         lastCleanWebContentScanByPID.removeValue(forKey: pid)
+                        lastCleanNativeContentScanByPID.removeValue(forKey: pid)
                         matches.append(
                             KeywordWindowMatch(
                                 pid: pid,
@@ -4387,7 +4524,7 @@ public enum ContentKeywordScanner {
                 }
 
                 if extractedAnyWebText {
-                    if isAXManualBrowser {
+                    if isAXManualBrowser || isEmbeddedWebApp {
                         manualAXEnabledPIDs.insert(pid)
                     }
                     if !foundWebMatch, let primaryCleanCandidate {
@@ -4845,6 +4982,281 @@ public enum ContentKeywordScanner {
         {
             output.append(httpURL.count > maxLength ? String(httpURL.prefix(maxLength)) : httpURL)
         }
+    }
+
+    private struct NativeNodeSnapshot {
+        var role: String?
+        var subrole: String?
+        var title: String?
+        var value: String?
+        var description: String?
+        var help: String?
+        var position: CGPoint?
+        var size: CGSize?
+        var visibleChildren: [AXUIElement]?
+        var visibleRows: [AXUIElement]?
+        var rows: [AXUIElement]?
+        var children: [AXUIElement]?
+    }
+
+    private static let nativeNodeAttributeNames: [String] = [
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        kAXTitleAttribute,
+        kAXValueAttribute,
+        kAXDescriptionAttribute,
+        kAXHelpAttribute,
+        kAXPositionAttribute,
+        kAXSizeAttribute,
+        "AXVisibleChildren",
+        kAXVisibleRowsAttribute,
+        kAXRowsAttribute,
+        kAXChildrenAttribute,
+    ]
+
+    private static func readNativeNodeSnapshot(of elem: AXUIElement) -> NativeNodeSnapshot {
+        var valuesRef: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(
+            elem,
+            nativeNodeAttributeNames as CFArray,
+            AXCopyMultipleAttributeOptions(rawValue: 0),
+            &valuesRef
+        )
+        var snapshot = NativeNodeSnapshot()
+        guard status == .success, let values = valuesRef else {
+            return snapshot
+        }
+        let count = CFArrayGetCount(values)
+        func slot(_ idx: Int) -> AnyObject? {
+            guard idx < count, let ptr = CFArrayGetValueAtIndex(values, idx) else {
+                return nil
+            }
+            return Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
+        }
+
+        snapshot.role = slot(0) as? String
+        snapshot.subrole = slot(1) as? String
+        snapshot.title = slot(2) as? String
+        snapshot.value = slot(3) as? String
+        snapshot.description = slot(4) as? String
+        snapshot.help = slot(5) as? String
+
+        if let posObj = slot(6), CFGetTypeID(posObj) == AXValueGetTypeID() {
+            let axVal = posObj as! AXValue
+            if AXValueGetType(axVal) == .cgPoint {
+                var pt = CGPoint.zero
+                if AXValueGetValue(axVal, .cgPoint, &pt) {
+                    snapshot.position = pt
+                }
+            }
+        }
+        if let sizeObj = slot(7), CFGetTypeID(sizeObj) == AXValueGetTypeID() {
+            let axVal = sizeObj as! AXValue
+            if AXValueGetType(axVal) == .cgSize {
+                var sz = CGSize.zero
+                if AXValueGetValue(axVal, .cgSize, &sz) {
+                    snapshot.size = sz
+                }
+            }
+        }
+        snapshot.visibleChildren = slot(8) as? [AXUIElement]
+        snapshot.visibleRows = slot(9) as? [AXUIElement]
+        snapshot.rows = slot(10) as? [AXUIElement]
+        snapshot.children = slot(11) as? [AXUIElement]
+        return snapshot
+    }
+
+    private static func findEnclosingNativeContentPane(
+        from start: AXUIElement,
+        expectedPID: pid_t,
+        windowRect: CGRect
+    ) -> AXUIElement? {
+        var current = start
+        var bestGroup: AXUIElement?
+        for _ in 0 ..< 20 {
+            var curPID: pid_t = 0
+            guard AXUIElementGetPid(current, &curPID) == .success, curPID == expectedPID else {
+                break
+            }
+            let role = axRoleAndSubrole(of: current).role
+            if role == "AXWindow" || role == "AXApplication" {
+                break
+            }
+            if role == "AXScrollArea"
+                || role == "AXTable"
+                || role == "AXList"
+                || role == "AXOutline"
+                || role == "AXWebArea"
+            {
+                return current
+            }
+            if bestGroup == nil, role == "AXGroup", let sz = elementSize(of: current), sz.width >= 200, sz.height >= 160 {
+                if windowRect.width == 0 || sz.width <= windowRect.width {
+                    bestGroup = current
+                }
+            }
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let rawParent = parentRef
+            else {
+                break
+            }
+            let parent = rawParent as! AXUIElement
+            if CFEqual(parent, current) {
+                break
+            }
+            current = parent
+        }
+        return bestGroup
+    }
+
+    private static func probeNativeContentContainers(
+        in window: AXUIElement,
+        axApp: AXUIElement,
+        expectedPID: pid_t,
+        windowRect: CGRect
+    ) -> [AXUIElement] {
+        let points = activeContentPaneProbePoints(for: windowRect)
+        guard !points.isEmpty else { return [] }
+        var containers: [AXUIElement] = []
+        for pt in points {
+            var hitRef: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(
+                axApp,
+                Float(pt.x),
+                Float(pt.y),
+                &hitRef
+            ) == .success,
+                let hit = hitRef
+            else {
+                continue
+            }
+            var hitPID: pid_t = 0
+            guard AXUIElementGetPid(hit, &hitPID) == .success, hitPID == expectedPID else {
+                continue
+            }
+            if let pane = findEnclosingNativeContentPane(from: hit, expectedPID: expectedPID, windowRect: windowRect),
+               !CFEqual(pane, window),
+               !containers.contains(where: { CFEqual($0, pane) })
+            {
+                containers.append(pane)
+            }
+        }
+        return containers
+    }
+
+    private static func collectActiveNativeWindowTexts(
+        from window: AXUIElement,
+        axApp: AXUIElement,
+        pid: pid_t,
+        focusedElement: AXUIElement?,
+        includeTextInputValues: Bool
+    ) -> (texts: [String], discoveredWebAreas: [AXUIElement]) {
+        var texts: [String] = []
+        var discoveredWebAreas: [AXUIElement] = []
+
+        collectElementStrings(from: window, into: &texts, maxLength: 1_024, includeTextInputValues: includeTextInputValues)
+
+        let windowPos = elementPosition(of: window)
+        let windowSize = elementSize(of: window) ?? .zero
+        let windowRect: CGRect = (windowPos != nil && windowSize.width > 0 && windowSize.height > 0)
+            ? CGRect(origin: windowPos!, size: windowSize)
+            : .zero
+
+        var priorityQueue: [(element: AXUIElement, depth: Int)] = []
+        var seededContainers: [AXUIElement] = []
+        if let focusedElement,
+           let focusedPane = findEnclosingNativeContentPane(from: focusedElement, expectedPID: pid, windowRect: windowRect),
+           !CFEqual(focusedPane, window)
+        {
+            seededContainers.append(focusedPane)
+            priorityQueue.append((focusedPane, 1))
+        }
+        for container in probeNativeContentContainers(in: window, axApp: axApp, expectedPID: pid, windowRect: windowRect) {
+            if !seededContainers.contains(where: { CFEqual($0, container) }) {
+                seededContainers.append(container)
+                priorityQueue.append((container, 1))
+            }
+        }
+
+        var regularQueue: [(element: AXUIElement, depth: Int)] = [(window, 0)]
+        var visited = 0
+        let maxNodes = 320
+        let maxDepth = 22
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.035
+
+        while visited < maxNodes && (!priorityQueue.isEmpty || !regularQueue.isEmpty) {
+            if visited > 0 && (visited % 24 == 0) && ProcessInfo.processInfo.systemUptime >= deadline {
+                break
+            }
+            let fromPriority = !priorityQueue.isEmpty
+            let (elem, depth) = fromPriority ? priorityQueue.removeFirst() : regularQueue.removeFirst()
+            if !fromPriority, depth > 0, seededContainers.contains(where: { CFEqual($0, elem) }) {
+                continue
+            }
+            visited += 1
+
+            let snapshot = readNativeNodeSnapshot(of: elem)
+            let role = snapshot.role
+            if let role, role == "AXMenu" || role == "AXMenuBar" || role == "AXScrollBar" {
+                continue
+            }
+            if role == "AXWebArea" {
+                if discoveredWebAreas.count < 2 && !discoveredWebAreas.contains(where: { CFEqual($0, elem) }) {
+                    discoveredWebAreas.append(elem)
+                }
+            }
+
+            if visited > 1 && !(fromPriority && depth == 1) && windowRect != .zero {
+                if let pos = snapshot.position, let sz = snapshot.size {
+                    let elemFrame = CGRect(origin: pos, size: sz)
+                    if !intersectsViewport(elementFrame: elemFrame, viewport: windowRect, margin: 120) {
+                        continue
+                    }
+                }
+            }
+
+            if visited > 1 {
+                for candidate in [snapshot.title, snapshot.description, snapshot.help] {
+                    if let s = candidate, !s.isEmpty {
+                        texts.append(s.count > 1_024 ? String(s.prefix(1_024)) : s)
+                    }
+                }
+                if shouldCollectNodeValue(role: role, includeTextInputValues: includeTextInputValues),
+                   let val = snapshot.value,
+                   !val.isEmpty
+                {
+                    texts.append(val.count > 1_024 ? String(val.prefix(1_024)) : val)
+                }
+            }
+
+            guard depth < maxDepth else { continue }
+            let children = selectPreferredNativeChildren(
+                visibleRows: snapshot.visibleRows,
+                visibleChildren: snapshot.visibleChildren,
+                rows: snapshot.rows,
+                children: snapshot.children
+            )
+            guard !children.isEmpty else { continue }
+
+            let isPriorityBranch = fromPriority
+                || role == "AXScrollArea"
+                || role == "AXTable"
+                || role == "AXList"
+                || role == "AXOutline"
+                || role == "AXSplitGroup"
+                || snapshot.subrole == "AXLandmarkMain"
+            let indices = selectBalancedChildIndices(count: children.count, maxTotal: 80, tailBias: 55)
+            for idx in indices {
+                let child = children[idx]
+                if isPriorityBranch {
+                    priorityQueue.append((child, depth + 1))
+                } else {
+                    regularQueue.append((child, depth + 1))
+                }
+            }
+        }
+        return (texts, discoveredWebAreas)
     }
 
     private static func collectTexts(
