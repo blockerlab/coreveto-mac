@@ -399,12 +399,25 @@ public enum AppGroupKeyBuilder {
             return "/" + rawParts[0 ... 1].joined(separator: "/")
         }
 
-        // 4. Dedicated /Library/Developer/<tool> or /Library/Java/JavaVirtualMachines/<jdk>
+        // 4. Dedicated /Library/Developer/<tool>, /Library/Java/JavaVirtualMachines/<jdk>,
+        //    /Library/Application Support/<vendor>, or /Library/Google/<product>
         if lowerParts.count >= 3 && lowerParts[0] == "library" && lowerParts[1] == "developer" {
             return "/" + rawParts[0 ... 2].joined(separator: "/")
         }
         if lowerParts.count >= 4 && lowerParts[0] == "library" && lowerParts[1] == "java" && lowerParts[2] == "javavirtualmachines" {
             return "/" + rawParts[0 ... 3].joined(separator: "/")
+        }
+        if lowerParts.count >= 3 && lowerParts[0] == "library" && lowerParts[1] == "application support" {
+            let vendor = lowerParts[2]
+            if !vendor.isEmpty && vendor != "apple" && !vendor.hasPrefix("com.apple.") {
+                return "/" + rawParts[0 ... 2].joined(separator: "/")
+            }
+        }
+        if lowerParts.count >= 3 && lowerParts[0] == "library" && lowerParts[1] == "google" {
+            let product = lowerParts[2]
+            if !product.isEmpty {
+                return "/" + rawParts[0 ... 2].joined(separator: "/")
+            }
         }
 
         // 5. User-scoped developer toolchains & caches (/Users/<u>/...)
@@ -422,6 +435,13 @@ public enum AppGroupKeyBuilder {
                 if lowerParts.count >= 5 && lowerParts[3] == "application support" {
                     let vendor = lowerParts[4]
                     if !vendor.isEmpty && vendor != "apple" && !vendor.hasPrefix("com.apple.") {
+                        return "/" + rawParts[0 ... 4].joined(separator: "/")
+                    }
+                }
+                // /Users/<u>/Library/Google/<product>
+                if lowerParts.count >= 5 && lowerParts[3] == "google" {
+                    let product = lowerParts[4]
+                    if !product.isEmpty {
                         return "/" + rawParts[0 ... 4].joined(separator: "/")
                     }
                 }

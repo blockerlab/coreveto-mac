@@ -1416,4 +1416,146 @@ struct ProcessEnforcerTests {
         #expect(tick2.sentSIGTERM.isEmpty)
         #expect(tick2.dryRunAuditEvents.isEmpty)
     }
+
+    @Test("Managed browser updaters are allowed in canonical updater dirs while staged browsers outside /Applications stay rejected")
+    func managedBrowserUpdatersCanonicalPathsAndEnforcement() {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+
+        // Canonical updater path checks
+        let edgeUpdaterPath = "/Users/alice/Library/Application Support/Microsoft/EdgeUpdater/160.0.4442.0/EdgeUpdater.app/Contents/MacOS/EdgeUpdater"
+        let stagedEdgeBrowserPath = "/Users/alice/Library/Application Support/Microsoft/EdgeUpdater/apps/msedge-stable/159.0.4402.55/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+        let googleUpdaterPath = "/Library/Application Support/Google/GoogleUpdater/132.0.0.0/GoogleUpdater.app/Contents/MacOS/GoogleUpdater"
+        let braveUpdaterPath = "/Users/alice/Library/Application Support/BraveSoftware/BraveUpdater/1.0/BraveUpdater.app/Contents/MacOS/BraveUpdater"
+        let mozillaUpdaterPath = "/Users/alice/Library/Caches/Mozilla/updates/Applications/Firefox/updates/0/updater.app/Contents/MacOS/org.mozilla.updater"
+
+        #expect(AppBundleInspector.isCanonicalManagedBrowserLocation(edgeUpdaterPath, forSigningIdentifier: "com.microsoft.EdgeUpdater") == true)
+        #expect(AppBundleInspector.isCanonicalManagedBrowserLocation("/Users/alice/Downloads/EdgeUpdater.app/Contents/MacOS/EdgeUpdater", forSigningIdentifier: "com.microsoft.EdgeUpdater") == false)
+        #expect(AppBundleInspector.isCanonicalManagedBrowserLocation(stagedEdgeBrowserPath, forSigningIdentifier: "com.microsoft.edgemac") == false)
+        #expect(AppBundleInspector.isCanonicalManagedBrowserLocation(googleUpdaterPath, forSigningIdentifier: "com.google.GoogleUpdater") == true)
+        #expect(AppBundleInspector.isCanonicalManagedBrowserLocation(braveUpdaterPath, forSigningIdentifier: "com.brave.BraveUpdater") == true)
+        #expect(AppBundleInspector.isCanonicalManagedBrowserLocation(mozillaUpdaterPath, forSigningIdentifier: "org.mozilla.updater") == true)
+
+        #expect(AppBundleInspector.expectedManagedBrowserTeamID(forSigningIdentifier: "com.google.GoogleUpdater") == "EQHXZ8M8AW")
+        #expect(AppBundleInspector.expectedManagedBrowserTeamID(forSigningIdentifier: "com.google.Keystone.Agent") == "EQHXZ8M8AW")
+        #expect(AppBundleInspector.expectedManagedBrowserTeamID(forSigningIdentifier: "com.microsoft.EdgeUpdater.helper") == "UBF8T346G9")
+        #expect(AppBundleInspector.expectedManagedBrowserTeamID(forSigningIdentifier: "com.brave.BraveUpdater.helper") == "KL8N8XSYF4")
+
+        #expect(
+            AppBundleInspector.isManagedBrowserResourceFallbackEligible(
+                validityStatus: errSecCSBadResource,
+                signingIdentifier: "com.microsoft.EdgeUpdater",
+                teamIdentifier: "UBF8T346G9",
+                bundlePath: edgeUpdaterPath
+            ) == "UBF8T346G9"
+        )
+        #expect(
+            AppBundleInspector.isManagedBrowserResourceFallbackEligible(
+                validityStatus: errSecCSBadResource,
+                signingIdentifier: "com.google.GoogleUpdater",
+                teamIdentifier: "EQHXZ8M8AW",
+                bundlePath: googleUpdaterPath
+            ) == "EQHXZ8M8AW"
+        )
+        #expect(
+            AppBundleInspector.isManagedBrowserResourceFallbackEligible(
+                validityStatus: errSecCSBadResource,
+                signingIdentifier: "com.brave.BraveUpdater",
+                teamIdentifier: "KL8N8XSYF4",
+                bundlePath: braveUpdaterPath
+            ) == "KL8N8XSYF4"
+        )
+        #expect(
+            AppBundleInspector.isManagedBrowserResourceFallbackEligible(
+                validityStatus: errSecCSBadResource,
+                signingIdentifier: "org.mozilla.updater",
+                teamIdentifier: "43AQ936H96",
+                bundlePath: mozillaUpdaterPath
+            ) == "43AQ936H96"
+        )
+        #expect(
+            AppBundleInspector.isManagedBrowserResourceFallbackEligible(
+                validityStatus: errSecCSBadResource,
+                signingIdentifier: "com.microsoft.edgemac",
+                teamIdentifier: "UBF8T346G9",
+                bundlePath: stagedEdgeBrowserPath
+            ) == nil
+        )
+
+        // End-to-end ProcessEnforcer checks
+        let validEdgeUpdater = RunningProcessInfo(
+            pid: 2101,
+            ppid: 1,
+            executablePath: edgeUpdaterPath,
+            bundleName: "EdgeUpdater",
+            bundleIdentifier: "com.microsoft.EdgeUpdater",
+            signingIdentifier: "com.microsoft.EdgeUpdater",
+            teamIdentifier: "UBF8T346G9",
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .developerID(teamID: "UBF8T346G9")
+        )
+        let wrongTeamEdgeUpdater = RunningProcessInfo(
+            pid: 2102,
+            ppid: 1,
+            executablePath: edgeUpdaterPath,
+            bundleName: "EdgeUpdater",
+            bundleIdentifier: "com.microsoft.EdgeUpdater",
+            signingIdentifier: "com.microsoft.EdgeUpdater",
+            teamIdentifier: "EVILTEAM99",
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .developerID(teamID: "EVILTEAM99")
+        )
+        let downloadsEdgeUpdater = RunningProcessInfo(
+            pid: 2103,
+            ppid: 1,
+            executablePath: "/Users/alice/Downloads/EdgeUpdater.app/Contents/MacOS/EdgeUpdater",
+            bundleName: "EdgeUpdater",
+            bundleIdentifier: "com.microsoft.EdgeUpdater",
+            signingIdentifier: "com.microsoft.EdgeUpdater",
+            teamIdentifier: "UBF8T346G9",
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .developerID(teamID: "UBF8T346G9")
+        )
+
+        let controller = MockProcessController()
+        controller.processes = [validEdgeUpdater, wrongTeamEdgeUpdater, downloadsEdgeUpdater]
+
+        var allowedConfig = PolicyConfiguration.default
+        allowedConfig.browserHardening.managedBrowsersEnabled = true
+        allowedConfig.browserHardening.blockUnmanagedBrowsers = true
+        allowedConfig.browserHardening.allowedManagedBrowsers = [.edge]
+        allowedConfig.appBlocker.newAppGuardMode = .delayBeforeLaunch
+
+        let enforcer = ProcessEnforcer(controller: controller, selfPID: 999, gracePeriod: 0)
+        let allowedResult = enforcer.enforce(with: allowedConfig, at: now)
+        #expect(!allowedResult.sentSIGTERM.contains(2101))
+        #expect(allowedResult.dryRunAuditEvents.isEmpty)
+        #expect(allowedResult.sentSIGTERM.contains(2102))
+        #expect(allowedResult.sentSIGTERM.contains(2103))
+
+        // In Audit Learning mode, valid EdgeUpdater must still not emit a dry-run alert
+        var auditConfig = allowedConfig
+        auditConfig.appBlocker.newAppGuardMode = .auditLearning
+        let auditController = MockProcessController()
+        auditController.processes = [validEdgeUpdater]
+        let auditEnforcer = ProcessEnforcer(controller: auditController, selfPID: 999, gracePeriod: 0)
+        let auditResult = auditEnforcer.enforce(with: auditConfig, at: now)
+        #expect(auditResult.sentSIGTERM.isEmpty)
+        #expect(auditResult.dryRunAuditEvents.isEmpty)
+
+        // When Edge is NOT allowed, EdgeUpdater is blocked as Disallowed Managed Browser
+        var disallowedConfig = allowedConfig
+        disallowedConfig.browserHardening.allowedManagedBrowsers = [.chrome]
+        let disallowedController = MockProcessController()
+        disallowedController.processes = [validEdgeUpdater]
+        let disallowedEnforcer = ProcessEnforcer(controller: disallowedController, selfPID: 999, gracePeriod: 0)
+        let disallowedResult = disallowedEnforcer.enforce(with: disallowedConfig, at: now)
+        #expect(disallowedResult.sentSIGTERM.contains(2101))
+        #expect(disallowedResult.terminatedEvents.first?.reasonTag.contains("Disallowed Managed Browser") == true)
+    }
 }

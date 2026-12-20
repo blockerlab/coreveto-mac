@@ -1433,17 +1433,20 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 : nil
             let isAppleSigned = hasTrustedSig && proc.trustOrigin == .applePlatform
 
+            let matchedManagedBrowserKind = verifiedIDLower.flatMap {
+                ManagedBrowserKind.matchingKind(forBundleOrSigningID: $0)
+            }
             let isAuthenticManagedBrowserIdentity: Bool = {
                 guard hasTrustedSig, let sidLower = verifiedIDLower else {
                     return false
                 }
-                guard allManagedBrowserIDs.contains(sidLower) else {
+                guard matchedManagedBrowserKind != nil || allManagedBrowserIDs.contains(sidLower) else {
                     return false
                 }
                 if let expectedTeam = AppBundleInspector.expectedManagedBrowserTeamID(forSigningIdentifier: sidLower) {
                     guard case let .developerID(actualTeam) = proc.trustOrigin,
                           actualTeam == expectedTeam,
-                          AppBundleInspector.isCanonicalManagedBrowserInstallPath(proc.executablePath)
+                          AppBundleInspector.isCanonicalManagedBrowserLocation(proc.executablePath, forSigningIdentifier: sidLower)
                     else {
                         return false
                     }
@@ -1453,7 +1456,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
 
             let isKnownManagedBrowser = isAuthenticManagedBrowserIdentity
             let isAllowedManagedBrowser = isAuthenticManagedBrowserIdentity
-                && (verifiedIDLower.map { allowedManagedBrowserIDs.contains($0) } ?? false)
+                && ((matchedManagedBrowserKind.map { config.browserHardening.allowedManagedBrowsers.contains($0) } ?? false)
+                    || (verifiedIDLower.map { allowedManagedBrowserIDs.contains($0) } ?? false))
             let hitDisallowedManagedBrowser = blockDisallowedManagedBrowsers && isKnownManagedBrowser && !isAllowedManagedBrowser
             let isSafari = isAppleSigned && verifiedIDLower == Self.safariBundleID.lowercased()
             let normalizedExecutablePath = proc.normalizedExecutablePathLower

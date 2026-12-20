@@ -1,11 +1,14 @@
+import AppKit
 import CorePolicy
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct AuditLogView: View {
     @Bindable var viewModel: CoreGuardViewModel
     @State private var selectedTab: AuditLogTab = .auditLog
     @State private var searchText: String = ""
     @State private var selectedFilter: AuditFilter = .all
+    @State private var didCopyFeedback: Bool = false
 
     private enum AuditLogTab: String, CaseIterable, Identifiable {
         case auditLog
@@ -107,6 +110,78 @@ struct AuditLogView: View {
         }
     }
 
+    nonisolated static func formatExportText(
+        entries: [AuditEntry],
+        blockedEvents: [BlockedEventRecord],
+        tabIsBlockedEvents: Bool
+    ) -> String {
+        let formatter = ISO8601DateFormatter()
+        if tabIsBlockedEvents {
+            guard !blockedEvents.isEmpty else {
+                return "No matching blocked events."
+            }
+            return blockedEvents.map { event in
+                let ts = formatter.string(from: event.timestamp)
+                return "[\(ts)] [\(event.kind.rawValue)] \(event.target) — \(event.reason)"
+            }.joined(separator: "\n")
+        }
+        guard !entries.isEmpty else {
+            return "No matching audit entries."
+        }
+        return entries.map { entry in
+            let ts = formatter.string(from: entry.timestamp)
+            return "[\(ts)] [\(entry.kind.rawValue)] \(entry.summary)"
+        }.joined(separator: "\n")
+    }
+
+    private func copyCurrentLog() {
+        let text = Self.formatExportText(
+            entries: filteredEntries,
+            blockedEvents: filteredBlockedEvents,
+            tabIsBlockedEvents: selectedTab == .blockedEvents
+        )
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        didCopyFeedback = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            didCopyFeedback = false
+        }
+    }
+
+    private func exportCurrentLog() {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.allowedContentTypes = [.plainText, .json]
+        panel.nameFieldStringValue = selectedTab == .blockedEvents
+            ? "coreguard-blocked-events.txt"
+            : "coreguard-audit-log.txt"
+        guard panel.runModal() == .OK, let destinationURL = panel.url else { return }
+
+        do {
+            if destinationURL.pathExtension.lowercased() == "json" {
+                let encoder = CoreGuardCodec.makePrettyEncoder()
+                let data: Data
+                if selectedTab == .blockedEvents {
+                    data = try encoder.encode(filteredBlockedEvents)
+                } else {
+                    data = try encoder.encode(filteredEntries)
+                }
+                try data.write(to: destinationURL, options: [.atomic])
+            } else {
+                let text = Self.formatExportText(
+                    entries: filteredEntries,
+                    blockedEvents: filteredBlockedEvents,
+                    tabIsBlockedEvents: selectedTab == .blockedEvents
+                )
+                try text.write(to: destinationURL, atomically: true, encoding: .utf8)
+            }
+        } catch {
+            // Leave UI responsive if user chose a read-only destination.
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
@@ -123,6 +198,20 @@ struct AuditLogView: View {
                 TextField("Filter events or keywords...", text: $searchText)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 240)
+
+                Button {
+                    copyCurrentLog()
+                } label: {
+                    Label(didCopyFeedback ? "Copied" : "Copy", systemImage: didCopyFeedback ? "checkmark" : "doc.on.doc")
+                }
+                .controlSize(.small)
+
+                Button {
+                    exportCurrentLog()
+                } label: {
+                    Label("Export…", systemImage: "square.and.arrow.up")
+                }
+                .controlSize(.small)
             }
             .padding([.horizontal, .top])
 

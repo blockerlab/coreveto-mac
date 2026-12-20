@@ -12,14 +12,23 @@ struct Phase2UnifiedAppInboxTests {
         #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/Users/alice/.cargo/bin/rustc") == "/Users/alice/.cargo")
         #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/Applications/MyTool.app/Contents/MacOS/helper") == "/Applications/MyTool.app")
         #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/Users/alice/Library/Application Support/JetBrains/Toolbox/apps/GoLand/GoLand.app/Contents/MacOS/goland") == "/Users/alice/Library/Application Support/JetBrains")
+        #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/Library/Application Support/Microsoft/EdgeUpdater/160.0/EdgeUpdater.app/Contents/MacOS/EdgeUpdater") == "/Library/Application Support/Microsoft")
+        #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/Library/Google/GoogleSoftwareUpdate/GoogleSoftwareUpdate.bundle/Contents/MacOS/ksadmin") == "/Library/Google/GoogleSoftwareUpdate")
+        #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/Users/alice/Library/Google/GoogleSoftwareUpdate/GoogleSoftwareUpdate.bundle/Contents/MacOS/ksadmin") == "/Users/alice/Library/Google/GoogleSoftwareUpdate")
 
         #expect(AppGroupKeyBuilder.isSafeInstallFolderRuleValue("/opt/homebrew/Cellar/bazel") == true)
         #expect(AppGroupKeyBuilder.isSafeInstallFolderRuleValue("/Users/alice/Library/Caches/bazelisk") == true)
         #expect(AppGroupKeyBuilder.isSafeInstallFolderRuleValue("/Applications/MyTool.app") == true)
+        #expect(AppGroupKeyBuilder.isSafeInstallFolderRuleValue("/Library/Application Support/Microsoft") == true)
+        #expect(AppGroupKeyBuilder.isSafeInstallFolderRuleValue("/Library/Google/GoogleSoftwareUpdate") == true)
+        #expect(AppGroupKeyBuilder.isSafeInstallFolderRuleValue("/Users/alice/Library/Google/GoogleSoftwareUpdate") == true)
 
         let unsafePaths = [
             "/",
             "/Applications",
+            "/Library/Application Support",
+            "/Library/Application Support/Apple/Foo",
+            "/Library/Application Support/com.apple.foo/Bar",
             "/Users/alice",
             "/Users/alice/Downloads/foo",
             "/Users/alice/Desktop/foo",

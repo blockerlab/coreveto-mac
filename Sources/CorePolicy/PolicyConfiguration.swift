@@ -984,6 +984,11 @@ public enum ManagedBrowserKind: String, Codable, CaseIterable, Identifiable, Has
                 "com.google.Chrome.helper",
                 "com.google.Chrome.helper.renderer",
                 "com.google.Chrome.framework.AlertNotificationService",
+                "com.google.GoogleUpdater",
+                "com.google.Keystone",
+                "com.google.Keystone.Agent",
+                "com.google.Keystone.Daemon",
+                "com.google.Keystone.Registration",
             ]
         case .edge:
             // macOS bundle/signing ID is com.microsoft.edgemac; com.microsoft.Edge is the MCX policy domain.
@@ -1012,6 +1017,26 @@ public enum ManagedBrowserKind: String, Codable, CaseIterable, Identifiable, Has
                 "org.mozilla.crashreporter",
             ]
         }
+    }
+
+    public static func matchingKind(forBundleOrSigningID rawID: String) -> ManagedBrowserKind? {
+        let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return nil }
+        for kind in ManagedBrowserKind.allCases {
+            if kind.bundleIdentifiers.contains(where: { $0.lowercased() == normalized }) {
+                return kind
+            }
+        }
+        if normalized.hasPrefix("com.microsoft.edgeupdater.") {
+            return .edge
+        }
+        if normalized.hasPrefix("com.google.googleupdater.") || normalized.hasPrefix("com.google.keystone.") {
+            return .chrome
+        }
+        if normalized.hasPrefix("com.brave.braveupdater.") {
+            return .brave
+        }
+        return nil
     }
 }
 

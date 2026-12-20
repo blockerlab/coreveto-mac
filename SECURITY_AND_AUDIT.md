@@ -15,14 +15,16 @@ bash ./scripts/audit-source.sh
 ```
 
 `audit-source.sh` verifies:
-1. **Zero Hidden Shell Scripts in Targets:** Confirms `Sources/` is 100% compiled Swift.
-2. **Zero Spyware / Recording / Analytics APIs:** Verifies zero screen-recording (`CGWindowListCreateImage`, `SCScreenshotManager`), camera/microphone (`AVCaptureSession`), location (`CoreLocation`), or third-party telemetry SDKs.
-3. **Complete Outbound Network Inventory:** Extracts every `http://` and `https://` string across `Sources/` and fails if any URL appears outside:
-   - User-chosen Filtering DNS-over-HTTPS resolvers (CleanBrowsing, Cloudflare Family, AdGuard Family, Mullvad Family, Control D, NextDNS)
-   - Apple's captive portal probe (`https://captive.apple.com/hotspot-detect.html`)
+1. **Zero Hidden Shell Scripts in Targets:** Confirms `Sources/` and `Plugins/` are 100% compiled Swift.
+2. **Zero Spyware / Recording / Analytics APIs:** Verifies zero screen-recording (`CGWindowListCreateImage`, `CGDisplayCreateImage`, `CGDisplayStream`, `SCScreenshotManager`, `SCStream`), camera/microphone/speech (`AVCaptureSession`, `AVAudioRecorder`, `AVAudioEngine`, `SFSpeechRecognizer`), photos/contacts/location (`PHPhotoLibrary`, `CNContactStore`, `CoreLocation`), or third-party telemetry SDKs across `Sources/` and `Plugins/`.
+3. **Complete Outbound Network Inventory:** Rejects dynamic interpolated URLs (`https://\(`) and extracts every `http://` and `https://` string across `Sources/` and `Plugins/`, enforcing a boundary-anchored host allowlist covering:
+   - User-chosen Filtering DNS-over-HTTPS resolvers (CleanBrowsing, Cloudflare Family, AdGuard Family, Mullvad Family, Control D, Quad9 `dns.quad9.net`, NextDNS)
+   - Apple's captive portal probe (`http://captive.apple.com/hotspot-detect.html` and `https://captive.apple.com`)
    - Official Chrome Web Store, Microsoft Edge Add-ons, and Mozilla AMO extension update endpoints
    - Optional HaGeZi DoH server IP feed, user-configured GitLab plain-text blocklist feed, and official GitLab release metadata/archives (`https://gitlab.com/blockerlab/coreguard-mac/-/releases/permalink/latest/downloads/*`, verified with Ed25519 + SHA-256)
-4. **Code-Signature & SHA-256 Verification:** Prints the exact `CDHash`, signing certificate authority, Hardened Runtime flag, and SHA-256 binary digests.
+   - Non-network documentation/UI placeholder strings (`dns.example`, `reddit.com/r/swift`, `www.apple.com/DTDs`)
+4. **License Hygiene, `CorePolicy` Purity & Key Leak Checks:** Fails on GPL/AGPL notices inside Apache 2.0 `Sources/` and `Plugins/`, `AppKit`/`SwiftUI` imports inside `Sources/CorePolicy/`, or committed private keys/signing files (`*.pem`, `*.p12`, `*.key`, `*.pfx`, `*.snk`, `*.jks`).
+5. **Privileged Helper Inventory & Binary Signature Verification:** Reports line counts for `Sources/coreguardd/` and prints the exact `CDHash`, signing certificate authority, Hardened Runtime flag, and SHA-256 binary digests for `dist/CoreGuardApp.app` (and local `/Applications/CoreGuardApp.app` outside CI).
 
 ---
 

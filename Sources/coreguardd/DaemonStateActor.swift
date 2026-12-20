@@ -62,6 +62,7 @@ public actor DaemonStateActor {
     private let profileInspector: any InstalledProfileChecking
     private let stateDirectoryURL: URL
     private let stateFileURL: URL
+    private let stateBackupFileURL: URL
     private let coordinator: EnforcementCoordinator
     private let clockReader: @Sendable () -> SystemBootClockReading
     private let consoleUserProvider: @Sendable () -> ConsoleUserSession?
@@ -120,8 +121,10 @@ public actor DaemonStateActor {
     ) throws {
         let stateDirURL = URL(fileURLWithPath: stateDirectoryPath, isDirectory: true)
         let localStateFileURL = stateDirURL.appendingPathComponent("state.json", isDirectory: false)
+        let localStateBackupFileURL = stateDirURL.appendingPathComponent("state.json.bak", isDirectory: false)
         self.stateDirectoryURL = stateDirURL
         self.stateFileURL = localStateFileURL
+        self.stateBackupFileURL = localStateBackupFileURL
         self.profileInspector = profileInspector
         self.remoteSyncManager = RemoteBlocklistSyncManager(
             stateDirectoryURL: stateDirURL,
@@ -160,16 +163,62 @@ public actor DaemonStateActor {
         self.lockbox = try ProfileLockboxStore(stateDirectoryURL: stateDirURL)
 
         let loadedStatePath = localStateFileURL.path
+        let loadedBackupPath = localStateBackupFileURL.path
+        let fm = FileManager.default
+        let decoder = CoreGuardCodec.makeDecoder()
         var loadedEngine: PolicyEngine
-        if FileManager.default.fileExists(atPath: loadedStatePath) {
-            let data = try Data(contentsOf: localStateFileURL)
-            loadedEngine = try CoreGuardCodec.makeDecoder().decode(PolicyEngine.self, from: data)
-            Self.logger.info("Loaded CoreGuard state from \(loadedStatePath, privacy: .public)")
+        if fm.fileExists(atPath: loadedStatePath) {
+            do {
+                let data = try Data(contentsOf: localStateFileURL)
+                loadedEngine = try decoder.decode(PolicyEngine.self, from: data)
+                Self.logger.info("Loaded CoreGuard state from \(loadedStatePath, privacy: .public)")
+            } catch {
+                if fm.fileExists(atPath: loadedBackupPath),
+                   let backupData = try? Data(contentsOf: localStateBackupFileURL),
+                   let recoveredEngine = try? decoder.decode(PolicyEngine.self, from: backupData)
+                {
+                    loadedEngine = recoveredEngine
+                    loadedEngine.recordEnforcementEvent(
+                        summary: "Recovered CoreGuard state from state.json.bak after primary state.json read failure.",
+                        kind: .tamperDefended,
+                        at: Date()
+                    )
+                    Self.logger.error("Primary state.json failed to load (\(error.localizedDescription, privacy: .public)); recovered from state.json.bak.")
+                    try? Self.persist(
+                        engine: loadedEngine,
+                        to: localStateFileURL,
+                        backupURL: localStateBackupFileURL,
+                        fileFlags: resolvedFileFlags,
+                        lockImmutable: loadedEngine.configuration.shields.daemonProtectionEnabled && !loadedEngine.isUninstallAuthorized
+                    )
+                } else {
+                    throw error
+                }
+            }
+        } else if fm.fileExists(atPath: loadedBackupPath),
+                  let backupData = try? Data(contentsOf: localStateBackupFileURL),
+                  let recoveredEngine = try? decoder.decode(PolicyEngine.self, from: backupData)
+        {
+            loadedEngine = recoveredEngine
+            loadedEngine.recordEnforcementEvent(
+                summary: "Recovered CoreGuard state from state.json.bak because primary state.json was missing.",
+                kind: .tamperDefended,
+                at: Date()
+            )
+            Self.logger.error("Primary state.json was missing; recovered from state.json.bak.")
+            try Self.persist(
+                engine: loadedEngine,
+                to: localStateFileURL,
+                backupURL: localStateBackupFileURL,
+                fileFlags: resolvedFileFlags,
+                lockImmutable: loadedEngine.configuration.shields.daemonProtectionEnabled && !loadedEngine.isUninstallAuthorized
+            )
         } else {
             loadedEngine = PolicyEngine()
             try Self.persist(
                 engine: loadedEngine,
                 to: localStateFileURL,
+                backupURL: localStateBackupFileURL,
                 fileFlags: resolvedFileFlags,
                 lockImmutable: false
             )
@@ -191,6 +240,7 @@ public actor DaemonStateActor {
             try? Self.persist(
                 engine: loadedEngine,
                 to: localStateFileURL,
+                backupURL: localStateBackupFileURL,
                 fileFlags: resolvedFileFlags,
                 lockImmutable: lockImmutable
             )
@@ -599,10 +649,20 @@ public actor DaemonStateActor {
                     )
                 )
                 engine.recordInboxEntry(buildInboxEntry(from: ev, reasonText: reasonText, at: now), at: now)
+                engine.recordEnforcementEvent(
+                    summary: "Blocked '\(ev.displayName)' (\(ev.reasonTag))",
+                    kind: ev.isTamperEvent ? .tamperDefended : .appliedImmediately,
+                    at: now
+                )
             }
             for ev in outcome.dryRunAuditEvents {
                 let reasonText = "Would block '\(ev.displayName)' under Smart Quarantine (currently in Audit Learning)."
                 engine.recordInboxEntry(buildInboxEntry(from: ev, reasonText: reasonText, at: now), at: now)
+                engine.recordEnforcementEvent(
+                    summary: "Audit Learning observed '\(ev.displayName)' (not blocked — open App Blocker to allow)",
+                    kind: .appliedImmediately,
+                    at: now
+                )
             }
             try? persistCurrentState()
         } else if !outcome.terminatedDescriptions.isEmpty {
@@ -619,6 +679,11 @@ public actor DaemonStateActor {
                             ? "Anti-tamper shield terminated bypass or tamper tool"
                             : "Process enforcement terminated matching target"
                     )
+                )
+                engine.recordEnforcementEvent(
+                    summary: "Blocked \(desc)",
+                    kind: isTamperEvent ? .tamperDefended : .appliedImmediately,
+                    at: now
                 )
             }
             try? persistCurrentState()
@@ -780,6 +845,7 @@ public actor DaemonStateActor {
                 try persistCurrentState()
                 return .actionApplied(message: entry.summary, snapshot: makeSnapshot(at: now))
             } catch {
+                try? persistCurrentState()
                 return .error(message: error.localizedDescription)
             }
 
@@ -1079,6 +1145,7 @@ public actor DaemonStateActor {
             }
             fileTamperWatcher?.stopAll()
             try? fileFlags.setSystemImmutable(false, at: stateFileURL)
+            try? fileFlags.setSystemImmutable(false, at: stateBackupFileURL)
             if hasRemainingProfiles {
                 engine.recordEnforcementEvent(
                     summary: "Preserved profile lockbox during uninstall because installed CoreGuard configuration profiles remain on disk.",
@@ -1414,6 +1481,7 @@ public actor DaemonStateActor {
         try Self.persist(
             engine: engine,
             to: stateFileURL,
+            backupURL: stateBackupFileURL,
             fileFlags: fileFlags,
             lockImmutable: lockImmutable
         )
@@ -1422,15 +1490,35 @@ public actor DaemonStateActor {
     private static func persist(
         engine: PolicyEngine,
         to fileURL: URL,
+        backupURL: URL,
         fileFlags: any FileFlagControlling,
         lockImmutable: Bool
     ) throws {
+        let fm = FileManager.default
+        let newData = try CoreGuardCodec.makePrettyEncoder().encode(engine)
+
+        if fm.fileExists(atPath: fileURL.path),
+           let existingData = try? Data(contentsOf: fileURL),
+           !existingData.isEmpty
+        {
+            try? fileFlags.setSystemImmutable(false, at: backupURL)
+            try existingData.write(to: backupURL, options: [.atomic])
+            _ = chmod(backupURL.path, 0o600)
+        }
+
         try? fileFlags.setSystemImmutable(false, at: fileURL)
-        let data = try CoreGuardCodec.makePrettyEncoder().encode(engine)
-        try data.write(to: fileURL, options: [.atomic])
+        try newData.write(to: fileURL, options: [.atomic])
         _ = chmod(fileURL.path, 0o600)
+
+        if !fm.fileExists(atPath: backupURL.path) {
+            try? fileFlags.setSystemImmutable(false, at: backupURL)
+            try newData.write(to: backupURL, options: [.atomic])
+            _ = chmod(backupURL.path, 0o600)
+        }
+
         if lockImmutable {
             try? fileFlags.setSystemImmutable(true, at: fileURL)
+            try? fileFlags.setSystemImmutable(true, at: backupURL)
         }
     }
 }

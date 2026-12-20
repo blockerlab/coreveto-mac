@@ -281,10 +281,14 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         return changed
     }
 
-    /// Appends a runtime enforcement event (such as an active keyword content match) to the audit log.
+    /// Appends a runtime enforcement event (such as an active keyword content match or process block) to the audit log.
     @discardableResult
-    public mutating func recordEnforcementEvent(summary: String, at now: Date = Date()) -> AuditEntry {
-        recordAudit(kind: .appliedImmediately, tier: nil, summary: summary, at: now)
+    public mutating func recordEnforcementEvent(
+        summary: String,
+        kind: AuditEventKind = .appliedImmediately,
+        at now: Date = Date()
+    ) -> AuditEntry {
+        recordAudit(kind: kind, tier: nil, summary: summary, at: now)
     }
 
     public mutating func recordBlockedEvent(_ event: BlockedEventRecord) {

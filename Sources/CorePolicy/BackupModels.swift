@@ -121,8 +121,8 @@ public struct EnforcementStats: Codable, Equatable, Sendable {
             totalTamperBlocks += 1
         }
         recentBlockedEvents.append(event)
-        if recentBlockedEvents.count > 100 {
-            recentBlockedEvents.removeFirst(recentBlockedEvents.count - 100)
+        if recentBlockedEvents.count > 500 {
+            recentBlockedEvents.removeFirst(recentBlockedEvents.count - 500)
         }
     }
 }

@@ -287,18 +287,40 @@ public enum AppBundleInspector {
         )
     }
 
+    public static func isManagedBrowserUpdaterSigningID(_ rawID: String) -> Bool {
+        let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized == "com.microsoft.edgeupdater"
+            || normalized.hasPrefix("com.microsoft.edgeupdater.")
+            || normalized == "com.google.googleupdater"
+            || normalized.hasPrefix("com.google.googleupdater.")
+            || normalized == "com.google.keystone"
+            || normalized.hasPrefix("com.google.keystone.")
+            || normalized == "com.brave.braveupdater"
+            || normalized.hasPrefix("com.brave.braveupdater.")
+            || normalized == "org.mozilla.updater"
+    }
+
     public static func expectedManagedBrowserTeamID(forSigningIdentifier rawID: String) -> String? {
         let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard managedBrowserBundleIDsLower.contains(normalized) else {
+        guard managedBrowserBundleIDsLower.contains(normalized)
+            || isManagedBrowserUpdaterSigningID(normalized)
+        else {
             return nil
         }
-        if normalized == "com.google.chrome" || normalized.hasPrefix("com.google.chrome.") {
+        if normalized == "com.google.chrome"
+            || normalized.hasPrefix("com.google.chrome.")
+            || normalized == "com.google.googleupdater"
+            || normalized.hasPrefix("com.google.googleupdater.")
+            || normalized == "com.google.keystone"
+            || normalized.hasPrefix("com.google.keystone.")
+        {
             return "EQHXZ8M8AW"
         }
         if normalized == "com.microsoft.edgemac"
             || normalized.hasPrefix("com.microsoft.edgemac.")
             || normalized == "com.microsoft.edgespotlight"
             || normalized == "com.microsoft.edgeupdater"
+            || normalized.hasPrefix("com.microsoft.edgeupdater.")
             || normalized == "com.microsoft.edge"
         {
             return "UBF8T346G9"
@@ -306,6 +328,7 @@ public enum AppBundleInspector {
         if normalized == "com.brave.browser"
             || normalized.hasPrefix("com.brave.browser.")
             || normalized == "com.brave.braveupdater"
+            || normalized.hasPrefix("com.brave.braveupdater.")
         {
             return "KL8N8XSYF4"
         }
@@ -333,6 +356,69 @@ public enum AppBundleInspector {
         return false
     }
 
+    public static func isCanonicalManagedBrowserUpdaterPath(_ rawPath: String, forSigningIdentifier rawID: String) -> Bool {
+        let resolved = canonicalResolvedPath(rawPath)
+        guard !isTransientDownloadLocation(resolved) else { return false }
+        if isCanonicalManagedBrowserInstallPath(resolved) {
+            return true
+        }
+        let sid = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lower = resolved.lowercased()
+        let parts = lower.split(separator: "/", omittingEmptySubsequences: true)
+
+        func matchesLibraryPrefix(_ expectedTail: [String]) -> Bool {
+            if parts.count >= expectedTail.count + 1 && parts[0] == "library" {
+                let tailSlice = Array(parts[1 ..< (1 + expectedTail.count)]).map(String.init)
+                if tailSlice == expectedTail {
+                    return true
+                }
+            }
+            if parts.count >= expectedTail.count + 3 && parts[0] == "users" && parts[2] == "library" {
+                let tailSlice = Array(parts[3 ..< (3 + expectedTail.count)]).map(String.init)
+                if tailSlice == expectedTail {
+                    return true
+                }
+            }
+            return false
+        }
+
+        if sid == "com.microsoft.edgeupdater" || sid.hasPrefix("com.microsoft.edgeupdater.") {
+            return matchesLibraryPrefix(["application support", "microsoft", "edgeupdater"])
+        }
+        if sid == "com.google.googleupdater"
+            || sid.hasPrefix("com.google.googleupdater.")
+            || sid == "com.google.keystone"
+            || sid.hasPrefix("com.google.keystone.")
+        {
+            return matchesLibraryPrefix(["application support", "google", "googleupdater"])
+                || matchesLibraryPrefix(["google", "googlesoftwareupdate"])
+        }
+        if sid == "com.brave.braveupdater" || sid.hasPrefix("com.brave.braveupdater.") {
+            return matchesLibraryPrefix(["application support", "bravesoftware", "braveupdater"])
+                || matchesLibraryPrefix(["bravesoftware", "braveupdater"])
+        }
+        if sid == "org.mozilla.updater" {
+            if parts.count >= 6
+                && parts[0] == "users"
+                && parts[2] == "library"
+                && parts[3] == "caches"
+                && parts[4] == "mozilla"
+                && parts[5] == "updates"
+            {
+                return true
+            }
+            return matchesLibraryPrefix(["application support", "mozilla"])
+        }
+        return false
+    }
+
+    public static func isCanonicalManagedBrowserLocation(_ rawPath: String, forSigningIdentifier rawID: String) -> Bool {
+        if isManagedBrowserUpdaterSigningID(rawID) {
+            return isCanonicalManagedBrowserUpdaterPath(rawPath, forSigningIdentifier: rawID)
+        }
+        return isCanonicalManagedBrowserInstallPath(rawPath)
+    }
+
     public static func isCanonicalSafariInstallPath(_ rawPath: String) -> Bool {
         let lower = canonicalResolvedPath(rawPath).lowercased()
         return lower == "/system/volumes/preboot/cryptexes/app/system/applications/safari.app"
@@ -352,12 +438,11 @@ public enum AppBundleInspector {
         guard validityStatus == errSecCSBadResource || validityStatus == errSecCSBadNestedCode else {
             return nil
         }
-        guard !isTransientDownloadLocation(bundlePath),
-              isCanonicalManagedBrowserInstallPath(bundlePath)
-        else {
+        guard !isTransientDownloadLocation(bundlePath) else {
             return nil
         }
         guard let signingIdentifier,
+              isCanonicalManagedBrowserLocation(bundlePath, forSigningIdentifier: signingIdentifier),
               let expectedTeam = expectedManagedBrowserTeamID(forSigningIdentifier: signingIdentifier)
         else {
             return nil
@@ -671,7 +756,7 @@ public enum AppBundleInspector {
                 } else {
                     matchesExpectedTeam = false
                 }
-                if !matchesExpectedTeam || !isCanonicalManagedBrowserInstallPath(url.path) {
+                if !matchesExpectedTeam || !isCanonicalManagedBrowserLocation(url.path, forSigningIdentifier: lowerSID) {
                     resolvedStatus = .unsignedOrUntrusted
                     resolvedOrigin = .untrusted
                 }

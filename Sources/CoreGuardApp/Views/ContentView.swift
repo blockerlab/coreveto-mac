@@ -41,6 +41,9 @@ struct ContentView: View {
                         }
                     }
                     .listStyle(.sidebar)
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        sidebarFooter
+                    }
                     .navigationSplitViewColumnWidth(min: 205, ideal: 235)
                 } detail: {
                     VStack(spacing: 0) {
@@ -209,8 +212,78 @@ struct ContentView: View {
     }
 
     @ViewBuilder
+    private var sidebarFooter: some View {
+        let dotColor: Color = {
+            switch viewModel.connectionMode {
+            case .connected:
+                return viewModel.isDaemonUpdateAvailable ? .orange : .green
+            case .disconnected:
+                return .orange
+            case .localSandbox:
+                return .blue
+            }
+        }()
+
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 7, height: 7)
+                Text("v\(CoreGuardPaths.daemonVersion)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    Task { await viewModel.refresh() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("Refresh protection status")
+
+                Menu {
+                    Button(viewModel.isCheckingForUpdates ? "Checking for Updates..." : "Check for Updates...") {
+                        Task { await viewModel.checkForUpdates() }
+                    }
+                    .disabled(viewModel.isCheckingForUpdates || viewModel.isInstallingAppUpdate)
+
+                    if case let .connected(_, _, isRoot) = viewModel.connectionMode, isRoot {
+                        Button(viewModel.isInstallingOSProtection ? "Updating Service..." : "Reinstall Background Service...") {
+                            Task { await viewModel.updateHelperDaemon() }
+                        }
+                        .disabled(viewModel.isInstallingOSProtection)
+                    }
+
+                    Divider()
+
+                    Button("Quick Setup...") {
+                        viewModel.showQuickSetupSheet = true
+                    }
+                    .disabled(viewModel.isBusy)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Service & Updates")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .background(.bar)
+    }
+
+    @ViewBuilder
     private var pendingCooldownBanner: some View {
-        if !viewModel.pendingChanges.isEmpty && viewModel.selectedTab != .cooldownShield {
+        if !viewModel.pendingChanges.isEmpty
+            && viewModel.selectedTab != .cooldownShield
+            && viewModel.selectedTab != .dashboard
+        {
             let readyCount = viewModel.readyToConfirmCount
             let coolingCount = viewModel.coolingDownCount
             let hasReady = readyCount > 0
@@ -262,38 +335,26 @@ struct ContentView: View {
     @ViewBuilder
     private var connectionBanner: some View {
         switch viewModel.connectionMode {
-        case let .connected(version, _, isRoot):
-            HStack(spacing: 8) {
-                Image(systemName: viewModel.isDaemonUpdateAvailable ? "arrow.triangle.2.circlepath.circle.fill" : "checkmark.circle.fill")
-                    .foregroundStyle(viewModel.isDaemonUpdateAvailable ? .orange : .green)
-                Text("CoreGuard Protection Active (v\(version))")
-                    .font(.caption)
-                Spacer()
-                if viewModel.isDaemonUpdateAvailable {
-                    Button(viewModel.isInstallingOSProtection ? "Updating Service..." : "Update Service to \(CoreGuardPaths.daemonVersion)...") {
+        case let .connected(version, _, _):
+            if viewModel.isDaemonUpdateAvailable {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text("Background service update available (v\(version) → v\(CoreGuardPaths.daemonVersion))")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    Button(viewModel.isInstallingOSProtection ? "Updating Service..." : "Update Service...") {
                         Task { await viewModel.updateHelperDaemon() }
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
                     .controlSize(.small)
                     .disabled(viewModel.isInstallingOSProtection)
-                } else if isRoot {
-                    Button(viewModel.isInstallingOSProtection ? "Updating Service..." : "Reinstall Service...") {
-                        Task { await viewModel.updateHelperDaemon() }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(viewModel.isInstallingOSProtection)
                 }
-                Button("Refresh") {
-                    Task { await viewModel.refresh() }
-                }
-                .buttonStyle(.borderless)
-                .font(.caption)
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.10))
             }
-            .padding(.horizontal)
-            .padding(.vertical, 6)
-            .background((viewModel.isDaemonUpdateAvailable ? Color.orange : Color.green).opacity(0.08))
 
         case let .disconnected(reason):
             HStack(spacing: 8) {

@@ -15,6 +15,8 @@ struct CooldownShieldView: View {
     @State private var showAdvancedTamper: Bool = false
     @State private var showUninstallConfirmation: Bool = false
     @State private var showAdminDemotionConfirmation: Bool = false
+    @State private var showBackupsSection: Bool = false
+    @State private var encryptedBackupPassphrase: String = ""
 
     private static let adminDelayPresets: [(label: String, seconds: TimeInterval?)] = [
         ("Critical Default", nil),
@@ -51,6 +53,7 @@ struct CooldownShieldView: View {
                     commitmentAndPasscodeCard
                     tamperProtectionTierCard(proxy: proxy)
                     advancedTamperCard
+                    backupsCard
                     uninstallCard
                 }
                 .padding()
@@ -1016,6 +1019,100 @@ struct CooldownShieldView: View {
             return "Queue Lowering"
         }
         return "Unchanged"
+    }
+
+    private var backupsCard: some View {
+        GroupBox {
+            ClickableDisclosureGroup(isExpanded: $showBackupsSection) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Button("Save to iCloud Drive...") {
+                            viewModel.presentICloudBackupSavePanel()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(!viewModel.isICloudDriveAvailable)
+
+                        Button("Restore from iCloud Drive...") {
+                            viewModel.presentICloudBackupRestorePanel()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!viewModel.isICloudDriveAvailable)
+
+                        Button("Export JSON...") {
+                            viewModel.presentBackupExportPanel()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("Import JSON...") {
+                            viewModel.presentBackupImportPanel()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Text(
+                        viewModel.isICloudDriveAvailable
+                            ? "Backups exclude override passcodes so restoring onto a locked Mac never bypasses active cooldowns."
+                            : "Export and import portable JSON backups locally (iCloud Drive unavailable on this Mac)."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                    HStack(spacing: 12) {
+                        Toggle("Auto-Sync Policy Backup to iCloud Drive", isOn: $viewModel.autoSyncICloudBackupEnabled)
+                            .toggleStyle(.checkbox)
+                            .disabled(!viewModel.isICloudDriveAvailable)
+                            .font(.caption)
+                        Spacer()
+                        if let syncedAt = viewModel.lastICloudAutoBackupAt {
+                            Text("Last auto-synced: \(syncedAt.formatted(date: .omitted, time: .shortened))")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        SecureField("Encrypted iCloud Backup passphrase (min 6 chars)", text: $encryptedBackupPassphrase)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Save Encrypted") {
+                            let pass = encryptedBackupPassphrase
+                            encryptedBackupPassphrase = ""
+                            _ = viewModel.exportEncryptedICloudBackup(passphrase: pass)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(encryptedBackupPassphrase.count < CloudBackupCrypto.minimumPassphraseLength)
+                        Button("Restore Encrypted") {
+                            let pass = encryptedBackupPassphrase
+                            encryptedBackupPassphrase = ""
+                            Task { _ = await viewModel.restoreEncryptedICloudBackup(passphrase: pass) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(encryptedBackupPassphrase.count < CloudBackupCrypto.minimumPassphraseLength)
+                    }
+                }
+                .padding(.top, 8)
+            } label: {
+                HStack(spacing: 8) {
+                    Label("Backups & iCloud Sync", systemImage: "icloud.and.arrow.up")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if viewModel.isICloudDriveAvailable && viewModel.autoSyncICloudBackupEnabled {
+                        Text("iCloud Auto-Sync On")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.green)
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
     }
 
     private var pendingUninstallChange: PendingChange? {

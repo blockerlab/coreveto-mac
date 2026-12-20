@@ -1673,4 +1673,159 @@ struct ViewModelAndIPCTests {
         #expect(viewModel.pendingChanges.first?.tier == .critical)
         #expect(viewModel.pendingChanges.first?.mutation.summary == "Lower Tamper Protection Tier to Standard")
     }
+
+    @Test("DaemonStateActor writes state.json.bak, recovers from corrupt state.json, and fails closed when both are corrupt")
+    func stateBackupRecoveryAndFailClosed() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("coreguard-bak-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let stateURL = tempRoot.appendingPathComponent("state.json")
+        let backupURL = tempRoot.appendingPathComponent("state.json.bak")
+        let flags = DarwinFileFlagController(requiresRoot: false)
+        defer {
+            try? flags.setSystemImmutable(false, at: stateURL)
+            try? flags.setSystemImmutable(false, at: backupURL)
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+        let coordinator = EnforcementCoordinator(
+            environment: .testing(rootURL: tempRoot),
+            runner: HermeticCommandRunner(),
+            captivePortalChecker: HermeticPortalChecker(),
+            profileInspector: HermeticProfileInspector(),
+            processController: HermeticProcessController()
+        )
+
+        let actor1 = try DaemonStateActor(
+            stateDirectoryPath: tempRoot.path,
+            coordinator: coordinator,
+            profileInspector: HermeticProfileInspector(),
+            fileFlags: flags,
+            enableFileTamperWatcher: false
+        )
+        _ = await actor1.handle(.submitAction(.setTamperProtectionTier(.strict)))
+        #expect(FileManager.default.fileExists(atPath: stateURL.path))
+        #expect(FileManager.default.fileExists(atPath: backupURL.path))
+
+        // Corrupt primary state.json and confirm recovery from state.json.bak
+        try? flags.setSystemImmutable(false, at: stateURL)
+        try Data("{corrupt primary".utf8).write(to: stateURL)
+        let recoveredActor = try DaemonStateActor(
+            stateDirectoryPath: tempRoot.path,
+            coordinator: coordinator,
+            profileInspector: HermeticProfileInspector(),
+            fileFlags: flags,
+            enableFileTamperWatcher: false
+        )
+        let recoveredSnap = await recoveredActor.handle(.getSnapshot)
+        if case let .snapshot(snapshot) = recoveredSnap {
+            #expect(snapshot.auditLog.contains { $0.summary.contains("state.json.bak") })
+        } else {
+            Issue.record("Expected snapshot response after state.json.bak recovery")
+        }
+
+        // Corrupt both state.json and state.json.bak and confirm fail-closed throw
+        try? flags.setSystemImmutable(false, at: stateURL)
+        try? flags.setSystemImmutable(false, at: backupURL)
+        try Data("{corrupt primary".utf8).write(to: stateURL)
+        try Data("{corrupt backup".utf8).write(to: backupURL)
+        #expect(throws: Error.self) {
+            _ = try DaemonStateActor(
+                stateDirectoryPath: tempRoot.path,
+                coordinator: coordinator,
+                profileInspector: HermeticProfileInspector(),
+                fileFlags: flags,
+                enableFileTamperWatcher: false
+            )
+        }
+    }
+
+    @Test("AuditLogView.formatExportText formats audit entries and blocked events cleanly")
+    func auditLogExportFormatting() {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let entries = [
+            AuditEntry(timestamp: now, kind: .appliedImmediately, summary: "Blocked 'BadApp' (New-App Guard)"),
+        ]
+        let blocked = [
+            BlockedEventRecord(timestamp: now, kind: .processTerminated, target: "BadApp", reason: "Quarantined"),
+        ]
+        let auditText = AuditLogView.formatExportText(entries: entries, blockedEvents: blocked, tabIsBlockedEvents: false)
+        #expect(auditText.contains("appliedImmediately"))
+        #expect(auditText.contains("Blocked 'BadApp' (New-App Guard)"))
+
+        let blockedText = AuditLogView.formatExportText(entries: entries, blockedEvents: blocked, tabIsBlockedEvents: true)
+        #expect(blockedText.contains("processTerminated"))
+        #expect(blockedText.contains("BadApp — Quarantined"))
+
+        #expect(AuditLogView.formatExportText(entries: [], blockedEvents: [], tabIsBlockedEvents: false) == "No matching audit entries.")
+        #expect(AuditLogView.formatExportText(entries: [], blockedEvents: [], tabIsBlockedEvents: true) == "No matching blocked events.")
+    }
+
+    @Test("DashboardView.buildRecentActivityFeed merges chronologically, deduplicates mirrored block audit entries, and caps at limit")
+    func dashboardRecentActivityFeedMergingAndDeduplication() {
+        let base = Date(timeIntervalSince1970: 1_750_000_000)
+
+        let block1 = BlockedEventRecord(
+            timestamp: base.addingTimeInterval(50),
+            kind: .processTerminated,
+            target: "BadApp",
+            reason: "New-App Guard"
+        )
+        let block2 = BlockedEventRecord(
+            timestamp: base.addingTimeInterval(30),
+            kind: .keywordMatch,
+            target: "badword",
+            reason: "Keyword match in Safari"
+        )
+        let mirroredBlockAudit = AuditEntry(
+            timestamp: base.addingTimeInterval(50.5),
+            kind: .appliedImmediately,
+            summary: "Blocked 'BadApp' (New-App Guard)"
+        )
+        let mirroredKeywordAudit = AuditEntry(
+            timestamp: base.addingTimeInterval(31),
+            kind: .appliedImmediately,
+            summary: "Closed 'Safari' (PID 42) due to active window content keyword match"
+        )
+        let policy1 = AuditEntry(
+            timestamp: base.addingTimeInterval(60),
+            kind: .appliedImmediately,
+            summary: "Tighten DNS preset"
+        )
+        let policy2 = AuditEntry(
+            timestamp: base.addingTimeInterval(40),
+            kind: .queuedPending,
+            tier: .critical,
+            summary: "Queued loosening"
+        )
+        let policy3 = AuditEntry(
+            timestamp: base.addingTimeInterval(20),
+            kind: .appliedImmediately,
+            summary: "Enabled Focus Mode"
+        )
+        let policy4 = AuditEntry(
+            timestamp: base.addingTimeInterval(10),
+            kind: .appliedImmediately,
+            summary: "Enabled Safari hardening"
+        )
+
+        let feed = DashboardView.buildRecentActivityFeed(
+            blockedEvents: [block1, block2],
+            auditLog: [mirroredBlockAudit, mirroredKeywordAudit, policy1, policy2, policy3, policy4],
+            limit: 5
+        )
+
+        #expect(feed.count == 5)
+        #expect(feed.map(\.id) == [
+            "audit:\(policy1.id.uuidString)",
+            "block:\(block1.id.uuidString)",
+            "audit:\(policy2.id.uuidString)",
+            "block:\(block2.id.uuidString)",
+            "audit:\(policy3.id.uuidString)",
+        ])
+        #expect(!feed.contains { $0.id == "audit:\(mirroredBlockAudit.id.uuidString)" })
+        #expect(!feed.contains { $0.id == "audit:\(mirroredKeywordAudit.id.uuidString)" })
+        #expect(!feed.contains { $0.id == "audit:\(policy4.id.uuidString)" })
+    }
 }

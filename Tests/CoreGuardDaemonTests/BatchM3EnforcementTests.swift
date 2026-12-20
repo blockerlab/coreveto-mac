@@ -201,4 +201,142 @@ struct BatchM3EnforcementTests {
         )
         #expect(SafeSelfUpdateEvaluator.matchChannel(for: unrelatedMegaChild, parent: shellParent, config: config) == nil)
     }
+
+    @Test("SafeSelfUpdate allows launchd-spawned pinned vendor updaters and approved outer-app nested updaters")
+    func safeSelfUpdateVendorBackgroundAndNestedOuterAppUpdaters() {
+        var config = PolicyConfiguration.default
+        config.browserHardening.allowedManagedBrowsers = [.edge]
+        config.appBlocker.approvedAppIdentifiers = ["com.example.MyApp"]
+
+        let mauUpdater = RunningProcessInfo(
+            pid: 501,
+            ppid: 1,
+            executablePath: "/Library/Application Support/Microsoft/MAU2.0/Microsoft AutoUpdate.app/Contents/MacOS/Microsoft AutoUpdate",
+            processName: "Microsoft AutoUpdate",
+            signingIdentifier: "com.microsoft.autoupdate2",
+            teamIdentifier: "UBF8T346G9",
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .developerID(teamID: "UBF8T346G9"),
+            hardlinkCount: 1
+        )
+        #expect(SafeSelfUpdateEvaluator.matchChannel(for: mauUpdater, parent: nil, config: config) == .verifiedVendorBackgroundUpdater)
+
+        // Rejected when no Microsoft browser/app is trusted
+        var untrustedVendorConfig = config
+        untrustedVendorConfig.browserHardening.allowedManagedBrowsers = [.chrome]
+        untrustedVendorConfig.appBlocker.approvedAppIdentifiers = []
+        #expect(SafeSelfUpdateEvaluator.matchChannel(for: mauUpdater, parent: nil, config: untrustedVendorConfig) == nil)
+
+        // Rejected when quarantined, wrong team, or in Downloads
+        let quarantinedMAU = RunningProcessInfo(
+            pid: 502,
+            ppid: 1,
+            executablePath: mauUpdater.executablePath,
+            processName: mauUpdater.processName,
+            signingIdentifier: mauUpdater.signingIdentifier,
+            teamIdentifier: mauUpdater.teamIdentifier,
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .developerID(teamID: "UBF8T346G9"),
+            hardlinkCount: 1,
+            hasQuarantineXattr: true
+        )
+        #expect(SafeSelfUpdateEvaluator.matchChannel(for: quarantinedMAU, parent: nil, config: config) == nil)
+
+        let wrongTeamMAU = RunningProcessInfo(
+            pid: 503,
+            ppid: 1,
+            executablePath: mauUpdater.executablePath,
+            processName: mauUpdater.processName,
+            signingIdentifier: mauUpdater.signingIdentifier,
+            teamIdentifier: "BADTEAM123",
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .developerID(teamID: "BADTEAM123"),
+            hardlinkCount: 1
+        )
+        #expect(SafeSelfUpdateEvaluator.matchChannel(for: wrongTeamMAU, parent: nil, config: config) == nil)
+
+        let downloadsMAU = RunningProcessInfo(
+            pid: 504,
+            ppid: 1,
+            executablePath: "/Users/alice/Downloads/Microsoft AutoUpdate.app/Contents/MacOS/Microsoft AutoUpdate",
+            processName: mauUpdater.processName,
+            signingIdentifier: mauUpdater.signingIdentifier,
+            teamIdentifier: mauUpdater.teamIdentifier,
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .developerID(teamID: "UBF8T346G9"),
+            hardlinkCount: 1
+        )
+        #expect(SafeSelfUpdateEvaluator.matchChannel(for: downloadsMAU, parent: nil, config: config) == nil)
+
+        // Nested Sparkle helper inside an approved outer /Applications/MyApp.app
+        let nestedSparkle = RunningProcessInfo(
+            pid: 510,
+            ppid: 1,
+            executablePath: "/Applications/MyApp.app/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater",
+            processName: "Updater",
+            signingIdentifier: "org.sparkle-project.Sparkle.Updater",
+            teamIdentifier: "OTHERTEAM1",
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .developerID(teamID: "OTHERTEAM1"),
+            hardlinkCount: 1
+        )
+        let approvedOuterInspector: (URL) -> SafeSelfUpdateEvaluator.OuterAppInfo? = { url in
+            guard url.path == "/Applications/MyApp.app" else { return nil }
+            return .init(identifier: "com.example.MyApp", teamID: "APPTEM1234", isValidTrusted: true)
+        }
+        #expect(
+            SafeSelfUpdateEvaluator.matchChannel(
+                for: nestedSparkle,
+                parent: nil,
+                config: config,
+                outerAppInspector: approvedOuterInspector
+            ) == .approvedOuterAppNestedUpdater
+        )
+
+        // Rejected if outer app is not approved
+        var noApprovedConfig = config
+        noApprovedConfig.appBlocker.approvedAppIdentifiers = []
+        #expect(
+            SafeSelfUpdateEvaluator.matchChannel(
+                for: nestedSparkle,
+                parent: nil,
+                config: noApprovedConfig,
+                outerAppInspector: approvedOuterInspector
+            ) == nil
+        )
+
+        // Rejected if nested helper declares HTTP handler or embeds web engine
+        let nestedWebHelper = RunningProcessInfo(
+            pid: 511,
+            ppid: 1,
+            executablePath: nestedSparkle.executablePath,
+            processName: nestedSparkle.processName,
+            signingIdentifier: nestedSparkle.signingIdentifier,
+            teamIdentifier: nestedSparkle.teamIdentifier,
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .developerID(teamID: "OTHERTEAM1"),
+            declaresHTTPHandler: true,
+            hardlinkCount: 1
+        )
+        #expect(
+            SafeSelfUpdateEvaluator.matchChannel(
+                for: nestedWebHelper,
+                parent: nil,
+                config: config,
+                outerAppInspector: approvedOuterInspector
+            ) == nil
+        )
+    }
 }

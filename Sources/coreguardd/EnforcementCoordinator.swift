@@ -919,6 +919,11 @@ public actor EnforcementCoordinator {
                     at: URL(fileURLWithPath: CoreGuardPaths.stateDirectoryPath, isDirectory: true)
                         .appendingPathComponent("state.json", isDirectory: false)
                 )
+                try? fileFlags.setSystemImmutable(
+                    false,
+                    at: URL(fileURLWithPath: CoreGuardPaths.stateDirectoryPath, isDirectory: true)
+                        .appendingPathComponent("state.json.bak", isDirectory: false)
+                )
             }
         }
 

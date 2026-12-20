@@ -559,6 +559,10 @@ public struct DaemonLifecycleManager: Sendable {
             false,
             at: environment.stateDirectoryURL.appendingPathComponent("state.json", isDirectory: false)
         )
+        try? fileFlags.setSystemImmutable(
+            false,
+            at: environment.stateDirectoryURL.appendingPathComponent("state.json.bak", isDirectory: false)
+        )
         if let stateEntries = try? fm.contentsOfDirectory(
             at: environment.stateDirectoryURL,
             includingPropertiesForKeys: nil
