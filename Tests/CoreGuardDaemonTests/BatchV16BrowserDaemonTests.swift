@@ -211,7 +211,7 @@ struct BatchV16BrowserDaemonTests {
         #expect(terminated.browsersToTerminate.first?.pids == [5151])
     }
 
-    @Test("CoreVeto preset force-installs on Edge, auto-provisions 3rdparty policy, and scopes watchdog to Edge only")
+    @Test("CoreVeto preset force-installs on Edge, Chrome, and Firefox, auto-provisions 3rdparty policy, and watches all 3 browsers")
     func coreVetoBuiltInForceInstallAndWatchdog() throws {
         let root = try makeTempDir("cg-v16-cv")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -237,19 +237,27 @@ struct BatchV16BrowserDaemonTests {
         let edge3rd = (edgeDict["3rdparty"] as? [String: Any])?["extensions"] as? [String: Any]
         #expect(edge3rd?["ojggippnioiklpoieenpbgkndnnmobel"] != nil)
 
-        // Chrome: no force-install entry until Chrome Web Store ID is added
+        // Chrome: force-installed, allowlisted, and 3rdparty policy written automatically
         let chromePlistURL = env.managedPreferencesDirectory.appendingPathComponent("com.google.Chrome.plist")
         let chromeDict = try #require(try PropertyListSerialization.propertyList(from: Data(contentsOf: chromePlistURL), format: nil) as? [String: Any])
         let chromeForce = chromeDict["ExtensionInstallForcelist"] as? [String] ?? []
-        #expect(chromeForce.isEmpty)
+        #expect(chromeForce.contains("iaklhmkmdacfefcfnndhpjegcanbjnag;https://clients2.google.com/service/update2/crx"))
+        let chromeAllow = chromeDict["ExtensionInstallAllowlist"] as? [String] ?? []
+        #expect(chromeAllow.contains("iaklhmkmdacfefcfnndhpjegcanbjnag"))
+        let chrome3rd = (chromeDict["3rdparty"] as? [String: Any])?["extensions"] as? [String: Any]
+        #expect(chrome3rd?["iaklhmkmdacfefcfnndhpjegcanbjnag"] != nil)
 
-        // Firefox: auto-provisions 3rdparty policy for coreveto@blockerlab.com
+        // Firefox: force_installed from AMO + auto-provisions 3rdparty policy for coreveto@blockerlab.com
         let ffRoot = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: env.firefoxPoliciesURL)) as? [String: Any])
         let ffPolicies = ffRoot["policies"] as? [String: Any]
+        let ffExtSettings = ffPolicies?["ExtensionSettings"] as? [String: Any]
+        let ffCoreVeto = ffExtSettings?["coreveto@blockerlab.com"] as? [String: Any]
+        #expect(ffCoreVeto?["installation_mode"] as? String == "force_installed")
+        #expect(ffCoreVeto?["install_url"] as? String == "https://addons.mozilla.org/firefox/downloads/latest/coreveto/latest.xpi")
         let ff3rd = (ffPolicies?["3rdparty"] as? [String: Any])?["Extensions"] as? [String: Any]
         #expect(ff3rd?["coreveto@blockerlab.com"] != nil)
 
-        // Watchdog: watches Edge for missing CoreVeto, skips Chrome and Firefox
+        // Watchdog: watches Edge, Chrome, and Firefox for missing CoreVeto
         let home = try makeTempDir("cg-v16-cv-home")
         defer { try? FileManager.default.removeItem(at: home) }
         try writeJSON(["extensions": ["settings": [:]]], to: home.appendingPathComponent("Library/Application Support/Microsoft Edge/Default/Preferences"))
@@ -278,8 +286,7 @@ struct BatchV16BrowserDaemonTests {
 
         let watchdog = BrowserExtensionWatchdog(launchGraceSeconds: 60, terminationGraceSeconds: 10)
         let outcome = watchdog.evaluate(runningProcesses: [edgeProc, chromeProc, ffProc], config: config, consoleHomeURL: home, at: startAt.addingTimeInterval(90))
-        #expect(outcome.activeAlerts.count == 1)
-        #expect(outcome.activeAlerts.first?.browserKind == .edge)
-        #expect(outcome.activeAlerts.first?.extensionID == "ojggippnioiklpoieenpbgkndnnmobel")
+        let alertedKinds = Set(outcome.activeAlerts.map(\.browserKind))
+        #expect(alertedKinds == [.edge, .chrome, .firefox])
     }
 }

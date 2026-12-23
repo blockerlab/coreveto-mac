@@ -46,7 +46,10 @@ struct BatchV16BrowserFeaturesTests {
         #expect(BrowserExtensionParser.knownFirefoxExtensionID(for: "Plucky Lite") == nil)
 
         #expect(BrowserExtensionParser.parse("coreveto")?.normalizedRule == "CoreVeto")
-        #expect(BrowserExtensionParser.knownExtensionIDs(for: "CoreVeto") == ["ojggippnioiklpoieenpbgkndnnmobel"])
+        #expect(BrowserExtensionParser.knownExtensionIDs(for: "CoreVeto") == [
+            "iaklhmkmdacfefcfnndhpjegcanbjnag",
+            "ojggippnioiklpoieenpbgkndnnmobel",
+        ])
         #expect(BrowserExtensionParser.knownFirefoxExtensionID(for: "CoreVeto") == "coreveto@blockerlab.com")
     }
 

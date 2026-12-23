@@ -34,6 +34,8 @@ Output directory: `dist/stores/`
 - **Category:** `Productivity`
 - **Language:** `English`
 - **Website:** `https://blockerlab.com`
+- **Support URL:** `https://gitlab.com/blockerlab/coreguard-mac`
+- **Contact Email:** `support@blockerlab.com`
 - **Privacy Policy URL:** `https://gitlab.com/blockerlab/coreguard-mac/-/blob/main/Extensions/coreguard-companion/PRIVACY.md`
 - **Single Purpose Statement:**  
   `Enforces local distraction-removal presets, per-site media rules, CSS element hiding, and keyword redirects configured via browser managed enterprise policy (3rdparty), with zero remote connections or telemetry.`
@@ -90,6 +92,10 @@ CoreVeto is an open-source, 100% offline focus companion extension by Blocker La
    - **Store ID:** `0RDCKG9NTQPG`
    - **Product ID:** `29631b9e-5e4e-4e56-bfe5-d5d2fd5a4c61`
    - **Force-install entry:** `ojggippnioiklpoieenpbgkndnnmobel;https://edge.microsoft.com/extensionwebstorebase/v1/crx`
-2. **Chrome Web Store 32-char Extension ID (optional):** `<pending>`  
-   (Force-install entry: `<id>;https://clients2.google.com/service/update2/crx`)
-3. **Mozilla AMO Gecko ID:** `coreveto@blockerlab.com`
+2. **Chrome Web Store (Chrome / Brave):**
+   - **Extension ID (32-char):** `iaklhmkmdacfefcfnndhpjegcanbjnag`
+   - **Force-install entry:** `iaklhmkmdacfefcfnndhpjegcanbjnag;https://clients2.google.com/service/update2/crx`
+3. **Mozilla Add-ons (AMO — Firefox Desktop + Android):**
+   - **Gecko ID:** `coreveto@blockerlab.com`
+   - **Listing URL:** `https://addons.mozilla.org/en-US/firefox/addon/coreveto/`
+   - **Install URL:** `https://addons.mozilla.org/firefox/downloads/latest/coreveto/latest.xpi`

@@ -42,16 +42,16 @@ public struct BrowserPolicyWriter: Sendable {
 
     private static let knownExtensions: [String: ExtensionMapping] = [
         "coreveto": ExtensionMapping(
-            chromiumID: nil,
+            chromiumID: BrowserExtensionParser.coreVetoChromeExtensionID,
             edgeID: BrowserExtensionParser.coreVetoEdgeExtensionID,
             firefoxID: BrowserExtensionParser.coreVetoFirefoxExtensionID,
-            firefoxInstallURL: nil
+            firefoxInstallURL: "https://addons.mozilla.org/firefox/downloads/latest/coreveto/latest.xpi"
         ),
         "coreveto companion": ExtensionMapping(
-            chromiumID: nil,
+            chromiumID: BrowserExtensionParser.coreVetoChromeExtensionID,
             edgeID: BrowserExtensionParser.coreVetoEdgeExtensionID,
             firefoxID: BrowserExtensionParser.coreVetoFirefoxExtensionID,
-            firefoxInstallURL: nil
+            firefoxInstallURL: "https://addons.mozilla.org/firefox/downloads/latest/coreveto/latest.xpi"
         ),
         "ublock origin": ExtensionMapping(
             chromiumID: "cjpalhdlnbpafiamejdnhcphjbkeiagm",
@@ -378,6 +378,7 @@ public struct BrowserPolicyWriter: Sendable {
                 companionIDs.insert(companionID)
             }
             if Self.shouldProvisionBuiltInCoreVetoPolicy(for: config) {
+                companionIDs.insert(BrowserExtensionParser.coreVetoChromeExtensionID)
                 companionIDs.insert(BrowserExtensionParser.coreVetoEdgeExtensionID)
             }
             if !companionIDs.isEmpty {
@@ -480,6 +481,7 @@ public struct BrowserPolicyWriter: Sendable {
         let triggers: Set<String> = [
             "coreveto",
             "coreveto companion",
+            BrowserExtensionParser.coreVetoChromeExtensionID,
             BrowserExtensionParser.coreVetoEdgeExtensionID,
             BrowserExtensionParser.coreVetoFirefoxExtensionID,
         ]

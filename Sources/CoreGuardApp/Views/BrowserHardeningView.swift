@@ -949,7 +949,7 @@ struct BrowserHardeningView: View {
                         .controlSize(.small)
                     }
                     if savedIDTrimmed.isEmpty {
-                        Text("Built-in CoreVeto ID (\(BrowserExtensionParser.coreVetoEdgeExtensionID)) receives managed policy automatically. Paste a custom ID here only for local dev overrides.")
+                        Text("Built-in CoreVeto IDs for Chrome/Brave, Edge, and Firefox receive managed policy automatically. Paste a custom ID here only for local dev overrides.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     } else if idRecognized {
