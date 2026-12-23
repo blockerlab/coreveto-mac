@@ -274,6 +274,28 @@ struct RemoteBlocklistSyncTests {
         } else {
             Issue.record("Expected non-blocklisted keyword redirect report to be rejected")
         }
+
+        // Optional bundleIdentifier and isBrowserOrWebEngine metadata is persisted on keywordMatch records
+        let metaResp = await actor.handle(
+            .reportKeywordViolation(
+                pid: -1,
+                processName: "Antigravity",
+                keyword: "remotekw123",
+                bundleIdentifier: "com.google.antigravity",
+                isBrowserOrWebEngine: true
+            )
+        )
+        guard case let .actionApplied(_, metaSnap) = metaResp else {
+            Issue.record("Expected keyword violation with metadata to succeed")
+            return
+        }
+        #expect(metaSnap.stats.recentBlockedEvents.contains {
+            $0.kind == .keywordMatch
+                && $0.target == "remotekw123"
+                && $0.bundleIdentifier == "com.google.antigravity"
+                && $0.displayName == "Antigravity"
+                && $0.isBrowserOrWebEngine == true
+        })
     }
 
     @Test("RemoteBlocklistParser strips noisy brand/slang terms and <3-char remote keywords while keeping valid terms")

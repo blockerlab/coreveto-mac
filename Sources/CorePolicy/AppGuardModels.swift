@@ -175,7 +175,7 @@ public struct BlockedOrQuarantinedAppEntry: Codable, Equatable, Hashable, Sendab
     public var recommendedAllowScope: AppTrustScope {
         if isValidCodeSignature && isTrustedSigningAuthority,
            let sid = (signingIdentifier ?? bundleIdentifier)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !sid.isEmpty
+           AppGroupKeyBuilder.isSafeBundleOrSigningIdentifier(sid)
         {
             return .bundleOrSigningID
         }
@@ -504,6 +504,31 @@ public enum AppGroupKeyBuilder {
         return true
     }
 
+    private static let genericUnsafeSigningIdentifiers: Set<String> = [
+        "a.out", "a.out.exe", "main", "app", "helper", "tool", "test", "cli", "binary",
+    ]
+
+    private static let genericUnsafeSigningSuffixes: [String] = [
+        ".out", ".bin", ".exe", ".dylib", ".so", ".o",
+    ]
+
+    /// Returns true only for reverse-DNS style bundle/signing IDs (at least two non-empty dot-separated segments)
+    /// that are not generic linker placeholders such as `a.out` or single-word CLI names like `adb`.
+    public static func isSafeBundleOrSigningIdentifier(_ rawID: String) -> Bool {
+        let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty,
+              !genericUnsafeSigningIdentifiers.contains(trimmed),
+              !genericUnsafeSigningSuffixes.contains(where: { trimmed.hasSuffix($0) })
+        else {
+            return false
+        }
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count >= 2, parts.allSatisfy({ !$0.isEmpty }) else {
+            return false
+        }
+        return true
+    }
+
     public static func computeGroupKey(
         executablePath: String,
         signingIdentifier: String?,
@@ -513,7 +538,7 @@ public enum AppGroupKeyBuilder {
     ) -> String {
         if isValidCodeSignature && isTrustedSigningAuthority,
            let id = (signingIdentifier ?? bundleIdentifier)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !id.isEmpty
+           isSafeBundleOrSigningIdentifier(id)
         {
             return "bundle:\(id.lowercased())"
         }

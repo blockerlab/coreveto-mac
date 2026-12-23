@@ -383,10 +383,16 @@ struct UnifiedDNSView: View {
                         .foregroundStyle(activeBadgeColor)
                 }
 
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], spacing: 10) {
-                    ForEach(DNSPreset.primaryPresets) { preset in
-                        presetCard(preset)
+                VStack(spacing: 10) {
+                    LazyVGrid(
+                        columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                        spacing: 10
+                    ) {
+                        ForEach(DNSPreset.primaryPresets.filter { $0 != .off }) { preset in
+                            presetCard(preset)
+                        }
                     }
+                    presetCard(.off)
                 }
 
                 if pendingTurnOff && dns.hasActiveRestrictions {
@@ -879,6 +885,7 @@ struct UnifiedDNSView: View {
                 HStack(spacing: 6) {
                     Image(systemName: isActive ? "checkmark.circle.fill" : (isSelectedEditor || isPendingSelection ? "largecircle.fill.circle" : "circle"))
                         .foregroundStyle(isActive ? activeColor : (highlighted ? Color.accentColor : .secondary))
+                        .accessibilityHidden(true)
                     Text(preset.rawValue)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
@@ -897,7 +904,7 @@ struct UnifiedDNSView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .padding(10)
             .background(
                 isActive

@@ -925,15 +925,29 @@ struct CooldownShieldView: View {
 
             HStack(spacing: 6) {
                 ForEach(Self.presetsMinutes, id: \.minutes) { preset in
-                    if selectedMinutes == preset.minutes {
-                        Button(preset.label) { minutes.wrappedValue = preset.minutes }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                    } else {
-                        Button(preset.label) { minutes.wrappedValue = preset.minutes }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                    let isSelected = selectedMinutes == preset.minutes
+                    Button {
+                        minutes.wrappedValue = preset.minutes
+                    } label: {
+                        Text(preset.label)
+                            .font(.caption.weight(isSelected ? .semibold : .medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                            .background(
+                                isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.10),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(
+                                        isSelected ? Color.accentColor.opacity(0.6) : Color.clear,
+                                        lineWidth: 1.5
+                                    )
+                            )
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
 
@@ -957,6 +971,7 @@ struct CooldownShieldView: View {
                         .frame(minWidth: 28, alignment: .trailing)
                 }
                 .controlSize(.small)
+                .accessibilityLabel("Custom delay hours")
 
                 Stepper(
                     value: Binding(
@@ -975,6 +990,7 @@ struct CooldownShieldView: View {
                 }
                 .controlSize(.small)
                 .disabled(hours == 48)
+                .accessibilityLabel("Custom delay minutes")
 
                 Spacer()
 

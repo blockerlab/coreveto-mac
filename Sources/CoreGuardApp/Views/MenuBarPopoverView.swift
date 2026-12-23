@@ -12,6 +12,7 @@ struct MenuBarPopoverView: View {
                 Image(systemName: statusIconName)
                     .font(.title3)
                     .foregroundStyle(statusColor)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("CoreGuard")
                         .font(.headline)
@@ -27,6 +28,7 @@ struct MenuBarPopoverView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Refresh protection status")
+                .accessibilityLabel("Refresh protection status")
             }
 
             Divider()

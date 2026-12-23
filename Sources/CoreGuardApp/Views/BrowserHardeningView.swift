@@ -191,7 +191,7 @@ struct BrowserHardeningView: View {
                         .foregroundStyle(statusColor)
                 }
 
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
+                VStack(spacing: 10) {
                     browserAllowanceCard(
                         title: "Safari",
                         subtitle: "Apple built-in browser",
@@ -200,20 +200,25 @@ struct BrowserHardeningView: View {
                         Task { await viewModel.submit(.setAllowSafari(!bh.allowSafari)) }
                     }
 
-                    ForEach(ManagedBrowserKind.allCases) { kind in
-                        let isAllowed = allowed.contains(kind)
-                        browserAllowanceCard(
-                            title: kind.displayName,
-                            subtitle: "Managed policy support",
-                            isAllowed: isAllowed
-                        ) {
-                            var next = allowed
-                            if isAllowed {
-                                next.remove(kind)
-                            } else {
-                                next.insert(kind)
+                    LazyVGrid(
+                        columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                        spacing: 10
+                    ) {
+                        ForEach(ManagedBrowserKind.allCases) { kind in
+                            let isAllowed = allowed.contains(kind)
+                            browserAllowanceCard(
+                                title: kind.displayName,
+                                subtitle: "Managed policy support",
+                                isAllowed: isAllowed
+                            ) {
+                                var next = allowed
+                                if isAllowed {
+                                    next.remove(kind)
+                                } else {
+                                    next.insert(kind)
+                                }
+                                Task { await viewModel.submit(.setAllowedManagedBrowsers(next)) }
                             }
-                            Task { await viewModel.submit(.setAllowedManagedBrowsers(next)) }
                         }
                     }
                 }
@@ -336,6 +341,7 @@ struct BrowserHardeningView: View {
             HStack(spacing: 8) {
                 Image(systemName: iconName)
                     .foregroundStyle(iconColor)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
@@ -347,6 +353,7 @@ struct BrowserHardeningView: View {
                 Spacer()
             }
             .padding(9)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(fillColor, in: RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)

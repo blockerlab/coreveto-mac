@@ -83,6 +83,20 @@ public enum AuditEventKind: String, Codable, Equatable, Sendable {
     case expiredPending
     case tamperDefended
     case uninstallAuthorized
+
+    public var displayTitle: String {
+        switch self {
+        case .appliedImmediately: return "Applied"
+        case .queuedPending: return "Queued"
+        case .confirmedPending: return "Confirmed"
+        case .overriddenWithPasscode: return "Passcode Override"
+        case .overrideFailedInvalidPasscode: return "Invalid Passcode"
+        case .cancelledPending: return "Cancelled"
+        case .expiredPending: return "Expired"
+        case .tamperDefended: return "Tamper Defended"
+        case .uninstallAuthorized: return "Uninstall Authorized"
+        }
+    }
 }
 
 /// Immutable audit log entry describing a policy transition or authorization event.

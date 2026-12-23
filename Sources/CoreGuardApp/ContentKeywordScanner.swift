@@ -3879,7 +3879,7 @@ public enum ContentKeywordScanner {
     }
 
     @MainActor
-    private static func isEmbeddedWebEngineApp(_ app: NSRunningApplication) -> Bool {
+    internal static func isEmbeddedWebEngineApp(_ app: NSRunningApplication) -> Bool {
         guard let bid = app.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !bid.isEmpty
         else {
@@ -4083,6 +4083,124 @@ public enum ContentKeywordScanner {
             return true
         }
         return elementFrame.intersects(viewport.insetBy(dx: -margin, dy: -margin))
+    }
+
+    internal static func shouldUseWholeDocumentTextMarker(
+        isRealBrowserWebContent: Bool,
+        isEmbeddedWebApp: Bool
+    ) -> Bool {
+        isRealBrowserWebContent && !isEmbeddedWebApp
+    }
+
+    internal static func shouldSkipZeroSizeTextExtraction(size: CGSize?) -> Bool {
+        guard let sz = size else { return false }
+        return sz.width < 1 || sz.height < 1
+    }
+
+    private static let zeroSizePrunableLeafRoles: Set<String> = [
+        "AXStaticText",
+        "AXTextField",
+        "AXTextArea",
+        "AXComboBox",
+        "AXLink",
+        "AXButton",
+        "AXImage",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXMenuItem",
+    ]
+
+    private static let zeroSizePrunableContainerRoles: Set<String> = [
+        "AXScrollArea",
+        "AXWebArea",
+        "AXSplitGroup",
+        "AXTabGroup",
+    ]
+
+    internal static func shouldPruneZeroSizeSubtree(
+        role: String?,
+        size: CGSize?,
+        strictVisibleOnly: Bool
+    ) -> Bool {
+        guard let sz = size, (sz.width < 1 || sz.height < 1), let role else {
+            return false
+        }
+        if zeroSizePrunableLeafRoles.contains(role) {
+            return true
+        }
+        if strictVisibleOnly && zeroSizePrunableContainerRoles.contains(role) {
+            return true
+        }
+        return false
+    }
+
+    internal static func clippedViewport(
+        parentViewport: CGRect,
+        containerRole: String?,
+        containerFrame: CGRect?
+    ) -> CGRect {
+        guard containerRole == "AXScrollArea"
+            || containerRole == "AXWebArea"
+            || containerRole == "AXSplitGroup",
+            let frame = containerFrame,
+            frame.width >= 40,
+            frame.height >= 40
+        else {
+            return parentViewport
+        }
+        if parentViewport.width > 0 && parentViewport.height > 0 {
+            let inter = parentViewport.intersection(frame)
+            return (inter.isNull || inter.width < 1 || inter.height < 1) ? CGRect.null : inter
+        }
+        return frame
+    }
+
+    private static func isElementHidden(_ element: AXUIElement) -> Bool {
+        var hiddenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, "AXHidden" as CFString, &hiddenRef) == .success,
+              let val = hiddenRef
+        else {
+            return false
+        }
+        return (val as? Bool) ?? (val as? NSNumber)?.boolValue ?? false
+    }
+
+    private static func extractVisibleCharacterRangeValue(
+        from element: AXUIElement,
+        maxLength: Int
+    ) -> (supported: Bool, text: String?) {
+        var rangeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, "AXVisibleCharacterRange" as CFString, &rangeRef) == .success,
+              let rawRange = rangeRef,
+              CFGetTypeID(rawRange) == AXValueGetTypeID()
+        else {
+            return (false, nil)
+        }
+        let axRange = rawRange as! AXValue
+        guard AXValueGetType(axRange) == .cfRange else {
+            return (false, nil)
+        }
+        var cfRange = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(axRange, .cfRange, &cfRange) else {
+            return (false, nil)
+        }
+        if cfRange.length <= 0 {
+            return (true, nil)
+        }
+        cfRange.length = min(cfRange.length, maxLength)
+        guard let clampedRange = AXValueCreate(.cfRange, &cfRange) else {
+            return (false, nil)
+        }
+        var textRef: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(
+            element,
+            "AXStringForRange" as CFString,
+            clampedRange,
+            &textRef
+        ) == .success else {
+            return (false, nil)
+        }
+        return (true, textRef as? String)
     }
 
     internal static func webContentTextFingerprint(url: String?, texts: [String]) -> UInt64 {
@@ -4344,7 +4462,11 @@ public enum ContentKeywordScanner {
                 if !isManagedBrowser, let name = app.localizedName {
                     focusedTexts.append(name)
                 }
-                if scanTypedTextFields, let focusedElem {
+                if scanTypedTextFields,
+                   let focusedElem,
+                   !isElementHidden(focusedElem),
+                   !shouldSkipZeroSizeTextExtraction(size: elementSize(of: focusedElem))
+                {
                     collectElementStrings(from: focusedElem, into: &focusedTexts)
                 }
                 if let matchedKeyword = matcher.findMatch(
@@ -4383,7 +4505,8 @@ public enum ContentKeywordScanner {
                         axApp: axApp,
                         pid: pid,
                         focusedElement: focusedElem,
-                        includeTextInputValues: scanTypedTextFields
+                        includeTextInputValues: scanTypedTextFields,
+                        strictVisibleOnly: isEmbeddedWebApp
                     )
                     windowTexts = scanResult.texts
                     nativeDiscoveredWebAreas = scanResult.discoveredWebAreas
@@ -4477,10 +4600,16 @@ public enum ContentKeywordScanner {
 
                 for (waIndex, webArea) in webAreas.enumerated() {
                     let resolvedURL = extractActiveBrowserTabURL(from: firstWindow, webArea: webArea) ?? activeTabURL
+                    let useWholeDocMarker = shouldUseWholeDocumentTextMarker(
+                        isRealBrowserWebContent: canScanWebContent,
+                        isEmbeddedWebApp: isEmbeddedWebApp
+                    )
                     let extractedTexts = collectWebAreaTexts(
                         from: webArea,
                         focusedElement: focusedElem,
-                        includeTextInputValues: scanTypedTextFields
+                        includeTextInputValues: scanTypedTextFields,
+                        allowWholeDocumentTextMarker: useWholeDocMarker,
+                        strictVisibleOnly: !canScanWebContent
                     )
                     if !extractedTexts.isEmpty {
                         extractedAnyWebText = true
@@ -4586,16 +4715,19 @@ public enum ContentKeywordScanner {
                    let role = roleRef as? String,
                    role == "AXWebArea"
                 {
-                    focusedWebArea = current
-                    let sz = elementSize(of: current) ?? .zero
-                    candidates.append(
-                        WebAreaCandidate(
-                            element: current,
-                            url: readRawAXURLString(from: current),
-                            area: Double(max(0, sz.width) * max(0, sz.height)),
-                            containsFocus: true
+                    let sz = elementSize(of: current)
+                    if !isElementHidden(current) && !shouldSkipZeroSizeTextExtraction(size: sz) {
+                        focusedWebArea = current
+                        let resolvedSize = sz ?? .zero
+                        candidates.append(
+                            WebAreaCandidate(
+                                element: current,
+                                url: readRawAXURLString(from: current),
+                                area: Double(max(0, resolvedSize.width) * max(0, resolvedSize.height)),
+                                containsFocus: true
+                            )
                         )
-                    )
+                    }
                     break
                 }
                 var parentRef: CFTypeRef?
@@ -4623,13 +4755,19 @@ public enum ContentKeywordScanner {
             if let role = roleRef as? String {
                 if role == "AXWebArea" {
                     let isFocusedMatch = focusedWebArea.map { CFEqual($0, elem) } ?? false
-                    if !isFocusedMatch && !candidates.contains(where: { CFEqual($0.element, elem) }) {
-                        let sz = elementSize(of: elem) ?? .zero
+                    let sz = elementSize(of: elem)
+                    let isHidden = isElementHidden(elem)
+                    if !isFocusedMatch,
+                       !isHidden,
+                       !shouldSkipZeroSizeTextExtraction(size: sz),
+                       !candidates.contains(where: { CFEqual($0.element, elem) })
+                    {
+                        let resolvedSize = sz ?? .zero
                         candidates.append(
                             WebAreaCandidate(
                                 element: elem,
                                 url: readRawAXURLString(from: elem),
-                                area: Double(max(0, sz.width) * max(0, sz.height)),
+                                area: Double(max(0, resolvedSize.width) * max(0, resolvedSize.height)),
                                 containsFocus: false
                             )
                         )
@@ -4639,6 +4777,9 @@ public enum ContentKeywordScanner {
                 if nonWebAreaChromeContainerRoles.contains(role) {
                     continue
                 }
+            }
+            if depth > 0 && isElementHidden(elem) {
+                continue
             }
 
             guard depth < 20 else { continue }
@@ -4665,6 +4806,7 @@ public enum ContentKeywordScanner {
         var size: CGSize?
         var visibleChildren: [AXUIElement]?
         var children: [AXUIElement]?
+        var isHidden: Bool?
     }
 
     private static let webNodeAttributeNames: [String] = [
@@ -4677,6 +4819,7 @@ public enum ContentKeywordScanner {
         kAXSizeAttribute,
         "AXVisibleChildren",
         kAXChildrenAttribute,
+        "AXHidden",
     ]
 
     private static func readWebNodeSnapshot(of elem: AXUIElement) -> WebNodeSnapshot {
@@ -4725,6 +4868,9 @@ public enum ContentKeywordScanner {
         }
         snapshot.visibleChildren = slot(7) as? [AXUIElement]
         snapshot.children = slot(8) as? [AXUIElement]
+        if let hiddenObj = slot(9) {
+            snapshot.isHidden = (hiddenObj as? Bool) ?? (hiddenObj as? NSNumber)?.boolValue
+        }
         return snapshot
     }
 
@@ -4835,13 +4981,23 @@ public enum ContentKeywordScanner {
     private static func collectWebAreaTexts(
         from webArea: AXUIElement,
         focusedElement: AXUIElement? = nil,
-        includeTextInputValues: Bool = true
+        includeTextInputValues: Bool = true,
+        allowWholeDocumentTextMarker: Bool = true,
+        strictVisibleOnly: Bool = false
     ) -> [String] {
+        if isElementHidden(webArea) {
+            return []
+        }
+        let webAreaSizeRaw = elementSize(of: webArea)
+        if strictVisibleOnly && shouldSkipZeroSizeTextExtraction(size: webAreaSizeRaw) {
+            return []
+        }
+
         var texts: [String] = []
         collectElementStrings(from: webArea, into: &texts, maxLength: 1_024, includeTextInputValues: includeTextInputValues)
 
         let webAreaPos = elementPosition(of: webArea)
-        let webAreaSize = elementSize(of: webArea) ?? .zero
+        let webAreaSize = webAreaSizeRaw ?? .zero
         let webAreaViewport: CGRect = (webAreaPos != nil && webAreaSize.width > 0 && webAreaSize.height > 0)
             ? CGRect(origin: webAreaPos!, size: webAreaSize)
             : .zero
@@ -4849,7 +5005,7 @@ public enum ContentKeywordScanner {
         let focusedPane = findEnclosingWebPane(from: focusedElement, inside: webArea, webAreaSize: webAreaSize)
 
         var markerCharCount = 0
-        if includeTextInputValues {
+        if includeTextInputValues && allowWholeDocumentTextMarker {
             if let focusedPane,
                let paneText = extractTextMarkerString(from: webArea, targetElement: focusedPane)
             {
@@ -4871,26 +5027,31 @@ public enum ContentKeywordScanner {
             }
         }
 
-        var priorityQueue: [(element: AXUIElement, depth: Int)] = []
+        var priorityQueue: [(element: AXUIElement, depth: Int, clipRect: CGRect)] = []
         if let focusedPane {
-            priorityQueue.append((focusedPane, 1))
+            priorityQueue.append((focusedPane, 1, webAreaViewport))
         }
-        var regularQueue: [(element: AXUIElement, depth: Int)] = [(webArea, 0)]
+        var regularQueue: [(element: AXUIElement, depth: Int, clipRect: CGRect)] = [(webArea, 0, webAreaViewport)]
         var visited = 0
         let deadline = ProcessInfo.processInfo.systemUptime + 0.045
+        let viewportMargin: CGFloat = strictVisibleOnly ? 8 : 80
+        let maxDepth = strictVisibleOnly ? 48 : 36
 
         while visited < 900 && (!priorityQueue.isEmpty || !regularQueue.isEmpty) {
             if visited > 0 && (visited % 32 == 0) && ProcessInfo.processInfo.systemUptime >= deadline {
                 break
             }
             let fromPriority = !priorityQueue.isEmpty
-            let (elem, depth) = fromPriority ? priorityQueue.removeFirst() : regularQueue.removeFirst()
+            let (elem, depth, clipRect) = fromPriority ? priorityQueue.removeFirst() : regularQueue.removeFirst()
             if !fromPriority, let focusedPane, CFEqual(elem, focusedPane) {
                 continue
             }
             visited += 1
 
             let snapshot = readWebNodeSnapshot(of: elem)
+            if snapshot.isHidden == true {
+                continue
+            }
             let role = snapshot.role
             if let role, role == "AXMenu" || role == "AXMenuBar" || role == "AXScrollBar" {
                 continue
@@ -4900,16 +5061,22 @@ public enum ContentKeywordScanner {
                 continue
             }
 
+            let elemFrame: CGRect? = {
+                guard let pos = snapshot.position, let sz = snapshot.size else { return nil }
+                return CGRect(origin: pos, size: sz)
+            }()
+
             if visited > 1 && !(fromPriority && depth == 1) {
-                if let pos = snapshot.position, let sz = snapshot.size {
-                    let elemFrame = CGRect(origin: pos, size: sz)
-                    if !intersectsViewport(elementFrame: elemFrame, viewport: webAreaViewport, margin: 80) {
-                        continue
-                    }
+                if let frame = elemFrame,
+                   frame.width > 0 && frame.height > 0,
+                   clipRect.width > 0 && clipRect.height > 0,
+                   !intersectsViewport(elementFrame: frame, viewport: clipRect, margin: viewportMargin)
+                {
+                    continue
                 }
             }
 
-            if visited > 1 {
+            if visited > 1 && !shouldSkipZeroSizeTextExtraction(size: snapshot.size) {
                 let isTextInput = role == (kAXTextFieldRole as String)
                     || role == (kAXComboBoxRole as String)
                     || role == (kAXTextAreaRole as String)
@@ -4918,12 +5085,34 @@ public enum ContentKeywordScanner {
                         texts.append(s.count > 1_024 ? String(s.prefix(1_024)) : s)
                     }
                 }
-                if (includeTextInputValues || !isTextInput), let val = snapshot.value, !val.isEmpty {
-                    texts.append(val.count > 1_024 ? String(val.prefix(1_024)) : val)
+                if includeTextInputValues || !isTextInput {
+                    if strictVisibleOnly && role == (kAXTextAreaRole as String) {
+                        let visible = extractVisibleCharacterRangeValue(from: elem, maxLength: 1_024)
+                        if visible.supported {
+                            if let visText = visible.text, !visText.isEmpty {
+                                texts.append(visText)
+                            }
+                        } else if let val = snapshot.value, !val.isEmpty {
+                            texts.append(val.count > 1_024 ? String(val.prefix(1_024)) : val)
+                        }
+                    } else if let val = snapshot.value, !val.isEmpty {
+                        texts.append(val.count > 1_024 ? String(val.prefix(1_024)) : val)
+                    }
                 }
             }
 
-            guard depth < 36 else { continue }
+            if visited > 1 && shouldPruneZeroSizeSubtree(role: role, size: snapshot.size, strictVisibleOnly: strictVisibleOnly) {
+                continue
+            }
+
+            let nextClip = strictVisibleOnly
+                ? clippedViewport(parentViewport: clipRect, containerRole: role, containerFrame: elemFrame)
+                : clipRect
+            if nextClip.isNull {
+                continue
+            }
+
+            guard depth < maxDepth else { continue }
             let rawChildren: [AXUIElement]? = (snapshot.visibleChildren?.isEmpty == false)
                 ? snapshot.visibleChildren
                 : snapshot.children
@@ -4937,9 +5126,9 @@ public enum ContentKeywordScanner {
             for idx in indices {
                 let child = children[idx]
                 if isPriorityBranch {
-                    priorityQueue.append((child, depth + 1))
+                    priorityQueue.append((child, depth + 1, nextClip))
                 } else {
-                    regularQueue.append((child, depth + 1))
+                    regularQueue.append((child, depth + 1, nextClip))
                 }
             }
         }
@@ -4952,19 +5141,26 @@ public enum ContentKeywordScanner {
         maxLength: Int = 2_048,
         includeTextInputValues: Bool = true
     ) {
-        var skipValueAttr = false
-        if !includeTextInputValues {
-            var roleRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
-               let role = roleRef as? String,
-               role == (kAXTextFieldRole as String)
-                || role == (kAXComboBoxRole as String)
-                || role == (kAXTextAreaRole as String)
-            {
-                skipValueAttr = true
+        var role: String?
+        var roleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success {
+            role = roleRef as? String
+        }
+        let isTextInput = role == (kAXTextFieldRole as String)
+            || role == (kAXComboBoxRole as String)
+            || role == (kAXTextAreaRole as String)
+        let skipValueAttr = !includeTextInputValues && isTextInput
+        var handledTextAreaValue = false
+        if includeTextInputValues && role == (kAXTextAreaRole as String) {
+            let visible = extractVisibleCharacterRangeValue(from: element, maxLength: maxLength)
+            if visible.supported {
+                handledTextAreaValue = true
+                if let visText = visible.text, !visText.isEmpty {
+                    output.append(visText)
+                }
             }
         }
-        let attrs: [String] = skipValueAttr
+        let attrs: [String] = (skipValueAttr || handledTextAreaValue)
             ? [kAXTitleAttribute, kAXDocumentAttribute, kAXDescriptionAttribute, kAXHelpAttribute]
             : [kAXTitleAttribute, kAXDocumentAttribute, kAXValueAttribute, kAXDescriptionAttribute, kAXHelpAttribute]
         for attr in attrs {
@@ -4997,6 +5193,7 @@ public enum ContentKeywordScanner {
         var visibleRows: [AXUIElement]?
         var rows: [AXUIElement]?
         var children: [AXUIElement]?
+        var isHidden: Bool?
     }
 
     private static let nativeNodeAttributeNames: [String] = [
@@ -5012,6 +5209,7 @@ public enum ContentKeywordScanner {
         kAXVisibleRowsAttribute,
         kAXRowsAttribute,
         kAXChildrenAttribute,
+        "AXHidden",
     ]
 
     private static func readNativeNodeSnapshot(of elem: AXUIElement) -> NativeNodeSnapshot {
@@ -5063,6 +5261,9 @@ public enum ContentKeywordScanner {
         snapshot.visibleRows = slot(9) as? [AXUIElement]
         snapshot.rows = slot(10) as? [AXUIElement]
         snapshot.children = slot(11) as? [AXUIElement]
+        if let hiddenObj = slot(12) {
+            snapshot.isHidden = (hiddenObj as? Bool) ?? (hiddenObj as? NSNumber)?.boolValue
+        }
         return snapshot
     }
 
@@ -5150,7 +5351,8 @@ public enum ContentKeywordScanner {
         axApp: AXUIElement,
         pid: pid_t,
         focusedElement: AXUIElement?,
-        includeTextInputValues: Bool
+        includeTextInputValues: Bool,
+        strictVisibleOnly: Bool = false
     ) -> (texts: [String], discoveredWebAreas: [AXUIElement]) {
         var texts: [String] = []
         var discoveredWebAreas: [AXUIElement] = []
@@ -5163,71 +5365,100 @@ public enum ContentKeywordScanner {
             ? CGRect(origin: windowPos!, size: windowSize)
             : .zero
 
-        var priorityQueue: [(element: AXUIElement, depth: Int)] = []
+        var priorityQueue: [(element: AXUIElement, depth: Int, clipRect: CGRect)] = []
         var seededContainers: [AXUIElement] = []
         if let focusedElement,
            let focusedPane = findEnclosingNativeContentPane(from: focusedElement, expectedPID: pid, windowRect: windowRect),
            !CFEqual(focusedPane, window)
         {
             seededContainers.append(focusedPane)
-            priorityQueue.append((focusedPane, 1))
+            priorityQueue.append((focusedPane, 1, windowRect))
         }
         for container in probeNativeContentContainers(in: window, axApp: axApp, expectedPID: pid, windowRect: windowRect) {
             if !seededContainers.contains(where: { CFEqual($0, container) }) {
                 seededContainers.append(container)
-                priorityQueue.append((container, 1))
+                priorityQueue.append((container, 1, windowRect))
             }
         }
 
-        var regularQueue: [(element: AXUIElement, depth: Int)] = [(window, 0)]
+        var regularQueue: [(element: AXUIElement, depth: Int, clipRect: CGRect)] = [(window, 0, windowRect)]
         var visited = 0
         let maxNodes = 320
         let maxDepth = 22
         let deadline = ProcessInfo.processInfo.systemUptime + 0.035
+        let viewportMargin: CGFloat = strictVisibleOnly ? 8 : 120
 
         while visited < maxNodes && (!priorityQueue.isEmpty || !regularQueue.isEmpty) {
             if visited > 0 && (visited % 24 == 0) && ProcessInfo.processInfo.systemUptime >= deadline {
                 break
             }
             let fromPriority = !priorityQueue.isEmpty
-            let (elem, depth) = fromPriority ? priorityQueue.removeFirst() : regularQueue.removeFirst()
+            let (elem, depth, clipRect) = fromPriority ? priorityQueue.removeFirst() : regularQueue.removeFirst()
             if !fromPriority, depth > 0, seededContainers.contains(where: { CFEqual($0, elem) }) {
                 continue
             }
             visited += 1
 
             let snapshot = readNativeNodeSnapshot(of: elem)
+            if snapshot.isHidden == true {
+                continue
+            }
             let role = snapshot.role
             if let role, role == "AXMenu" || role == "AXMenuBar" || role == "AXScrollBar" {
                 continue
             }
-            if role == "AXWebArea" {
+
+            let elemFrame: CGRect? = {
+                guard let pos = snapshot.position, let sz = snapshot.size else { return nil }
+                return CGRect(origin: pos, size: sz)
+            }()
+
+            if visited > 1 && !(fromPriority && depth == 1) && clipRect != .zero {
+                if let frame = elemFrame,
+                   frame.width > 0 && frame.height > 0,
+                   !intersectsViewport(elementFrame: frame, viewport: clipRect, margin: viewportMargin)
+                {
+                    continue
+                }
+            }
+
+            if role == "AXWebArea", !shouldSkipZeroSizeTextExtraction(size: snapshot.size) {
                 if discoveredWebAreas.count < 2 && !discoveredWebAreas.contains(where: { CFEqual($0, elem) }) {
                     discoveredWebAreas.append(elem)
                 }
             }
 
-            if visited > 1 && !(fromPriority && depth == 1) && windowRect != .zero {
-                if let pos = snapshot.position, let sz = snapshot.size {
-                    let elemFrame = CGRect(origin: pos, size: sz)
-                    if !intersectsViewport(elementFrame: elemFrame, viewport: windowRect, margin: 120) {
-                        continue
-                    }
-                }
-            }
-
-            if visited > 1 {
+            if visited > 1 && !shouldSkipZeroSizeTextExtraction(size: snapshot.size) {
                 for candidate in [snapshot.title, snapshot.description, snapshot.help] {
                     if let s = candidate, !s.isEmpty {
                         texts.append(s.count > 1_024 ? String(s.prefix(1_024)) : s)
                     }
                 }
-                if shouldCollectNodeValue(role: role, includeTextInputValues: includeTextInputValues),
-                   let val = snapshot.value,
-                   !val.isEmpty
-                {
-                    texts.append(val.count > 1_024 ? String(val.prefix(1_024)) : val)
+                if shouldCollectNodeValue(role: role, includeTextInputValues: includeTextInputValues) {
+                    if strictVisibleOnly && role == (kAXTextAreaRole as String) {
+                        let visible = extractVisibleCharacterRangeValue(from: elem, maxLength: 1_024)
+                        if visible.supported {
+                            if let visText = visible.text, !visText.isEmpty {
+                                texts.append(visText)
+                            }
+                        } else if let val = snapshot.value, !val.isEmpty {
+                            texts.append(val.count > 1_024 ? String(val.prefix(1_024)) : val)
+                        }
+                    } else if let val = snapshot.value, !val.isEmpty {
+                        texts.append(val.count > 1_024 ? String(val.prefix(1_024)) : val)
+                    }
                 }
+            }
+
+            if visited > 1 && shouldPruneZeroSizeSubtree(role: role, size: snapshot.size, strictVisibleOnly: strictVisibleOnly) {
+                continue
+            }
+
+            let childClipRect = strictVisibleOnly
+                ? clippedViewport(parentViewport: clipRect, containerRole: role, containerFrame: elemFrame)
+                : clipRect
+            if childClipRect.isNull {
+                continue
             }
 
             guard depth < maxDepth else { continue }
@@ -5250,9 +5481,9 @@ public enum ContentKeywordScanner {
             for idx in indices {
                 let child = children[idx]
                 if isPriorityBranch {
-                    priorityQueue.append((child, depth + 1))
+                    priorityQueue.append((child, depth + 1, childClipRect))
                 } else {
-                    regularQueue.append((child, depth + 1))
+                    regularQueue.append((child, depth + 1, childClipRect))
                 }
             }
         }
@@ -5266,6 +5497,12 @@ public enum ContentKeywordScanner {
         maxDepth: Int,
         includeTextInputValues: Bool = true
     ) {
+        let rootPos = elementPosition(of: root)
+        let rootSize = elementSize(of: root) ?? .zero
+        let windowRect: CGRect = (rootPos != nil && rootSize.width > 0 && rootSize.height > 0)
+            ? CGRect(origin: rootPos!, size: rootSize)
+            : .zero
+
         var queue: [(element: AXUIElement, depth: Int)] = [(root, 0)]
         var visited = 0
 
@@ -5273,13 +5510,47 @@ public enum ContentKeywordScanner {
             let (element, depth) = queue.removeFirst()
             visited += 1
 
-            collectElementStrings(from: element, into: &output, includeTextInputValues: includeTextInputValues)
+            var elemSize: CGSize?
+            if depth > 0 {
+                if isElementHidden(element) {
+                    continue
+                }
+                elemSize = elementSize(of: element)
+                if let pos = elementPosition(of: element),
+                   let sz = elemSize,
+                   sz.width > 0 && sz.height > 0,
+                   windowRect.width > 0 && windowRect.height > 0,
+                   !intersectsViewport(elementFrame: CGRect(origin: pos, size: sz), viewport: windowRect, margin: 16)
+                {
+                    continue
+                }
+            }
+
+            if depth == 0 || !shouldSkipZeroSizeTextExtraction(size: elemSize) {
+                collectElementStrings(from: element, into: &output, includeTextInputValues: includeTextInputValues)
+            }
+
+            if depth > 0 && shouldPruneZeroSizeSubtree(role: axRoleAndSubrole(of: element).role, size: elemSize, strictVisibleOnly: true) {
+                continue
+            }
 
             guard depth < maxDepth else { continue }
-            var childrenRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-               let children = childrenRef as? [AXUIElement]
+            var visibleChildrenRef: CFTypeRef?
+            let children: [AXUIElement]?
+            if AXUIElementCopyAttributeValue(element, "AXVisibleChildren" as CFString, &visibleChildrenRef) == .success,
+               let visible = visibleChildrenRef as? [AXUIElement],
+               !visible.isEmpty
             {
+                children = visible
+            } else {
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success {
+                    children = childrenRef as? [AXUIElement]
+                } else {
+                    children = nil
+                }
+            }
+            if let children {
                 for child in children.prefix(20) {
                     queue.append((child, depth + 1))
                 }

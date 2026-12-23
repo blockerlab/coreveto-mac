@@ -1482,6 +1482,56 @@ struct ViewModelAndIPCTests {
         #expect(ContentKeywordScanner.hasEmbeddedWebEngineFramework(bundleURL: nil) == false)
     }
 
+    @Test("Visible-only keyword scanner helpers disable whole-DOM markers on embedded apps and clip/prune hidden nodes")
+    func visibleOnlyKeywordScannerHelpers() {
+        // Real browsers keep whole-document AXTextMarkerRange scanning; embedded Electron apps do not.
+        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(isRealBrowserWebContent: true, isEmbeddedWebApp: false) == true)
+        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(isRealBrowserWebContent: false, isEmbeddedWebApp: true) == false)
+        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(isRealBrowserWebContent: true, isEmbeddedWebApp: true) == false)
+        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(isRealBrowserWebContent: false, isEmbeddedWebApp: false) == false)
+
+        // Zero-size text extraction guard skips collapsed/0px nodes while allowing unknown (nil) sizes.
+        #expect(ContentKeywordScanner.shouldSkipZeroSizeTextExtraction(size: .zero) == true)
+        #expect(ContentKeywordScanner.shouldSkipZeroSizeTextExtraction(size: CGSize(width: 120, height: 0.5)) == true)
+        #expect(ContentKeywordScanner.shouldSkipZeroSizeTextExtraction(size: CGSize(width: 0, height: 40)) == true)
+        #expect(ContentKeywordScanner.shouldSkipZeroSizeTextExtraction(size: CGSize(width: 120, height: 24)) == false)
+        #expect(ContentKeywordScanner.shouldSkipZeroSizeTextExtraction(size: nil) == false)
+
+        // Zero-size subtree pruning drops collapsed leaves & strict-mode containers, keeps AXGroup wrappers.
+        #expect(ContentKeywordScanner.shouldPruneZeroSizeSubtree(role: "AXStaticText", size: .zero, strictVisibleOnly: false) == true)
+        #expect(ContentKeywordScanner.shouldPruneZeroSizeSubtree(role: "AXTextArea", size: CGSize(width: 100, height: 0), strictVisibleOnly: false) == true)
+        #expect(ContentKeywordScanner.shouldPruneZeroSizeSubtree(role: "AXScrollArea", size: .zero, strictVisibleOnly: true) == true)
+        #expect(ContentKeywordScanner.shouldPruneZeroSizeSubtree(role: "AXWebArea", size: .zero, strictVisibleOnly: true) == true)
+        #expect(ContentKeywordScanner.shouldPruneZeroSizeSubtree(role: "AXScrollArea", size: .zero, strictVisibleOnly: false) == false)
+        #expect(ContentKeywordScanner.shouldPruneZeroSizeSubtree(role: "AXGroup", size: .zero, strictVisibleOnly: true) == false)
+        #expect(ContentKeywordScanner.shouldPruneZeroSizeSubtree(role: "AXScrollArea", size: CGSize(width: 400, height: 300), strictVisibleOnly: true) == false)
+
+        // Scroll/split container viewport clipping intersects parent viewport and yields .null when outside.
+        let parent = CGRect(x: 0, y: 0, width: 1000, height: 700)
+        let insideScroll = CGRect(x: 200, y: 100, width: 900, height: 500)
+        let clipped = ContentKeywordScanner.clippedViewport(
+            parentViewport: parent,
+            containerRole: "AXScrollArea",
+            containerFrame: insideScroll
+        )
+        #expect(clipped == CGRect(x: 200, y: 100, width: 800, height: 500))
+
+        let offscreenScroll = CGRect(x: 1500, y: 100, width: 400, height: 300)
+        let offscreenClipped = ContentKeywordScanner.clippedViewport(
+            parentViewport: parent,
+            containerRole: "AXScrollArea",
+            containerFrame: offscreenScroll
+        )
+        #expect(offscreenClipped.isNull == true)
+
+        let groupClipped = ContentKeywordScanner.clippedViewport(
+            parentViewport: parent,
+            containerRole: "AXGroup",
+            containerFrame: offscreenScroll
+        )
+        #expect(groupClipped == parent)
+    }
+
     @Test("SidebarTab grouping, display titles, PolicyActionDTO Phase 1 bundle/QUIC round-trip, and ViewModel DNS cooldown filtering")
     @MainActor
     func phase1SidebarGroupingAndViewModelDNSCooldowns() async throws {
@@ -1772,6 +1822,12 @@ struct ViewModelAndIPCTests {
             target: "BadApp",
             reason: "New-App Guard"
         )
+        let block1BurstDuplicate = BlockedEventRecord(
+            timestamp: base.addingTimeInterval(45),
+            kind: .processTerminated,
+            target: "BadApp",
+            reason: "New-App Guard"
+        )
         let block2 = BlockedEventRecord(
             timestamp: base.addingTimeInterval(30),
             kind: .keywordMatch,
@@ -1811,7 +1867,7 @@ struct ViewModelAndIPCTests {
         )
 
         let feed = DashboardView.buildRecentActivityFeed(
-            blockedEvents: [block1, block2],
+            blockedEvents: [block1, block1BurstDuplicate, block2],
             auditLog: [mirroredBlockAudit, mirroredKeywordAudit, policy1, policy2, policy3, policy4],
             limit: 5
         )
@@ -1824,6 +1880,7 @@ struct ViewModelAndIPCTests {
             "block:\(block2.id.uuidString)",
             "audit:\(policy3.id.uuidString)",
         ])
+        #expect(!feed.contains { $0.id == "block:\(block1BurstDuplicate.id.uuidString)" })
         #expect(!feed.contains { $0.id == "audit:\(mirroredBlockAudit.id.uuidString)" })
         #expect(!feed.contains { $0.id == "audit:\(mirroredKeywordAudit.id.uuidString)" })
         #expect(!feed.contains { $0.id == "audit:\(policy4.id.uuidString)" })

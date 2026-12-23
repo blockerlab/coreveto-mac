@@ -18,6 +18,7 @@ struct WebFilterView: View {
     @State private var appPickerSearchText: String = ""
     @State private var installedAppsForScanner: [InstalledApplicationInfo] = []
     @State private var trustedAppRejectionNotice: String?
+    @State private var pendingEmbeddedWebEngineExemption: (bundleID: String, appName: String)? = nil
     @State private var ruleTestQuery: String = ""
     @State private var ruleTestResult: RuleEvaluationResult?
 
@@ -74,6 +75,28 @@ struct WebFilterView: View {
         .onChange(of: viewModel.configuration.remoteLists.baseURL) { _, newValue in
             remoteBaseURLInput = newValue
         }
+        .alert(
+            "Exempt App with Embedded Web Engine?",
+            isPresented: Binding(
+                get: { pendingEmbeddedWebEngineExemption != nil },
+                set: { if !$0 { pendingEmbeddedWebEngineExemption = nil } }
+            ),
+            presenting: pendingEmbeddedWebEngineExemption
+        ) { pending in
+            Button("Exempt Anyway", role: .destructive) {
+                pendingEmbeddedWebEngineExemption = nil
+                trustedAppRejectionNotice = nil
+                newTrustedAppInput = ""
+                Task { await viewModel.submit(.addTrustedScannerApps([pending.bundleID])) }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingEmbeddedWebEngineExemption = nil
+            }
+        } message: { pending in
+            Text(
+                "\(pending.appName) (\(pending.bundleID)) embeds a web engine (Chromium/Electron) and may include a built-in browser. Exempting it disables window keyword scanning for the entire app—including any built-in browser tabs—while DNS/hosts blocking remains active. This change requires the Standard cooldown delay."
+            )
+        }
     }
 
     // MARK: - Zero-Silent-Locks Active Chips
@@ -83,42 +106,47 @@ struct WebFilterView: View {
         let wf = viewModel.configuration.webFilter
         let rl = viewModel.configuration.remoteLists
         let showChips = selectedSubTab != .advanced
-            && (rl.enabled
+            && (selectedSubTab == .keywords
+                || rl.enabled
                 || wf.searchEngineMode != .unrestricted
                 || wf.hostsProtectionEnabled
                 || !wf.trustedScannerAppBundleIdentifiers.isEmpty)
 
         if showChips {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if rl.enabled {
-                        advancedJumpChip(
-                            title: "Live Feeds Active (\(viewModel.remoteListsStatus.activeDomainCount) domains)",
-                            systemImage: "arrow.triangle.2.circlepath.circle.fill",
-                            tint: .green
-                        )
-                    }
-                    if wf.searchEngineMode != .unrestricted {
-                        advancedJumpChip(
-                            title: "Search Lock: \(wf.searchEngineMode.displayName)",
-                            systemImage: "magnifyingglass.circle.fill",
-                            tint: .orange
-                        )
-                    }
-                    if wf.hostsProtectionEnabled {
-                        advancedJumpChip(
-                            title: "System Hosts Blocking Active",
-                            systemImage: "doc.text.fill",
-                            tint: .blue
-                        )
-                    }
-                    if !wf.trustedScannerAppBundleIdentifiers.isEmpty {
-                        advancedJumpChip(
-                            title: "\(wf.trustedScannerAppBundleIdentifiers.count) Exempt Scanner App\(wf.trustedScannerAppBundleIdentifiers.count == 1 ? "" : "s")",
-                            systemImage: "checkmark.seal",
-                            tint: .secondary
-                        )
-                    }
+            FlowChipLayout(horizontalSpacing: 8, verticalSpacing: 6) {
+                if rl.enabled {
+                    advancedJumpChip(
+                        title: "Live Feeds Active (\(viewModel.remoteListsStatus.activeDomainCount.formatted()) domains)",
+                        systemImage: "arrow.triangle.2.circlepath.circle.fill",
+                        tint: .green
+                    )
+                }
+                if wf.searchEngineMode != .unrestricted {
+                    advancedJumpChip(
+                        title: "Search Lock: \(wf.searchEngineMode.displayName)",
+                        systemImage: "magnifyingglass.circle.fill",
+                        tint: .orange
+                    )
+                }
+                if wf.hostsProtectionEnabled {
+                    advancedJumpChip(
+                        title: "System Hosts Blocking Active",
+                        systemImage: "doc.text.fill",
+                        tint: .blue
+                    )
+                }
+                if selectedSubTab == .keywords {
+                    advancedJumpChip(
+                        title: "Scanner App Exemptions (\(wf.trustedScannerAppBundleIdentifiers.count))",
+                        systemImage: "checkmark.seal",
+                        tint: .secondary
+                    )
+                } else if !wf.trustedScannerAppBundleIdentifiers.isEmpty {
+                    advancedJumpChip(
+                        title: "\(wf.trustedScannerAppBundleIdentifiers.count) Exempt Scanner App\(wf.trustedScannerAppBundleIdentifiers.count == 1 ? "" : "s")",
+                        systemImage: "checkmark.seal",
+                        tint: .secondary
+                    )
                 }
             }
         }
@@ -133,6 +161,7 @@ struct WebFilterView: View {
             HStack(spacing: 5) {
                 Image(systemName: systemImage)
                     .font(.caption2)
+                    .accessibilityHidden(true)
                 Text("\(title) · Manage")
                     .font(.caption2.weight(.semibold))
             }
@@ -197,7 +226,7 @@ struct WebFilterView: View {
                         HStack(spacing: 10) {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(.green)
-                            Text("Synced: \(viewModel.remoteListsStatus.activeDomainCount) domains · \(viewModel.remoteListsStatus.activeKeywordCount) keywords · \(viewModel.remoteListsStatus.activeURLSubstringCount) URL patterns")
+                            Text("Synced: \(viewModel.remoteListsStatus.activeDomainCount.formatted()) domains · \(viewModel.remoteListsStatus.activeKeywordCount.formatted()) keywords · \(viewModel.remoteListsStatus.activeURLSubstringCount.formatted()) URL patterns")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -292,7 +321,7 @@ struct WebFilterView: View {
                                     HStack(spacing: 6) {
                                         Text(pack.displayName)
                                             .font(.subheadline.weight(.medium))
-                                        Text("\(pack.domains.count) domains")
+                                        Text("\(pack.domains.count.formatted()) domains")
                                             .font(.caption2)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 1)
@@ -987,8 +1016,19 @@ struct WebFilterView: View {
                         ForEach(searchableSafeApps.prefix(8)) { app in
                             HStack {
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text(app.name)
-                                        .font(.subheadline)
+                                    HStack(spacing: 6) {
+                                        Text(app.name)
+                                            .font(.subheadline)
+                                        if app.hasEmbeddedWebEngine {
+                                            Text("Embedded Web Engine")
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(.orange)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(.orange.opacity(0.14), in: Capsule())
+                                                .help("This app embeds Chromium/Electron and may include a built-in browser.")
+                                        }
+                                    }
                                     Text(app.bundleIdentifier)
                                         .font(.caption.monospaced())
                                         .foregroundStyle(.secondary)
@@ -996,7 +1036,11 @@ struct WebFilterView: View {
                                 Spacer()
                                 Button("Trust") {
                                     trustedAppRejectionNotice = nil
-                                    Task { await viewModel.submit(.addTrustedScannerApps([app.bundleIdentifier])) }
+                                    requestTrustScannerApp(
+                                        bundleID: app.bundleIdentifier,
+                                        appName: app.name,
+                                        hasEmbeddedWebEngine: app.hasEmbeddedWebEngine
+                                    )
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -1138,17 +1182,10 @@ struct WebFilterView: View {
     }
 
     private func isDisallowedScannerExemption(bundleIdentifier: String, bundleURL: URL? = nil) -> Bool {
-        if WebFilterPolicy.isManagedBrowserBundleIdentifier(bundleIdentifier) {
+        if WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier(bundleIdentifier) {
             return true
         }
         if installedAppsForScanner.first(where: { $0.bundleIdentifier.caseInsensitiveCompare(bundleIdentifier) == .orderedSame })?.isBrowserLike == true {
-            return true
-        }
-        let canon = PolicyConfiguration.canonicalAppToken(bundleIdentifier)
-        if !canon.isEmpty && BrowserHardeningPolicy.defaultUnmanagedBrowsers.contains(where: {
-            let b = PolicyConfiguration.canonicalAppToken($0)
-            return !b.isEmpty && (canon == b || canon.contains(b))
-        }) {
             return true
         }
         if let bundleURL, let urlTypes = Bundle(url: bundleURL)?.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]] {
@@ -1165,6 +1202,15 @@ struct WebFilterView: View {
         return false
     }
 
+    private func requestTrustScannerApp(bundleID: String, appName: String, hasEmbeddedWebEngine: Bool) {
+        if hasEmbeddedWebEngine {
+            pendingEmbeddedWebEngineExemption = (bundleID: bundleID, appName: appName)
+        } else {
+            newTrustedAppInput = ""
+            Task { await viewModel.submit(.addTrustedScannerApps([bundleID])) }
+        }
+    }
+
     private func addTrustedScannerApp() {
         let id = newTrustedAppInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else { return }
@@ -1173,8 +1219,14 @@ struct WebFilterView: View {
             return
         }
         trustedAppRejectionNotice = nil
-        newTrustedAppInput = ""
-        Task { await viewModel.submit(.addTrustedScannerApps([id])) }
+        let matchedApp = installedAppsForScanner.first {
+            $0.bundleIdentifier.caseInsensitiveCompare(id) == .orderedSame
+        }
+        requestTrustScannerApp(
+            bundleID: id,
+            appName: matchedApp?.name ?? id,
+            hasEmbeddedWebEngine: matchedApp?.hasEmbeddedWebEngine ?? false
+        )
     }
 
     private var trustedLowerSet: Set<String> {
@@ -1230,7 +1282,11 @@ struct WebFilterView: View {
             return
         }
         trustedAppRejectionNotice = nil
-        Task { await viewModel.submit(.addTrustedScannerApps([bundleID])) }
+        let appName = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? bundle.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? url.deletingPathExtension().lastPathComponent
+        let hasWebEngine = ContentKeywordScanner.hasEmbeddedWebEngineFramework(bundleURL: url)
+        requestTrustScannerApp(bundleID: bundleID, appName: appName, hasEmbeddedWebEngine: hasWebEngine)
     }
 
     private func runRuleEvaluation() {
@@ -1246,5 +1302,50 @@ struct WebFilterView: View {
         raw.split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+    }
+}
+
+private struct FlowChipLayout: Layout {
+    var horizontalSpacing: CGFloat = 8
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            totalWidth = max(totalWidth, currentX + size.width)
+            rowHeight = max(rowHeight, size.height)
+            currentX += size.width + horizontalSpacing
+        }
+
+        return CGSize(width: min(totalWidth, maxWidth), height: currentY + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
+            rowHeight = max(rowHeight, size.height)
+            currentX += size.width + horizontalSpacing
+        }
     }
 }

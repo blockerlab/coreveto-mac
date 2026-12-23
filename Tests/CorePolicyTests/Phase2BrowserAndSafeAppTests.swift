@@ -186,6 +186,44 @@ struct Phase2BrowserAndSafeAppTests {
         }
     }
 
+    @Test("Scanner exemption browser guard blocks browsers without false substring collisions (dia/min/arc)")
+    func scannerExemptionBrowserGuardSegmentMatching() throws {
+        // Managed & unmanaged browsers must be blocked.
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("com.apple.Safari") == true)
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("com.google.Chrome") == true)
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("com.microsoft.edgemac") == true)
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("org.mozilla.firefox") == true)
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("com.brave.Browser") == true)
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("company.thebrowser.dia") == true)
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("com.operasoftware.Opera") == true)
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("org.torproject.torbrowser") == true)
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("com.vivaldi.Vivaldi") == true)
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("com.arc.browser") == true)
+
+        // Legitimate non-browser apps whose IDs happen to contain short browser tokens must NOT be blocked.
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("md.obsidian") == false)
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("com.apple.Terminal") == false)
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("com.company.searchtool") == false)
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("com.google.antigravity") == false)
+        #expect(WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier("com.microsoft.VSCode") == false)
+
+        let now = Date(timeIntervalSince1970: 1_760_250_000)
+        var config = PolicyConfiguration.default
+        config.webFilter.keywordScope = .browsersAndWindowContent
+        config.webFilter.blockedKeywords = ["examplebadterm"]
+        var engine = PolicyEngine(configuration: config, cooldown: try CooldownSettings(standardDelay: 120), passcodeDigest: nil)
+        let outcome = try engine.submit(
+            .addTrustedScannerApps(["org.torproject.torbrowser", "com.google.antigravity", "md.obsidian"]),
+            at: now
+        )
+        guard case let .queuedPending(change) = outcome else {
+            Issue.record("Expected active keyword scanning exemption to queue standard cooldown")
+            return
+        }
+        #expect(change.tier == .standard)
+        #expect(change.mutation == .addTrustedScannerApps(["com.google.antigravity", "md.obsidian"]))
+    }
+
     @Test("NonBrowserKeywordAction enforces asymmetric cooldown, DTO round-trip, and legacy JSON backward compatibility")
     func nonBrowserKeywordActionCooldownAndDecoding() throws {
         let now = Date(timeIntervalSince1970: 1_760_300_000)

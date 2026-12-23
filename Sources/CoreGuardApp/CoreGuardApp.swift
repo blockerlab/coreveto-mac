@@ -281,7 +281,8 @@ struct CoreGuardApp: App {
                 appDelegate.showMainWindow()
             }
         } label: {
-            Label("CoreGuard", systemImage: menuBarSymbolName)
+            Image(systemName: menuBarSymbolName)
+                .accessibilityLabel("CoreGuard")
                 .onAppear {
                     if appDelegate.openMainWindowHandler == nil {
                         appDelegate.openMainWindowHandler = { [openWindow] in

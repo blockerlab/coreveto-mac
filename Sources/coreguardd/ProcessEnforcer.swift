@@ -404,8 +404,7 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         let resolvedPath = AppBundleInspector.canonicalResolvedPath(path)
         let isAppleDeveloperCLI = isApplePlatform
             && !AppBundleInspector.isTransientDownloadLocation(resolvedPath)
-            && (resolvedPath.hasPrefix("/Library/Developer/CommandLineTools/")
-                || resolvedPath.hasPrefix("/Applications/Xcode.app/"))
+            && ProcessEnforcer.isAppleDeveloperToolchainPath(resolvedPath)
             && (inspection?.signingIdentifier?.hasPrefix("com.apple.") == true)
         let quarantined = isAppleSystemDaemon ? false : AppBundleInspector.hasQuarantineAttribute(at: path)
 
@@ -422,6 +421,7 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                 || (inspection?.hasEmbeddedWebEngine ?? false)
                 || sidLower == "com.blockerlab.coreguard"
                 || sidLower == "com.blockerlab.coreguard.app"
+            let hadValidStaticSig = inspection?.status == .validTrusted
             let isNonHardenedOrGuarded = !(inspection?.hasValidCodeSignature ?? false) || isManagedBrowser || !(inspection?.isIOSAppWrapper ?? false)
             if isManagedBrowser || isNonHardenedOrGuarded {
                 csFlags = ProcessArgsInspector.readDynamicCSFlags(pid: pid)
@@ -431,9 +431,10 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                         suspiciousDyld = ProcessArgsInspector.detectSuspiciousDyldEnv(
                             env: parsed.env,
                             dynamicCSFlags: csFlags,
-                            isHighRiskTarget: isHighRiskTarget
+                            isHighRiskTarget: isHighRiskTarget,
+                            hadValidStaticSignature: hadValidStaticSig
                         )
-                    } else if let csFlags, (csFlags & ProcessArgsInspector.csValid) == 0 {
+                    } else if (isHighRiskTarget || hadValidStaticSig), let csFlags, (csFlags & ProcessArgsInspector.csValid) == 0 {
                         suspiciousDyld = "Blocked process with invalidated kernel CS_VALID flag"
                     }
                 }
@@ -578,12 +579,57 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         activeBundleStamps: inout Set<BundleStampKey>
     ) -> AppBundleInspector.BundleInspection? {
         let appBundlePath: String
-        if let range = path.range(of: ".app/Contents/") {
+        let isAppExtensionBundle: Bool
+        if let range = path.range(of: ".appex/Contents/") {
+            appBundlePath = String(path[..<range.lowerBound]) + ".appex"
+            isAppExtensionBundle = true
+        } else if let range = path.range(of: ".app/Contents/") {
             appBundlePath = String(path[..<range.lowerBound]) + ".app"
+            isAppExtensionBundle = false
         } else if let range = path.range(of: ".app/") {
             appBundlePath = String(path[..<range.lowerBound]) + ".app"
+            isAppExtensionBundle = false
         } else {
             return resolveStandaloneInspection(forExecutablePath: path, cacheKey: cacheKey)
+        }
+
+        func inspectBundleOrSystemExecutable(at bundlePath: String) -> AppBundleInspector.BundleInspection? {
+            let inspected = AppBundleInspector.inspectAppBundle(
+                at: URL(fileURLWithPath: bundlePath, isDirectory: true),
+                pinnedLocalCertSHA256: pinnedLocalCertSHA256
+            )
+            // Flat CoreServices .app bundles (e.g. /System/Library/CoreServices/liquiddetectiond.app/liquiddetectiond)
+            // may fail bundle-level resource verification with errSecCSResourcesNotFound (-67056) even though their
+            // signed Apple platform Mach-O executable verifies cleanly under strict `anchor apple` checks.
+            if !isAppExtensionBundle,
+               let inspected,
+               inspected.status == .tampered,
+               AppBundleInspector.isSystemLocation(path)
+            {
+                let exeSig = AppBundleInspector.inspectCodeSignatureDetails(
+                    at: URL(fileURLWithPath: path, isDirectory: false),
+                    pinnedLocalCertSHA256: pinnedLocalCertSHA256
+                )
+                if exeSig.status == .validTrusted && exeSig.trustOrigin == .applePlatform {
+                    return AppBundleInspector.BundleInspection(
+                        bundleName: inspected.bundleName,
+                        bundleDisplayName: inspected.bundleDisplayName,
+                        bundleIdentifier: inspected.bundleIdentifier,
+                        signingIdentifier: exeSig.signingIdentifier ?? inspected.signingIdentifier,
+                        teamIdentifier: exeSig.teamIdentifier ?? inspected.teamIdentifier,
+                        hasValidCodeSignature: true,
+                        hasTrustedSigningAuthority: true,
+                        isAdHocSignature: false,
+                        status: .validTrusted,
+                        trustOrigin: .applePlatform,
+                        cdHashHex: exeSig.cdHashHex ?? inspected.cdHashHex,
+                        declaresHTTPHandler: inspected.declaresHTTPHandler,
+                        hasEmbeddedWebEngine: inspected.hasEmbeddedWebEngine,
+                        isIOSAppWrapper: inspected.isIOSAppWrapper
+                    )
+                }
+            }
+            return inspected
         }
 
         lock.lock()
@@ -603,10 +649,7 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
             if let stampCached {
                 inspection = stampCached
             } else {
-                let inspected = AppBundleInspector.inspectAppBundle(
-                    at: URL(fileURLWithPath: appBundlePath, isDirectory: true),
-                    pinnedLocalCertSHA256: pinnedLocalCertSHA256
-                )
+                let inspected = inspectBundleOrSystemExecutable(at: appBundlePath)
                 lock.lock()
                 bundleStampCache[stampKey] = inspected
                 lock.unlock()
@@ -614,10 +657,7 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
             }
             passBundleCache[appBundlePath] = inspection
         } else {
-            let inspected = AppBundleInspector.inspectAppBundle(
-                at: URL(fileURLWithPath: appBundlePath, isDirectory: true),
-                pinnedLocalCertSHA256: pinnedLocalCertSHA256
-            )
+            let inspected = inspectBundleOrSystemExecutable(at: appBundlePath)
             passBundleCache[appBundlePath] = inspected
             inspection = inspected
         }
@@ -1460,6 +1500,11 @@ public final class ProcessEnforcer: @unchecked Sendable {
                     || (verifiedIDLower.map { allowedManagedBrowserIDs.contains($0) } ?? false))
             let hitDisallowedManagedBrowser = blockDisallowedManagedBrowsers && isKnownManagedBrowser && !isAllowedManagedBrowser
             let isSafari = isAppleSigned && verifiedIDLower == Self.safariBundleID.lowercased()
+            let isAppleSystemAppExtension = isAppleSigned
+                && AppBundleInspector.isSystemLocation(proc.executablePath)
+                && proc.executablePath.lowercased().contains(".appex/")
+                && !proc.declaresHTTPHandler
+                && !proc.hasEmbeddedWebEngine
             let normalizedExecutablePath = proc.normalizedExecutablePathLower
             let isApprovedStandaloneBinary = proc.codeSignatureStatus != .tampered
                 && !proc.declaresHTTPHandler
@@ -1483,9 +1528,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
             let isAppleDeveloperTool = isAppleSigned
                 && !AppBundleInspector.isTransientDownloadLocation(resolvedExecPath)
                 && ((proc.signingIdentifier?.hasPrefix("com.apple.dt.") == true
-                        && (AppBundleInspector.isSystemLocation(resolvedExecPath) || resolvedExecPath.hasPrefix("/Applications/Xcode.app/")))
-                    || ((resolvedExecPath.hasPrefix("/Applications/Xcode.app/Contents/Developer/")
-                            || resolvedExecPath.hasPrefix("/Library/Developer/CommandLineTools/"))
+                        && (AppBundleInspector.isSystemLocation(resolvedExecPath) || Self.isAppleDeveloperToolchainPath(resolvedExecPath)))
+                    || (Self.isAppleDeveloperToolchainPath(resolvedExecPath)
                         && proc.signingIdentifier?.hasPrefix("com.apple.") == true))
             let isVerifiedAppleSystemLocation = (isAppleSigned && AppBundleInspector.isSystemLocation(proc.executablePath))
                 || isAppleDeveloperTool
@@ -1504,10 +1548,29 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 underAllowanceBreak = false
             }
 
+            let isDevWorkspaceExempt: Bool = {
+                guard !safeWorkspaces.isEmpty,
+                      !proc.hasQuarantineXattr,
+                      proc.hardlinkCount == 1,
+                      !AppBundleInspector.isTransientDownloadLocation(proc.executablePath)
+                else {
+                    return false
+                }
+                let resolvedLower = AppBundleInspector.canonicalResolvedPath(proc.executablePath).lowercased()
+                return safeWorkspaces.contains { ws in
+                    let wsLower = ws.folderPath.lowercased()
+                    return resolvedLower == wsLower || resolvedLower.hasPrefix(wsLower + "/")
+                }
+            }()
+            let isHighRiskProcess = isKnownManagedBrowser
+                || isSafari
+                || proc.declaresHTTPHandler
+                || proc.hasEmbeddedWebEngine
             let hitTamperedSignature = proc.codeSignatureStatus == .tampered
             let hitDyldTamper = proc.suspiciousDyldReason != nil
                 && config.hasActiveRestrictions
                 && !isVerifiedAppleSystemLocation
+                && !(isDevWorkspaceExempt && !isHighRiskProcess)
             let launchFlagViolation: String? = {
                 guard launchFlagGuardActive, !proc.commandLineArgs.isEmpty else { return nil }
                 if lazyProcByPID == nil {
@@ -1527,7 +1590,10 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 )
             }()
 
-            let hitUnmanagedList = blockBrowsers && !isAllowedManagedBrowser && Self.matches(process: proc, compiled: compiledBrowsers)
+            let hitUnmanagedList = blockBrowsers
+                && !isAllowedManagedBrowser
+                && !isAppleSystemAppExtension
+                && Self.matches(process: proc, compiled: compiledBrowsers)
             let hitSafariBlock = blockSafari && isSafari
             let hitHeuristicBrowser = heuristicBrowsers
                 && proc.declaresHTTPHandler
@@ -1539,20 +1605,6 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 && !isVerifiedAppleSystemLocation
                 && !trustEval.allowsEmbeddedWebEngine
                 && !underAllowanceBreak
-            let isDevWorkspaceExempt: Bool = {
-                guard !safeWorkspaces.isEmpty,
-                      !proc.hasQuarantineXattr,
-                      proc.hardlinkCount == 1,
-                      !AppBundleInspector.isTransientDownloadLocation(proc.executablePath)
-                else {
-                    return false
-                }
-                let resolvedLower = AppBundleInspector.canonicalResolvedPath(proc.executablePath).lowercased()
-                return safeWorkspaces.contains { ws in
-                    let wsLower = ws.folderPath.lowercased()
-                    return resolvedLower == wsLower || resolvedLower.hasPrefix(wsLower + "/")
-                }
-            }()
             let isSafeSelfUpdate: Bool = newAppGuard
                 && !installWindowActive
                 && !isDevWorkspaceExempt
@@ -2123,5 +2175,14 @@ public final class ProcessEnforcer: @unchecked Sendable {
             ignoredKeywords: ignoredKeywords,
             allowlistExemptsKeywords: false
         ) != nil
+    }
+
+    /// Matches canonical Apple developer toolchain paths (Command Line Tools, Toolchains,
+    /// Xcode.app, and versioned Xcode-*.app installs).
+    public static func isAppleDeveloperToolchainPath(_ resolvedPath: String) -> Bool {
+        resolvedPath.hasPrefix("/Library/Developer/CommandLineTools/")
+            || resolvedPath.hasPrefix("/Library/Developer/Toolchains/")
+            || resolvedPath.hasPrefix("/Applications/Xcode.app/")
+            || resolvedPath.hasPrefix("/Applications/Xcode-")
     }
 }

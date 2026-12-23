@@ -155,8 +155,16 @@ public enum AppProcessTrustInspector {
     /// Evaluates code-signing trust for an arbitrary path/PID (testing & helper API).
     public static func trustProfile(pid: pid_t, path rawPath: String, now: Date = Date()) -> TrustProfile {
         let resolved = canonicalPath(rawPath)
+        let isSystemSIPPath = resolved.hasPrefix("/System/")
+            || resolved.hasPrefix("/usr/bin/")
+            || resolved.hasPrefix("/usr/sbin/")
+            || resolved.hasPrefix("/usr/libexec/")
+            || resolved.hasPrefix("/usr/lib/")
+            || resolved.hasPrefix("/bin/")
+            || resolved.hasPrefix("/sbin/")
+            || resolved.hasPrefix("/Library/Apple/")
         var st = stat()
-        let statOK = stat(resolved, &st) == 0 && st.st_nlink == 1
+        let statOK = stat(resolved, &st) == 0 && (isSystemSIPPath ? st.st_nlink >= 1 : st.st_nlink == 1)
         let key = CacheKey(
             pid: pid,
             canonicalPath: resolved,

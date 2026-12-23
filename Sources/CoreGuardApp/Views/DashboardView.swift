@@ -55,7 +55,21 @@ struct DashboardView: View {
     ) -> [DashboardActivityItem] {
         guard limit > 0 else { return [] }
 
-        var items: [DashboardActivityItem] = blockedEvents.map { .blockedEvent($0) }
+        var dedupedBlocks: [BlockedEventRecord] = []
+        let sortedBlocks = blockedEvents.sorted { $0.timestamp > $1.timestamp }
+        for event in sortedBlocks {
+            let isBurstDuplicate = dedupedBlocks.contains { existing in
+                existing.kind == event.kind
+                    && existing.target == event.target
+                    && existing.reason == event.reason
+                    && abs(existing.timestamp.timeIntervalSince(event.timestamp)) <= 60.0
+            }
+            if !isBurstDuplicate {
+                dedupedBlocks.append(event)
+            }
+        }
+
+        var items: [DashboardActivityItem] = dedupedBlocks.map { .blockedEvent($0) }
 
         for entry in auditLog {
             let isMirroredBlockSummary = entry.summary.hasPrefix("Blocked ")
@@ -285,7 +299,7 @@ struct DashboardView: View {
                         Button {
                             viewModel.selectedTab = .auditLog
                         } label: {
-                            Text("\(totalBlocksCount) blocked")
+                            Text("\(totalBlocksCount.formatted()) blocked")
                                 .font(.caption.weight(.semibold).monospacedDigit())
                         }
                         .buttonStyle(.bordered)
@@ -423,6 +437,7 @@ struct DashboardView: View {
             Image(systemName: systemName)
                 .font(.system(size: 22, weight: .semibold))
                 .foregroundStyle(color)
+                .accessibilityHidden(true)
         }
     }
 
@@ -702,17 +717,24 @@ struct DashboardView: View {
         }
 
         let webActive = wf.hasActiveRestrictions || viewModel.configuration.remoteLists.enabled || bh.hasActiveRestrictions
+        let usedBrowserFallback = wf.blockedDomains.isEmpty && wf.blockedKeywords.isEmpty && bh.hasActiveRestrictions
         let webValue: String
-        if wf.blockedDomains.isEmpty && wf.blockedKeywords.isEmpty && bh.hasActiveRestrictions {
+        if usedBrowserFallback {
             webValue = browserCardValue(bh)
         } else {
-            webValue = "\(wf.blockedDomains.count) sites · \(wf.blockedKeywords.count) keywords"
+            webValue = "\(wf.blockedDomains.count.formatted()) sites · \(wf.blockedKeywords.count.formatted()) keywords"
         }
         let totalAllowedBrowsers = bh.allowedManagedBrowsers.count + (bh.allowSafari ? 1 : 0)
-        let browserSummary = bh.isSingleBrowserMode
-            ? (bh.allowedManagedBrowsers.first.map { "Single: \($0.displayName)" } ?? browserCardValue(bh))
-            : "\(browserCardValue(bh)) (\(totalAllowedBrowsers)/5)"
-        let webSubtitle = "\(browserSummary) · SafeSearch \(wf.safeSearchEnforced ? "On" : "Off")"
+        let webSubtitle: String
+        if usedBrowserFallback {
+            let livePrefix = viewModel.configuration.remoteLists.enabled ? "Live feeds on · " : ""
+            webSubtitle = "\(livePrefix)\(totalAllowedBrowsers)/5 browsers allowed · SafeSearch \(wf.safeSearchEnforced ? "On" : "Off")"
+        } else {
+            let browserSummary = bh.isSingleBrowserMode
+                ? (bh.allowedManagedBrowsers.first.map { "Single: \($0.displayName)" } ?? browserCardValue(bh))
+                : "\(browserCardValue(bh)) (\(totalAllowedBrowsers)/5)"
+            webSubtitle = "\(browserSummary) · SafeSearch \(wf.safeSearchEnforced ? "On" : "Off")"
+        }
 
         let appsSubtitle: String
         if let until = ab.lockedUntil, ab.isLocked(at: viewModel.now) {
@@ -823,7 +845,7 @@ struct DashboardView: View {
                     Label("Recent Activity", systemImage: "clock.arrow.circlepath")
                         .font(.headline)
                     if totalBlocksCount > 0 {
-                        statusCapsule("\(totalBlocksCount) blocked", color: .secondary)
+                        statusCapsule("\(totalBlocksCount.formatted()) blocked", color: .secondary)
                     }
                     Spacer()
                     Button("Full Activity Log →") {
@@ -894,6 +916,7 @@ struct DashboardView: View {
                 .foregroundStyle(iconColor)
                 .frame(width: 24, height: 24)
                 .background(iconColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(event.target)
@@ -964,6 +987,7 @@ struct DashboardView: View {
                 .foregroundStyle(iconColor)
                 .frame(width: 24, height: 24)
                 .background(iconColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .accessibilityHidden(true)
 
             Text(entry.summary)
                 .font(.subheadline)
@@ -1033,60 +1057,75 @@ private struct ProtectionTile: View {
     @State private var isHovered: Bool = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: systemImage)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(statusColor)
-                Text(title)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                Spacer()
-                if let secondaryActionTitle, let secondaryAction {
-                    Button(secondaryActionTitle, action: secondaryAction)
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: systemImage)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(statusColor)
+                        .accessibilityHidden(true)
+                    Text(title)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    if secondaryActionTitle != nil {
+                        // Reserve trailing room for the overlaid secondary button
+                        Color.clear.frame(width: 68, height: 1)
+                            .accessibilityHidden(true)
+                    }
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 8, height: 8)
+                        .accessibilityHidden(true)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
                 }
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 8, height: 8)
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            }
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(value)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .monospacedDigit()
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(value)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .monospacedDigit()
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        isHovered ? Color.accentColor.opacity(0.45) : Color(nsColor: .separatorColor).opacity(0.45),
+                        lineWidth: 1
+                    )
+            }
+            .shadow(color: Color.black.opacity(isHovered ? 0.08 : 0.04), radius: isHovered ? 8 : 6, y: 2)
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title): \(value), \(subtitle)")
+        .overlay(alignment: .topTrailing) {
+            if let secondaryActionTitle, let secondaryAction {
+                Button(secondaryActionTitle, action: secondaryAction)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .padding(.top, 16)
+                    .padding(.trailing, 42)
             }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(
-                    isHovered ? Color.accentColor.opacity(0.45) : Color(nsColor: .separatorColor).opacity(0.45),
-                    lineWidth: 1
-                )
-        }
-        .shadow(color: Color.black.opacity(isHovered ? 0.08 : 0.04), radius: isHovered ? 8 : 6, y: 2)
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.12)) {
                 isHovered = hovering
             }
         }
-        .onTapGesture(perform: action)
     }
 }

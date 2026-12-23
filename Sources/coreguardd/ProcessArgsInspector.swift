@@ -112,7 +112,8 @@ public enum ProcessArgsInspector {
     public static func detectSuspiciousDyldEnv(
         env: [String: String],
         dynamicCSFlags: UInt32?,
-        isHighRiskTarget: Bool = true
+        isHighRiskTarget: Bool = true,
+        hadValidStaticSignature: Bool = true
     ) -> String? {
         let alwaysSuspiciousVars = [
             "DYLD_INSERT_LIBRARIES",
@@ -137,7 +138,7 @@ public enum ProcessArgsInspector {
             }
         }
         if let flags = dynamicCSFlags {
-            if (flags & csValid) == 0 {
+            if (isHighRiskTarget || hadValidStaticSignature) && (flags & csValid) == 0 {
                 return "Blocked process with invalidated dynamic kernel code signature (CS_VALID cleared)"
             }
             if isHighRiskTarget && (flags & csDebugged) != 0 {

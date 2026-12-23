@@ -422,6 +422,22 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         }
     }
 
+    /// Prunes persisted stale false-positive Apple SIP / Command Line Tools entries from `appInbox`
+    /// left over from earlier daemon builds. Returns the number of entries removed.
+    @discardableResult
+    public mutating func pruneObsoleteSystemInboxEntries() -> Int {
+        let before = appInbox.count
+        appInbox.removeAll { entry in
+            let lower = entry.sampleExecutablePath.lowercased()
+            return lower.hasPrefix("/system/library/coreservices/liquiddetectiond.app/")
+                || lower.hasPrefix("/system/library/privateframeworks/")
+                || lower.hasPrefix("/usr/sbin/")
+                || lower.hasPrefix("/library/developer/commandlinetools/")
+                || lower.contains("/safari.app/contents/plugins/cachedeleteextension.appex/")
+        }
+        return before - appInbox.count
+    }
+
     private mutating func upsertAppTrustRule(_ rule: AppTrustRule) {
         let key = rule.canonicalKey
         configuration.appBlocker.appTrustRules.removeAll { $0.canonicalKey == key }
@@ -1320,7 +1336,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
 
         case let .addTrustedScannerApps(rawApps):
             let tokens = Self.normalizeTrimmedTokens(rawApps)
-            let filtered = Set(tokens.filter { !WebFilterPolicy.isManagedBrowserBundleIdentifier($0) })
+            let filtered = Set(tokens.filter { !WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier($0) })
             let additions = filtered.subtracting(configuration.webFilter.trustedScannerAppBundleIdentifiers).sorted()
             guard !additions.isEmpty else { return .noOp }
             if configuration.webFilter.keywordScope == .browsersAndWindowContent
@@ -2192,6 +2208,9 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 else {
                     throw PolicyError.invalidTrustScope("A valid trusted code signature is required to trust by Signed App / Bundle ID.")
                 }
+                guard AppGroupKeyBuilder.isSafeBundleOrSigningIdentifier(sid) else {
+                    throw PolicyError.invalidTrustScope("Generic or non-reverse-DNS signing identifier '\(sid)' cannot be trusted as a Signed App rule; use Exact Binary or Trust Folder instead.")
+                }
                 ruleValue = sid
             case .installFolder:
                 guard entry.canTrustInstallFolder,
@@ -2231,9 +2250,13 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             }
 
             let blocksEmbeddedWeb = configuration.browserHardening.blockEmbeddedWebViewApps
+            let isMegaPublisher = scope == .developerTeamID
+                && (entry.requiresMegaPublisherWarning
+                    || AppGroupKeyBuilder.isMegaPublisher(teamIdentifier: ruleValue, signingIdentifier: entry.signingIdentifier))
             let isZeroCooldownLearning = entry.wasDryRunAudit
                 && configuration.appBlocker.newAppGuardMode == .auditLearning
                 && !entry.isBrowserOrWebEngine
+                && !isMegaPublisher
             // Never allow zero-cooldown or .off mode to override blockEmbeddedWebViewApps.
             let overridesWebView = isZeroCooldownLearning
                 ? !blocksEmbeddedWeb
@@ -2249,9 +2272,14 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
 
             let evalNow = effectiveVerificationNow(from: now)
             let requiresCriticalWebViewGate = blocksEmbeddedWeb && overridesWebView
+            let tier: DelayTier = (entry.isBrowserOrWebEngine || requiresCriticalWebViewGate || isMegaPublisher)
+                ? .critical
+                : .standard
+            let activeDelay = cooldown.effectiveDelay(for: tier)
+            let isCommittedLock = configuration.appBlocker.isLocked(at: evalNow)
             let canApplyImmediately = isZeroCooldownLearning
-                || (configuration.appBlocker.newAppGuardMode == .off && !requiresCriticalWebViewGate && !entry.isBrowserOrWebEngine)
-                || (entry.readyToAllowAt <= evalNow && !configuration.appBlocker.isLocked(at: evalNow) && !(requiresCriticalWebViewGate && !entry.isBrowserOrWebEngine))
+                || (configuration.appBlocker.newAppGuardMode == .off && !requiresCriticalWebViewGate && !entry.isBrowserOrWebEngine && !isMegaPublisher)
+                || (activeDelay == 0 && !isCommittedLock && !(requiresCriticalWebViewGate && !entry.isBrowserOrWebEngine))
 
             if canApplyImmediately {
                 return .immediate(summary: "Approved '\(entry.displayName)' (\(scope.displayName)) from App Inbox") {
@@ -2261,16 +2289,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 }
             }
 
-            let tier: DelayTier = (entry.isBrowserOrWebEngine || requiresCriticalWebViewGate) ? .critical : .standard
-            let minimumReadyAt = requiresCriticalWebViewGate && !entry.isBrowserOrWebEngine
-                ? max(entry.readyToAllowAt, now.addingTimeInterval(cooldown.effectiveDelay(for: .critical)))
-                : entry.readyToAllowAt
-            let remainingDelay = max(0, minimumReadyAt.timeIntervalSince(now))
-            return .loosening(
-                tier: tier,
-                mutation: .addAppTrustRule(rule),
-                exactDelayOverride: remainingDelay
-            )
+            return .loosening(tier: tier, mutation: .addAppTrustRule(rule))
 
         case let .dismissInboxApp(groupKey):
             let normalizedGroupKey = groupKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -2294,9 +2313,9 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 if entry.wasDryRunAudit && current == .auditLearning && !(blocksEmbeddedWeb && entry.isBrowserOrWebEngine) {
                     return true
                 }
-                return current != .lockCompletely
-                    && !(blocksEmbeddedWeb && entry.isBrowserOrWebEngine)
-                    && entry.readyToAllowAt <= evalNow
+                return current == .off
+                    && !entry.isBrowserOrWebEngine
+                    && !blocksEmbeddedWeb
                     && !configuration.appBlocker.isLocked(at: evalNow)
             }
             let shouldPromote = promoteToMode.map { $0.strictnessRank > current.strictnessRank } ?? false
@@ -2352,6 +2371,9 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         case let .addAppTrustRule(rule):
             if rule.scope == .installFolder && !AppGroupKeyBuilder.isSafeInstallFolderRuleValue(rule.value) {
                 throw PolicyError.unsafeInstallFolder(rule.value)
+            }
+            if rule.scope == .bundleOrSigningID && !AppGroupKeyBuilder.isSafeBundleOrSigningIdentifier(rule.value) {
+                throw PolicyError.invalidTrustScope("Generic or non-reverse-DNS signing identifier '\(rule.value)' cannot be trusted as a Signed App rule; use Exact Binary or Trust Folder instead.")
             }
             if configuration.appBlocker.appTrustRules.contains(where: { $0.canonicalKey == rule.canonicalKey }) {
                 return .noOp

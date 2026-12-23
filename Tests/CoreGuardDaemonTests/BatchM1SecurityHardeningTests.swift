@@ -275,6 +275,32 @@ struct BatchM1SecurityHardeningTests {
                 isHighRiskTarget: false
             ) != nil
         )
+        // Unsigned/ad-hoc non-high-risk CLI with cleared CS_VALID is not misclassified as Anti-Tamper,
+        // while high-risk browsers/WebView apps and validly-signed apps with runtime-cleared CS_VALID still block.
+        #expect(
+            ProcessArgsInspector.detectSuspiciousDyldEnv(
+                env: [:],
+                dynamicCSFlags: 0,
+                isHighRiskTarget: false,
+                hadValidStaticSignature: false
+            ) == nil
+        )
+        #expect(
+            ProcessArgsInspector.detectSuspiciousDyldEnv(
+                env: [:],
+                dynamicCSFlags: 0,
+                isHighRiskTarget: true,
+                hadValidStaticSignature: false
+            ) != nil
+        )
+        #expect(
+            ProcessArgsInspector.detectSuspiciousDyldEnv(
+                env: [:],
+                dynamicCSFlags: 0,
+                isHighRiskTarget: false,
+                hadValidStaticSignature: true
+            ) != nil
+        )
         // High-risk targets (managed browsers / WebView apps) still block DYLD_LIBRARY_PATH & CS_DEBUGGED.
         #expect(
             ProcessArgsInspector.detectSuspiciousDyldEnv(
@@ -321,14 +347,30 @@ struct BatchM1SecurityHardeningTests {
             suspiciousDyldReason: "Blocked DYLD_LIBRARY_PATH environment injection"
         )
         let dyldController = M1MockProcessController()
-        dyldController.processes = [cltHelper, injectedBrowser]
+        let devWorkspaceTool = RunningProcessInfo(
+            pid: 5503,
+            startSec: 150,
+            startUsec: 3,
+            executablePath: "/Users/alice/Projects/myapp/build/tool",
+            processName: "tool",
+            hasValidCodeSignature: false,
+            codeSignatureStatus: .unsignedOrUntrusted,
+            trustOrigin: .untrusted,
+            suspiciousDyldReason: "Blocked process with invalidated dynamic kernel code signature (CS_VALID cleared)",
+            hardlinkCount: 1
+        )
+        dyldController.processes = [cltHelper, injectedBrowser, devWorkspaceTool]
         let dyldEnforcer = ProcessEnforcer(controller: dyldController, gracePeriod: 0, tamperGracePeriod: 0)
         var dyldConfig = PolicyConfiguration.recommendedHardened
         dyldConfig.shields.blockTerminalAndActivityMonitorWhenLocked = false
+        dyldConfig.appBlocker.developerWorkspaces = [
+            DeveloperWorkspaceEntry(folderPath: "/Users/alice/Projects/myapp"),
+        ]
         let dyldOutcome = dyldEnforcer.enforce(with: dyldConfig, at: Date())
         let dyldKilled = Set(dyldOutcome.sentSIGTERM).union(dyldOutcome.sentSIGKILL)
         #expect(!dyldKilled.contains(5501))
         #expect(dyldKilled.contains(5502))
+        #expect(!dyldKilled.contains(5503))
 
         // parseProcArgs2Buffer parses argc, skips exec_path + NUL padding, reads argv & env
         var raw = [UInt8]()

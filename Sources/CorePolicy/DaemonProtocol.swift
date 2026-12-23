@@ -135,8 +135,21 @@ public enum DaemonRequest: Codable, Equatable, Sendable {
     case confirmPendingChange(id: UUID)
     case overridePendingChange(id: UUID, passcode: String)
     case cancelPendingChange(id: UUID)
-    case reportKeywordViolation(pid: Int32, processName: String, keyword: String)
-    case reportBrowserKeywordRedirected(pid: Int32, processName: String, keyword: String, actionDescription: String)
+    case reportKeywordViolation(
+        pid: Int32,
+        processName: String,
+        keyword: String,
+        bundleIdentifier: String? = nil,
+        isBrowserOrWebEngine: Bool? = nil
+    )
+    case reportBrowserKeywordRedirected(
+        pid: Int32,
+        processName: String,
+        keyword: String,
+        actionDescription: String,
+        bundleIdentifier: String? = nil,
+        isBrowserOrWebEngine: Bool? = nil
+    )
     case reportSettingsTamperViolation(pid: Int32, paneName: String)
     case reportSafariURLViolation(pid: Int32, urlString: String, reason: String)
     case reportAXHeartbeat(accessibilityGranted: Bool)

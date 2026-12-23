@@ -225,6 +225,18 @@ public actor DaemonStateActor {
             Self.logger.info("Initialized fresh CoreGuard state at \(loadedStatePath, privacy: .public)")
         }
 
+        let prunedInbox = loadedEngine.pruneObsoleteSystemInboxEntries()
+        if prunedInbox > 0 {
+            Self.logger.info("Pruned \(prunedInbox, privacy: .public) obsolete system false-positive entries from App Inbox.")
+            try? Self.persist(
+                engine: loadedEngine,
+                to: localStateFileURL,
+                backupURL: localStateBackupFileURL,
+                fileFlags: resolvedFileFlags,
+                lockImmutable: loadedEngine.configuration.shields.daemonProtectionEnabled && !loadedEngine.isUninstallAuthorized
+            )
+        }
+
         if !loadedEngine.isUninstallAuthorized && isProductionRoot {
             let startupNow = Date()
             loadedEngine.recordDaemonBootStart(at: startupNow)
@@ -498,14 +510,6 @@ public actor DaemonStateActor {
             summary: "Restarted CoreGuard GUI AX scanner agent for user '\(consoleUser.username)' after missed heartbeat",
             at: now
         )
-        engine.recordBlockedEvent(
-            BlockedEventRecord(
-                timestamp: now,
-                kind: .tamperAttempt,
-                target: "CoreGuardAXAgent",
-                reason: "GUI scanner heartbeat expired (>6s); agent kickstarted"
-            )
-        )
         try? persistCurrentState()
     }
 
@@ -627,13 +631,13 @@ public actor DaemonStateActor {
             for ev in outcome.terminatedEvents {
                 let reasonText: String
                 if ev.isTamperEvent {
-                    reasonText = "Anti-tamper shield terminated bypass or tamper tool"
+                    reasonText = "Blocked by \(ev.reasonTag). Not individually approvable from App Inbox."
                 } else if ev.reasonTag == "New-App Guard" {
                     reasonText = "New-App Guard closed unapproved app '\(ev.displayName)' — open App Blocker to allow it."
                 } else if ev.reasonTag == "Unapproved Embedded Web Engine" {
                     reasonText = "Blocked unapproved embedded web-engine app '\(ev.displayName)' — open App Blocker to allow it."
                 } else {
-                    reasonText = "Process enforcement terminated matching target"
+                    reasonText = "Blocked by \(ev.reasonTag)."
                 }
                 engine.recordBlockedEvent(
                     BlockedEventRecord(
@@ -849,7 +853,7 @@ public actor DaemonStateActor {
                 return .error(message: error.localizedDescription)
             }
 
-        case let .reportKeywordViolation(pid, processName, keyword):
+        case let .reportKeywordViolation(pid, processName, keyword, bundleIdentifier, isBrowserOrWebEngine):
             guard engine.configuration.webFilter.keywordScope == .browsersAndWindowContent else {
                 return .error(message: "Window content keyword enforcement is disabled.")
             }
@@ -875,19 +879,23 @@ public actor DaemonStateActor {
             let summary = terminated
                 ? "Closed '\(processName)' (PID \(pid)) — matched keyword '\(normalizedKeyword)'"
                 : "Detected in '\(processName)' (PID \(pid)) — matched keyword '\(normalizedKeyword)'"
+            let normalizedBundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             engine.recordEnforcementEvent(summary: summary, at: now)
             engine.recordBlockedEvent(
                 BlockedEventRecord(
                     timestamp: now,
                     kind: .keywordMatch,
                     target: normalizedKeyword,
-                    reason: "\(processName) (PID \(pid))"
+                    reason: "\(processName) (PID \(pid))",
+                    bundleIdentifier: (normalizedBundleID?.isEmpty == false ? normalizedBundleID : nil),
+                    displayName: processName,
+                    isBrowserOrWebEngine: isBrowserOrWebEngine
                 )
             )
             try? persistCurrentState()
             return .actionApplied(message: summary, snapshot: makeSnapshot(at: now))
 
-        case let .reportBrowserKeywordRedirected(pid, processName, keyword, actionDescription):
+        case let .reportBrowserKeywordRedirected(pid, processName, keyword, actionDescription, bundleIdentifier, isBrowserOrWebEngine):
             guard engine.configuration.webFilter.keywordScope == .browsersAndWindowContent else {
                 return .error(message: "Window content keyword enforcement is disabled.")
             }
@@ -901,13 +909,17 @@ public actor DaemonStateActor {
             let rawAction = actionDescription.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanAction = rawAction.isEmpty ? "Redirected tab to about:blank" : rawAction
             let summary = "\(cleanAction) in '\(processName)' (PID \(pid)) — matched keyword '\(normalizedKeyword)'"
+            let normalizedBundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             engine.recordEnforcementEvent(summary: summary, at: now)
             engine.recordBlockedEvent(
                 BlockedEventRecord(
                     timestamp: now,
                     kind: .keywordMatch,
                     target: normalizedKeyword,
-                    reason: "\(processName): \(cleanAction)"
+                    reason: "\(processName): \(cleanAction)",
+                    bundleIdentifier: (normalizedBundleID?.isEmpty == false ? normalizedBundleID : nil),
+                    displayName: processName,
+                    isBrowserOrWebEngine: isBrowserOrWebEngine
                 )
             )
             try? persistCurrentState()

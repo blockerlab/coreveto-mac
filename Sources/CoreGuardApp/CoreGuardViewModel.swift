@@ -2811,7 +2811,9 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Redirected tab to about:blank"
+                                actionDescription: "Redirected tab to about:blank",
+                                bundleIdentifier: hit.bundleIdentifier,
+                                isBrowserOrWebEngine: true
                             )
                         )
                     }
@@ -2824,7 +2826,9 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Redirected tab to about:blank"
+                                actionDescription: "Redirected tab to about:blank",
+                                bundleIdentifier: hit.bundleIdentifier,
+                                isBrowserOrWebEngine: true
                             )
                         )
                     } else if await ContentKeywordScanner.closeBrowserActiveTab(pid: hit.pid) {
@@ -2834,7 +2838,9 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Closed blocked tab"
+                                actionDescription: "Closed blocked tab",
+                                bundleIdentifier: hit.bundleIdentifier,
+                                isBrowserOrWebEngine: true
                             )
                         )
                     } else {
@@ -2850,7 +2856,9 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Closed blocked tab"
+                                actionDescription: "Closed blocked tab",
+                                bundleIdentifier: hit.bundleIdentifier,
+                                isBrowserOrWebEngine: true
                             )
                         )
                     } else if await ContentKeywordScanner.closeBrowserFrontWindow(pid: hit.pid) {
@@ -2860,7 +2868,9 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Closed browser window"
+                                actionDescription: "Closed browser window",
+                                bundleIdentifier: hit.bundleIdentifier,
+                                isBrowserOrWebEngine: true
                             )
                         )
                     } else {
@@ -2875,7 +2885,9 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Closed browser window"
+                                actionDescription: "Closed browser window",
+                                bundleIdentifier: hit.bundleIdentifier,
+                                isBrowserOrWebEngine: true
                             )
                         )
                     } else if await ContentKeywordScanner.closeBrowserActiveTab(pid: hit.pid) {
@@ -2885,7 +2897,9 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Closed blocked tab"
+                                actionDescription: "Closed blocked tab",
+                                bundleIdentifier: hit.bundleIdentifier,
+                                isBrowserOrWebEngine: true
                             )
                         )
                     } else if await ContentKeywordScanner.redirectBrowserToBlank(pid: hit.pid) {
@@ -2895,7 +2909,9 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Redirected tab to about:blank"
+                                actionDescription: "Redirected tab to about:blank",
+                                bundleIdentifier: hit.bundleIdentifier,
+                                isBrowserOrWebEngine: true
                             )
                         )
                     } else {
@@ -2905,7 +2921,13 @@ public final class CoreGuardViewModel {
                 case .terminateProcessFallback:
                     browserMitigationState.removeValue(forKey: key)
                     _ = try? await client.send(
-                        .reportKeywordViolation(pid: hit.pid, processName: hit.processName, keyword: hit.keyword)
+                        .reportKeywordViolation(
+                            pid: hit.pid,
+                            processName: hit.processName,
+                            keyword: hit.keyword,
+                            bundleIdentifier: hit.bundleIdentifier,
+                            isBrowserOrWebEngine: true
+                        )
                     )
                 }
             } else {
@@ -2913,6 +2935,7 @@ public final class CoreGuardViewModel {
             }
         }
 
+        let hitByPID = Dictionary(nonBrowserHits.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         let action = configuration.webFilter.nonBrowserKeywordAction
         let outcome = nonBrowserMitigator.evaluate(nonBrowserHits: nonBrowserHits, action: action, at: now)
         activeNonBrowserKeywordWarning = outcome.activeWarning
@@ -2927,20 +2950,36 @@ public final class CoreGuardViewModel {
         for directive in outcome.directives {
             switch directive {
             case let .terminate(pid, processName, keyword):
+                let matchedHit = hitByPID[pid]
+                let runningApp = NSRunningApplication(processIdentifier: pid)
+                let bundleID = matchedHit?.bundleIdentifier ?? runningApp?.bundleIdentifier
+                let isEmbeddedWeb = runningApp.map { ContentKeywordScanner.isEmbeddedWebEngineApp($0) } ?? false
                 KeywordWarningHUDController.shared.update(warning: nil)
                 _ = try? await client.send(
-                    .reportKeywordViolation(pid: pid, processName: processName, keyword: keyword)
+                    .reportKeywordViolation(
+                        pid: pid,
+                        processName: processName,
+                        keyword: keyword,
+                        bundleIdentifier: bundleID,
+                        isBrowserOrWebEngine: isEmbeddedWeb
+                    )
                 )
 
             case let .hideApp(pid, processName, keyword, shouldLog):
-                _ = NSRunningApplication(processIdentifier: pid)?.hide()
+                let matchedHit = hitByPID[pid]
+                let runningApp = NSRunningApplication(processIdentifier: pid)
+                let bundleID = matchedHit?.bundleIdentifier ?? runningApp?.bundleIdentifier
+                let isEmbeddedWeb = runningApp.map { ContentKeywordScanner.isEmbeddedWebEngineApp($0) } ?? false
+                _ = runningApp?.hide()
                 if shouldLog {
                     _ = try? await client.send(
                         .reportBrowserKeywordRedirected(
                             pid: pid,
                             processName: processName,
                             keyword: keyword,
-                            actionDescription: "Hid app (non-browser keyword match)"
+                            actionDescription: "Hid app (non-browser keyword match)",
+                            bundleIdentifier: bundleID,
+                            isBrowserOrWebEngine: isEmbeddedWeb
                         )
                     )
                 }
@@ -2950,12 +2989,18 @@ public final class CoreGuardViewModel {
 
             case let .warnOnly(_, pid, processName, keyword, shouldLog):
                 if shouldLog {
+                    let matchedHit = hitByPID[pid]
+                    let runningApp = NSRunningApplication(processIdentifier: pid)
+                    let bundleID = matchedHit?.bundleIdentifier ?? runningApp?.bundleIdentifier
+                    let isEmbeddedWeb = runningApp.map { ContentKeywordScanner.isEmbeddedWebEngineApp($0) } ?? false
                     _ = try? await client.send(
                         .reportBrowserKeywordRedirected(
                             pid: pid,
                             processName: processName,
                             keyword: keyword,
-                            actionDescription: "Warned only (non-browser keyword match)"
+                            actionDescription: "Warned only (non-browser keyword match)",
+                            bundleIdentifier: bundleID,
+                            isBrowserOrWebEngine: isEmbeddedWeb
                         )
                     )
                 }

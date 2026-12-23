@@ -63,12 +63,13 @@ public actor BootHealthCircuitBreaker {
     }
 
     /// Returns `true` ONLY for verified Apple platform critical desktop/session processes
-    /// located at canonical OS paths (`/System/...`, `/sbin/...`, etc.) with `hardlinkCount == 1`.
+    /// located at canonical OS paths (`/System/...`, `/sbin/...`, etc.). SSV system binaries
+    /// may carry `hardlinkCount >= 1` (e.g. firmlinks/hardlinks on the Sealed System Volume).
     public nonisolated static func isProtectedCriticalDesktopProcess(_ proc: RunningProcessInfo) -> Bool {
+        let isSystemApple = proc.trustOrigin == .applePlatform && AppBundleInspector.isSystemLocation(proc.executablePath)
         guard proc.codeSignatureStatus == .validTrusted,
-              proc.trustOrigin == .applePlatform,
-              proc.hardlinkCount == 1,
-              AppBundleInspector.isSystemLocation(proc.executablePath)
+              isSystemApple,
+              proc.hardlinkCount >= 1
         else {
             return false
         }

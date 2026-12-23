@@ -804,6 +804,30 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         }
     }
 
+    public static func isDisallowedScannerExemptionBundleIdentifier(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return false }
+        if isManagedBrowserBundleIdentifier(trimmed) {
+            return true
+        }
+        let canon = PolicyConfiguration.canonicalAppToken(trimmed)
+        guard !canon.isEmpty else { return false }
+        let segments = Set(
+            trimmed
+                .components(separatedBy: CharacterSet(charactersIn: ".-_/ "))
+                .map { PolicyConfiguration.canonicalAppToken($0) }
+                .filter { !$0.isEmpty }
+        )
+        return BrowserHardeningPolicy.defaultUnmanagedBrowsers.contains { browser in
+            let b = PolicyConfiguration.canonicalAppToken(browser)
+            guard !b.isEmpty else { return false }
+            if canon == b || segments.contains(b) {
+                return true
+            }
+            return b.count >= 6 && canon.contains(b)
+        }
+    }
+
     public init(
         blockedDomains: Set<String> = [],
         allowedWebPatterns: Set<String> = [],

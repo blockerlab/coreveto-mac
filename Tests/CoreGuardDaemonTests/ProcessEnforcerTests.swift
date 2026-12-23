@@ -1558,4 +1558,39 @@ struct ProcessEnforcerTests {
         #expect(disallowedResult.sentSIGTERM.contains(2101))
         #expect(disallowedResult.terminatedEvents.first?.reasonTag.contains("Disallowed Managed Browser") == true)
     }
+
+    @Test("Safari CacheDeleteExtension.appex is spared when Safari is blocked, and versioned Xcode/Toolchain paths qualify")
+    func safariAppexAndAppleDeveloperToolchainPaths() {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let cacheDeleteExt = RunningProcessInfo(
+            pid: 2201,
+            ppid: 1,
+            executablePath: "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/PlugIns/CacheDeleteExtension.appex/Contents/MacOS/CacheDeleteExtension",
+            bundleName: "CacheDeleteExtension",
+            bundleIdentifier: "com.apple.Safari.CacheDeleteExtension",
+            signingIdentifier: "com.apple.Safari.CacheDeleteExtension",
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .applePlatform,
+            declaresHTTPHandler: false,
+            hasEmbeddedWebEngine: false
+        )
+        let controller = MockProcessController()
+        controller.processes = [cacheDeleteExt]
+
+        var config = PolicyConfiguration.recommendedHardened
+        config.browserHardening.allowSafari = false
+        config.browserHardening.blockUnmanagedBrowsers = true
+        let enforcer = ProcessEnforcer(controller: controller, selfPID: 999, gracePeriod: 0)
+        let result = enforcer.enforce(with: config, at: now)
+        #expect(!result.sentSIGTERM.contains(2201))
+        #expect(!result.sentSIGKILL.contains(2201))
+
+        #expect(ProcessEnforcer.isAppleDeveloperToolchainPath("/Library/Developer/CommandLineTools/usr/bin/swift-frontend") == true)
+        #expect(ProcessEnforcer.isAppleDeveloperToolchainPath("/Library/Developer/Toolchains/swift-latest.xctoolchain/usr/bin/swift") == true)
+        #expect(ProcessEnforcer.isAppleDeveloperToolchainPath("/Applications/Xcode.app/Contents/Developer/usr/bin/git") == true)
+        #expect(ProcessEnforcer.isAppleDeveloperToolchainPath("/Applications/Xcode-16.2.app/Contents/Developer/usr/bin/clang") == true)
+        #expect(ProcessEnforcer.isAppleDeveloperToolchainPath("/Users/alice/Downloads/swift-frontend") == false)
+    }
 }

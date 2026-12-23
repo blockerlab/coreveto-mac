@@ -9,6 +9,8 @@ struct AuditLogView: View {
     @State private var searchText: String = ""
     @State private var selectedFilter: AuditFilter = .all
     @State private var didCopyFeedback: Bool = false
+    @State private var installedApps: [InstalledApplicationInfo] = []
+    @State private var pendingEmbeddedWebEngineExemption: (bundleID: String, appName: String)? = nil
 
     private enum AuditLogTab: String, CaseIterable, Identifiable {
         case auditLog
@@ -88,6 +90,7 @@ struct AuditLogView: View {
             guard !query.isEmpty else { return true }
             if entry.summary.localizedCaseInsensitiveContains(query)
                 || entry.kind.rawValue.localizedCaseInsensitiveContains(query)
+                || entry.kind.displayTitle.localizedCaseInsensitiveContains(query)
             {
                 return true
             }
@@ -184,34 +187,39 @@ struct AuditLogView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                Picker("Audit View", selection: $selectedTab) {
-                    Text("Audit Log (\(viewModel.auditLog.count))").tag(AuditLogTab.auditLog)
-                    Text("Blocked Events (\(viewModel.stats.recentBlockedEvents.count))").tag(AuditLogTab.blockedEvents)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Picker("Audit View", selection: $selectedTab) {
+                        Text("Audit Log (\(viewModel.auditLog.count.formatted()))").tag(AuditLogTab.auditLog)
+                        Text("Blocked Events (\(viewModel.stats.recentBlockedEvents.count.formatted()))").tag(AuditLogTab.blockedEvents)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 320)
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        copyCurrentLog()
+                    } label: {
+                        Label(didCopyFeedback ? "Copied" : "Copy", systemImage: didCopyFeedback ? "checkmark" : "doc.on.doc")
+                    }
+                    .controlSize(.small)
+
+                    Button {
+                        exportCurrentLog()
+                    } label: {
+                        Label("Export…", systemImage: "square.and.arrow.up")
+                    }
+                    .controlSize(.small)
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 360)
 
-                Spacer()
-
-                TextField("Filter events or keywords...", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 240)
-
-                Button {
-                    copyCurrentLog()
-                } label: {
-                    Label(didCopyFeedback ? "Copied" : "Copy", systemImage: didCopyFeedback ? "checkmark" : "doc.on.doc")
+                HStack {
+                    TextField("Filter events or keywords...", text: $searchText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 320)
+                    Spacer()
                 }
-                .controlSize(.small)
-
-                Button {
-                    exportCurrentLog()
-                } label: {
-                    Label("Export…", systemImage: "square.and.arrow.up")
-                }
-                .controlSize(.small)
             }
             .padding([.horizontal, .top])
 
@@ -246,6 +254,7 @@ struct AuditLogView: View {
                             Image(systemName: iconName(for: entry.kind))
                                 .foregroundStyle(iconColor(for: entry.kind))
                                 .frame(width: 20)
+                                .accessibilityHidden(true)
 
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(entry.summary)
@@ -262,7 +271,7 @@ struct AuditLogView: View {
 
                                 HStack(spacing: 8) {
                                     Text(entry.timestamp.formatted(date: .abbreviated, time: .standard))
-                                    Text(entry.kind.rawValue)
+                                    Text(entry.kind.displayTitle)
                                         .font(.caption2)
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
@@ -292,6 +301,7 @@ struct AuditLogView: View {
                             Image(systemName: blockedIconName(for: event.kind))
                                 .foregroundStyle(blockedIconColor(for: event.kind))
                                 .frame(width: 20)
+                                .accessibilityHidden(true)
 
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 8) {
@@ -326,12 +336,30 @@ struct AuditLogView: View {
                             {
                                 let normalizedKW = lowerTarget
                                 let alreadyIgnored = viewModel.configuration.webFilter.ignoredKeywords.contains(normalizedKW)
-                                Button(alreadyIgnored ? "Ignored" : "Ignore Keyword") {
-                                    Task { await viewModel.submit(.addIgnoredKeywords([event.target])) }
+                                HStack(spacing: 6) {
+                                    if let candidate = resolveKeywordExemptCandidate(for: event) {
+                                        let alreadyExempt = viewModel.configuration.webFilter.trustedScannerAppBundleIdentifiers.contains {
+                                            $0.caseInsensitiveCompare(candidate.bundleID) == .orderedSame
+                                        }
+                                        Button(alreadyExempt ? "App Exempted" : "Exempt App") {
+                                            if candidate.hasEmbeddedWebEngine {
+                                                pendingEmbeddedWebEngineExemption = (candidate.bundleID, candidate.appName)
+                                            } else {
+                                                Task { await viewModel.submit(.addTrustedScannerApps([candidate.bundleID])) }
+                                            }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .disabled(alreadyExempt)
+                                    }
+
+                                    Button(alreadyIgnored ? "Ignored" : "Ignore Keyword") {
+                                        Task { await viewModel.submit(.addIgnoredKeywords([event.target])) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(alreadyIgnored || normalizedKW.isEmpty)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(alreadyIgnored || normalizedKW.isEmpty)
                             } else if event.canApproveFromQuarantine == true,
                                       let approvalID = CoreGuardViewModel.quarantineApprovalIdentifier(for: event)
                             {
@@ -374,6 +402,95 @@ struct AuditLogView: View {
                 }
             }
         }
+        .task {
+            guard installedApps.isEmpty else { return }
+            let scanned = await Task.detached(priority: .utility) {
+                CoreGuardViewModel.scanInstalledApplications(includeSystemApplications: false)
+            }.value
+            installedApps = scanned
+        }
+        .alert(
+            "Exempt App with Embedded Web Engine?",
+            isPresented: Binding(
+                get: { pendingEmbeddedWebEngineExemption != nil },
+                set: { if !$0 { pendingEmbeddedWebEngineExemption = nil } }
+            ),
+            presenting: pendingEmbeddedWebEngineExemption
+        ) { pending in
+            Button("Exempt Anyway", role: .destructive) {
+                pendingEmbeddedWebEngineExemption = nil
+                Task { await viewModel.submit(.addTrustedScannerApps([pending.bundleID])) }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingEmbeddedWebEngineExemption = nil
+            }
+        } message: { pending in
+            Text(
+                "\(pending.appName) (\(pending.bundleID)) embeds a web engine (Chromium/Electron) and may include a built-in browser. Exempting it disables window keyword scanning for the entire app—including any built-in browser tabs—while DNS/hosts blocking remains active. This change requires the Standard cooldown delay."
+            )
+        }
+    }
+
+    private func resolveKeywordExemptCandidate(
+        for event: BlockedEventRecord
+    ) -> (bundleID: String, appName: String, hasEmbeddedWebEngine: Bool)? {
+        let extractedProcessName: String? = {
+            if let name = event.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                return name
+            }
+            let reason = event.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let range = reason.range(of: " (PID ") {
+                return String(reason[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let range = reason.range(of: ": ") {
+                return String(reason[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return nil
+        }()
+
+        var resolvedBundleID = event.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var matchedInstalledApp: InstalledApplicationInfo?
+
+        if let bid = resolvedBundleID, !bid.isEmpty {
+            matchedInstalledApp = installedApps.first {
+                $0.bundleIdentifier.caseInsensitiveCompare(bid) == .orderedSame
+            }
+        } else if let procName = extractedProcessName, !procName.isEmpty {
+            let matches = installedApps.filter {
+                $0.name.caseInsensitiveCompare(procName) == .orderedSame
+            }
+            if matches.count == 1 {
+                matchedInstalledApp = matches[0]
+                resolvedBundleID = matches[0].bundleIdentifier
+            } else if let running = NSWorkspace.shared.runningApplications.first(where: {
+                $0.localizedName?.caseInsensitiveCompare(procName) == .orderedSame
+                    && $0.bundleIdentifier != nil
+            }) {
+                resolvedBundleID = running.bundleIdentifier
+                if let rbid = resolvedBundleID {
+                    matchedInstalledApp = installedApps.first {
+                        $0.bundleIdentifier.caseInsensitiveCompare(rbid) == .orderedSame
+                    }
+                }
+            }
+        }
+
+        guard let bundleID = resolvedBundleID, !bundleID.isEmpty else {
+            return nil
+        }
+        let lowerID = bundleID.lowercased()
+        guard !WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier(lowerID),
+              !WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers.contains(lowerID),
+              !PolicyConfiguration.coreProtectedSystemAndSelfTokens.contains(lowerID),
+              matchedInstalledApp?.isBrowserLike != true
+        else {
+            return nil
+        }
+
+        let displayName = matchedInstalledApp?.name ?? extractedProcessName ?? bundleID
+        let hasEmbeddedWebEngine = (event.isBrowserOrWebEngine == true)
+            || (matchedInstalledApp?.hasEmbeddedWebEngine == true)
+        return (bundleID, displayName, hasEmbeddedWebEngine)
     }
 
     private func iconName(for kind: AuditEventKind) -> String {

@@ -174,6 +174,19 @@ struct Phase2UnifiedAppInboxTests {
             _ = try engine.submit(.approveInboxApp(groupKey: learningBazel.groupKey, scope: .developerTeamID, confirmedMegaPublisher: false), at: t0)
         }
 
+        // Even in Audit Learning, approving a Mega-Publisher Team ID requires Critical Cooldown (no instant zero-delay escalation)
+        let megaQueued = try engine.submit(
+            .approveInboxApp(groupKey: learningBazel.groupKey, scope: .developerTeamID, confirmedMegaPublisher: true),
+            at: t0.addingTimeInterval(2)
+        )
+        if case let .queuedPending(megaChange) = megaQueued {
+            #expect(megaChange.tier == .critical)
+            #expect(abs(megaChange.readyAt.timeIntervalSince(t0.addingTimeInterval(2)) - 3_600) < 1)
+            _ = try engine.cancelPendingChange(id: megaChange.id, at: t0.addingTimeInterval(3))
+        } else {
+            Issue.record("Expected Mega-Publisher Team ID approval to queue critical cooldown even in Audit Learning")
+        }
+
         // Approving in Audit Learning applies immediately with overridesEmbeddedWebEngine == false (anti-bypass)
         let learningApproved = try engine.submit(
             .approveInboxApp(groupKey: learningBazel.groupKey, scope: .installFolder, confirmedMegaPublisher: false),
@@ -215,20 +228,50 @@ struct Phase2UnifiedAppInboxTests {
         #expect(rebased.ruleBadge == "Quarantined")
         #expect(rebased.readyToAllowAt == t0.addingTimeInterval(920))
 
-        // Approving 600s later credits elapsed cooldown -> queues with ~320s remaining
+        // Option A: Approving 2000s later ALWAYS requires a full active cooldown (900s .standard) from the moment Allow is clicked
         let queuedOutcome = try engine.submit(
             .approveInboxApp(groupKey: rebased.groupKey, scope: .bundleOrSigningID, confirmedMegaPublisher: false),
-            at: t0.addingTimeInterval(600)
+            at: t0.addingTimeInterval(2_000)
         )
         if case let .queuedPending(change) = queuedOutcome {
-            let remaining = change.readyAt.timeIntervalSince(t0.addingTimeInterval(600))
-            #expect(abs(remaining - 320) < 1)
-            _ = try engine.confirmPendingChange(id: change.id, at: t0.addingTimeInterval(921))
+            let remaining = change.readyAt.timeIntervalSince(t0.addingTimeInterval(2_000))
+            #expect(change.tier == .standard)
+            #expect(abs(remaining - 900) < 1)
+            _ = try engine.confirmPendingChange(id: change.id, at: t0.addingTimeInterval(2_901))
             #expect(engine.appInbox.isEmpty)
             #expect(engine.configuration.appBlocker.appTrustRules.contains { $0.canonicalKey == "bundle:com.indie.myide" })
         } else {
-            Issue.record("Expected queuedPending with remaining quarantine cooldown")
+            Issue.record("Expected queuedPending with full active cooldown from request time")
         }
+
+        // Batch learning approval must NOT bypass cooldown for quarantined entries in .delayBeforeLaunch
+        let staleQuarantined = BlockedOrQuarantinedAppEntry(
+            groupKey: "bundle:com.indie.staleapp",
+            displayName: "StaleApp",
+            reasonTag: "New-App Guard",
+            ruleBadge: "Quarantined",
+            ruleExplanation: "Quarantined earlier",
+            wasDryRunAudit: false,
+            isReversibleViaAllow: true,
+            sampleExecutablePath: "/Applications/StaleApp.app/Contents/MacOS/StaleApp",
+            bundleIdentifier: "com.indie.staleapp",
+            signingIdentifier: "com.indie.staleapp",
+            teamIdentifier: "INDIE12345",
+            isValidCodeSignature: true,
+            isTrustedSigningAuthority: true,
+            firstSeenAt: t0,
+            lastSeenAt: t0,
+            readyToAllowAt: t0
+        )
+        engine.recordInboxEntry(staleQuarantined, at: t0)
+        let batchNoOp = try engine.submit(
+            .applyLearningInboxBatch(groupKeys: [staleQuarantined.groupKey], promoteToMode: nil),
+            at: t0.addingTimeInterval(5_700)
+        )
+        if case .noOp = batchNoOp {} else {
+            Issue.record("Expected applyLearningInboxBatch to refuse non-learning quarantined entry in delayBeforeLaunch")
+        }
+        #expect(engine.appInbox.contains { $0.groupKey == staleQuarantined.groupKey })
 
         // Unsafe install folder and non-reversible entries are rejected
         #expect(throws: PolicyError.unsafeInstallFolder("/Users/alice/Downloads")) {
@@ -327,5 +370,119 @@ struct Phase2UnifiedAppInboxTests {
         let legacySnapData = try JSONSerialization.data(withJSONObject: snapObj)
         let decodedSnap = try CoreGuardCodec.makeDecoder().decode(DaemonSnapshot.self, from: legacySnapData)
         #expect(decodedSnap.appInbox.isEmpty)
+    }
+
+    @Test("Generic linker and single-word signing IDs (a.out, adb) are rejected for bundleOrSigningID rules and fall back to exactBinary")
+    func genericUnsafeSigningIdentifiersRejected() throws {
+        #expect(AppGroupKeyBuilder.isSafeBundleOrSigningIdentifier("a.out") == false)
+        #expect(AppGroupKeyBuilder.isSafeBundleOrSigningIdentifier("adb") == false)
+        #expect(AppGroupKeyBuilder.isSafeBundleOrSigningIdentifier("main") == false)
+        #expect(AppGroupKeyBuilder.isSafeBundleOrSigningIdentifier("helper.bin") == false)
+        #expect(AppGroupKeyBuilder.isSafeBundleOrSigningIdentifier("com.microsoft.VSCode") == true)
+        #expect(AppGroupKeyBuilder.isSafeBundleOrSigningIdentifier("dev.kdrag0n.MacVirt") == true)
+
+        let genericEntry = BlockedOrQuarantinedAppEntry(
+            groupKey: "binary:/opt/tools/a.out",
+            displayName: "gitlab-runner",
+            reasonTag: "New-App Guard",
+            ruleBadge: "Quarantined",
+            ruleExplanation: "Blocked",
+            wasDryRunAudit: false,
+            isReversibleViaAllow: true,
+            sampleExecutablePath: "/opt/tools/a.out",
+            signingIdentifier: "a.out",
+            isValidCodeSignature: true,
+            isTrustedSigningAuthority: true,
+            firstSeenAt: Date(),
+            lastSeenAt: Date(),
+            readyToAllowAt: Date()
+        )
+        #expect(genericEntry.recommendedAllowScope == .exactBinary)
+        #expect(
+            AppGroupKeyBuilder.computeGroupKey(
+                executablePath: "/usr/local/bin/adb",
+                signingIdentifier: "adb",
+                bundleIdentifier: nil,
+                isValidCodeSignature: true,
+                isTrustedSigningAuthority: true
+            ) == "binary:/usr/local/bin/adb"
+        )
+
+        var engine = PolicyEngine()
+        #expect(throws: PolicyError.self) {
+            _ = try engine.submit(
+                .addAppTrustRule(AppTrustRule(scope: .bundleOrSigningID, value: "a.out", displayName: "gitlab-runner")),
+                at: Date()
+            )
+        }
+        engine.recordInboxEntry(genericEntry, at: Date())
+        #expect(throws: PolicyError.self) {
+            _ = try engine.submit(
+                .approveInboxApp(groupKey: genericEntry.groupKey, scope: .bundleOrSigningID, confirmedMegaPublisher: false),
+                at: Date()
+            )
+        }
+    }
+
+    @Test("pruneObsoleteSystemInboxEntries removes stale Apple SIP/CLT false positives while preserving third-party entries, and AuditEventKind exposes display titles")
+    func pruneObsoleteSystemInboxEntriesAndAuditDisplayTitles() {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        var engine = PolicyEngine()
+        let stalePaths = [
+            "/System/Library/CoreServices/liquiddetectiond.app/liquiddetectiond",
+            "/System/Library/PrivateFrameworks/MacinTalk.framework/PlugIns/MacinTalkAUSP.appex/Contents/MacOS/MacinTalkAUSP",
+            "/usr/sbin/appleh16camerad",
+            "/Library/Developer/CommandLineTools/usr/bin/swift-frontend",
+            "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/PlugIns/CacheDeleteExtension.appex/Contents/MacOS/CacheDeleteExtension",
+        ]
+        for (idx, path) in stalePaths.enumerated() {
+            engine.recordInboxEntry(
+                BlockedOrQuarantinedAppEntry(
+                    groupKey: "stale:\(idx)",
+                    displayName: "stale\(idx)",
+                    reasonTag: "Anti-Tamper Shield",
+                    ruleBadge: "Anti-Tamper Block",
+                    ruleExplanation: "stale",
+                    wasDryRunAudit: false,
+                    isReversibleViaAllow: false,
+                    sampleExecutablePath: path,
+                    firstSeenAt: now,
+                    lastSeenAt: now,
+                    readyToAllowAt: now
+                ),
+                at: now
+            )
+        }
+        engine.recordInboxEntry(
+            BlockedOrQuarantinedAppEntry(
+                groupKey: "bundle:com.example.thirdparty",
+                displayName: "ThirdParty",
+                reasonTag: "New-App Guard",
+                ruleBadge: "Quarantined",
+                ruleExplanation: "legit quarantine",
+                wasDryRunAudit: false,
+                isReversibleViaAllow: true,
+                sampleExecutablePath: "/Applications/ThirdParty.app/Contents/MacOS/ThirdParty",
+                firstSeenAt: now,
+                lastSeenAt: now,
+                readyToAllowAt: now
+            ),
+            at: now
+        )
+
+        let pruned = engine.pruneObsoleteSystemInboxEntries()
+        #expect(pruned == stalePaths.count)
+        #expect(engine.appInbox.count == 1)
+        #expect(engine.appInbox.first?.groupKey == "bundle:com.example.thirdparty")
+
+        #expect(AuditEventKind.appliedImmediately.displayTitle == "Applied")
+        #expect(AuditEventKind.queuedPending.displayTitle == "Queued")
+        #expect(AuditEventKind.confirmedPending.displayTitle == "Confirmed")
+        #expect(AuditEventKind.overriddenWithPasscode.displayTitle == "Passcode Override")
+        #expect(AuditEventKind.overrideFailedInvalidPasscode.displayTitle == "Invalid Passcode")
+        #expect(AuditEventKind.cancelledPending.displayTitle == "Cancelled")
+        #expect(AuditEventKind.expiredPending.displayTitle == "Expired")
+        #expect(AuditEventKind.tamperDefended.displayTitle == "Tamper Defended")
+        #expect(AuditEventKind.uninstallAuthorized.displayTitle == "Uninstall Authorized")
     }
 }

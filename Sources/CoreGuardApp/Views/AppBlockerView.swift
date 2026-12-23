@@ -827,8 +827,14 @@ struct AppBlockerView: View {
         let isHighlighted = viewModel.highlightedInboxGroupKey?.lowercased() == entry.groupKey.lowercased()
         let isPending = viewModel.isInboxEntryPendingApproval(entry)
         let isLockedCompletely = viewModel.configuration.appBlocker.newAppGuardMode == .lockCompletely
-        let isReadyNow = entry.wasDryRunAudit
-            || (entry.readyToAllowAt <= viewModel.now && !viewModel.configuration.appBlocker.isLocked(at: viewModel.now))
+        let isLearningMode = viewModel.configuration.appBlocker.newAppGuardMode == .auditLearning
+        let isOffMode = viewModel.configuration.appBlocker.newAppGuardMode == .off
+        let blocksEmbeddedWeb = viewModel.configuration.browserHardening.blockEmbeddedWebViewApps
+        let isCommittedLock = viewModel.configuration.appBlocker.isLocked(at: viewModel.now)
+        let activeDelay = activeDelayForEntry(entry)
+        let isReadyNow = (entry.wasDryRunAudit && isLearningMode && !entry.isBrowserOrWebEngine)
+            || (isOffMode && !entry.isBrowserOrWebEngine && !blocksEmbeddedWeb)
+            || (activeDelay == 0 && !isCommittedLock)
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
@@ -883,6 +889,12 @@ struct AppBlockerView: View {
                         Text("Launched by: \(parentName)")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
+                    }
+
+                    if !entry.isReversibleViaAllow && !entry.reasonTag.isEmpty && entry.reasonTag != entry.ruleBadge {
+                        Text("Trigger: \(entry.reasonTag)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.red)
                     }
 
                     Text(entry.ruleExplanation)
@@ -1078,15 +1090,23 @@ struct AppBlockerView: View {
         return "Unsigned"
     }
 
+    private func activeDelayForEntry(_ entry: BlockedOrQuarantinedAppEntry) -> TimeInterval {
+        let blocksEmbeddedWeb = viewModel.configuration.browserHardening.blockEmbeddedWebViewApps
+        let tier: DelayTier = (entry.isBrowserOrWebEngine || blocksEmbeddedWeb) ? .critical : .standard
+        return viewModel.cooldown.effectiveDelay(for: tier)
+    }
+
     private func readinessLabel(for entry: BlockedOrQuarantinedAppEntry, isReadyNow: Bool) -> String {
-        if entry.wasDryRunAudit {
+        if entry.wasDryRunAudit && viewModel.configuration.appBlocker.newAppGuardMode == .auditLearning {
             return "Zero-delay approval (Learning)"
+        }
+        if viewModel.configuration.appBlocker.isLocked(at: viewModel.now) {
+            return "Queued until Commitment Lock ends"
         }
         if isReadyNow {
             return "Ready to allow now"
         }
-        let remaining = max(1, Int(ceil(entry.readyToAllowAt.timeIntervalSince(viewModel.now) / 60.0)))
-        return "Cooldown ready in ~\(remaining)m"
+        return "Requires \(CoreGuardFormatters.formatDelay(activeDelayForEntry(entry))) cooldown"
     }
 
     private func newAppGuardHelp(_ mode: NewAppGuardMode) -> PolicyHelpContent {
