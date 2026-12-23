@@ -85,12 +85,17 @@ if [[ -f "$KEY_FILE" ]]; then
   mkdir -p "$REPO_ROOT/.build"
   SIGNER_BIN="$REPO_ROOT/.build/coreguard-sign-release"
   "${SWIFTC_CMD[@]}" ./scripts/sign-release.swift -o "$SIGNER_BIN"
-  "$SIGNER_BIN" \
-    --sign-bundle "$APP_PATH" \
-    --out "$SIG_PATH" \
-    --key-file "$KEY_FILE" \
-    --version "$VERSION" \
+  SIGN_ARGS=(
+    --sign-bundle "$APP_PATH"
+    --out "$SIG_PATH"
+    --key-file "$KEY_FILE"
+    --version "$VERSION"
     --build "$BUILD_NUM"
+  )
+  if [[ -n "${COREGUARD_CLASSIC_ZIP:-}" && -f "${COREGUARD_CLASSIC_ZIP}" ]]; then
+    SIGN_ARGS+=(--classic-zip "$COREGUARD_CLASSIC_ZIP")
+  fi
+  "$SIGNER_BIN" "${SIGN_ARGS[@]}"
   "$SIGNER_BIN" \
     --verify-bundle "$APP_PATH" \
     --signature "$SIG_PATH" \

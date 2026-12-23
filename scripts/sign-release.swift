@@ -6,6 +6,7 @@ import Foundation
 private struct Manifest: Codable {
     let appBinarySHA256: String
     let buildNumber: Int
+    let classicZipSHA256: String?
     let daemonBinarySHA256: String
     let gitlabProject: String
     let publishedAtISO8601: String
@@ -112,6 +113,11 @@ private func run() throws {
 
         let appHash = try sha256Hex(ofFileAt: appBinaryURL)
         let daemonHash = try sha256Hex(ofFileAt: daemonBinaryURL)
+        var classicHash: String?
+        if let classicZipPath = value(after: "--classic-zip", in: args),
+           FileManager.default.fileExists(atPath: classicZipPath) {
+            classicHash = try sha256Hex(ofFileAt: URL(fileURLWithPath: classicZipPath))
+        }
 
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.formatOptions = [.withInternetDateTime]
@@ -119,6 +125,7 @@ private func run() throws {
         let manifest = Manifest(
             appBinarySHA256: appHash,
             buildNumber: buildNum,
+            classicZipSHA256: classicHash,
             daemonBinarySHA256: daemonHash,
             gitlabProject: project,
             publishedAtISO8601: isoFormatter.string(from: Date()),

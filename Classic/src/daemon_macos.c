@@ -213,7 +213,7 @@ int cv_download_verified_update(char *status_buf, size_t status_cap, char *stage
         return 0;
     }
 
-    /* 1. Fetch and Ed25519-verify ReleaseSignature.json */
+    /* 1. Fetch and Ed25519-verify ReleaseSignature.json (also extracts signed manifest JSON) */
     char sig_path[256];
     snprintf(sig_path, sizeof(sig_path), "/blockerlab/coreguard-mac/-/releases/%s/downloads/ReleaseSignature.json", tag_val);
     uint8_t *sig = NULL; size_t sig_len = 0;
@@ -225,48 +225,36 @@ int cv_download_verified_update(char *status_buf, size_t status_cap, char *stage
         return 0;
     }
     cv_release_info_t info;
+    char signed_manifest[8192] = {0};
     char err[192] = {0};
-    int valid = cv_verify_release_signature_json(
+    int valid = cv_verify_release_signature_json_ex(
         (const char *)sig, sig_len, COREVETO_RELEASE_PUBKEY_B64, COREVETO_RELEASE_KEY_ID,
-        COREVETO_CLASSIC_VERSION, 0, &info, err, sizeof(err));
+        COREVETO_CLASSIC_VERSION, 0, &info, signed_manifest, sizeof(signed_manifest), err, sizeof(err));
     free(sig);
-    if (!valid) {
+    if (!valid || !signed_manifest[0]) {
         if (status_buf) snprintf(status_buf, status_cap, "Release %s REJECTED by Ed25519 verifier: %s", tag_val, err);
         return 0;
     }
 
-    /* 2. Fetch SHA256SUMS.txt or ReleaseManifest.json and verify downloaded ZIP hash */
-    char man_path[256], zip_path[256];
-    snprintf(man_path, sizeof(man_path), "/blockerlab/coreguard-mac/-/releases/%s/downloads/ReleaseManifest.json", tag_val);
+    /* 2. Download CoreVeto-Classic-macOS.zip and verify SHA-256 against the Ed25519-signed manifest */
+    char zip_path[256];
     snprintf(zip_path, sizeof(zip_path), "/blockerlab/coreguard-mac/-/releases/%s/downloads/CoreVeto-Classic-macOS.zip", tag_val);
-
-    uint8_t *manifest = NULL; size_t mlen = 0;
-    int mc = cv_https_request("GET", COREVETO_GITLAB_API_HOST, COREVETO_GITLAB_API_HOST, "443",
-                              man_path, NULL, NULL, 0, &manifest, &mlen, 256 * 1024, 10000);
-    if (mc != 200 || !manifest || mlen == 0) {
-        free(manifest);
-        if (status_buf) snprintf(status_buf, status_cap,
-            "Release %s verified, but ReleaseManifest.json unavailable (HTTP %d). Download manually from GitLab.",
-            tag_val, mc);
-        return 0;
-    }
 
     uint8_t *zip_bytes = NULL; size_t zlen = 0;
     int zc = cv_https_request("GET", COREVETO_GITLAB_API_HOST, COREVETO_GITLAB_API_HOST, "443",
                               zip_path, NULL, NULL, 0, &zip_bytes, &zlen, 32 * 1024 * 1024, 45000);
     if (zc != 200 || !zip_bytes || zlen < 1024) {
-        free(manifest); free(zip_bytes);
+        free(zip_bytes);
         if (status_buf) snprintf(status_buf, status_cap,
             "Failed to download CoreVeto-Classic-macOS.zip for %s (HTTP %d).", tag_val, zc);
         return 0;
     }
 
-    int hash_ok = cv_verify_manifest_artifact_sha256((const char *)manifest, "CoreVeto-Classic-macOS.zip", zip_bytes, zlen);
-    free(manifest);
+    int hash_ok = cv_verify_manifest_artifact_sha256(signed_manifest, "CoreVeto-Classic-macOS.zip", zip_bytes, zlen);
     if (!hash_ok) {
         free(zip_bytes);
         if (status_buf) snprintf(status_buf, status_cap,
-            "SECURITY REJECT: CoreVeto-Classic-macOS.zip SHA-256 did not match signed ReleaseManifest.json!");
+            "SECURITY REJECT: CoreVeto-Classic-macOS.zip SHA-256 did not match Ed25519-signed manifest!");
         return 0;
     }
 
