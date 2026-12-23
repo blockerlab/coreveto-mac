@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "CoreGuard Companion",
   "version": "1.6.0",
-  "description": "Local-only CoreGuard companion for distraction removal, per-site media blocking, CSS blotting, Flee keyword redirects, and live verdicts.",
+  "description": "Local-only CoreGuard companion for distraction removal, per-site media blocking, CSS blotting, Flee redirects & verdicts.",
   "homepage_url": "https://gitlab.com/blockerlab/coreguard-mac",
   "icons": {
     "16": "icons/icon16.png",

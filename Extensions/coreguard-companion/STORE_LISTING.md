@@ -30,7 +30,7 @@ Output directory: `dist/stores/`
 
 - **Name:** `CoreGuard Companion`
 - **Short Summary (≤132 chars):**  
-  `Local-only distraction removal, per-site media blocking, CSS blotting, Flee keyword redirects, and live verdicts for CoreGuard.`
+  `Local-only CoreGuard companion for distraction removal, per-site media blocking, CSS blotting, Flee redirects & verdicts.`
 - **Category:** `Productivity` (or `Accessibility` / `Privacy & Security`)
 - **Language:** `English`
 - **Homepage / Support URL:** `https://gitlab.com/blockerlab/coreguard-mac`

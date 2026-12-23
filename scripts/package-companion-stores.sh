@@ -354,6 +354,8 @@ for label, zpath, expect_bg_key in [
         assert not any(n.endswith(".md") for n in names), f"{label}: unexpected markdown file in ZIP"
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         assert manifest.get("manifest_version") == 3, f"{label}: not MV3"
+        desc = manifest.get("description", "")
+        assert 0 < len(desc) <= 132, f"{label}: description length {len(desc)} exceeds 132 chars"
         perms = manifest.get("permissions", [])
         assert "declarativeNetRequestFeedback" not in perms, f"{label}: forbidden declarativeNetRequestFeedback present"
         bg = manifest.get("background", {})
