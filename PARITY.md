@@ -32,7 +32,7 @@
 - [ ] **Sibling issue/PR logged** for any intentional OS divergence in the Live Parity Ledger below.
 
 ## Live Parity Ledger
-| ID | Category | Feature / Fix | Windows (`v1.4.0`) | macOS (`v1.6.0`) | Priority | Notes / Native Trade-off |
+| ID | Category | Feature / Fix | Windows (`v1.4.0`) | macOS (`v1.6.1`) | Priority | Notes / Native Trade-off |
 |---|---|---|---|---|---|---|
 | `SEC-01` | Integrity | 4-state sigs + anchor + cache-only revocation | Shipped | Shipped (M1) | P0 | Support Apple + MAS (`.9`) + DevID (`.13`) + pinned local signer |
 | `SEC-02` | Integrity | Browser Team/CN pinning + remove path-suffix `isProtected` | Shipped | Shipped (M1) | P0 | Enforce Team ID on normal valid path |
@@ -63,4 +63,4 @@
 | `UX-07` | Lock | Multi-Monitor Frozen Screen Lock (Bedtime / Deep Work) | Planned | Shipped (`v1.5.0`) | P1 | `FrozenScreenOverlayController` (per-display `.screenSaver` windows, display hotplug, `presentationOptions` cleanup, Passcode/Sleep/Restart), 90s `BootHealthCircuitBreaker` grace gate, crash-loop pause guard, LaunchAgent watchdog continuity. |
 | `UX-08` | Browsers | 1-Click Distraction-Removal Presets (9 YouTube & Social presets) | Planned | Shipped (`v1.6.0`) | P1 | `DistractionRemovalPreset` (zero-extension `URLBlocklist`/`WebsiteFilter` blocks for Shorts/Reels/Watch + `document_start` DOM hiding in CoreGuard Companion, preserving Search & DMs). |
 | `SEC-14` | Watchdog | Multi-Profile Browser Extension Tamper Watchdog | Planned | Shipped (`v1.6.0`) | P1 | `BrowserExtensionWatchdog` inspects Chrome/Edge/Brave multi-profile `Preferences`/`Secure Preferences` + `Extensions/<id>/*/manifest.json` & Firefox `extensions.json` with 60s launch grace & 10s HUD countdown before closing tampered browsers; multi-profile append-only extension-settings locks in `ResourceProtectorManager`. |
-| `EXT-01` | Companion | Clean-Room MV3 Companion Extension + Per-Site Media & Element Rules | Planned | Shipped (`v1.6.0`) | P1 | Apache-2.0 `Extensions/coreguard-companion/` MV3 extension fed by `3rdparty` managed storage: `BrowserMediaRule` (optional expiry), `BrowserBlockPageStyle` (`standard`/`simple`/`blank`), `document_start` CSS element hiding, Keyword Guard redirect, 100-entry local Activity Log, Incognito notice. |
+| `EXT-01` | Companion | Clean-Room MV3 Companion Extension (`CoreVeto`) + Per-Site Media & Element Rules | Wired (`main`) | Shipped (`v1.6.1`) | P1 | Apache-2.0 `Extensions/coreguard-companion/` MV3 extension (`CoreVeto`: Chrome `iaklhmkmdacfefcfnndhpjegcanbjnag`, Edge `ojggippnioiklpoieenpbgkndnnmobel`, Firefox `coreveto@blockerlab.com`) fed by `3rdparty` managed storage: `BrowserMediaRule` (optional expiry), `BrowserBlockPageStyle` (`standard`/`simple`/`blank`), `document_start` CSS element hiding, Keyword Guard redirect, 100-entry local Activity Log, Incognito notice. |
