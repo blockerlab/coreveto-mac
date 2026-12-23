@@ -1,0 +1,65 @@
+{
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "title": "Schema Version"
+    },
+    "blockPageStyle": {
+      "type": "string",
+      "enum": ["standard", "simple", "blank"],
+      "title": "Block Page Style"
+    },
+    "distractionPresets": {
+      "type": "array",
+      "items": { "type": "string" },
+      "title": "Distraction Removal Presets"
+    },
+    "mediaRules": {
+      "type": "array",
+      "title": "Per-Site Media and Blot Rules",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "hostPattern": { "type": "string" },
+          "action": {
+            "type": "string",
+            "enum": [
+              "blockMedia",
+              "blockImagesOnly",
+              "blockVideoAndAudio",
+              "allowMedia",
+              "blotSelectors"
+            ]
+          },
+          "cssSelectors": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "expiresAtEpochMs": { "type": "integer" }
+        },
+        "required": ["hostPattern", "action"]
+      }
+    },
+    "fleeKeywords": {
+      "type": "array",
+      "items": { "type": "string" },
+      "title": "Flee Keywords"
+    },
+    "ignoredKeywords": {
+      "type": "array",
+      "items": { "type": "string" },
+      "title": "Ignored Keywords"
+    },
+    "allowedDomains": {
+      "type": "array",
+      "items": { "type": "string" },
+      "title": "Allowed Domains"
+    },
+    "requireIncognitoNotice": {
+      "type": "boolean",
+      "title": "Show Incognito Permission Notice"
+    }
+  }
+}

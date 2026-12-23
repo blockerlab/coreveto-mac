@@ -721,7 +721,10 @@ struct PolicyPersistenceTests {
         )
 
         #expect(BrowserExtensionParser.parse("plucky lite")?.normalizedRule == "Plucky Lite")
-        #expect(BrowserExtensionParser.knownExtensionIDs(for: "Plucky Lite") == ["mbiehjpcjnckjbpegnahbjgeddpmeigj"])
+        #expect(BrowserExtensionParser.knownExtensionIDs(for: "Plucky Lite") == [
+            "mbiehjpcjnckjbpegnahbjgeddpmeigj",
+            "chnpoommpdaincgmgkdgmgllfppffncf",
+        ])
 
         #expect(try engine.submit(.setYouTubeMode(.moderate), at: baseTime).isApplied)
         #expect(engine.configuration.browserHardening.youtubeMode == .moderate)

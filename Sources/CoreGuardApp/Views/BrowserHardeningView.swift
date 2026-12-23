@@ -12,6 +12,11 @@ struct BrowserHardeningView: View {
     @State private var showProtectionDetails: Bool = false
     @State private var showAdvancedSection: Bool = false
     @State private var showEmbeddedAppsPreview: Bool = false
+    @State private var mediaRuleHostInput: String = ""
+    @State private var mediaRuleAction: BrowserMediaAction = .blockMedia
+    @State private var mediaRuleSelectorsInput: String = ""
+    @State private var mediaRuleExpiryMinutes: Int = 0
+    @State private var companionIDInput: String = ""
 
     private static let recommendedExtensions = [
         "uBlock Origin Lite",
@@ -44,6 +49,8 @@ struct BrowserHardeningView: View {
 
                     allowedBrowsersCard
                     browserProtectionLevelCard(proxy: proxy)
+                    distractionPresetsCard
+                    mediaAndBlotRulesCard
                     advancedAndGranularCard
                 }
                 .padding()
@@ -53,6 +60,12 @@ struct BrowserHardeningView: View {
             if installedEmbeddedApps.isEmpty {
                 loadInstalledEmbeddedApps()
             }
+            if companionIDInput.isEmpty {
+                companionIDInput = viewModel.configuration.browserHardening.companionExtensionID
+            }
+        }
+        .onChange(of: viewModel.configuration.browserHardening.companionExtensionID) { _, newValue in
+            companionIDInput = newValue
         }
     }
 
@@ -524,6 +537,44 @@ struct BrowserHardeningView: View {
                     )
                 )
 
+                PolicyToggleRow(
+                    title: "Extension Tamper Watchdog",
+                    subtitle: "Monitors Chrome, Edge, Brave, and Firefox profiles for disabled or removed forced extensions (60s launch grace, 10s warning before closing).",
+                    isOn: Binding(
+                        get: { bh.extensionTamperWatchdogEnabled },
+                        set: { value in Task { await viewModel.submit(.setExtensionTamperWatchdogEnabled(value)) } }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Extension Tamper Watchdog",
+                        summary: "Inspects Preferences / Secure Preferences and Firefox extensions.json across all profiles. If a forced extension is disabled or its manifest is missing, shows a 10-second HUD warning before closing the browser.",
+                        howToUse: "Requires at least one forced extension.",
+                        cooldownNote: "Critical cooldown to disable."
+                    )
+                )
+
+                if !viewModel.extensionTamperAlerts.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(viewModel.extensionTamperAlerts) { alert in
+                            let remaining = max(0, Int(ceil(alert.willCloseAt.timeIntervalSince(viewModel.now))))
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.shield.fill")
+                                    .foregroundStyle(.red)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("\(alert.browserDisplayName) (\(alert.profileName)): \(alert.extensionDisplayName) tampered")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.red)
+                                    Text("\(alert.detail) Closing browser in \(remaining)s unless restored.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .padding(8)
+                            .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+
                 ClickableDisclosureGroup(isExpanded: $showProtectionDetails) {
                     VStack(alignment: .leading, spacing: 5) {
                         detailRow(
@@ -601,6 +652,319 @@ struct BrowserHardeningView: View {
     }
 
     // MARK: - Block 3: More Browser Locks & Extensions
+
+    private var distractionPresetsCard: some View {
+        let activePresets = viewModel.configuration.browserHardening.distractionRemovalPresets
+        let groups: [String] = ["YouTube", "Social Feeds"]
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                PolicySectionHeader(
+                    "1-Click Distraction-Removal Presets",
+                    systemImage: "sparkles.rectangle.stack",
+                    help: PolicyHelpContent(
+                        title: "1-Click Distraction-Removal Presets",
+                        summary: "Hide algorithmic feeds, Shorts, Reels, and sidebars while keeping Search and DMs usable.",
+                        howToUse: "URL-path presets (/shorts, /reels, /explore, /watch) block immediately with zero extensions. DOM hiding requires the CoreGuard Companion extension.",
+                        cooldownNote: "Standard cooldown to disable."
+                    )
+                )
+
+                ForEach(groups, id: \.self) { group in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(group)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        ForEach(DistractionRemovalPreset.allCases.filter { $0.groupLabel == group }) { preset in
+                            HStack(alignment: .top, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Toggle(
+                                            preset.displayName,
+                                            isOn: Binding(
+                                                get: { activePresets.contains(preset) },
+                                                set: { enabled in
+                                                    Task { await viewModel.submit(.setDistractionRemovalPreset(preset, enabled: enabled)) }
+                                                }
+                                            )
+                                        )
+                                        Text(preset.supportsZeroExtensionURLBlock ? "URL Block + Companion" : "Companion DOM Blot")
+                                            .font(.caption2.weight(.medium))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(
+                                                (preset.supportsZeroExtensionURLBlock ? Color.green : Color.blue).opacity(0.14),
+                                                in: Capsule()
+                                            )
+                                            .foregroundStyle(preset.supportsZeroExtensionURLBlock ? .green : .blue)
+                                    }
+                                    Text(preset.subtitle)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.leading, 20)
+                                }
+                                Spacer(minLength: 4)
+                            }
+                        }
+                    }
+                    if group != groups.last {
+                        Divider()
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private var mediaAndBlotRulesCard: some View {
+        let bh = viewModel.configuration.browserHardening
+        let companionIDTrimmed = companionIDInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedIDTrimmed = bh.companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let idRecognized = BrowserExtensionParser.isValidChromiumExtensionID(savedIDTrimmed.lowercased())
+            || BrowserExtensionParser.knownFirefoxExtensionID(for: savedIDTrimmed) != nil
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                PolicySectionHeader(
+                    "Per-Site Media & Blot Rules (Plucky-Style)",
+                    systemImage: "photo.on.rectangle.angled",
+                    help: PolicyHelpContent(
+                        title: "Per-Site Media & Blot Rules",
+                        summary: "Block images, video, or audio globally or per site, carve out allow exceptions, blot CSS elements, and choose how blocked pages appear.",
+                        howToUse: "Pushed via 3rdparty managed policy to the Apache-2.0 CoreGuard Companion MV3 extension. Allowed domains in DNS & Firewall automatically act as media exceptions.",
+                        cooldownNote: "Loosening or removing blocking rules follows cooldown."
+                    )
+                )
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Block Page Style")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "Block Page Style",
+                        selection: Binding(
+                            get: { bh.blockPageStyle },
+                            set: { style in Task { await viewModel.submit(.setBrowserBlockPageStyle(style)) } }
+                        )
+                    ) {
+                        ForEach(BrowserBlockPageStyle.allCases) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(bh.blockPageStyle.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Quick Starters")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Button("Global Text-Only (Keep Allowed Domains)") {
+                            Task {
+                                await viewModel.submit(.upsertBrowserMediaRule(
+                                    BrowserMediaRule(hostPattern: "*", action: .blockMedia)
+                                ))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("Block Images & Video on Reddit") {
+                            Task {
+                                await viewModel.submit(.upsertBrowserMediaRule(
+                                    BrowserMediaRule(hostPattern: "reddit.com", action: .blockMedia)
+                                ))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("Block Video on X") {
+                            Task {
+                                await viewModel.submit(.upsertBrowserMediaRule(
+                                    BrowserMediaRule(hostPattern: "x.com", action: .blockVideoAndAudio)
+                                ))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Add Rule")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        TextField("Host or * (e.g. reddit.com)", text: $mediaRuleHostInput)
+                            .textFieldStyle(.roundedBorder)
+                        Picker("Action", selection: $mediaRuleAction) {
+                            ForEach(BrowserMediaAction.allCases) { action in
+                                Text(action.displayName).tag(action)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 210)
+                        Picker("Expiry", selection: $mediaRuleExpiryMinutes) {
+                            Text("Permanent").tag(0)
+                            Text("30m").tag(30)
+                            Text("2h").tag(120)
+                            Text("24h").tag(1440)
+                        }
+                        .labelsHidden()
+                        .frame(width: 100)
+                        Button("Add Rule") {
+                            let host = mediaRuleHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !host.isEmpty else { return }
+                            let selectors = mediaRuleSelectorsInput
+                                .split(separator: ",")
+                                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                .filter { !$0.isEmpty }
+                            let expiresAt: Date? = mediaRuleExpiryMinutes > 0
+                                ? Date().addingTimeInterval(TimeInterval(mediaRuleExpiryMinutes * 60))
+                                : nil
+                            let rule = BrowserMediaRule(
+                                hostPattern: host,
+                                action: mediaRuleAction,
+                                cssSelectors: mediaRuleAction == .blotSelectors ? selectors : [],
+                                expiresAt: expiresAt
+                            ).normalized()
+                            Task {
+                                await viewModel.submit(.upsertBrowserMediaRule(rule))
+                            }
+                            mediaRuleHostInput = ""
+                            mediaRuleSelectorsInput = ""
+                            mediaRuleExpiryMinutes = 0
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(mediaRuleHostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    if mediaRuleAction == .blotSelectors {
+                        TextField("CSS selectors (comma-separated, e.g. .feed-promo, #sidebar)", text: $mediaRuleSelectorsInput)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                    }
+                }
+
+                if !bh.mediaRules.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(bh.mediaRules.sorted { $0.hostPattern < $1.hostPattern }) { rule in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(rule.hostPattern)
+                                            .font(.caption.weight(.semibold))
+                                        Text(rule.action.displayName)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        if let expiresAt = rule.expiresAt {
+                                            let mins = max(0, Int(ceil(expiresAt.timeIntervalSince(viewModel.now) / 60)))
+                                            Text(mins > 0 ? "Expires in \(mins)m" : "Expired")
+                                                .font(.caption2.weight(.medium))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background((mins > 0 ? Color.orange : Color.gray).opacity(0.16), in: Capsule())
+                                                .foregroundStyle(mins > 0 ? .orange : .secondary)
+                                        } else {
+                                            Text("Permanent")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Color.secondary.opacity(0.12), in: Capsule())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    if !rule.cssSelectors.isEmpty {
+                                        Text(rule.cssSelectors.joined(separator: ", "))
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Button {
+                                    Task { await viewModel.submit(.removeBrowserMediaRule(id: rule.id)) }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .foregroundStyle(.red)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove rule")
+                            }
+                            .padding(8)
+                            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                } else {
+                    Text("No custom media or blot rules yet. Use a Quick Starter or add a host above.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("CoreGuard Companion Extension ID")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        TextField("32-char Chromium ID or coreguard-companion@blockerlab.org", text: $companionIDInput)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption.monospaced())
+                        Button("Save ID") {
+                            Task { await viewModel.submit(.setCompanionExtensionID(companionIDTrimmed)) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(companionIDTrimmed == savedIDTrimmed)
+                        if !savedIDTrimmed.isEmpty {
+                            Button("Clear") {
+                                companionIDInput = ""
+                                Task { await viewModel.submit(.setCompanionExtensionID("")) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Button("Open Extension Folder") {
+                            let bundledURL = Bundle.main.resourceURL?.appendingPathComponent("coreguard-companion", isDirectory: true)
+                            let devURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                                .appendingPathComponent("Extensions/coreguard-companion", isDirectory: true)
+                            let fm = FileManager.default
+                            if let bundledURL, fm.fileExists(atPath: bundledURL.path) {
+                                NSWorkspace.shared.open(bundledURL)
+                            } else if fm.fileExists(atPath: devURL.path) {
+                                NSWorkspace.shared.open(devURL)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    if savedIDTrimmed.isEmpty {
+                        Text("Load Extensions/coreguard-companion/ unpacked in your browser and paste its ID here to receive managed 3rdparty policy.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if idRecognized {
+                        Text("Managed 3rdparty policy active for \(savedIDTrimmed).")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                    } else {
+                        Text("Unrecognized extension ID format. Enter a 32-character a-p Chromium ID or Gecko ID.")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
 
     private var advancedAndGranularCard: some View {
         GroupBox {

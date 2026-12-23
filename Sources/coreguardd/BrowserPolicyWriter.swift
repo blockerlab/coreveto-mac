@@ -342,8 +342,14 @@ public struct BrowserPolicyWriter: Sendable {
         }
 
         if managed && (scope == .dynamicLiveRules || scope == .all) {
-            if config.browserHardening.textOnlyNoImagesMode, !config.dns.allowedDomains.isEmpty {
-                policy["ImagesAllowedForUrls"] = config.dns.allowedDomains.sorted().map { "https://\($0)" }
+            if config.browserHardening.textOnlyNoImagesMode {
+                let allowMediaHosts = config.browserHardening.mediaRules
+                    .filter { $0.isActive(at: Date()) && $0.action == .allowMedia && $0.hostPattern != "*" }
+                    .map(\.hostPattern)
+                let combinedAllowedHosts = config.dns.allowedDomains.union(allowMediaHosts)
+                if !combinedAllowedHosts.isEmpty {
+                    policy["ImagesAllowedForUrls"] = combinedAllowedHosts.sorted().map { "https://\($0)" }
+                }
             }
 
             let forceList = resolveChromiumForceList(
@@ -354,11 +360,23 @@ public struct BrowserPolicyWriter: Sendable {
                 policy["ExtensionInstallForcelist"] = forceList
             }
 
+            let companionID = config.browserHardening.companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if BrowserExtensionParser.isValidChromiumExtensionID(companionID) {
+                policy["3rdparty"] = [
+                    "extensions": [
+                        companionID: Self.buildCompanionManagedPolicy(for: config),
+                    ],
+                ]
+            }
+
             if config.browserHardening.blockUnapprovedExtensions {
                 policy["ExtensionInstallBlocklist"] = ["*"]
-                let allowedIDs = forceList.compactMap { entry -> String? in
+                var allowedIDs = forceList.compactMap { entry -> String? in
                     let id = entry.split(separator: ";", maxSplits: 1).first.map(String.init) ?? ""
                     return BrowserExtensionParser.isValidChromiumExtensionID(id) ? id : nil
+                }
+                if BrowserExtensionParser.isValidChromiumExtensionID(companionID) {
+                    allowedIDs.append(companionID)
                 }
                 if !allowedIDs.isEmpty {
                     policy["ExtensionInstallAllowlist"] = Array(Set(allowedIDs)).sorted()
@@ -438,6 +456,39 @@ public struct BrowserPolicyWriter: Sendable {
         return true
     }
 
+    /// Builds the plist- and JSON-serializable managed storage dictionary pushed to the
+    /// Apache-2.0 CoreGuard Companion MV3 extension via Chromium/Firefox `3rdparty` policy.
+    public static func buildCompanionManagedPolicy(
+        for config: PolicyConfiguration,
+        at now: Date = Date()
+    ) -> [String: Any] {
+        let activeMediaRules: [[String: Any]] = config.browserHardening.mediaRules
+            .filter { $0.isActive(at: now) }
+            .map { rule in
+                let norm = rule.normalized()
+                var dict: [String: Any] = [
+                    "id": norm.id.uuidString,
+                    "hostPattern": norm.hostPattern,
+                    "action": norm.action.rawValue,
+                    "cssSelectors": norm.cssSelectors,
+                ]
+                if let expiresAt = norm.expiresAt {
+                    dict["expiresAtEpochMs"] = Int64(expiresAt.timeIntervalSince1970 * 1000.0)
+                }
+                return dict
+            }
+        return [
+            "schemaVersion": 1,
+            "blockPageStyle": config.browserHardening.blockPageStyle.rawValue,
+            "distractionPresets": config.browserHardening.distractionRemovalPresets.map(\.rawValue).sorted(),
+            "mediaRules": activeMediaRules,
+            "fleeKeywords": Array(config.webFilter.blockedKeywords.sorted().prefix(250)),
+            "ignoredKeywords": Array(config.webFilter.ignoredKeywords.sorted().prefix(250)),
+            "allowedDomains": Array(config.dns.allowedDomains.sorted().prefix(250)),
+            "requireIncognitoNotice": !config.browserHardening.disableIncognito,
+        ]
+    }
+
     private func buildChromiumURLBlocklist(
         config: PolicyConfiguration,
         remoteBundle: RemoteBlocklistBundle = .empty
@@ -465,6 +516,12 @@ public struct BrowserPolicyWriter: Sendable {
         }
         if config.browserHardening.blockInstallerDownloads {
             appendUnique(["*://*/*.dmg*", "*://*/*.pkg*"], into: &blocks, seen: &seen)
+        }
+        let distractionURLs = config.browserHardening.distractionRemovalPresets
+            .flatMap(\.urlBlockPatterns)
+            .sorted()
+        if !distractionURLs.isEmpty {
+            appendUnique(distractionURLs, into: &blocks, seen: &seen)
         }
         if config.webFilter.safeSearchEnforced && config.browserHardening.lockSafeSearchURLParameters {
             appendUnique(SearchEngineCatalog.safeSearchBypassURLPatterns, into: &blocks, seen: &seen)
@@ -594,12 +651,25 @@ public struct BrowserPolicyWriter: Sendable {
                 ]
             }
 
+            let companionID = config.browserHardening.companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let companionGeckoID = BrowserExtensionParser.knownFirefoxExtensionID(for: companionID)
+
             var extensionSettings = resolveFirefoxExtensionSettings(extensions: config.browserHardening.forceExtensions)
             if config.browserHardening.blockUnapprovedExtensions {
                 extensionSettings["*"] = ["installation_mode": "blocked"]
+                if let geckoID = companionGeckoID, extensionSettings[geckoID] == nil {
+                    extensionSettings[geckoID] = ["installation_mode": "allowed"]
+                }
             }
             if !extensionSettings.isEmpty {
                 policies["ExtensionSettings"] = extensionSettings
+            }
+            if let geckoID = companionGeckoID {
+                policies["3rdparty"] = [
+                    "Extensions": [
+                        geckoID: Self.buildCompanionManagedPolicy(for: config),
+                    ],
+                ]
             }
         }
 
@@ -639,6 +709,13 @@ public struct BrowserPolicyWriter: Sendable {
 
         if config.browserHardening.blockInstallerDownloads {
             appendUnique(["*://*/*.dmg*", "*://*/*.pkg*"], into: &patterns, seen: &seen)
+        }
+        let distractionURLs = config.browserHardening.distractionRemovalPresets
+            .flatMap(\.urlBlockPatterns)
+            .sorted()
+            .map(toFirefoxPattern)
+        if !distractionURLs.isEmpty {
+            appendUnique(distractionURLs, into: &patterns, seen: &seen)
         }
         if config.webFilter.safeSearchEnforced && config.browserHardening.lockSafeSearchURLParameters {
             appendUnique(SearchEngineCatalog.safeSearchBypassURLPatterns, into: &patterns, seen: &seen)

@@ -1,0 +1,213 @@
+import CorePolicy
+import Foundation
+import Testing
+@testable import coreguardd
+
+@Suite("v1.6 Browser Daemon: Policy Writer 3rdparty, Distraction URLs & Extension Watchdog")
+struct BatchV16BrowserDaemonTests {
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func writeJSON(_ object: Any, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted])
+        try data.write(to: url)
+    }
+
+    @Test("BrowserPolicyWriter writes distraction URL blocks, allowMedia merge, and Chromium/Firefox 3rdparty storage")
+    func policyWriterCompanionAndDistractionRules() throws {
+        let root = try makeTempDir("cg-v16-bpw")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = EnforcementEnvironment.testing(rootURL: root)
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+
+        let chromeCompanionID = String(repeating: "c", count: 32)
+        var config = PolicyConfiguration.default
+        config.browserHardening.managedBrowsersEnabled = true
+        config.browserHardening.textOnlyNoImagesMode = true
+        config.browserHardening.blockUnapprovedExtensions = true
+        config.browserHardening.distractionRemovalPresets = [
+            .youtubeShorts,
+            .instagramReelsAndExplore,
+            .facebookFeedAndReels,
+        ]
+        config.browserHardening.mediaRules = [
+            BrowserMediaRule(hostPattern: "docs.swift.org", action: .allowMedia),
+            BrowserMediaRule(hostPattern: "expired-allow.example", action: .allowMedia, expiresAt: now.addingTimeInterval(-60)),
+            BrowserMediaRule(hostPattern: "expired.example", action: .blockMedia, expiresAt: now.addingTimeInterval(-60)),
+            BrowserMediaRule(hostPattern: "reddit.com", action: .blockMedia),
+        ]
+        config.browserHardening.blockPageStyle = .simple
+        config.browserHardening.companionExtensionID = chromeCompanionID
+
+        let companionDict = BrowserPolicyWriter.buildCompanionManagedPolicy(for: config, at: now)
+        #expect(companionDict["blockPageStyle"] as? String == "simple")
+        let pushedRules = companionDict["mediaRules"] as? [[String: Any]] ?? []
+        #expect(pushedRules.count == 2) // expired rule omitted
+        #expect(pushedRules.contains { ($0["hostPattern"] as? String) == "reddit.com" })
+
+        let writer = BrowserPolicyWriter()
+        try writer.sync(config: config, in: env, writeFirefoxIfMissingBundle: true)
+
+        let chromePlist = env.managedPreferencesDirectory.appendingPathComponent("com.google.Chrome.plist")
+        let plistData = try Data(contentsOf: chromePlist)
+        let chromeDict = try #require(try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any])
+
+        let urlBlocks = chromeDict["URLBlocklist"] as? [String] ?? []
+        #expect(urlBlocks.contains("youtube.com/shorts"))
+        #expect(urlBlocks.contains("instagram.com/reels"))
+        #expect(urlBlocks.contains("facebook.com/watch"))
+
+        let allowedImages = chromeDict["ImagesAllowedForUrls"] as? [String] ?? []
+        #expect(allowedImages.contains("https://docs.swift.org"))
+        #expect(!allowedImages.contains("https://expired-allow.example"))
+
+        let chromeAllowlist = chromeDict["ExtensionInstallAllowlist"] as? [String] ?? []
+        #expect(chromeAllowlist.contains(chromeCompanionID))
+
+        let thirdParty = chromeDict["3rdparty"] as? [String: Any]
+        let extensionsMap = thirdParty?["extensions"] as? [String: Any]
+        let companionPayload = extensionsMap?[chromeCompanionID] as? [String: Any]
+        #expect(companionPayload?["blockPageStyle"] as? String == "simple")
+
+        // Firefox 3rdparty + WebsiteFilter.Block + ExtensionSettings allowlist
+        config.browserHardening.companionExtensionID = "coreguard-companion@blockerlab.org"
+        try writer.sync(config: config, in: env, writeFirefoxIfMissingBundle: true)
+        let ffData = try Data(contentsOf: env.firefoxPoliciesURL)
+        let ffRoot = try #require(try JSONSerialization.jsonObject(with: ffData) as? [String: Any])
+        let ffPolicies = ffRoot["policies"] as? [String: Any]
+        let ffWebsiteBlock = (ffPolicies?["WebsiteFilter"] as? [String: Any])?["Block"] as? [String] ?? []
+        #expect(ffWebsiteBlock.contains("*://youtube.com/shorts*"))
+        #expect(ffWebsiteBlock.contains("*://instagram.com/explore*"))
+        let ffExtSettings = ffPolicies?["ExtensionSettings"] as? [String: Any]
+        let ffCompanionSetting = ffExtSettings?["coreguard-companion@blockerlab.org"] as? [String: Any]
+        #expect(ffCompanionSetting?["installation_mode"] as? String == "allowed")
+        let ff3rd = (ffPolicies?["3rdparty"] as? [String: Any])?["Extensions"] as? [String: Any]
+        #expect(ff3rd?["coreguard-companion@blockerlab.org"] != nil)
+    }
+
+    @Test("BrowserExtensionWatchdog passes healthy Default profile and catches disabled/missing manifest in Profile 1")
+    func watchdogMultiProfileChromiumDetection() throws {
+        let home = try makeTempDir("cg-v16-wd")
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let ubolChromeID = "ddkjiahejlhfcafbddmgiahcphecmpfh"
+        let chromeBase = home.appendingPathComponent("Library/Application Support/Google/Chrome", isDirectory: true)
+        let defaultProfile = chromeBase.appendingPathComponent("Default", isDirectory: true)
+        let profile1 = chromeBase.appendingPathComponent("Profile 1", isDirectory: true)
+
+        try writeJSON([
+            "profile": ["info_cache": ["Default": [:], "Profile 1": [:]]],
+        ], to: chromeBase.appendingPathComponent("Local State"))
+
+        // Healthy Default profile
+        try writeJSON([
+            "extensions": ["settings": [ubolChromeID: ["state": 1, "disable_reasons": []]]],
+        ], to: defaultProfile.appendingPathComponent("Preferences"))
+        try writeJSON(["manifest_version": 3], to: defaultProfile.appendingPathComponent("Extensions/\(ubolChromeID)/1.0_0/manifest.json"))
+
+        // Healthy Profile 1 initially
+        try writeJSON([
+            "extensions": ["settings": [ubolChromeID: ["state": 1, "disable_reasons": []]]],
+        ], to: profile1.appendingPathComponent("Preferences"))
+        let p1Manifest = profile1.appendingPathComponent("Extensions/\(ubolChromeID)/1.0_0/manifest.json")
+        try writeJSON(["manifest_version": 3], to: p1Manifest)
+
+        var config = PolicyConfiguration.default
+        config.browserHardening.managedBrowsersEnabled = true
+        config.browserHardening.allowedManagedBrowsers = [.chrome]
+        config.browserHardening.forceExtensions = ["uBlock Origin Lite"]
+        config.browserHardening.extensionTamperWatchdogEnabled = true
+
+        let startAt = Date(timeIntervalSince1970: 1_760_000_000)
+        let chromeProc = RunningProcessInfo(
+            pid: 4242, ppid: 1,
+            startSec: UInt64(startAt.timeIntervalSince1970), startUsec: 0,
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            processName: "Google Chrome",
+            bundleIdentifier: "com.google.Chrome",
+            hasValidCodeSignature: true, hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted
+        )
+
+        let watchdog = BrowserExtensionWatchdog(launchGraceSeconds: 60, terminationGraceSeconds: 10)
+
+        // All healthy after launch grace
+        let healthy = watchdog.evaluate(runningProcesses: [chromeProc], config: config, consoleHomeURL: home, at: startAt.addingTimeInterval(90))
+        #expect(healthy.activeAlerts.isEmpty)
+        #expect(healthy.browsersToTerminate.isEmpty)
+
+        // Delete manifest in Profile 1 -> launch grace suppresses at +30s
+        try FileManager.default.removeItem(at: p1Manifest)
+        let inLaunchGrace = watchdog.evaluate(runningProcesses: [chromeProc], config: config, consoleHomeURL: home, at: startAt.addingTimeInterval(30))
+        #expect(inLaunchGrace.activeAlerts.isEmpty)
+
+        // After launch grace (+90s): alert active, not yet terminated
+        let t0 = startAt.addingTimeInterval(90)
+        let detected = watchdog.evaluate(runningProcesses: [chromeProc], config: config, consoleHomeURL: home, at: t0)
+        #expect(detected.activeAlerts.count == 1)
+        #expect(detected.activeAlerts.first?.profileName == "Profile 1")
+        #expect(detected.browsersToTerminate.isEmpty)
+
+        // Still inside 10s HUD countdown (+5s)
+        let midCountdown = watchdog.evaluate(runningProcesses: [chromeProc], config: config, consoleHomeURL: home, at: t0.addingTimeInterval(5))
+        #expect(midCountdown.activeAlerts.count == 1)
+        #expect(midCountdown.browsersToTerminate.isEmpty)
+
+        // At +10s: terminate Chrome PID
+        let expired = watchdog.evaluate(runningProcesses: [chromeProc], config: config, consoleHomeURL: home, at: t0.addingTimeInterval(10))
+        #expect(expired.browsersToTerminate.count == 1)
+        #expect(expired.browsersToTerminate.first?.kind == .chrome)
+        #expect(expired.browsersToTerminate.first?.pids == [4242])
+    }
+
+    @Test("BrowserExtensionWatchdog detects disabled extension in Firefox extensions.json")
+    func watchdogFirefoxDetection() throws {
+        let home = try makeTempDir("cg-v16-wd-ff")
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let ffProfile = home.appendingPathComponent("Library/Application Support/Firefox/Profiles/abcd1234.default-release", isDirectory: true)
+        try writeJSON([
+            "addons": [
+                [
+                    "id": "uBlock0@raymondhill.net",
+                    "active": false,
+                    "userDisabled": true,
+                    "appDisabled": false,
+                ],
+            ],
+        ], to: ffProfile.appendingPathComponent("extensions.json"))
+
+        var config = PolicyConfiguration.default
+        config.browserHardening.managedBrowsersEnabled = true
+        config.browserHardening.allowedManagedBrowsers = [.firefox]
+        config.browserHardening.forceExtensions = ["uBlock Origin"]
+        config.browserHardening.extensionTamperWatchdogEnabled = true
+
+        let startAt = Date(timeIntervalSince1970: 1_760_000_000)
+        let ffProc = RunningProcessInfo(
+            pid: 5151, ppid: 1,
+            startSec: UInt64(startAt.timeIntervalSince1970), startUsec: 0,
+            executablePath: "/Applications/Firefox.app/Contents/MacOS/firefox",
+            processName: "firefox",
+            bundleIdentifier: "org.mozilla.firefox",
+            hasValidCodeSignature: true, hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted
+        )
+
+        let watchdog = BrowserExtensionWatchdog(launchGraceSeconds: 60, terminationGraceSeconds: 10)
+        let t0 = startAt.addingTimeInterval(75)
+        let detected = watchdog.evaluate(runningProcesses: [ffProc], config: config, consoleHomeURL: home, at: t0)
+        #expect(detected.activeAlerts.count == 1)
+        #expect(detected.activeAlerts.first?.browserKind == .firefox)
+        #expect(detected.browsersToTerminate.isEmpty)
+
+        let terminated = watchdog.evaluate(runningProcesses: [ffProc], config: config, consoleHomeURL: home, at: t0.addingTimeInterval(11))
+        #expect(terminated.browsersToTerminate.count == 1)
+        #expect(terminated.browsersToTerminate.first?.pids == [5151])
+    }
+}

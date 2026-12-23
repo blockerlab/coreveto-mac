@@ -119,6 +119,9 @@ public actor DaemonStateActor {
     private var recentFrozenScreenKickstarts: [Date] = []
     private var frozenScreenCrashLoopPausedForBoot: Bool = false
     private var lastKnownFrozenScreenActive: Bool = false
+    private let extensionWatchdog = BrowserExtensionWatchdog()
+    private var latestExtensionTamperAlerts: [BrowserExtensionTamperAlert] = []
+    private var lastExtensionWatchdogAt: Date?
 
     public init(
         stateDirectoryPath: String,
@@ -730,8 +733,79 @@ public actor DaemonStateActor {
             try? persistCurrentState()
         }
         recordProcessEnforcementOutcome(outcome, at: now)
+        await evaluateExtensionTamperWatchdogIfNeeded(runningSnapshot: runningSnapshot, at: now)
         checkLaunchAgentWatchdogIfNeeded(at: now)
         ensureBackgroundServicesEnabledIfNeeded(at: now)
+    }
+
+    private func evaluateExtensionTamperWatchdogIfNeeded(
+        runningSnapshot: [RunningProcessInfo],
+        at now: Date
+    ) async {
+        guard engine.configuration.browserHardening.extensionTamperWatchdogEnabled,
+              !engine.configuration.browserHardening.forceExtensions.isEmpty,
+              !engine.isUninstallAuthorized
+        else {
+            latestExtensionTamperAlerts = []
+            lastExtensionWatchdogAt = nil
+            return
+        }
+        if let last = lastExtensionWatchdogAt, now.timeIntervalSince(last) < 2.0 {
+            return
+        }
+        guard let consoleUser = consoleUserProvider() else {
+            return
+        }
+        lastExtensionWatchdogAt = now
+        let consoleHomeURL = URL(fileURLWithPath: "/Users/\(consoleUser.username)", isDirectory: true)
+        let watchdogOutcome = extensionWatchdog.evaluate(
+            runningProcesses: runningSnapshot,
+            config: engine.configuration,
+            consoleHomeURL: consoleHomeURL,
+            at: now
+        )
+        latestExtensionTamperAlerts = watchdogOutcome.activeAlerts
+
+        if !watchdogOutcome.browsersToTerminate.isEmpty {
+            var terminatedAny = false
+            for entry in watchdogOutcome.browsersToTerminate {
+                var closedAnyPID = false
+                for pid in entry.pids {
+                    let closed = await coordinator.terminateImmediatelyIfPermitted(
+                        pid: pid,
+                        config: engine.configuration,
+                        forceKill: false
+                    )
+                    if closed {
+                        closedAnyPID = true
+                    }
+                }
+                if closedAnyPID {
+                    terminatedAny = true
+                    let message = "Closed \(entry.alert.browserDisplayName): forced extension '\(entry.alert.extensionDisplayName)' was disabled or removed in profile '\(entry.alert.profileName)'"
+                    engine.recordBlockedEvent(
+                        BlockedEventRecord(
+                            timestamp: now,
+                            kind: .tamperAttempt,
+                            target: "\(entry.alert.browserDisplayName) (Extension Tamper Watchdog)",
+                            reason: message,
+                            bundleIdentifier: nil,
+                            displayName: entry.alert.browserDisplayName,
+                            isBrowserOrWebEngine: true,
+                            canApproveFromQuarantine: false
+                        )
+                    )
+                    engine.recordEnforcementEvent(
+                        summary: message,
+                        kind: .tamperDefended,
+                        at: now
+                    )
+                }
+            }
+            if terminatedAny {
+                try? persistCurrentState()
+            }
+        }
     }
 
     private func recordProcessEnforcementOutcome(_ outcome: ProcessEnforcementOutcome, at now: Date) {
@@ -1758,7 +1832,8 @@ public actor DaemonStateActor {
             captivePortalGraceActive: latestCaptiveGraceActive,
             captivePortalGraceRemainingSeconds: latestCaptiveGraceRemainingSeconds,
             nativeSystemSettingsStatus: latestNativeSystemSettingsStatus,
-            frozenScreen: frozenSnap
+            frozenScreen: frozenSnap,
+            extensionTamperAlerts: latestExtensionTamperAlerts
         )
     }
 
@@ -1793,7 +1868,8 @@ public actor DaemonStateActor {
             captivePortalGraceActive: latestCaptiveGraceActive,
             captivePortalGraceRemainingSeconds: latestCaptiveGraceRemainingSeconds,
             nativeSystemSettingsStatus: latestNativeSystemSettingsStatus,
-            frozenScreen: syncFrozen
+            frozenScreen: syncFrozen,
+            extensionTamperAlerts: latestExtensionTamperAlerts
         )
     }
 

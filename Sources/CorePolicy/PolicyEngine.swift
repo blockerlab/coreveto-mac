@@ -763,6 +763,9 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .setLockSafeSearchURLParameters(target.browserHardening.lockSafeSearchURLParameters),
             .setBlockICloudPrivateRelay(target.browserHardening.blockICloudPrivateRelay),
             .setAllowedManagedBrowsers(target.browserHardening.allowedManagedBrowsers),
+            .setBrowserBlockPageStyle(target.browserHardening.blockPageStyle),
+            .setExtensionTamperWatchdogEnabled(target.browserHardening.extensionTamperWatchdogEnabled),
+            .setCompanionExtensionID(target.browserHardening.companionExtensionID),
             .setBlockUnapprovedExtensions(target.browserHardening.blockUnapprovedExtensions),
             .setProtectForcedExtensionSettingsOnDisk(target.browserHardening.protectForcedExtensionSettingsOnDisk),
             .setLockBrowserProxyDirect(target.browserHardening.lockBrowserProxyDirect),
@@ -781,6 +784,16 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         }
         for existing in configuration.appBlocker.blockSets where !targetBlockSetIDs.contains(existing.id) {
             candidateActions.append(.removeBlockSet(id: existing.id))
+        }
+        for preset in DistractionRemovalPreset.allCases {
+            candidateActions.append(.setDistractionRemovalPreset(preset, enabled: target.browserHardening.distractionRemovalPresets.contains(preset)))
+        }
+        let targetMediaRuleIDs = Set(target.browserHardening.mediaRules.map(\.id))
+        for rule in target.browserHardening.mediaRules {
+            candidateActions.append(.upsertBrowserMediaRule(rule))
+        }
+        for existing in configuration.browserHardening.mediaRules where !targetMediaRuleIDs.contains(existing.id) {
+            candidateActions.append(.removeBrowserMediaRule(id: existing.id))
         }
 
         var allActions = candidateActions
@@ -1934,6 +1947,135 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             ) {
                 $0.configuration.browserHardening.lockBrowserProxyDirect = locked
                 if locked { $0.configuration.browserHardening.managedBrowsersEnabled = true }
+            }
+
+        case let .setDistractionRemovalPreset(preset, enabled):
+            let current = configuration.browserHardening.distractionRemovalPresets.contains(preset)
+            if current == enabled { return .noOp }
+            if enabled {
+                return .immediate(summary: "Enabled distraction filter: \(preset.displayName)") {
+                    $0.configuration.browserHardening.distractionRemovalPresets.insert(preset)
+                    $0.configuration.browserHardening.managedBrowsersEnabled = true
+                    $0.cancelPendingChanges(matchingKey: "browser.distractionPreset:\(preset.rawValue)", at: now)
+                }
+            }
+            return .loosening(tier: .standard, mutation: .setDistractionRemovalPreset(preset, enabled: false))
+
+        case let .upsertBrowserMediaRule(rawRule):
+            let rule = rawRule.normalized()
+            if let existing = configuration.browserHardening.mediaRules.first(where: { $0.id == rule.id }) {
+                if existing == rule { return .noOp }
+                let tightens: Bool = {
+                    if existing.action == .allowMedia {
+                        if rule.action != .allowMedia {
+                            return rule.enabled
+                        }
+                        if existing.enabled && !rule.enabled {
+                            return true
+                        }
+                        if rule.hostPattern == existing.hostPattern && rule.enabled && existing.enabled {
+                            if existing.expiresAt == nil && rule.expiresAt != nil {
+                                return true
+                            }
+                            if let prevExp = existing.expiresAt, let nextExp = rule.expiresAt, nextExp < prevExp {
+                                return true
+                            }
+                        }
+                        return false
+                    }
+
+                    if rule.action == .allowMedia { return false }
+                    if existing.enabled && !rule.enabled { return false }
+                    if rule.hostPattern != existing.hostPattern && rule.hostPattern != "*" { return false }
+
+                    let actionAllowed: Bool
+                    if rule.action == existing.action {
+                        if rule.action == .blotSelectors {
+                            actionAllowed = Set(existing.cssSelectors).isSubset(of: Set(rule.cssSelectors))
+                        } else {
+                            actionAllowed = true
+                        }
+                    } else if rule.action == .blockMedia
+                        && (existing.action == .blockImagesOnly || existing.action == .blockVideoAndAudio)
+                    {
+                        actionAllowed = true
+                    } else {
+                        actionAllowed = false
+                    }
+                    guard actionAllowed else { return false }
+
+                    if let prevExp = existing.expiresAt {
+                        if let nextExp = rule.expiresAt, nextExp < prevExp { return false }
+                    } else if rule.expiresAt != nil {
+                        return false
+                    }
+                    return true
+                }()
+                if tightens {
+                    return .immediate(summary: "Updated media/blot rule for '\(rule.hostPattern)'") {
+                        if let idx = $0.configuration.browserHardening.mediaRules.firstIndex(where: { $0.id == rule.id }) {
+                            $0.configuration.browserHardening.mediaRules[idx] = rule
+                        }
+                        if rule.action != .allowMedia && rule.enabled {
+                            $0.configuration.browserHardening.managedBrowsersEnabled = true
+                        }
+                        $0.cancelPendingChanges(matchingKey: "browser.mediaRule:\(rule.id.uuidString.lowercased())", at: now)
+                    }
+                }
+                return .loosening(tier: .standard, mutation: .upsertBrowserMediaRule(rule))
+            } else {
+                if rule.action == .allowMedia && rule.enabled {
+                    return .loosening(tier: .standard, mutation: .upsertBrowserMediaRule(rule))
+                }
+                return .immediate(summary: "Added media/blot rule for '\(rule.hostPattern)' (\(rule.action.displayName))") {
+                    $0.configuration.browserHardening.mediaRules.append(rule)
+                    if rule.action != .allowMedia && rule.enabled {
+                        $0.configuration.browserHardening.managedBrowsersEnabled = true
+                    }
+                }
+            }
+
+        case let .removeBrowserMediaRule(id):
+            guard let existing = configuration.browserHardening.mediaRules.first(where: { $0.id == id }) else {
+                return .noOp
+            }
+            if !existing.isActive(at: now) || existing.action == .allowMedia {
+                return .immediate(summary: "Removed media/blot rule for '\(existing.hostPattern)'") {
+                    $0.configuration.browserHardening.mediaRules.removeAll { $0.id == id }
+                }
+            }
+            return .loosening(tier: .standard, mutation: .removeBrowserMediaRule(id: id))
+
+        case let .setBrowserBlockPageStyle(style):
+            if configuration.browserHardening.blockPageStyle == style { return .noOp }
+            return .immediate(summary: "Set browser block page style to \(style.displayName)") {
+                $0.configuration.browserHardening.blockPageStyle = style
+            }
+
+        case let .setExtensionTamperWatchdogEnabled(enabled):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.extensionTamperWatchdogEnabled,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled browser extension tamper watchdog",
+                mutation: .setExtensionTamperWatchdogEnabled(enabled)
+            ) {
+                $0.configuration.browserHardening.extensionTamperWatchdogEnabled = enabled
+            }
+
+        case let .setCompanionExtensionID(rawID):
+            let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if configuration.browserHardening.companionExtensionID == trimmed { return .noOp }
+            if !configuration.browserHardening.companionExtensionID.isEmpty && configuration.hasActiveRestrictions {
+                return .loosening(tier: .standard, mutation: .setCompanionExtensionID(trimmed))
+            }
+            return .immediate(summary: trimmed.isEmpty ? "Cleared Companion Extension ID" : "Configured CoreGuard Companion Extension ID") {
+                $0.configuration.browserHardening.companionExtensionID = trimmed
+                if !trimmed.isEmpty {
+                    $0.configuration.browserHardening.managedBrowsersEnabled = true
+                }
+                $0.cancelPendingChanges(matchingKey: "browser.companionExtensionID", at: now)
             }
 
         case let .setFocusModeEnabled(enabled):
@@ -3134,6 +3276,27 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         case let .setLockBrowserProxyDirect(locked):
             configuration.browserHardening.lockBrowserProxyDirect = locked
             if locked { configuration.browserHardening.managedBrowsersEnabled = true }
+        case let .setDistractionRemovalPreset(preset, enabled):
+            if enabled {
+                configuration.browserHardening.distractionRemovalPresets.insert(preset)
+            } else {
+                configuration.browserHardening.distractionRemovalPresets.remove(preset)
+            }
+        case let .upsertBrowserMediaRule(rawRule):
+            let rule = rawRule.normalized()
+            if let idx = configuration.browserHardening.mediaRules.firstIndex(where: { $0.id == rule.id }) {
+                configuration.browserHardening.mediaRules[idx] = rule
+            } else {
+                configuration.browserHardening.mediaRules.append(rule)
+            }
+        case let .removeBrowserMediaRule(id):
+            configuration.browserHardening.mediaRules.removeAll { $0.id == id }
+        case let .setBrowserBlockPageStyle(style):
+            configuration.browserHardening.blockPageStyle = style
+        case let .setExtensionTamperWatchdogEnabled(enabled):
+            configuration.browserHardening.extensionTamperWatchdogEnabled = enabled
+        case let .setCompanionExtensionID(rawID):
+            configuration.browserHardening.companionExtensionID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
         case let .setFocusModeEnabled(enabled):
             configuration.appBlocker.focusModeEnabled = enabled
         case let .removeAlwaysBlockedApps(apps):

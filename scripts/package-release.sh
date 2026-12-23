@@ -21,6 +21,9 @@ rm -rf "$APP_PATH"
 mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Helpers" "$APP_PATH/Contents/Resources"
 cp Packaging/CoreGuardApp-Info.plist "$APP_PATH/Contents/Info.plist"
 cp Packaging/AppIcon.icns "$APP_PATH/Contents/Resources/AppIcon.icns"
+if [[ -d "$REPO_ROOT/Extensions/coreguard-companion" ]]; then
+  cp -R "$REPO_ROOT/Extensions/coreguard-companion" "$APP_PATH/Contents/Resources/coreguard-companion"
+fi
 
 if [[ "${COREGUARD_UNIVERSAL:-1}" == "1" ]]; then
   echo "   Building universal slices (arm64 + x86_64)..."

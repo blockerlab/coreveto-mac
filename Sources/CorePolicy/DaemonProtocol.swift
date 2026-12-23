@@ -53,6 +53,7 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
     public let blockSetStatuses: [UUID: BlockSetRuntimeStatus]
     public let exhaustedRollingBlockedDomains: Set<String>
     public let frozenScreen: FrozenScreenSnapshot
+    public let extensionTamperAlerts: [BrowserExtensionTamperAlert]
 
     public init(
         daemonVersion: String,
@@ -74,7 +75,8 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         bootCircuitBreakerReason: String? = nil,
         blockSetStatuses: [UUID: BlockSetRuntimeStatus]? = nil,
         exhaustedRollingBlockedDomains: Set<String>? = nil,
-        frozenScreen: FrozenScreenSnapshot = .inactive
+        frozenScreen: FrozenScreenSnapshot = .inactive,
+        extensionTamperAlerts: [BrowserExtensionTamperAlert] = []
     ) {
         self.daemonVersion = daemonVersion
         self.pid = pid
@@ -104,6 +106,7 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.blockSetStatuses = blockSetStatuses ?? engine.computeBlockSetStatuses(at: serverTimestamp)
         self.exhaustedRollingBlockedDomains = exhaustedRollingBlockedDomains ?? engine.exhaustedRollingBlockSetDomains(at: serverTimestamp)
         self.frozenScreen = frozenScreen
+        self.extensionTamperAlerts = extensionTamperAlerts
     }
 
     public init(from decoder: Decoder) throws {
@@ -136,6 +139,7 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.blockSetStatuses = try container.decodeIfPresent([UUID: BlockSetRuntimeStatus].self, forKey: .blockSetStatuses) ?? [:]
         self.exhaustedRollingBlockedDomains = try container.decodeIfPresent(Set<String>.self, forKey: .exhaustedRollingBlockedDomains) ?? []
         self.frozenScreen = try container.decodeIfPresent(FrozenScreenSnapshot.self, forKey: .frozenScreen) ?? .inactive
+        self.extensionTamperAlerts = try container.decodeIfPresent([BrowserExtensionTamperAlert].self, forKey: .extensionTamperAlerts) ?? []
     }
 }
 
@@ -355,6 +359,12 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case setBlockUnapprovedExtensions(Bool)
     case setProtectForcedExtensionSettingsOnDisk(Bool)
     case setLockBrowserProxyDirect(Bool)
+    case setDistractionRemovalPreset(DistractionRemovalPreset, enabled: Bool)
+    case upsertBrowserMediaRule(BrowserMediaRule)
+    case removeBrowserMediaRule(id: UUID)
+    case setBrowserBlockPageStyle(BrowserBlockPageStyle)
+    case setExtensionTamperWatchdogEnabled(Bool)
+    case setCompanionExtensionID(String)
     case setFocusModeEnabled(Bool)
     case addAlwaysBlockedApps([String])
     case removeAlwaysBlockedApps([String])
@@ -479,6 +489,12 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .setBlockUnapprovedExtensions(value): self = .setBlockUnapprovedExtensions(value)
         case let .setProtectForcedExtensionSettingsOnDisk(value): self = .setProtectForcedExtensionSettingsOnDisk(value)
         case let .setLockBrowserProxyDirect(value): self = .setLockBrowserProxyDirect(value)
+        case let .setDistractionRemovalPreset(preset, enabled): self = .setDistractionRemovalPreset(preset, enabled: enabled)
+        case let .upsertBrowserMediaRule(rule): self = .upsertBrowserMediaRule(rule)
+        case let .removeBrowserMediaRule(id): self = .removeBrowserMediaRule(id: id)
+        case let .setBrowserBlockPageStyle(style): self = .setBrowserBlockPageStyle(style)
+        case let .setExtensionTamperWatchdogEnabled(value): self = .setExtensionTamperWatchdogEnabled(value)
+        case let .setCompanionExtensionID(value): self = .setCompanionExtensionID(value)
         case let .setFocusModeEnabled(value): self = .setFocusModeEnabled(value)
         case let .addAlwaysBlockedApps(value): self = .addAlwaysBlockedApps(value)
         case let .removeAlwaysBlockedApps(value): self = .removeAlwaysBlockedApps(value)
@@ -634,6 +650,12 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .setBlockUnapprovedExtensions(value): return .setBlockUnapprovedExtensions(value)
         case let .setProtectForcedExtensionSettingsOnDisk(value): return .setProtectForcedExtensionSettingsOnDisk(value)
         case let .setLockBrowserProxyDirect(value): return .setLockBrowserProxyDirect(value)
+        case let .setDistractionRemovalPreset(preset, enabled): return .setDistractionRemovalPreset(preset, enabled: enabled)
+        case let .upsertBrowserMediaRule(rule): return .upsertBrowserMediaRule(rule)
+        case let .removeBrowserMediaRule(id): return .removeBrowserMediaRule(id: id)
+        case let .setBrowserBlockPageStyle(style): return .setBrowserBlockPageStyle(style)
+        case let .setExtensionTamperWatchdogEnabled(value): return .setExtensionTamperWatchdogEnabled(value)
+        case let .setCompanionExtensionID(value): return .setCompanionExtensionID(value)
         case let .setFocusModeEnabled(value): return .setFocusModeEnabled(value)
         case let .addAlwaysBlockedApps(value): return .addAlwaysBlockedApps(value)
         case let .removeAlwaysBlockedApps(value): return .removeAlwaysBlockedApps(value)

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Blocked by CoreGuard</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: #f3f4f6;
+        color: #111827;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 100vh;
+      }
+      .card {
+        background: #ffffff;
+        border: 1px solid #e5e7eb;
+        border-radius: 12px;
+        padding: 28px 32px;
+        max-width: 480px;
+        width: 90%;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.06);
+      }
+      h1 {
+        font-size: 20px;
+        margin: 0 0 8px 0;
+      }
+      p {
+        margin: 6px 0;
+        color: #4b5563;
+        font-size: 14px;
+        line-height: 1.5;
+      }
+      .detail {
+        margin-top: 12px;
+        padding: 8px 10px;
+        background: #f9fafb;
+        border-radius: 6px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        color: #374151;
+        word-break: break-all;
+      }
+      body.simple {
+        background: #ffffff;
+        align-items: flex-start;
+        justify-content: flex-start;
+        padding: 20px;
+      }
+      body.simple .card {
+        box-shadow: none;
+        border: none;
+        padding: 0;
+      }
+      body.blank {
+        background: #ffffff;
+      }
+      body.blank .card {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card" id="card">
+      <h1 id="title">Blocked by CoreGuard</h1>
+      <p id="message">This page matches an active CoreGuard rule.</p>
+      <div class="detail" id="detail"></div>
+    </main>
+    <script src="blocked.js"></script>
+  </body>
+</html>

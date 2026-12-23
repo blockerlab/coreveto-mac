@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CoreGuard Companion</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div class="brand">
+        <span class="dot" id="status-dot"></span>
+        <span>CoreGuard Companion</span>
+      </div>
+      <span class="badge" id="managed-badge">Unmanaged</span>
+    </header>
+
+    <div id="incognito-banner" class="banner hidden">
+      Allow in Incognito / InPrivate to keep rules active in private windows.
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button id="tab-status" class="tab active" role="tab" aria-selected="true">Status</button>
+      <button id="tab-verdicts" class="tab" role="tab" aria-selected="false">Verdicts</button>
+    </nav>
+
+    <section id="panel-status" class="panel">
+      <div class="grid">
+        <div class="stat">
+          <div class="stat-label">Block Page</div>
+          <div class="stat-value" id="stat-style">-</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Presets</div>
+          <div class="stat-value" id="stat-presets">0</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Media Rules</div>
+          <div class="stat-value" id="stat-media">0</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">DNR Rules</div>
+          <div class="stat-value" id="stat-dnr">0</div>
+        </div>
+      </div>
+      <p class="hint" id="sync-hint">
+        Managed rules are pushed automatically from CoreGuard. No telemetry leaves this device.
+      </p>
+      <button id="btn-resync" class="btn secondary">Resync Policy</button>
+    </section>
+
+    <section id="panel-verdicts" class="panel hidden">
+      <div class="verdict-toolbar">
+        <label class="checkbox">
+          <input type="checkbox" id="filter-this-tab" />
+          <span>This Tab</span>
+        </label>
+        <button id="btn-clear" class="link-btn">Clear</button>
+      </div>
+      <div id="verdicts-list" class="verdicts-list">
+        <div class="empty">No verdicts recorded yet.</div>
+      </div>
+    </section>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

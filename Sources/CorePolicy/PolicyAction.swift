@@ -85,6 +85,12 @@ public enum PolicyAction: Equatable, Sendable {
     case setBlockUnapprovedExtensions(Bool)
     case setProtectForcedExtensionSettingsOnDisk(Bool)
     case setLockBrowserProxyDirect(Bool)
+    case setDistractionRemovalPreset(DistractionRemovalPreset, enabled: Bool)
+    case upsertBrowserMediaRule(BrowserMediaRule)
+    case removeBrowserMediaRule(id: UUID)
+    case setBrowserBlockPageStyle(BrowserBlockPageStyle)
+    case setExtensionTamperWatchdogEnabled(Bool)
+    case setCompanionExtensionID(String)
 
     // App Blocker, Timed Lock, New-App Guard, Daily Schedule & Daily Allowances
     case setFocusModeEnabled(Bool)
@@ -211,6 +217,12 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setBlockUnapprovedExtensions(Bool)
     case setProtectForcedExtensionSettingsOnDisk(Bool)
     case setLockBrowserProxyDirect(Bool)
+    case setDistractionRemovalPreset(DistractionRemovalPreset, enabled: Bool)
+    case upsertBrowserMediaRule(BrowserMediaRule)
+    case removeBrowserMediaRule(id: UUID)
+    case setBrowserBlockPageStyle(BrowserBlockPageStyle)
+    case setExtensionTamperWatchdogEnabled(Bool)
+    case setCompanionExtensionID(String)
 
     case setFocusModeEnabled(Bool)
     case removeAlwaysBlockedApps([String])
@@ -373,6 +385,18 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "browser.protectExtensionSettingsOnDisk"
         case .setLockBrowserProxyDirect:
             return "browser.lockProxyDirect"
+        case let .setDistractionRemovalPreset(preset, _):
+            return "browser.distractionPreset:\(preset.rawValue)"
+        case let .upsertBrowserMediaRule(rule):
+            return "browser.mediaRule:\(rule.id.uuidString.lowercased())"
+        case let .removeBrowserMediaRule(id):
+            return "browser.mediaRule:\(id.uuidString.lowercased())"
+        case .setBrowserBlockPageStyle:
+            return "browser.blockPageStyle"
+        case .setExtensionTamperWatchdogEnabled:
+            return "browser.extensionTamperWatchdog"
+        case .setCompanionExtensionID:
+            return "browser.companionExtensionID"
         case .setFocusModeEnabled:
             return "app.focusMode"
         case let .removeAlwaysBlockedApps(apps):
@@ -590,6 +614,18 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return enabled ? "Protect forced browser extension settings on disk" : "Unlock forced browser extension settings on disk"
         case let .setLockBrowserProxyDirect(locked):
             return locked ? "Lock browser proxy mode to direct (block proxy extensions)" : "Allow custom browser proxy settings"
+        case let .setDistractionRemovalPreset(preset, enabled):
+            return enabled ? "Enable distraction filter: \(preset.displayName)" : "Disable distraction filter: \(preset.displayName)"
+        case let .upsertBrowserMediaRule(rule):
+            return "Update media/blot rule for '\(rule.hostPattern)' (\(rule.action.displayName))"
+        case let .removeBrowserMediaRule(id):
+            return "Remove browser media/blot rule (\(id.uuidString.prefix(8)))"
+        case let .setBrowserBlockPageStyle(style):
+            return "Set browser block page style to \(style.displayName)"
+        case let .setExtensionTamperWatchdogEnabled(enabled):
+            return enabled ? "Enable browser extension tamper watchdog" : "Disable browser extension tamper watchdog"
+        case let .setCompanionExtensionID(extID):
+            return extID.isEmpty ? "Clear CoreGuard Companion Extension ID" : "Set CoreGuard Companion Extension ID"
         case let .setFocusModeEnabled(enabled):
             return enabled ? "Enable Focus Mode" : "Disable Focus Mode"
         case let .removeAlwaysBlockedApps(apps):
@@ -743,7 +779,13 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
              .setAllowedManagedBrowsers,
              .setBlockUnapprovedExtensions,
              .setProtectForcedExtensionSettingsOnDisk,
-             .setLockBrowserProxyDirect:
+             .setLockBrowserProxyDirect,
+             .setDistractionRemovalPreset,
+             .upsertBrowserMediaRule,
+             .removeBrowserMediaRule,
+             .setBrowserBlockPageStyle,
+             .setExtensionTamperWatchdogEnabled,
+             .setCompanionExtensionID:
             return true
         case let .deferredTighten(actionDTO, _, _):
             switch actionDTO.policyAction {

@@ -429,11 +429,30 @@ public actor ResourceProtectorManager {
                 let existingPaths = Set(
                     effectiveProtectedFolders.map { URL(fileURLWithPath: $0.path).standardizedFileURL.path }
                 )
-                let browserProfileRoots = [
-                    consoleHomeURL.appendingPathComponent("Library/Application Support/Google/Chrome/Default", isDirectory: true),
-                    consoleHomeURL.appendingPathComponent("Library/Application Support/Microsoft Edge/Default", isDirectory: true),
-                    consoleHomeURL.appendingPathComponent("Library/Application Support/BraveSoftware/Brave-Browser/Default", isDirectory: true),
+                let browserBaseRoots = [
+                    consoleHomeURL.appendingPathComponent("Library/Application Support/Google/Chrome", isDirectory: true),
+                    consoleHomeURL.appendingPathComponent("Library/Application Support/Microsoft Edge", isDirectory: true),
+                    consoleHomeURL.appendingPathComponent("Library/Application Support/BraveSoftware/Brave-Browser", isDirectory: true),
                 ]
+                var browserProfileRoots: [URL] = []
+                let fm = FileManager.default
+                for baseRoot in browserBaseRoots {
+                    let defaultURL = baseRoot.appendingPathComponent("Default", isDirectory: true)
+                    if fm.fileExists(atPath: defaultURL.path) {
+                        browserProfileRoots.append(defaultURL)
+                    }
+                    if let entries = try? fm.contentsOfDirectory(
+                        at: baseRoot,
+                        includingPropertiesForKeys: [.isDirectoryKey],
+                        options: [.skipsHiddenFiles]
+                    ) {
+                        let extraProfiles = entries
+                            .filter { $0.lastPathComponent.hasPrefix("Profile ") }
+                            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                            .prefix(15)
+                        browserProfileRoots.append(contentsOf: extraProfiles)
+                    }
+                }
                 for profileRoot in browserProfileRoots {
                     for subDirName in ["Local Extension Settings", "Sync Extension Settings"] {
                         let settingsParent = profileRoot.appendingPathComponent(subDirName, isDirectory: true)

@@ -43,6 +43,11 @@ public enum BrowserExtensionParser {
         "ublock origin lite": "uBlock Origin Lite",
         "plucky lite": "Plucky Lite",
         "plucky": "Plucky Lite",
+        "adguard adblocker": "AdGuard AdBlocker",
+        "adguard": "AdGuard AdBlocker",
+        "blocksite": "BlockSite",
+        "blocksi": "Blocksi AI Web Filter",
+        "blocksi ai web filter": "Blocksi AI Web Filter",
     ]
 
     private static let builtInChromiumExtensionIDs: [String: Set<String>] = [
@@ -56,11 +61,37 @@ public enum BrowserExtensionParser {
         ],
         "plucky lite": [
             "mbiehjpcjnckjbpegnahbjgeddpmeigj",
+            "chnpoommpdaincgmgkdgmgllfppffncf",
         ],
         "plucky": [
             "mbiehjpcjnckjbpegnahbjgeddpmeigj",
+            "chnpoommpdaincgmgkdgmgllfppffncf",
         ],
+        "adguard adblocker": ["bgnkhhnnamicmpeenaelnjfhikgbkllg"],
+        "adguard": ["bgnkhhnnamicmpeenaelnjfhikgbkllg"],
+        "blocksite": ["eiimnmioipafcokbfikbljfdeojpcgbh"],
+        "blocksi": ["celjchjgliegnlalhjegfcaacphgdkij"],
+        "blocksi ai web filter": ["celjchjgliegnlalhjegfcaacphgdkij"],
     ]
+
+    public static let builtInFirefoxExtensionIDs: [String: String] = [
+        "ublock origin": "uBlock0@raymondhill.net",
+        "ublock origin lite": "uBOLite@raymondhill.net",
+        "adguard adblocker": "adguardadblocker@adguard.com",
+        "adguard": "adguardadblocker@adguard.com",
+    ]
+
+    public static func knownFirefoxExtensionID(for raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let mapped = builtInFirefoxExtensionIDs[trimmed.lowercased()] {
+            return mapped
+        }
+        if trimmed.contains("@"), !trimmed.contains("://"), !trimmed.contains(" ") {
+            return trimmed
+        }
+        return nil
+    }
 
     /// Returns all known 32-character Chromium/Edge extension IDs associated with a preset or rule string.
     public static func knownExtensionIDs(for raw: String) -> Set<String> {

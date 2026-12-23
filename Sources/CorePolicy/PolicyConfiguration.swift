@@ -1195,6 +1195,11 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
     public var blockUnapprovedExtensions: Bool
     public var protectForcedExtensionSettingsOnDisk: Bool
     public var lockBrowserProxyDirect: Bool
+    public var distractionRemovalPresets: Set<DistractionRemovalPreset>
+    public var mediaRules: [BrowserMediaRule]
+    public var blockPageStyle: BrowserBlockPageStyle
+    public var extensionTamperWatchdogEnabled: Bool
+    public var companionExtensionID: String
 
     public var allowedManagedBrowserBundleIdentifiers: Set<String> {
         Set(allowedManagedBrowsers.flatMap(\.bundleIdentifiers))
@@ -1296,7 +1301,12 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
         allowedManagedBrowsers: Set<ManagedBrowserKind> = Set(ManagedBrowserKind.allCases),
         blockUnapprovedExtensions: Bool = false,
         protectForcedExtensionSettingsOnDisk: Bool = false,
-        lockBrowserProxyDirect: Bool = false
+        lockBrowserProxyDirect: Bool = false,
+        distractionRemovalPresets: Set<DistractionRemovalPreset> = [],
+        mediaRules: [BrowserMediaRule] = [],
+        blockPageStyle: BrowserBlockPageStyle = .standard,
+        extensionTamperWatchdogEnabled: Bool = false,
+        companionExtensionID: String = ""
     ) {
         self.managedBrowsersEnabled = managedBrowsersEnabled
         self.disableIncognito = disableIncognito
@@ -1322,6 +1332,11 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
         self.blockUnapprovedExtensions = blockUnapprovedExtensions
         self.protectForcedExtensionSettingsOnDisk = protectForcedExtensionSettingsOnDisk
         self.lockBrowserProxyDirect = lockBrowserProxyDirect
+        self.distractionRemovalPresets = distractionRemovalPresets
+        self.mediaRules = mediaRules
+        self.blockPageStyle = blockPageStyle
+        self.extensionTamperWatchdogEnabled = extensionTamperWatchdogEnabled
+        self.companionExtensionID = companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public init(from decoder: Decoder) throws {
@@ -1352,6 +1367,11 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
         self.blockUnapprovedExtensions = try c.decodeIfPresent(Bool.self, forKey: .blockUnapprovedExtensions) ?? false
         self.protectForcedExtensionSettingsOnDisk = try c.decodeIfPresent(Bool.self, forKey: .protectForcedExtensionSettingsOnDisk) ?? false
         self.lockBrowserProxyDirect = try c.decodeIfPresent(Bool.self, forKey: .lockBrowserProxyDirect) ?? false
+        self.distractionRemovalPresets = try c.decodeIfPresent(Set<DistractionRemovalPreset>.self, forKey: .distractionRemovalPresets) ?? []
+        self.mediaRules = try c.decodeIfPresent([BrowserMediaRule].self, forKey: .mediaRules) ?? []
+        self.blockPageStyle = try c.decodeIfPresent(BrowserBlockPageStyle.self, forKey: .blockPageStyle) ?? .standard
+        self.extensionTamperWatchdogEnabled = try c.decodeIfPresent(Bool.self, forKey: .extensionTamperWatchdogEnabled) ?? false
+        self.companionExtensionID = try c.decodeIfPresent(String.self, forKey: .companionExtensionID) ?? ""
     }
 
     public var hasAnyManagedBrowserRule: Bool {
@@ -1368,6 +1388,9 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
             || blockInstallerDownloads
             || youtubeMode != .unrestricted
             || lockBrowserProxyDirect
+            || !distractionRemovalPresets.isEmpty
+            || mediaRules.contains(where: \.enabled)
+            || extensionTamperWatchdogEnabled
     }
 
     public var hasActiveRestrictions: Bool {
@@ -1392,6 +1415,9 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
             || blockUnapprovedExtensions
             || protectForcedExtensionSettingsOnDisk
             || lockBrowserProxyDirect
+            || !distractionRemovalPresets.isEmpty
+            || mediaRules.contains(where: \.enabled)
+            || extensionTamperWatchdogEnabled
     }
 }
 

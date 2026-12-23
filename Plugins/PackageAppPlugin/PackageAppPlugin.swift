@@ -59,6 +59,12 @@ struct PackageAppPlugin: CommandPlugin {
             try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: iconDest.path)
         }
 
+        let companionSrc = packageDir.appendingPathComponent("Extensions/coreguard-companion", isDirectory: true)
+        let companionDest = resourcesDir.appendingPathComponent("coreguard-companion", isDirectory: true)
+        if fm.fileExists(atPath: companionSrc.path) {
+            try fm.copyItem(at: companionSrc, to: companionDest)
+        }
+
         let (signArg, displayName, isExplicit) = resolveSigningIdentity(from: arguments)
         let isDeveloperID = displayName.hasPrefix("Developer ID Application:")
 

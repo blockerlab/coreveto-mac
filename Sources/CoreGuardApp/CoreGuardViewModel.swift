@@ -328,6 +328,8 @@ public final class CoreGuardViewModel {
     private var browserMitigationState: [String: (lastAttemptAt: Date, attempts: Int)] = [:]
     private var nonBrowserMitigator = NonBrowserKeywordMitigator()
     public private(set) var activeNonBrowserKeywordWarning: NonBrowserKeywordWarningState? = nil
+    public private(set) var extensionTamperAlerts: [BrowserExtensionTamperAlert] = []
+    private var showingExtensionTamperHUD: Bool = false
     private var pauseSettingsPaneGuardUntil: Date?
     private var lastSettingsTamperReportAt: Date?
     private var lastReportedAXGranted: Bool?
@@ -2434,7 +2436,9 @@ public final class CoreGuardViewModel {
         blockSetStatuses = snapshot.blockSetStatuses
         exhaustedRollingBlockedDomains = snapshot.exhaustedRollingBlockedDomains
         frozenScreen = snapshot.frozenScreen
+        extensionTamperAlerts = snapshot.extensionTamperAlerts
         syncFrozenScreenOverlay()
+        syncExtensionTamperHUD(serverTimestamp: snapshot.serverTimestamp)
         handleBlockedEventNotifications(events: snapshot.stats.recentBlockedEvents)
 
         if !configuration.remoteLists.enabled || remoteListsStatus.revisionID == "empty" {
@@ -2451,6 +2455,28 @@ public final class CoreGuardViewModel {
             }
         }
         syncInputInterceptorState()
+    }
+
+    private func syncExtensionTamperHUD(serverTimestamp: Date) {
+        if let alert = extensionTamperAlerts.first, activeNonBrowserKeywordWarning == nil {
+            let remaining = max(0, Int(ceil(alert.willCloseAt.timeIntervalSince(serverTimestamp))))
+            let total = max(1.0, alert.willCloseAt.timeIntervalSince(alert.detectedAt))
+            let fraction = max(0.0, min(1.0, alert.willCloseAt.timeIntervalSince(serverTimestamp) / total))
+            KeywordWarningHUDController.shared.update(
+                warning: NonBrowserKeywordWarningState(
+                    pid: 0,
+                    processName: "\(alert.browserDisplayName) — Extension Tamper: \(alert.extensionDisplayName)",
+                    action: .gracePeriodThenClose,
+                    remainingSeconds: remaining,
+                    totalGraceSeconds: total,
+                    fractionRemaining: fraction
+                )
+            )
+            showingExtensionTamperHUD = true
+        } else if showingExtensionTamperHUD && activeNonBrowserKeywordWarning == nil {
+            showingExtensionTamperHUD = false
+            KeywordWarningHUDController.shared.update(warning: nil)
+        }
     }
 
     private func syncFromSandbox() {
