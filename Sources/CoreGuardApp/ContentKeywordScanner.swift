@@ -4085,11 +4085,36 @@ public enum ContentKeywordScanner {
         return elementFrame.intersects(viewport.insetBy(dx: -margin, dy: -margin))
     }
 
+    internal static func isHighRiskSocialOrChatApp(
+        bundleIdentifier: String?,
+        processName: String?
+    ) -> Bool {
+        let lowerID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let lowerName = processName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        guard !lowerID.isEmpty || !lowerName.isEmpty else { return false }
+        return WebFilterPolicy.keywordExemptionBlockedBrowserAndSocialTokens.contains { token in
+            (!lowerID.isEmpty && lowerID.contains(token))
+                || (!lowerName.isEmpty && lowerName.contains(token))
+        }
+    }
+
     internal static func shouldUseWholeDocumentTextMarker(
         isRealBrowserWebContent: Bool,
-        isEmbeddedWebApp: Bool
+        isEmbeddedWebApp: Bool,
+        webAreaURL: String? = nil,
+        bundleIdentifier: String? = nil,
+        processName: String? = nil
     ) -> Bool {
-        isRealBrowserWebContent && !isEmbeddedWebApp
+        if isRealBrowserWebContent {
+            return true
+        }
+        if isWebHTTPURL(webAreaURL) {
+            return true
+        }
+        if isEmbeddedWebApp && isHighRiskSocialOrChatApp(bundleIdentifier: bundleIdentifier, processName: processName) {
+            return true
+        }
+        return false
     }
 
     internal static func shouldSkipZeroSizeTextExtraction(size: CGSize?) -> Bool {
@@ -4602,14 +4627,17 @@ public enum ContentKeywordScanner {
                     let resolvedURL = extractActiveBrowserTabURL(from: firstWindow, webArea: webArea) ?? activeTabURL
                     let useWholeDocMarker = shouldUseWholeDocumentTextMarker(
                         isRealBrowserWebContent: canScanWebContent,
-                        isEmbeddedWebApp: isEmbeddedWebApp
+                        isEmbeddedWebApp: isEmbeddedWebApp,
+                        webAreaURL: resolvedURL,
+                        bundleIdentifier: app.bundleIdentifier,
+                        processName: appName
                     )
                     let extractedTexts = collectWebAreaTexts(
                         from: webArea,
                         focusedElement: focusedElem,
                         includeTextInputValues: scanTypedTextFields,
                         allowWholeDocumentTextMarker: useWholeDocMarker,
-                        strictVisibleOnly: !canScanWebContent
+                        strictVisibleOnly: !useWholeDocMarker
                     )
                     if !extractedTexts.isEmpty {
                         extractedAnyWebText = true

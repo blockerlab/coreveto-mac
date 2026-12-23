@@ -1484,10 +1484,71 @@ struct ViewModelAndIPCTests {
 
     @Test("Visible-only keyword scanner helpers disable whole-DOM markers on embedded apps and clip/prune hidden nodes")
     func visibleOnlyKeywordScannerHelpers() {
-        // Real browsers keep whole-document AXTextMarkerRange scanning; embedded Electron apps do not.
+        // Real browsers, live http(s) embedded webviews, and chat/social Electron apps keep whole-document
+        // AXTextMarkerRange scanning; local non-HTTP Electron IDEs/tools stay strictly visible-only.
         #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(isRealBrowserWebContent: true, isEmbeddedWebApp: false) == true)
-        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(isRealBrowserWebContent: false, isEmbeddedWebApp: true) == false)
-        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(isRealBrowserWebContent: true, isEmbeddedWebApp: true) == false)
+        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(isRealBrowserWebContent: true, isEmbeddedWebApp: true) == true)
+        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(
+            isRealBrowserWebContent: false,
+            isEmbeddedWebApp: true,
+            webAreaURL: "https://example.com",
+            bundleIdentifier: "com.google.antigravity",
+            processName: "Antigravity"
+        ) == true)
+        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(
+            isRealBrowserWebContent: false,
+            isEmbeddedWebApp: false,
+            webAreaURL: "http://example.org/page"
+        ) == true)
+        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(
+            isRealBrowserWebContent: false,
+            isEmbeddedWebApp: true,
+            webAreaURL: nil,
+            bundleIdentifier: "com.hnc.Discord",
+            processName: "Discord"
+        ) == true)
+        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(
+            isRealBrowserWebContent: false,
+            isEmbeddedWebApp: true,
+            webAreaURL: nil,
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            processName: "Slack"
+        ) == true)
+        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(
+            isRealBrowserWebContent: false,
+            isEmbeddedWebApp: true,
+            webAreaURL: nil,
+            bundleIdentifier: "net.whatsapp.WhatsApp",
+            processName: "WhatsApp"
+        ) == true)
+        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(
+            isRealBrowserWebContent: false,
+            isEmbeddedWebApp: true,
+            webAreaURL: nil,
+            bundleIdentifier: "com.google.antigravity",
+            processName: "Antigravity"
+        ) == false)
+        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(
+            isRealBrowserWebContent: false,
+            isEmbeddedWebApp: true,
+            webAreaURL: "vscode-file://vscode-app/index.html",
+            bundleIdentifier: "com.google.antigravity",
+            processName: "Antigravity"
+        ) == false)
+        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(
+            isRealBrowserWebContent: false,
+            isEmbeddedWebApp: true,
+            webAreaURL: nil,
+            bundleIdentifier: "com.microsoft.VSCode",
+            processName: "Visual Studio Code"
+        ) == false)
+        #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(
+            isRealBrowserWebContent: false,
+            isEmbeddedWebApp: true,
+            webAreaURL: nil,
+            bundleIdentifier: "md.obsidian",
+            processName: "Obsidian"
+        ) == false)
         #expect(ContentKeywordScanner.shouldUseWholeDocumentTextMarker(isRealBrowserWebContent: false, isEmbeddedWebApp: false) == false)
 
         // Zero-size text extraction guard skips collapsed/0px nodes while allowing unknown (nil) sizes.
