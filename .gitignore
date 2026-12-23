@@ -3,9 +3,9 @@
 dist/
 .DS_Store
 **/.DS_Store
-legacy/
+/legacy/
 Classic/build/
-src/
+/src/
 agents.rtf
 Packaging/AppIcon-1024.png
 *.p12
