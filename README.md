@@ -50,7 +50,8 @@ CoreVeto makes **zero** analytics, crash-reporting, or telemetry connections. Se
 
 ## Supported Operating Systems
 
-- **macOS 14.0+ (Sonoma, Sequoia, and Tahoe)** — Universal native binary supporting **Apple Silicon (`arm64`)** and **Intel (`x86_64`)**.
+- **macOS 14.0+ (Sonoma, Sequoia, and Tahoe)** — Universal native Swift 6 binary supporting **Apple Silicon (`arm64`)** and **Intel (`x86_64`)**.
+- **OS X 10.9 Mavericks – macOS 13 Ventura** — **`CoreVeto Classic`** under `Classic/`: zero-Swift universal native C11 + AppKit build (`x86_64=10.9`, `arm64=11.0`) with bundled Apache-2.0 **mbedTLS 3.6.8** (`TLS 1.2/1.3`), **128 offline System Root CAs**, native `pf`, `LaunchDaemon`, `/etc/hosts`, `chflags schg`, browser policies + official CoreVeto extension, and persistent two-tier cooldowns. Build & verify anytime with `bash ./Classic/scripts/build-macos-classic.sh` (zero CMake / zero Homebrew).
 
 ---
 

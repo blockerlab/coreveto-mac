@@ -32,6 +32,7 @@ macos_unit_tests:
   script:
     - swift package --disable-sandbox dump-package >/dev/null
     - bash ./scripts/test.sh
+    - bash ./Classic/scripts/build-macos-classic.sh
 
 macos_universal_release:
   stage: release
@@ -60,10 +61,12 @@ macos_universal_release:
 
       swift package --disable-sandbox dump-package >/dev/null
       COREGUARD_RELEASE_KEY_FILE="$KEY_TMP" bash ./scripts/package-release.sh
+      bash ./Classic/scripts/build-macos-classic.sh
 
       VERSION="${CI_COMMIT_TAG#v}"
+      (cd dist && shasum -a 256 CoreVeto-Classic-macOS.dmg CoreVeto-Classic-macOS.zip >> SHA256SUMS.txt)
       PKG_BASE="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/coreguard-macos/${VERSION}"
-      for f in CoreGuard-macOS.zip CoreGuard-macOS.dmg ReleaseSignature.json SHA256SUMS.txt; do
+      for f in CoreGuard-macOS.zip CoreGuard-macOS.dmg CoreVeto-Classic-macOS.dmg CoreVeto-Classic-macOS.zip ReleaseSignature.json SHA256SUMS.txt; do
         curl --fail-with-body -sS --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "dist/${f}" "${PKG_BASE}/${f}"
       done
 
@@ -76,14 +79,21 @@ macos_universal_release:
       tag, base = sys.argv[1], sys.argv[2]
       with open("dist/SHA256SUMS.txt", "r", encoding="utf-8") as fh:
           sums = fh.read().strip()
-      desc = f"CoreGuard for macOS {tag}\n\n### SHA-256 Checksums\n```text\n{sums}\n```"
+      desc = (
+          f"CoreVeto for macOS {tag} (formerly CoreGuard for macOS)\n\n"
+          "- **macOS 14+ (Sonoma, Sequoia, Tahoe):** `CoreGuard-macOS.dmg` / `CoreGuard-macOS.zip`\n"
+          "- **Older Macs (OS X 10.9 Mavericks – macOS 13 Ventura):** `CoreVeto-Classic-macOS.dmg` / `CoreVeto-Classic-macOS.zip` (universal `x86_64` 10.9+ & `arm64` 11.0+, bundled mbedTLS 3.6 & System Root CAs)\n\n"
+          f"### SHA-256 Checksums\n```text\n{sums}\n```"
+      )
       print(json.dumps({
-          "name": f"CoreGuard for macOS {tag}",
+          "name": f"CoreVeto for macOS {tag}",
           "tag_name": tag,
           "description": desc,
           "assets": {"links": [
               {"name": "CoreGuard-macOS.dmg", "url": f"{base}/CoreGuard-macOS.dmg", "direct_asset_path": "/CoreGuard-macOS.dmg", "link_type": "package"},
               {"name": "CoreGuard-macOS.zip", "url": f"{base}/CoreGuard-macOS.zip", "direct_asset_path": "/CoreGuard-macOS.zip", "link_type": "package"},
+              {"name": "CoreVeto-Classic-macOS.dmg", "url": f"{base}/CoreVeto-Classic-macOS.dmg", "direct_asset_path": "/CoreVeto-Classic-macOS.dmg", "link_type": "package"},
+              {"name": "CoreVeto-Classic-macOS.zip", "url": f"{base}/CoreVeto-Classic-macOS.zip", "direct_asset_path": "/CoreVeto-Classic-macOS.zip", "link_type": "package"},
               {"name": "ReleaseSignature.json", "url": f"{base}/ReleaseSignature.json", "direct_asset_path": "/ReleaseSignature.json", "link_type": "other"},
               {"name": "SHA256SUMS.txt", "url": f"{base}/SHA256SUMS.txt", "direct_asset_path": "/SHA256SUMS.txt", "link_type": "other"},
           ]}

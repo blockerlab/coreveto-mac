@@ -63,8 +63,8 @@ elif [[ -z "$INTERPOLATED_URLS" ]]; then
 fi
 
 echo ""
-echo "[4/8] Checking license hygiene (no GPLv3/AGPL notices in Apache 2.0 Sources/ & Plugins/)..."
-LICENSE_HITS="$(grep -rnIE 'GNU General Public License|GPLv3|AGPL' Sources/ Plugins/ || true)"
+echo "[4/8] Checking license hygiene (no GPLv3/AGPL notices in Apache 2.0 Sources/, Plugins/, Classic/src/)..."
+LICENSE_HITS="$(grep -rnIE 'GNU General Public License|GPLv3|AGPL' Sources/ Plugins/ Classic/src/ || true)"
 if [[ -n "$LICENSE_HITS" ]]; then
   echo "  [FAIL] GPL/AGPL notice detected in Sources/ or Plugins/:"
   echo "$LICENSE_HITS"
@@ -86,7 +86,7 @@ fi
 
 echo ""
 echo "[6/8] Checking for private keys / signing material in repository tree..."
-KEY_FILES="$(find . \( -name "*.pfx" -o -name "*.key" -o -name "*.snk" -o -name "*.pem" -o -name "*.p12" -o -name "*.jks" \) -not -path "./.git/*" -not -path "./.build/*" -not -path "./dist/*" 2>/dev/null || true)"
+KEY_FILES="$(find . \( -name "*.pfx" -o -name "*.key" -o -name "*.snk" -o -name "*.pem" -o -name "*.p12" -o -name "*.jks" \) -not -path "./.git/*" -not -path "./.build/*" -not -path "./dist/*" -not -path "./Classic/build/*" 2>/dev/null || true)"
 if [[ -n "$KEY_FILES" ]]; then
   echo "  [FAIL] Unexpected private key / signing file(s) found:"
   echo "$KEY_FILES"

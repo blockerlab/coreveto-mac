@@ -4,6 +4,7 @@ dist/
 .DS_Store
 **/.DS_Store
 legacy/
+Classic/build/
 src/
 agents.rtf
 Packaging/AppIcon-1024.png
