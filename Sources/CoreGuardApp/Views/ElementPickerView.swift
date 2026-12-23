@@ -318,7 +318,7 @@ struct ElementPickerView: View {
 
     private func captureImmediatelyFromOpenSettings() {
         guard viewModel.accessibilityGranted else {
-            viewModel.statusBannerMessage = "Accessibility permission is required to capture controls. Enable CoreGuard under Privacy & Security > Accessibility first."
+            viewModel.statusBannerMessage = "Accessibility permission is required to capture controls. Enable CoreVeto under Privacy & Security > Accessibility first."
             return
         }
         if let element = viewModel.detectHoveredOrFocusedSettingsElement() {
@@ -340,7 +340,7 @@ struct ElementPickerView: View {
     private func startThreeSecondHoverCapture() {
         guard !isCapturingHover else { return }
         guard viewModel.accessibilityGranted else {
-            viewModel.statusBannerMessage = "Accessibility permission is required to capture controls. Enable CoreGuard under Privacy & Security > Accessibility first."
+            viewModel.statusBannerMessage = "Accessibility permission is required to capture controls. Enable CoreVeto under Privacy & Security > Accessibility first."
             return
         }
         isCapturingHover = true

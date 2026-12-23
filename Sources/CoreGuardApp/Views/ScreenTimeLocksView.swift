@@ -57,7 +57,7 @@ struct ScreenTimeLocksView: View {
                     help: PolicyHelpContent(
                         title: "Surgical System Settings & Switch Guard",
                         summary: "Locks individual switches to ON or OFF, locks option pickers, or blocks sensitive System Settings panes while keeping everything else in System Settings browsable.",
-                        howToUse: "Enable the guard below, then lock Screen Time or System Settings items. Turning off CoreGuard's own permissions stays blocked automatically while restrictions are active.",
+                        howToUse: "Enable the guard below, then lock Screen Time or System Settings items. Turning off CoreVeto's own permissions stays blocked automatically while restrictions are active.",
                         cooldownNote: "Adding or tightening rules applies immediately; unlocking waits out Critical Minimum Delay."
                     )
                 )
@@ -72,8 +72,8 @@ struct ScreenTimeLocksView: View {
                     ),
                     help: PolicyHelpContent(
                         title: "Master Settings & Element Guard",
-                        summary: "Activates CoreGuard's switch, option, button, and settings pane protector whenever shields are active.",
-                        howToUse: "Keep ON so CoreGuard's own permissions and your locked switches, options, and panes below are enforced.",
+                        summary: "Activates CoreVeto's switch, option, button, and settings pane protector whenever shields are active.",
+                        howToUse: "Keep ON so CoreVeto's own permissions and your locked switches, options, and panes below are enforced.",
                         cooldownNote: "Critical Shield — turning OFF waits out Critical Minimum Delay."
                     )
                 )
@@ -84,7 +84,7 @@ struct ScreenTimeLocksView: View {
                     Label("Automatic Critical Self-Protection", systemImage: "lock.shield.fill")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.green)
-                    Text("Whenever restrictions are active, CoreGuard automatically keeps its own Accessibility, Full Disk Access, App Management, and Background Activity toggles locked ON while leaving other apps and normal Terminal installs unrestricted.")
+                    Text("Whenever restrictions are active, CoreVeto automatically keeps its own Accessibility, Full Disk Access, App Management, and Background Activity toggles locked ON while leaving other apps and normal Terminal installs unrestricted.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -361,7 +361,7 @@ struct ScreenTimeLocksView: View {
                     systemImage: "gearshape.2.fill",
                     help: PolicyHelpContent(
                         title: "Recommended & Optional System Settings Locks",
-                        summary: "Organizes core macOS switches and whole-pane blocks into Recommended system locks and Optional extra locks. Device Management / Profiles is off by default because CoreGuard profiles are already password-protected.",
+                        summary: "Organizes core macOS switches and whole-pane blocks into Recommended system locks and Optional extra locks. Device Management / Profiles is off by default because CoreVeto profiles are already password-protected.",
                         howToUse: "Recommended locks prevent clock/account/sharing tampering. Expand Optional categories only if you want extra whole-pane locks.",
                         cooldownNote: "Adding or tightening rules applies immediately; loosening waits out Critical Minimum Delay."
                     )
@@ -602,7 +602,7 @@ struct ScreenTimeLocksView: View {
                             SettingsRuleDisplayHelpers.pendingStatusBadge(for: pending, now: viewModel.now)
                         }
                     }
-                    Text("Set macOS Screen Time Web Content directly from CoreGuard and lock it against changes (also locks Content & Privacy + App & Website Activity).")
+                    Text("Set macOS Screen Time Web Content directly from CoreVeto and lock it against changes (also locks Content & Privacy + App & Website Activity).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -701,7 +701,7 @@ struct ScreenTimeLocksView: View {
                     }
                     Text(
                         isDaemonEnforced
-                            ? "\(item.subtitle) • Set & enforced directly by CoreGuard daemon"
+                            ? "\(item.subtitle) • Set & enforced directly by CoreVeto daemon"
                             : item.subtitle
                     )
                     .font(.caption)

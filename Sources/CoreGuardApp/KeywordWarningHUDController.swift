@@ -145,7 +145,7 @@ private struct KeywordWarningHUDContent: View {
                     .foregroundStyle(accentColor)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("CoreGuard: Blocked keyword in \(warning.processName)")
+                    Text("CoreVeto: Blocked keyword in \(warning.processName)")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)

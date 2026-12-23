@@ -102,4 +102,28 @@ struct ReleaseSignatureTests {
             )
         }
     }
+
+    @Test("ReleaseSignatureVerifier accepts both coreguard-mac and coreveto-mac GitLab projects for Stage 1 upgrade bridge")
+    func acceptsRenamedGitLabProjectManifest() throws {
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let publicKeyBase64 = signingKey.publicKey.rawRepresentation.base64EncodedString()
+        let privateKeyBase64 = signingKey.rawRepresentation.base64EncodedString()
+
+        let manifest = ReleaseManifest(
+            version: "1.7.0",
+            buildNumber: 43,
+            appBinarySHA256: String(repeating: "a", count: 64),
+            daemonBinarySHA256: String(repeating: "b", count: 64),
+            publishedAtISO8601: "2026-12-23T22:00:00Z",
+            gitlabProject: "blockerlab/coreveto-mac"
+        )
+        let envelope = try ReleaseSignatureVerifier.signManifest(manifest, privateKeyRawBase64: privateKeyBase64)
+        let data = try JSONEncoder().encode(envelope)
+        let verified = try ReleaseSignatureVerifier.verifyEnvelopeData(
+            data,
+            minimumVersion: "1.6.1",
+            publicKeyBase64: publicKeyBase64
+        )
+        #expect(verified.gitlabProject == "blockerlab/coreveto-mac")
+    }
 }

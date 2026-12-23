@@ -648,7 +648,7 @@ public final class CoreGuardViewModel {
         do {
             guard try await performPrivilegedDaemonInstall() else { return }
             isOSProtectionInstalled = installer.isOSProtectionInstalled()
-            statusBannerMessage = "Updated CoreGuard background protection service to \(CoreGuardPaths.daemonVersion) while preserving existing policies."
+            statusBannerMessage = "Updated CoreVeto background protection service to \(CoreGuardPaths.daemonVersion) while preserving existing policies."
         } catch {
             errorBannerMessage = error.localizedDescription
         }
@@ -817,7 +817,7 @@ public final class CoreGuardViewModel {
             if case let .error(message) = response,
                message.lowercased().contains("correct format") || message.lowercased().contains("invalid request")
             {
-                statusBannerMessage = "Updating CoreGuard protection service to \(CoreGuardPaths.daemonVersion)..."
+                statusBannerMessage = "Updating CoreVeto protection service to \(CoreGuardPaths.daemonVersion)..."
                 if (try? await performPrivilegedDaemonInstall()) == true {
                     let retried = try await client.send(.submitAction(PolicyActionDTO(action)))
                     applyResponse(retried)
@@ -967,7 +967,7 @@ public final class CoreGuardViewModel {
         now = Date()
 
         if case .localSandbox = connectionMode {
-            errorBannerMessage = "Enable Protection first so CoreGuard can securely lock your profile removal password."
+            errorBannerMessage = "Enable Protection first so CoreVeto can securely lock your profile removal password."
             return
         }
 
@@ -1309,7 +1309,7 @@ public final class CoreGuardViewModel {
             let center = UNUserNotificationCenter.current()
             _ = try? await center.requestAuthorization(options: [.alert])
             let content = UNMutableNotificationContent()
-            content.title = "CoreGuard Blocked Content"
+            content.title = "CoreVeto Blocked Content"
             content.body = "\(latest.target) — \(latest.reason)"
             content.sound = nil
             let request = UNNotificationRequest(
@@ -1329,7 +1329,7 @@ public final class CoreGuardViewModel {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "coreguard-backup.json"
-        panel.title = "Export CoreGuard Configuration Backup"
+        panel.title = "Export CoreVeto Configuration Backup"
         if let preferredDirectory {
             panel.directoryURL = preferredDirectory
         }
@@ -1347,7 +1347,7 @@ public final class CoreGuardViewModel {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
         panel.allowsMultipleSelection = false
-        panel.title = "Import CoreGuard Configuration Backup"
+        panel.title = "Import CoreVeto Configuration Backup"
         if let preferredDirectory {
             panel.directoryURL = preferredDirectory
         }
@@ -1561,7 +1561,7 @@ public final class CoreGuardViewModel {
         guard !isApplyingScreenTimeSettings else { return }
         accessibilityGranted = ContentKeywordScanner.isAccessibilityGranted()
         guard accessibilityGranted else {
-            let msg = "Grant Accessibility permission so CoreGuard can set and verify your Screen Time options."
+            let msg = "Grant Accessibility permission so CoreVeto can set and verify your Screen Time options."
             statusBannerMessage = msg
             lastScreenTimeApplySummary = msg
             openAccessibilitySettings()
@@ -1752,7 +1752,7 @@ public final class CoreGuardViewModel {
                 isOSProtectionInstalled = false
                 hasBypassedOnboarding = false
                 cleanupAllTemporaryExports()
-                connectionMode = .disconnected(reason: "CoreGuard uninstalled.")
+                connectionMode = .disconnected(reason: "CoreVeto uninstalled.")
                 statusBannerMessage = message
             case let .error(message):
                 errorBannerMessage = message
@@ -1766,7 +1766,7 @@ public final class CoreGuardViewModel {
 
     public func checkForUpdates() async {
         guard isConnectedToDaemon else {
-            errorBannerMessage = "Enable or start CoreGuard OS Protection first so coreguardd can verify releases securely."
+            errorBannerMessage = "Enable or start CoreVeto OS Protection first so coreguardd can verify releases securely."
             return
         }
         isCheckingForUpdates = true
@@ -1783,7 +1783,7 @@ public final class CoreGuardViewModel {
 
     public func installVerifiedUpdate() async {
         guard isConnectedToDaemon else {
-            errorBannerMessage = "Enable or start CoreGuard OS Protection first to install verified updates."
+            errorBannerMessage = "Enable or start CoreVeto OS Protection first to install verified updates."
             return
         }
         isInstallingAppUpdate = true
@@ -2293,7 +2293,7 @@ public final class CoreGuardViewModel {
                 }
             } else if status.state == "RestartingRequired", let latest = status.latestVersion {
                 pendingAppRelaunchVersion = latest
-                let msg = status.statusMessage ?? "Verified CoreGuard v\(latest) installed. Relaunch CoreGuard to finish switching the UI."
+                let msg = status.statusMessage ?? "Verified CoreVeto v\(latest) installed. Relaunch CoreVeto to finish switching the UI."
                 appUpdateMessage = msg
                 statusBannerMessage = msg
             } else if status.isBusy {
@@ -2307,10 +2307,10 @@ public final class CoreGuardViewModel {
                         appUpdateMessage = "\(status.statusMessage ?? "Downloading update...") (\(downloadedStr))"
                     }
                 } else {
-                    appUpdateMessage = status.statusMessage ?? "Installing verified CoreGuard update..."
+                    appUpdateMessage = status.statusMessage ?? "Installing verified CoreVeto update..."
                 }
             } else if status.updateAvailable, let latest = status.latestVersion {
-                appUpdateMessage = "Verified CoreGuard v\(latest) is available (Ed25519 signed; keeps permissions & locks)."
+                appUpdateMessage = "Verified CoreVeto v\(latest) is available (Ed25519 signed; keeps permissions & locks)."
             } else if let latest = status.latestVersion {
                 appUpdateMessage = "You are on the latest verified version (v\(latest))."
             }

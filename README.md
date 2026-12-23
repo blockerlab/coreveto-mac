@@ -1,10 +1,10 @@
-# CoreGuard for macOS
+# CoreVeto for macOS *(formerly CoreGuard)*
 
 **Local-first, zero-telemetry self-control, packet-filter (`pf`) firewall, browser hardening, and tamper-resistant commitment locker for macOS 14+.**
 
-CoreGuard for macOS is built in pure **Swift 6** as a hardened root LaunchDaemon (`coreguardd`) paired with a native SwiftUI dashboard and interactive Accessibility Guard—giving you bypass-resistant content filtering and cooldown-gated locks with **zero cloud accounts, zero subscriptions, and zero telemetry**.
+CoreVeto for macOS is built in pure **Swift 6** as a hardened root LaunchDaemon (`coreguardd`) paired with a native SwiftUI dashboard and interactive Accessibility Guard—giving you bypass-resistant content filtering and cooldown-gated locks with **zero cloud accounts, zero subscriptions, and zero telemetry**.
 
-Part of the open-source **CoreDPC / CoreGuard** ecosystem alongside [CoreDPC for Android](https://gitlab.com/blockerlab/coredpc) and [CoreGuard for Windows](https://gitlab.com/blockerlab/coreguard-windows), licensed under the **Apache License 2.0**.
+Part of the open-source **Blocker Lab** ecosystem alongside [CoreDPC for Android](https://gitlab.com/blockerlab/coredpc) and [CoreVeto / CoreGuard for Windows](https://gitlab.com/blockerlab/coreguard-windows), licensed under the **Apache License 2.0**.
 
 ---
 
@@ -44,7 +44,7 @@ Part of the open-source **CoreDPC / CoreGuard** ecosystem alongside [CoreDPC for
 
 ## Privacy & Zero-Telemetry Guarantee
 
-CoreGuard makes **zero** analytics, crash-reporting, or telemetry connections. See [SECURITY_AND_AUDIT.md](SECURITY_AND_AUDIT.md) and run `bash ./scripts/audit-source.sh` anytime to audit every outbound URL, privileged helper file, and binary signature in seconds.
+CoreVeto makes **zero** analytics, crash-reporting, or telemetry connections. See [SECURITY_AND_AUDIT.md](SECURITY_AND_AUDIT.md) and run `bash ./scripts/audit-source.sh` anytime to audit every outbound URL, privileged helper file, and binary signature in seconds.
 
 ---
 
@@ -73,7 +73,7 @@ brew install --cask --no-quarantine https://gitlab.com/blockerlab/coreguard-mac/
    ```bash
    xattr -dr com.apple.quarantine /Applications/CoreGuardApp.app
    ```
-3. After enabling **OS Protection**, CoreGuard provisions a local per-machine Keychain signing identity and verifies all future **Check for Updates** upgrades offline via **Ed25519**, so updates work while locked without resetting **Accessibility**, **Full Disk Access**, or **App Management** permissions.
+3. After enabling **OS Protection**, CoreVeto provisions a local per-machine Keychain signing identity and verifies all future **Check for Updates** upgrades offline via **Ed25519**, so updates work while locked without resetting **Accessibility**, **Full Disk Access**, or **App Management** permissions.
 
 ### Option 4: Audit & Build From Source (Xcode Command Line Tools / Swift 6+)
 ```bash

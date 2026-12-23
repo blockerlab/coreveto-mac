@@ -196,7 +196,7 @@ public enum BrowserBlockPageStyle: String, CaseIterable, Identifiable, Codable, 
 
     public var subtitle: String {
         switch self {
-        case .standard: return "Shows the matched rule, URL, and CoreGuard shield notice."
+        case .standard: return "Shows the matched rule, URL, and CoreVeto shield notice."
         case .simple: return "Minimal single-line blocked notice."
         case .blank: return "Redirects blocked pages silently to about:blank."
         }

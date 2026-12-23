@@ -323,7 +323,7 @@ struct CoreGuardApp: App {
     }
 
     var body: some Scene {
-        Window("CoreGuard", id: "main") {
+        Window("CoreVeto", id: "main") {
             ContentView(viewModel: viewModel)
                 .onAppear {
                     appDelegate.openMainWindowHandler = { [openWindow] in
@@ -333,7 +333,7 @@ struct CoreGuardApp: App {
                         viewModel.shouldBlockUserQuit
                     }
                     if appDelegate.launchedAsBackgroundAgent && !appDelegate.didSuppressInitialBackgroundWindow {
-                        for window in NSApplication.shared.windows where window.title == "CoreGuard" {
+                        for window in NSApplication.shared.windows where window.title == "CoreVeto" {
                             window.close()
                         }
                         appDelegate.didSuppressInitialBackgroundWindow = true
@@ -353,7 +353,7 @@ struct CoreGuardApp: App {
             }
         } label: {
             Image(systemName: menuBarSymbolName)
-                .accessibilityLabel("CoreGuard")
+                .accessibilityLabel("CoreVeto")
                 .onAppear {
                     if appDelegate.openMainWindowHandler == nil {
                         appDelegate.openMainWindowHandler = { [openWindow] in

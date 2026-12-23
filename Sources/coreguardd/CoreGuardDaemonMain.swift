@@ -112,7 +112,7 @@ struct CoreGuardDaemonMain {
                 let manager = DaemonLifecycleManager(environment: .production)
                 try manager.install(from: URL(fileURLWithPath: resolvedSource))
                 logger.notice("Installed CoreGuard LaunchDaemon, sudoers rule, and chflags schg protection.")
-                print("CoreGuard OS Protection installed.")
+                print("CoreVeto OS Protection installed.")
                 Foundation.exit(EXIT_SUCCESS)
             } catch {
                 logger.fault("Installation failed: \(error.localizedDescription, privacy: .public)")
@@ -132,7 +132,7 @@ struct CoreGuardDaemonMain {
                     signatureFileURL: resolvedSigURL
                 )
                 logger.notice("Upgraded CoreGuard cleanly to verified v\(manifest.version, privacy: .public).")
-                print("CoreGuard upgraded to v\(manifest.version).")
+                print("CoreVeto upgraded to v\(manifest.version).")
                 Foundation.exit(EXIT_SUCCESS)
             } catch {
                 logger.fault("Verified upgrade failed: \(error.localizedDescription, privacy: .public)")

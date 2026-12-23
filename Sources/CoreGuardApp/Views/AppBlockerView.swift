@@ -80,7 +80,7 @@ struct AppBlockerView: View {
                                 systemImage: "app.badge.checkmark",
                                 help: PolicyHelpContent(
                                     title: "App & Binary Protection",
-                                    summary: "Choose how CoreGuard protects your Mac from newly downloaded apps and scripts. Smart Protection works right away without breaking existing apps or SafeSelfUpdate updaters; Strict Lockdown restricts launches to approved apps only.",
+                                    summary: "Choose how CoreVeto protects your Mac from newly downloaded apps and scripts. Smart Protection works right away without breaking existing apps or SafeSelfUpdate updaters; Strict Lockdown restricts launches to approved apps only.",
                                     howToUse: "• Off: only blocks apps you explicitly list plus tampered binaries.\n• Smart Protection (Recommended): snapshots existing apps cleanly, permits trusted self-updaters (SafeSelfUpdate), and quarantines newly downloaded unknown apps.\n• Strict Lockdown: requires explicit approval or Trust Rules for any non-system app.\n• Install New App ▾: open a temporary 15/30/60m install window that registers newly installed signed apps when closed.",
                                     cooldownNote: "Critical Shield — stepping down waits out Critical Minimum Delay and obeys Commitment Lock."
                                 )
@@ -471,7 +471,7 @@ struct AppBlockerView: View {
                             systemImage: "xmark.app.fill",
                             help: PolicyHelpContent(
                                 title: "Always-Blocked Applications (24/7)",
-                                summary: "Terminates listed apps immediately whenever CoreGuard runs — even when Focus Mode and Daily Schedules are turned OFF.",
+                                summary: "Terminates listed apps immediately whenever CoreVeto runs — even when Focus Mode and Daily Schedules are turned OFF.",
                                 howToUse: "Enter a bundle ID or app name, pick any app from the list below, or choose a .app bundle / binary executable from disk (using a .app bundle pins its Bundle ID so renaming the app cannot bypass it).",
                                 cooldownNote: "Blocking is immediate; removing an app waits out Standard Delay."
                             )

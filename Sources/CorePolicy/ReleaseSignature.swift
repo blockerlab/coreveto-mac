@@ -133,6 +133,11 @@ public enum ReleaseSignatureVerifier {
     ]
     public static let officialPublicKeyBase64 = "WsTJQlC4j1Hb8j+stvGFooK0AB3jOqNTgkAfV7LXxx0="
     public static let gitlabProject = "blockerlab/coreguard-mac"
+    public static let acceptedGitLabProjects: Set<String> = [
+        "blockerlab/coreguard-mac",
+        "blockerlab/coreveto-mac",
+        "blockerguy/coreguard-mac",
+    ]
 
     /// Computes lowercase SHA-256 hex digest using streaming 64 KB reads.
     public static func sha256Hex(ofFileAt url: URL) throws -> String {
@@ -198,7 +203,7 @@ public enum ReleaseSignatureVerifier {
         guard let manifest = try? JSONDecoder().decode(ReleaseManifest.self, from: manifestData) else {
             throw ReleaseSignatureError.malformedEnvelope
         }
-        guard manifest.gitlabProject == gitlabProject || manifest.gitlabProject == "blockerguy/coreguard-mac" else {
+        guard acceptedGitLabProjects.contains(manifest.gitlabProject) else {
             throw ReleaseSignatureError.malformedEnvelope
         }
         guard let incomingVersion = SemanticVersion(manifest.version) else {
@@ -232,11 +237,24 @@ public enum ReleaseSignatureVerifier {
             publicKeyBase64: publicKeyBase64
         )
 
-        let appBinaryURL = appBundleURL.appendingPathComponent("Contents/MacOS/CoreGuardApp", isDirectory: false)
+        let legacyAppBinaryURL = appBundleURL.appendingPathComponent("Contents/MacOS/CoreGuardApp", isDirectory: false)
+        let renamedAppBinaryURL = appBundleURL.appendingPathComponent("Contents/MacOS/CoreVeto", isDirectory: false)
+        let appBinaryURL: URL
+        let appBinaryComponent: String
+        if FileManager.default.fileExists(atPath: legacyAppBinaryURL.path) {
+            appBinaryURL = legacyAppBinaryURL
+            appBinaryComponent = "CoreGuardApp"
+        } else if FileManager.default.fileExists(atPath: renamedAppBinaryURL.path) {
+            appBinaryURL = renamedAppBinaryURL
+            appBinaryComponent = "CoreVeto"
+        } else {
+            appBinaryURL = legacyAppBinaryURL
+            appBinaryComponent = "CoreGuardApp"
+        }
         let daemonBinaryURL = appBundleURL.appendingPathComponent("Contents/Helpers/coreguardd", isDirectory: false)
         let infoPlistURL = appBundleURL.appendingPathComponent("Contents/Info.plist", isDirectory: false)
 
-        try ensureRegularNonSymlinkFile(at: appBinaryURL, component: "CoreGuardApp")
+        try ensureRegularNonSymlinkFile(at: appBinaryURL, component: appBinaryComponent)
         try ensureRegularNonSymlinkFile(at: daemonBinaryURL, component: "coreguardd")
         if FileManager.default.fileExists(atPath: infoPlistURL.path) {
             try ensureRegularNonSymlinkFile(at: infoPlistURL, component: "Contents/Info.plist")
@@ -244,7 +262,7 @@ public enum ReleaseSignatureVerifier {
 
         let actualAppHex = try sha256Hex(ofFileAt: appBinaryURL)
         guard actualAppHex.lowercased() == manifest.appBinarySHA256.lowercased() else {
-            throw ReleaseSignatureError.binaryHashMismatch(component: "CoreGuardApp")
+            throw ReleaseSignatureError.binaryHashMismatch(component: appBinaryComponent)
         }
 
         let actualDaemonHex = try sha256Hex(ofFileAt: daemonBinaryURL)

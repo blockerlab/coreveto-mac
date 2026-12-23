@@ -32,8 +32,8 @@ struct ResourceProtectorView: View {
                             systemImage: "shield.checkered",
                             help: PolicyHelpContent(
                                 title: "App Protector",
-                                summary: "Protects chosen applications (such as companion DNS filters, firewalls, password managers, or browsers): exempts them and their helpers from CoreGuard blockers, prevents adding them to App Blocker, shields them with administrative rules, and optionally locks the application bundle on disk.",
-                                howToUse: "Use Full Bundle Lock to lock app files read-only on disk and open a temporary 15-minute Update Window whenever updating (CoreGuard re-verifies the developer signature before re-locking). Use Update-Friendly if an app updates frequently in the background.",
+                                summary: "Protects chosen applications (such as companion DNS filters, firewalls, password managers, or browsers): exempts them and their helpers from CoreVeto blockers, prevents adding them to App Blocker, shields them with administrative rules, and optionally locks the application bundle on disk.",
+                                howToUse: "Use Full Bundle Lock to lock app files read-only on disk and open a temporary 15-minute Update Window whenever updating (CoreVeto re-verifies the developer signature before re-locking). Use Update-Friendly if an app updates frequently in the background.",
                                 cooldownNote: "Critical Shield — removing or weakening an app lock waits out Critical Minimum Delay. Temporary 15m Update Windows use Standard Delay."
                             )
                         )
@@ -107,7 +107,7 @@ struct ResourceProtectorView: View {
                         }
 
                         if viewModel.configuration.resourceProtection.protectedApps.isEmpty {
-                            Text("No additional user apps protected yet. (CoreGuard itself and essential macOS network services are always protected automatically.)")
+                            Text("No additional user apps protected yet. (CoreVeto itself and essential macOS network services are always protected automatically.)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {

@@ -909,7 +909,7 @@ public actor ResourceProtectorManager {
     private func formatLockFailureMessage(targetName: String, detail: String) -> String {
         let lower = detail.lowercased()
         if lower.contains("operation not permitted") || lower.contains("eperm") || lower.contains("errno: 1") {
-            return "macOS blocked locking \(targetName) (Operation not permitted). Enable Full Disk Access (and App Management) for CoreGuard Helper (/Library/PrivilegedHelperTools/coreguardd) in System Settings > Privacy & Security, then click Retry Lock Now."
+            return "macOS blocked locking \(targetName) (Operation not permitted). Enable Full Disk Access (and App Management) for CoreVeto Helper (/Library/PrivilegedHelperTools/coreguardd) in System Settings > Privacy & Security, then click Retry Lock Now."
         }
         return "Failed locking \(targetName): \(detail)"
     }

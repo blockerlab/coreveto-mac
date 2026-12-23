@@ -808,7 +808,7 @@ public struct DaemonLifecycleManager: Sendable {
         } catch {
             // Fail closed when state.json exists but cannot be read/decoded.
             throw EnforcementError.validationFailed(
-                "Refused daemon overwrite: existing CoreGuard state.json could not be verified (\(error.localizedDescription))."
+                "Refused daemon overwrite: existing CoreVeto state.json could not be verified (\(error.localizedDescription))."
             )
         }
         guard engine.configuration.shields.daemonProtectionEnabled,
@@ -821,36 +821,36 @@ public struct DaemonLifecycleManager: Sendable {
         let installedSig = AppBundleInspector.inspectCodeSignatureDetails(at: environment.daemonBinaryURL)
         guard installedSig.isCryptographicallyIntact else {
             throw EnforcementError.validationFailed(
-                "Refused daemon overwrite while CoreGuard shields are locked: active daemon signature could not be verified."
+                "Refused daemon overwrite while CoreVeto shields are locked: active daemon signature could not be verified."
             )
         }
 
         let incomingSig = AppBundleInspector.inspectCodeSignatureDetails(at: sourceExecutableURL)
         guard incomingSig.isCryptographicallyIntact else {
             throw EnforcementError.validationFailed(
-                "Refused daemon overwrite while CoreGuard shields are locked: incoming binary lacks a valid code signature."
+                "Refused daemon overwrite while CoreVeto shields are locked: incoming binary lacks a valid code signature."
             )
         }
         if let expectedID = installedSig.signingIdentifier, incomingSig.signingIdentifier != expectedID {
             throw EnforcementError.validationFailed(
-                "Refused daemon overwrite while CoreGuard shields are locked: signing identifier mismatch."
+                "Refused daemon overwrite while CoreVeto shields are locked: signing identifier mismatch."
             )
         }
         if let expectedTeam = installedSig.teamIdentifier, incomingSig.teamIdentifier != expectedTeam {
             throw EnforcementError.validationFailed(
-                "Refused daemon overwrite while CoreGuard shields are locked: Apple Team ID mismatch."
+                "Refused daemon overwrite while CoreVeto shields are locked: Apple Team ID mismatch."
             )
         }
         if let expectedLeaf = installedSig.leafCertificateSHA256Hex {
             guard incomingSig.leafCertificateSHA256Hex == expectedLeaf else {
                 throw EnforcementError.validationFailed(
-                    "Refused daemon overwrite while CoreGuard shields are locked: incoming binary is signed by a different certificate than the active installation. Unlock Uninstall via Cooldown first."
+                    "Refused daemon overwrite while CoreVeto shields are locked: incoming binary is signed by a different certificate than the active installation. Unlock Uninstall via Cooldown first."
                 )
             }
         } else {
             guard incomingSig.cdHashHex != nil, incomingSig.cdHashHex == installedSig.cdHashHex else {
                 throw EnforcementError.validationFailed(
-                    "Refused daemon overwrite while CoreGuard shields are locked: ad-hoc installation cannot be replaced by a modified binary until unlocked via Cooldown."
+                    "Refused daemon overwrite while CoreVeto shields are locked: ad-hoc installation cannot be replaced by a modified binary until unlocked via Cooldown."
                 )
             }
         }

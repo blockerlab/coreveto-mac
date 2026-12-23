@@ -1655,7 +1655,8 @@ public enum ContentKeywordScanner {
     private static func isCoreGuardMentioned(in strings: [String]) -> Bool {
         strings.contains { raw in
             let lower = raw.lowercased()
-            return lower.contains("coreguard")
+            return lower.contains("coreveto")
+                || lower.contains("coreguard")
                 || lower.contains("com.blockerlab.coreguard")
                 || lower.contains("blockerlab")
         }
@@ -2533,17 +2534,17 @@ public enum ContentKeywordScanner {
                 let isInAccessibilityHeader = headerSig.contains("accessibility")
                 if isCoreGuardMentioned(in: switchStrings) || isCoreGuardMentioned(in: containerTexts) {
                     if switchOn {
-                        lastTamperControlTrigger = (now, "CoreGuard Permission Switch (Locked ON)")
+                        lastTamperControlTrigger = (now, "CoreVeto Permission Switch (Locked ON)")
                         if isActivelyInteracting {
                             unfocusElement(switchElem)
-                            return "CoreGuard Permission Switch"
+                            return "CoreVeto Permission Switch"
                         }
                     } else if allowAccessibilityPane || !isInAccessibilityHeader {
                         // Switch is currently OFF while permission grant is needed -> allow and permit password popup.
                         lastLegitimatePermissionInteraction = (now, headerSig)
                         return nil
                     } else {
-                        lastTamperControlTrigger = (now, "CoreGuard Accessibility Switch Disabled")
+                        lastTamperControlTrigger = (now, "CoreVeto Accessibility Switch Disabled")
                         return nil
                     }
                 }
@@ -2605,10 +2606,10 @@ public enum ContentKeywordScanner {
                         chain.last.map { [$0] } ?? []
                     }
                     if hasSelectedCoreGuardRow(in: removeCheckRoots) {
-                        lastTamperControlTrigger = (now, "CoreGuard Permission Removal")
+                        lastTamperControlTrigger = (now, "CoreVeto Permission Removal")
                         if isActivelyInteracting {
                             unfocusElement(btnElem)
-                            return "CoreGuard Permission Removal"
+                            return "CoreVeto Permission Removal"
                         }
                     } else {
                         lastLegitimatePermissionInteraction = (now, headerCandidates.joined(separator: "|").lowercased())
@@ -2846,8 +2847,8 @@ public enum ContentKeywordScanner {
                 if isCoreGuardMentioned(in: switchStrings) || isCoreGuardMentioned(in: containerTexts) {
                     if switchOn {
                         if isClick || isActivationKey || isDeleteKey {
-                            lastTamperControlTrigger = (now, "CoreGuard Permission Switch (Locked ON)")
-                            return InputInterceptionDecision(shouldBlock: true, reason: "CoreGuard Permission Switch")
+                            lastTamperControlTrigger = (now, "CoreVeto Permission Switch (Locked ON)")
+                            return InputInterceptionDecision(shouldBlock: true, reason: "CoreVeto Permission Switch")
                         }
                         return InputInterceptionDecision(shouldBlock: false)
                     } else {
@@ -2858,8 +2859,8 @@ public enum ContentKeywordScanner {
             }
 
             if isDeleteKey && hasSelectedCoreGuardRow(in: scopeRoots) {
-                lastTamperControlTrigger = (now, "CoreGuard Permission Removal")
-                return InputInterceptionDecision(shouldBlock: true, reason: "CoreGuard Permission Removal")
+                lastTamperControlTrigger = (now, "CoreVeto Permission Removal")
+                return InputInterceptionDecision(shouldBlock: true, reason: "CoreVeto Permission Removal")
             }
 
             if (isClick || isActivationKey),
@@ -2872,8 +2873,8 @@ public enum ContentKeywordScanner {
                 }
                 if looksLikeRemoveButton {
                     if hasSelectedCoreGuardRow(in: scopeRoots) {
-                        lastTamperControlTrigger = (now, "CoreGuard Permission Removal")
-                        return InputInterceptionDecision(shouldBlock: true, reason: "CoreGuard Permission Removal")
+                        lastTamperControlTrigger = (now, "CoreVeto Permission Removal")
+                        return InputInterceptionDecision(shouldBlock: true, reason: "CoreVeto Permission Removal")
                     } else {
                         lastLegitimatePermissionInteraction = (now, currentHeaderSignature)
                     }

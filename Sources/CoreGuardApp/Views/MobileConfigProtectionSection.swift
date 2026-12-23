@@ -21,8 +21,8 @@ struct MobileConfigProtectionSection: View {
                     PolicyHelpButton(
                         content: PolicyHelpContent(
                             title: "Password-Locked .mobileconfig Profiles",
-                            summary: "macOS Configuration Profiles lock DNS-over-HTTPS and Managed Browser enterprise policies into System Settings with a CoreGuard-generated removal password.",
-                            howToUse: "1) Click 'Install in System Settings...' to open the profile.\n2) Approve installation in System Settings -> Device Management / Profiles with Touch ID or Mac password.\n3) Once installed, System Settings will refuse deletion unless you unlock and copy the password from CoreGuard.",
+                            summary: "macOS Configuration Profiles lock DNS-over-HTTPS and Managed Browser enterprise policies into System Settings with a CoreVeto-generated removal password.",
+                            howToUse: "1) Click 'Install in System Settings...' to open the profile.\n2) Approve installation in System Settings -> Device Management / Profiles with Touch ID or Mac password.\n3) Once installed, System Settings will refuse deletion unless you unlock and copy the password from CoreVeto.",
                             cooldownNote: "You do NOT need Apple Configurator or iPhone/MDM supervision. Unlocking removal passwords requires Critical Cooldown or your Emergency Override Passcode."
                         )
                     )
@@ -90,7 +90,7 @@ struct MobileConfigProtectionSection: View {
                 .font(.headline)
                 Text(
                     viewModel.hasPasscodeConfigured
-                        ? "Enter your emergency override passcode to immediately copy CoreGuard's profile removal password and open System Settings -> Profiles, or request unlock via Critical Cooldown."
+                        ? "Enter your emergency override passcode to immediately copy CoreVeto's profile removal password and open System Settings -> Profiles, or request unlock via Critical Cooldown."
                         : "Unlocking profile removal while shields are active requires waiting out the Critical Cooldown."
                 )
                 .font(.subheadline)
@@ -297,8 +297,8 @@ struct ProfileRemovalPasscodesSheet: View {
 
             Text(
                 viewModel.showUninstallProfileHandoff
-                    ? "Your Mac currently has password-locked CoreGuard profile(s) installed in System Settings. Copy the password(s) below and remove those profiles in System Settings -> Device Management / Profiles before finishing uninstall. (If any profile remains installed, CoreGuard preserves your removal passwords locally, or you can save an Encrypted Recovery Card below.)"
-                    : "Copy and paste the required password into System Settings -> Device Management / Profiles when macOS prompts to remove or replace an installed CoreGuard profile."
+                    ? "Your Mac currently has password-locked CoreVeto profile(s) installed in System Settings. Copy the password(s) below and remove those profiles in System Settings -> Device Management / Profiles before finishing uninstall. (If any profile remains installed, CoreVeto preserves your removal passwords locally, or you can save an Encrypted Recovery Card below.)"
+                    : "Copy and paste the required password into System Settings -> Device Management / Profiles when macOS prompts to remove or replace an installed CoreVeto profile."
             )
             .font(.subheadline)
             .foregroundStyle(.secondary)
@@ -309,7 +309,7 @@ struct ProfileRemovalPasscodesSheet: View {
             if passcodes.dnsRemovalPasscode != nil || passcodes.browserRemovalPasscode != nil {
                 DisclosureGroup("Save Encrypted Recovery Card (Offline / iCloud Backup)", isExpanded: $showRecoveryExportForm) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Seals both removal passwords with a passphrase you choose so you can recover them anytime even if CoreGuard is deleted.")
+                        Text("Seals both removal passwords with a passphrase you choose so you can recover them anytime even if CoreVeto is deleted.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         SecureField("Choose recovery passphrase", text: $recoveryPassphrase)
@@ -358,7 +358,7 @@ struct ProfileRemovalPasscodesSheet: View {
                         viewModel.showUninstallProfileHandoff = false
                         viewModel.revealedProfilePasscodes = nil
                     }
-                    Button(viewModel.isExecutingUninstall ? "Uninstalling..." : "Finish & Uninstall CoreGuard", role: .destructive) {
+                    Button(viewModel.isExecutingUninstall ? "Uninstalling..." : "Finish & Uninstall CoreVeto", role: .destructive) {
                         Task { await viewModel.forceExecuteUninstall() }
                     }
                     .buttonStyle(.borderedProminent)

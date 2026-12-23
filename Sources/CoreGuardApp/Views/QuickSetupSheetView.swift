@@ -30,7 +30,7 @@ struct QuickSetupSheetView: View {
                     .buttonStyle(.bordered)
             }
 
-            Text("Review CoreGuard's 4 recommended setup pillars below. Tighten rules anytime, or customize individual controls later.")
+            Text("Review CoreVeto's 4 recommended setup pillars below. Tighten rules anytime, or customize individual controls later.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 

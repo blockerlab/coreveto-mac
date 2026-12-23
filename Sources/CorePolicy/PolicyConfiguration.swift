@@ -1822,7 +1822,7 @@ public enum CLISelfProtectionLevel: String, Codable, CaseIterable, Identifiable,
     public var summary: String {
         switch self {
         case .balanced:
-            return "Blocks tampering with CoreGuard, DNS/firewall rules, system time, profiles, Screen Time, and protected apps while letting normal Terminal workflows, package managers, and other app installers run cleanly."
+            return "Blocks tampering with CoreVeto, DNS/firewall rules, system time, profiles, Screen Time, and protected apps while letting normal Terminal workflows, package managers, and other app installers run cleanly."
         case .strict:
             return "Also restricts elevated shell escapes, scripting runtimes, and broad file utilities so administrative sessions cannot bypass protection."
         }
@@ -1848,7 +1848,7 @@ public enum TamperProtectionTier: String, Codable, Equatable, Hashable, Sendable
         case .off:
             return "No anti-tamper protections active."
         case .standard:
-            return "Keeps CoreGuard running continuously, blocks clock rollback and tamper tools, and locks config files. Terminal keeps working."
+            return "Keeps CoreVeto running continuously, blocks clock rollback and tamper tools, and locks config files. Terminal keeps working."
         case .strict:
             return "Everything in Standard, plus Strict CLI tamper shield and blocks Terminal, shell apps, and Activity Monitor while shielded."
         }
@@ -1955,7 +1955,7 @@ public struct ShieldProtectionPolicy: Codable, Equatable, Sendable {
         SettingsPresetItem(id: "users & groups", title: "Users & Groups", subtitle: "Locks user account management"),
         SettingsPresetItem(id: "startup disk", title: "Startup Disk", subtitle: "Locks startup disk selection"),
         SettingsPresetItem(id: "sharing", title: "Sharing (Whole Pane)", subtitle: "Blocks opening the Sharing settings pane"),
-        SettingsPresetItem(id: "device management / profiles", title: "Device Management / Profiles", subtitle: "Optional: CoreGuard profiles are already password-protected; toggle this only to block installing new profiles"),
+        SettingsPresetItem(id: "device management / profiles", title: "Device Management / Profiles", subtitle: "Optional: CoreVeto profiles are already password-protected; toggle this only to block installing new profiles"),
         SettingsPresetItem(id: "vpn", title: "VPN & Filters", subtitle: "Blocks modifying system VPN configurations"),
         SettingsPresetItem(id: "login items & extensions", title: "Login Items & Extensions (Whole Pane)", subtitle: "Blocks opening the Login Items pane"),
         SettingsPresetItem(id: "privacy & security", title: "Privacy & Security (Whole Pane)", subtitle: "Blocks opening the Privacy & Security pane"),
@@ -2644,6 +2644,7 @@ public struct PolicyConfiguration: Codable, Equatable, Sendable {
         "coreguard",
         "coreguardapp",
         "coreguardd",
+        "coreveto",
         "launchd",
         "windowserver",
         "loginwindow",

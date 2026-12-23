@@ -45,7 +45,7 @@ struct OnboardingView: View {
                         installChecklistRow(
                             icon: "shippingbox.fill",
                             title: "Background System Protection",
-                            detail: "Installs CoreGuard's privileged background service so rules stay active even if you quit this window."
+                            detail: "Installs CoreVeto's privileged background service so rules stay active even if you quit this window."
                         )
                         installChecklistRow(
                             icon: "lock.shield.fill",
@@ -304,7 +304,7 @@ struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Step 2 of 2: Grant macOS Privacy Permissions")
                     .font(.title.bold())
-                Text("CoreGuard's background service is running. macOS requires a one-time manual toggle in System Settings for disk locking and live Accessibility protection.")
+                Text("CoreVeto's background service is running. macOS requires a one-time manual toggle in System Settings for disk locking and live Accessibility protection.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -321,8 +321,8 @@ struct OnboardingView: View {
                             .font(.subheadline.weight(.semibold))
                         Text(
                             viewModel.daemonHasFullDiskAccess
-                                ? "CoreGuard Background Service can now enforce immutable anti-delete locks on protected applications and folders."
-                                : "CoreGuard Background Service has been pre-registered automatically. Open Full Disk Access and toggle CoreGuard Background Service ON (on macOS Sequoia/Sonoma, also allow it under App Management if prompted)."
+                                ? "CoreVeto Background Service can now enforce immutable anti-delete locks on protected applications and folders."
+                                : "CoreVeto Background Service has been pre-registered automatically. Open Full Disk Access and toggle CoreVeto Background Service ON (on macOS Sequoia/Sonoma, also allow it under App Management if prompted)."
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -360,8 +360,8 @@ struct OnboardingView: View {
                             .font(.subheadline.weight(.semibold))
                         Text(
                             viewModel.accessibilityGranted
-                                ? "CoreGuard can inspect Safari URLs, window titles for keyword matches, and sensitive System Settings tamper attempts."
-                                : "Click below to register CoreGuard in Accessibility and flip the toggle ON. If it is already toggled ON from an older build, select CoreGuard, click − to remove the stale entry, then click + to re-add /Applications/CoreGuardApp.app. (System Settings pane guard is automatically paused during this setup step.)"
+                                ? "CoreVeto can inspect Safari URLs, window titles for keyword matches, and sensitive System Settings tamper attempts."
+                                : "Click below to register CoreVeto in Accessibility and flip the toggle ON. If it is already toggled ON from an older build, select CoreVeto, click − to remove the stale entry, then click + to re-add /Applications/CoreGuardApp.app. (System Settings pane guard is automatically paused during this setup step.)"
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -416,9 +416,9 @@ struct OnboardingView: View {
                 .font(.system(size: 46))
                 .foregroundStyle(.blue)
             VStack(alignment: .leading, spacing: 4) {
-                Text("Protect Your Mac with CoreGuard")
+                Text("Protect Your Mac with CoreVeto")
                     .font(.largeTitle.bold())
-                Text("Zero terminal scripts. Authenticate once with Touch ID or your administrator password to install and start the CoreGuard Background Service.")
+                Text("Zero terminal scripts. Authenticate once with Touch ID or your administrator password to install and start the CoreVeto Background Service.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }

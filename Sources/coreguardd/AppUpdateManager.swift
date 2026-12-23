@@ -118,7 +118,7 @@ public struct AppUpdateManager: Sendable {
                         statusMessage = status.errorMessage
                     } else if status.updateAvailable {
                         state = "UpdateAvailable"
-                        statusMessage = status.latestVersion.map { "Verified CoreGuard v\($0) available." }
+                        statusMessage = status.latestVersion.map { "Verified CoreVeto v\($0) available." }
                     } else {
                         state = "UpToDate"
                         statusMessage = status.latestVersion.map { "Up to date (v\($0))." }
@@ -132,7 +132,7 @@ public struct AppUpdateManager: Sendable {
                 guard !isBusy else { return false }
                 isBusy = true
                 state = "Downloading"
-                statusMessage = "Starting verified CoreGuard update download..."
+                statusMessage = "Starting verified CoreVeto update download..."
                 downloadedBytes = 0
                 totalBytes = nil
                 errorMessage = nil
@@ -146,7 +146,7 @@ public struct AppUpdateManager: Sendable {
                 if !isBusy {
                     isBusy = true
                     state = "Downloading"
-                    statusMessage = "Downloading verified CoreGuard update..."
+                    statusMessage = "Downloading verified CoreVeto update..."
                     downloadedBytes = 0
                     totalBytes = nil
                     errorMessage = nil
@@ -178,7 +178,7 @@ public struct AppUpdateManager: Sendable {
                 updateAvailable = false
                 publishedAtISO8601 = manifest.publishedAtISO8601
                 errorMessage = nil
-                statusMessage = "Verified CoreGuard v\(manifest.version) installed. Relaunch CoreGuard to finish switching the UI."
+                statusMessage = "Verified CoreVeto v\(manifest.version) installed. Relaunch CoreVeto to finish switching the UI."
                 checkedAt = Date()
             }
         }
@@ -411,7 +411,15 @@ public struct AppUpdateManager: Sendable {
                 throw AppUpdateError.downloadFailed(statusCode: sumsStatus, resource: "SHA256SUMS.txt")
             }
             let sumsText = String(decoding: sumsData, as: UTF8.self)
-            guard let expectedZipSHA = Self.parseSHA256(forFileName: "CoreGuard-macOS.zip", in: sumsText) else {
+            let archiveFileName: String
+            let expectedZipSHA: String
+            if let legacySHA = Self.parseSHA256(forFileName: "CoreGuard-macOS.zip", in: sumsText) {
+                archiveFileName = "CoreGuard-macOS.zip"
+                expectedZipSHA = legacySHA
+            } else if let renamedSHA = Self.parseSHA256(forFileName: "CoreVeto-macOS.zip", in: sumsText) {
+                archiveFileName = "CoreVeto-macOS.zip"
+                expectedZipSHA = renamedSHA
+            } else {
                 throw AppUpdateError.missingChecksum("CoreGuard-macOS.zip")
             }
 
@@ -420,8 +428,8 @@ public struct AppUpdateManager: Sendable {
             try fm.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             defer { try? fm.removeItem(at: workDir) }
 
-            let zipURL = downloadRootURL.appendingPathComponent("CoreGuard-macOS.zip")
-            let localZipURL = workDir.appendingPathComponent("CoreGuard-macOS.zip", isDirectory: false)
+            let zipURL = downloadRootURL.appendingPathComponent(archiveFileName)
+            let localZipURL = workDir.appendingPathComponent(archiveFileName, isDirectory: false)
             let progressBox = installProgress
             let maxAttempts = 2
             var lastDownloadError: Error?
@@ -432,8 +440,8 @@ public struct AppUpdateManager: Sendable {
                 progressBox.updateProgress(
                     state: "Downloading",
                     message: attempt == 1
-                        ? "Downloading verified CoreGuard archive..."
-                        : "Retrying CoreGuard archive download (attempt \(attempt)/\(maxAttempts))...",
+                        ? "Downloading verified CoreVeto archive..."
+                        : "Retrying CoreVeto archive download (attempt \(attempt)/\(maxAttempts))...",
                     downloaded: 0,
                     total: nil
                 )
@@ -447,27 +455,27 @@ public struct AppUpdateManager: Sendable {
                     ) { downloaded, total in
                         progressBox.updateProgress(
                             state: "Downloading",
-                            message: "Downloading verified CoreGuard archive...",
+                            message: "Downloading verified CoreVeto archive...",
                             downloaded: downloaded,
                             total: total
                         )
                     }
                     guard (200 ... 299).contains(zipStatus) else {
-                        throw AppUpdateError.downloadFailed(statusCode: zipStatus, resource: "CoreGuard-macOS.zip")
+                        throw AppUpdateError.downloadFailed(statusCode: zipStatus, resource: archiveFileName)
                     }
                     zipDownloaded = true
                     break
                 } catch {
                     lastDownloadError = error
                     if attempt < maxAttempts && Self.isTransientDownloadError(error) {
-                        Self.logger.warning("CoreGuard archive download hit transient error on attempt \(attempt): \(error.localizedDescription, privacy: .public); retrying once")
+                        Self.logger.warning("CoreVeto archive download hit transient error on attempt \(attempt): \(error.localizedDescription, privacy: .public); retrying once")
                         continue
                     }
                     throw error
                 }
             }
             if !zipDownloaded {
-                throw lastDownloadError ?? AppUpdateError.downloadFailed(statusCode: 0, resource: "CoreGuard-macOS.zip")
+                throw lastDownloadError ?? AppUpdateError.downloadFailed(statusCode: 0, resource: archiveFileName)
             }
 
             installProgress.updateProgress(
@@ -491,8 +499,14 @@ public struct AppUpdateManager: Sendable {
                 throw AppUpdateError.extractionFailed(dittoResult.stderr)
             }
 
-            let extractedAppURL = extractedDir.appendingPathComponent("CoreGuardApp.app", isDirectory: true)
-            guard fm.fileExists(atPath: extractedAppURL.path) else {
+            let legacyExtractedAppURL = extractedDir.appendingPathComponent("CoreGuardApp.app", isDirectory: true)
+            let renamedExtractedAppURL = extractedDir.appendingPathComponent("CoreVeto.app", isDirectory: true)
+            let extractedAppURL: URL
+            if fm.fileExists(atPath: legacyExtractedAppURL.path) {
+                extractedAppURL = legacyExtractedAppURL
+            } else if fm.fileExists(atPath: renamedExtractedAppURL.path) {
+                extractedAppURL = renamedExtractedAppURL
+            } else {
                 throw AppUpdateError.missingExtractedArtifact("CoreGuardApp.app")
             }
 
@@ -503,7 +517,7 @@ public struct AppUpdateManager: Sendable {
 
             installProgress.updateProgress(
                 state: "Installing",
-                message: "Installing verified CoreGuard bundle...",
+                message: "Installing verified CoreVeto bundle...",
                 downloaded: nil,
                 total: nil
             )

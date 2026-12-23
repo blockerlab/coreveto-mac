@@ -59,7 +59,7 @@ struct SystemProfilesView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Zero-Lockout Profile Protection")
                                 .font(.subheadline.weight(.semibold))
-                            Text("Installed profiles are sealed with randomly generated removal passwords. CoreGuard never deletes those removal passwords during uninstall if any CoreGuard profile still remains installed in System Settings, and unlocking removal requires either your Emergency Override Passcode or waiting out the Critical-Tier Cooldown.")
+                            Text("Installed profiles are sealed with randomly generated removal passwords. CoreVeto never deletes those removal passwords during uninstall if any CoreVeto profile still remains installed in System Settings, and unlocking removal requires either your Emergency Override Passcode or waiting out the Critical-Tier Cooldown.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -75,7 +75,7 @@ struct SystemProfilesView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("Offline Encrypted Recovery Card")
                                 .font(.subheadline.weight(.semibold))
-                            Text("A portable passphrase-locked backup file holding your macOS profile removal passwords. Save one (to iCloud Drive or USB) after revealing passwords so even if your Mac is reset or CoreGuard is uninstalled while a profile stays in System Settings, you can unlock and remove that profile here.")
+                            Text("A portable passphrase-locked backup file holding your macOS profile removal passwords. Save one (to iCloud Drive or USB) after revealing passwords so even if your Mac is reset or CoreVeto is uninstalled while a profile stays in System Settings, you can unlock and remove that profile here.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

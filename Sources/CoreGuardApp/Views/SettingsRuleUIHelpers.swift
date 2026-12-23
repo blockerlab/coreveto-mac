@@ -42,7 +42,7 @@ struct SettingsAccessibilityStatusStrip: View {
         }
         switch style {
         case .detailed:
-            return "Accessibility permission granted — CoreGuard can enforce switch, option, and sub-pane locks in real time."
+            return "Accessibility permission granted — CoreVeto can enforce switch, option, and sub-pane locks in real time."
         case .compact:
             return "Accessibility active — element capture and instant click protection are ready."
         }

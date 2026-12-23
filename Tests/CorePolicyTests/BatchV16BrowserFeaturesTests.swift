@@ -217,4 +217,10 @@ struct BatchV16BrowserFeaturesTests {
         #expect(!DistractionRemovalPreset.youtubeHomeFeed.supportsZeroExtensionURLBlock)
         #expect(!DistractionRemovalPreset.redditHomeFeed.supportsZeroExtensionURLBlock)
     }
+
+    @Test("CoreVeto display name is protected from blocking in App Blocker")
+    func coreVetoSelfProtection() {
+        #expect(PolicyConfiguration.default.isProtectedFromBlocking("CoreVeto"))
+        #expect(PolicyConfiguration.default.isProtectedFromBlocking("CoreGuard"))
+    }
 }

@@ -495,7 +495,7 @@ struct AuditLogView: View {
 
                 GroupBox("Vulnerability Heatmap (100% Local & Offline)") {
                     if report.totalEpisodes == 0 {
-                        Text("No blocked episodes yet. Once CoreGuard stops distractions or tamper attempts, your weekday × hour heatmap appears here.")
+                        Text("No blocked episodes yet. Once CoreVeto stops distractions or tamper attempts, your weekday × hour heatmap appears here.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 8)

@@ -14,7 +14,7 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(statusColor)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("CoreGuard")
+                    Text("CoreVeto")
                         .font(.headline)
                     Text(connectionDescription)
                         .font(.caption)
@@ -60,7 +60,7 @@ struct MenuBarPopoverView: View {
                     Label("Keyword Blocker Paused", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.orange)
-                    Text("Enable Accessibility for CoreGuard in Privacy & Security. If it is already listed and turning it ON doesn't work, select CoreGuard, click − to remove it, then click + to re-add /Applications/CoreGuardApp.app.")
+                    Text("Enable Accessibility for CoreVeto in Privacy & Security. If it is already listed and turning it ON doesn't work, select CoreVeto, click − to remove it, then click + to re-add /Applications/CoreGuardApp.app.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -81,7 +81,7 @@ struct MenuBarPopoverView: View {
                     Label("Full Disk Access Needed", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.orange)
-                    Text("Enable Full Disk Access for CoreGuard Helper (/Library/PrivilegedHelperTools/coreguardd) to lock protected apps.")
+                    Text("Enable Full Disk Access for CoreVeto Helper (/Library/PrivilegedHelperTools/coreguardd) to lock protected apps.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -177,7 +177,7 @@ struct MenuBarPopoverView: View {
             Button {
                 openDashboard()
             } label: {
-                Label("Open CoreGuard Dashboard", systemImage: "macwindow")
+                Label("Open CoreVeto Dashboard", systemImage: "macwindow")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(.borderedProminent)

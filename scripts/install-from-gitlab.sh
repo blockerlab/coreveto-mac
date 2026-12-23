@@ -10,7 +10,7 @@ if [[ "${1:-}" == "--build-from-source" ]]; then
 fi
 
 echo "============================================================"
-echo " CoreGuard for macOS Installer ($MODE)"
+echo " CoreVeto for macOS Installer ($MODE)"
 echo "============================================================"
 
 if [[ "$MODE" == "source-build" ]]; then
@@ -32,7 +32,7 @@ if [[ "$MODE" == "source-build" ]]; then
   fi
   cp -R "dist/CoreGuardApp.app" "$INSTALL_DEST"
   if [[ -x "/Library/PrivilegedHelperTools/coreguardd" ]]; then
-    echo "Existing CoreGuard daemon detected — syncing background service..."
+    echo "Existing CoreVeto daemon detected — syncing background service..."
     sudo "$INSTALL_DEST/Contents/Helpers/coreguardd" --install --source "$INSTALL_DEST/Contents/Helpers/coreguardd" || true
   fi
 else
@@ -51,7 +51,7 @@ else
   codesign --verify --deep --strict "$WORK_DIR/extracted/CoreGuardApp.app"
 
   if [[ -x "/Library/PrivilegedHelperTools/coreguardd" && -f "$WORK_DIR/extracted/ReleaseSignature.json" ]]; then
-    echo "Existing CoreGuard daemon detected — running Ed25519-verified upgrade (preserves locks & TCC permissions)..."
+    echo "Existing CoreVeto daemon detected — running Ed25519-verified upgrade (preserves locks & TCC permissions)..."
     sudo /Library/PrivilegedHelperTools/coreguardd \
       --upgrade-from-bundle "$WORK_DIR/extracted/CoreGuardApp.app" \
       --signature "$WORK_DIR/extracted/ReleaseSignature.json"
@@ -61,5 +61,5 @@ else
   fi
 fi
 
-echo "Installed CoreGuard to $INSTALL_DEST"
+echo "Installed CoreVeto to $INSTALL_DEST"
 open "$INSTALL_DEST"

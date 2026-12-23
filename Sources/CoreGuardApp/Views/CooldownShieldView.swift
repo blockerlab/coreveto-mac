@@ -71,7 +71,7 @@ struct CooldownShieldView: View {
         .onChange(of: viewModel.hasPasscodeConfigured) { _, configured in
             showPasscodeEditor = !configured
         }
-        .alert("Request CoreGuard Uninstall?", isPresented: $showUninstallConfirmation) {
+        .alert("Request CoreVeto Uninstall?", isPresented: $showUninstallConfirmation) {
             Button("Cancel", role: .cancel) {}
             Button("Queue Uninstall Request", role: .destructive) {
                 Task { await viewModel.submit(.requestUninstall) }
@@ -85,7 +85,7 @@ struct CooldownShieldView: View {
                 Task { await viewModel.submit(.setDemoteAdminWhileLocked(true)) }
             }
         } message: {
-            Text("Your macOS account will be temporarily switched from Admin to Standard while shields are locked. CoreGuard automatically restores Admin after waiting \(CoreGuardFormatters.formatDelay(viewModel.cooldown.effectiveDelay(for: .critical))), entering your Emergency Passcode, or uninstalling CoreGuard.")
+            Text("Your macOS account will be temporarily switched from Admin to Standard while shields are locked. CoreVeto automatically restores Admin after waiting \(CoreGuardFormatters.formatDelay(viewModel.cooldown.effectiveDelay(for: .critical))), entering your Emergency Passcode, or uninstalling CoreVeto.")
         }
     }
 
@@ -394,7 +394,7 @@ struct CooldownShieldView: View {
                     systemImage: "shield.lefthalf.filled.badge.checkmark",
                     help: PolicyHelpContent(
                         title: "Tamper Protection Tier",
-                        summary: "Protects CoreGuard's background service, clock integrity, and config files against bypassing or deletion.",
+                        summary: "Protects CoreVeto's background service, clock integrity, and config files against bypassing or deletion.",
                         howToUse: "Choose Standard for most users (Terminal keeps working), or Strict to block Terminal, shells, and Activity Monitor while shielded.",
                         cooldownNote: "Lowering tamper protections requires Critical Minimum Delay."
                     )
@@ -576,14 +576,14 @@ struct CooldownShieldView: View {
 
             PolicyToggleRow(
                 title: "Background Service Protection (Always-On Enforcement)",
-                subtitle: "Keeps CoreGuard running continuously via LaunchDaemon KeepAlive + LaunchAgent watchdog.",
+                subtitle: "Keeps CoreVeto running continuously via LaunchDaemon KeepAlive + LaunchAgent watchdog.",
                 isOn: Binding(
                     get: { shields.daemonProtectionEnabled },
                     set: { value in Task { await viewModel.submit(.setDaemonProtectionEnabled(value)) } }
                 ),
                 help: PolicyHelpContent(
                     title: "Background Service Protection",
-                    summary: "Keeps CoreGuard's background service alive and automatically restarts it if killed.",
+                    summary: "Keeps CoreVeto's background service alive and automatically restarts it if killed.",
                     howToUse: "Included in Standard and Strict tiers.",
                     cooldownNote: "Critical cooldown to disable."
                 )
@@ -591,14 +591,14 @@ struct CooldownShieldView: View {
 
             PolicyToggleRow(
                 title: "System Time & Administrative Lock",
-                subtitle: "Blocks clock rollback and protects CoreGuard via sudoers + tamper checks.",
+                subtitle: "Blocks clock rollback and protects CoreVeto via sudoers + tamper checks.",
                 isOn: Binding(
                     get: { shields.systemTimeAndAuthProtectionEnabled },
                     set: { value in Task { await viewModel.submit(.setSystemTimeAndAuthProtectionEnabled(value)) } }
                 ),
                 help: PolicyHelpContent(
                     title: "System Time & Auth Lock",
-                    summary: "Detects clock rollback via NTP (OnlineClockVerifier) and protects CoreGuard directories/daemons from CLI tampering.",
+                    summary: "Detects clock rollback via NTP (OnlineClockVerifier) and protects CoreVeto directories/daemons from CLI tampering.",
                     howToUse: "Included in Standard and Strict tiers.",
                     cooldownNote: "Critical cooldown to disable."
                 )
@@ -814,12 +814,12 @@ struct CooldownShieldView: View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
                 PolicySectionHeader(
-                    "Uninstall CoreGuard",
+                    "Uninstall CoreVeto",
                     systemImage: "trash",
                     help: PolicyHelpContent(
-                        title: "Uninstall CoreGuard",
-                        summary: "Safely stops CoreGuard background protection, clears locks, and restores your original system network and browser settings.",
-                        howToUse: "Click 'Request Uninstall', wait out the Critical Cooldown (or override with your Emergency Override Passcode), then confirm within the 30-minute window. If `.mobileconfig` profiles are installed, CoreGuard shows their removal password before completing.",
+                        title: "Uninstall CoreVeto",
+                        summary: "Safely stops CoreVeto background protection, clears locks, and restores your original system network and browser settings.",
+                        howToUse: "Click 'Request Uninstall', wait out the Critical Cooldown (or override with your Emergency Override Passcode), then confirm within the 30-minute window. If `.mobileconfig` profiles are installed, CoreVeto shows their removal password before completing.",
                         cooldownNote: "Always enforces Critical Minimum Delay."
                     )
                 )

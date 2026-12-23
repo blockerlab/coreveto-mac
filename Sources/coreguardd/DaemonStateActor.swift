@@ -207,7 +207,7 @@ public actor DaemonStateActor {
                 {
                     loadedEngine = recoveredEngine
                     loadedEngine.recordEnforcementEvent(
-                        summary: "Recovered CoreGuard state from state.json.bak after primary state.json read failure.",
+                        summary: "Recovered CoreVeto state from state.json.bak after primary state.json read failure.",
                         kind: .tamperDefended,
                         at: Date()
                     )
@@ -229,7 +229,7 @@ public actor DaemonStateActor {
         {
             loadedEngine = recoveredEngine
             loadedEngine.recordEnforcementEvent(
-                summary: "Recovered CoreGuard state from state.json.bak because primary state.json was missing.",
+                summary: "Recovered CoreVeto state from state.json.bak because primary state.json was missing.",
                 kind: .tamperDefended,
                 at: Date()
             )
@@ -421,7 +421,7 @@ public actor DaemonStateActor {
                     timestamp: now,
                     kind: .tamperAttempt,
                     target: "Packet Filter (pfctl)",
-                    reason: "External PF disable detected; CoreGuard restored DNS/firewall anchor"
+                    reason: "External PF disable detected; CoreVeto restored DNS/firewall anchor"
                 )
             )
             try? persistCurrentState()
@@ -558,7 +558,7 @@ public actor DaemonStateActor {
         }
 
         engine.recordEnforcementEvent(
-            summary: "Restarted CoreGuard GUI AX scanner agent for user '\(consoleUser.username)' after missed heartbeat",
+            summary: "Restarted CoreVeto GUI AX scanner agent for user '\(consoleUser.username)' after missed heartbeat",
             at: now
         )
         if lastKnownFrozenScreenActive {
@@ -1196,7 +1196,7 @@ public actor DaemonStateActor {
                         timestamp: now,
                         kind: .tamperAttempt,
                         target: "Accessibility",
-                        reason: "macOS Accessibility permission for CoreGuard was revoked while shields were active"
+                        reason: "macOS Accessibility permission for CoreVeto was revoked while shields were active"
                     )
                 )
                 try? persistCurrentState()
@@ -1236,7 +1236,7 @@ public actor DaemonStateActor {
                         for: engine.configuration.dns.provider,
                         removalPasscode: removalPasscode
                     )
-                    note = "macOS will prompt for your Mac login/Touch ID to install, and will lock removal behind CoreGuard's random removal password."
+                    note = "macOS will prompt for your Mac login/Touch ID to install, and will lock removal behind CoreVeto's random removal password."
                 case .browsers:
                     let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
                     data = try mobileConfigGenerator.generateBrowserProfileData(
@@ -1244,7 +1244,7 @@ public actor DaemonStateActor {
                         remoteBundle: remoteBundle,
                         removalPasscode: removalPasscode
                     )
-                    note = "Enforces Chrome, Edge, and Brave managed policies via macOS Configuration Profiles locked with a CoreGuard removal password."
+                    note = "Enforces Chrome, Edge, and Brave managed policies via macOS Configuration Profiles locked with a CoreVeto removal password."
                 }
                 let payload = MobileConfigExportPayload(
                     kind: kind,
@@ -1392,7 +1392,7 @@ public actor DaemonStateActor {
             try? fileFlags.setSystemImmutable(false, at: stateBackupFileURL)
             if hasRemainingProfiles {
                 engine.recordEnforcementEvent(
-                    summary: "Preserved profile lockbox during uninstall because installed CoreGuard configuration profiles remain on disk.",
+                    summary: "Preserved profile lockbox during uninstall because installed CoreVeto configuration profiles remain on disk.",
                     at: now
                 )
             } else {
@@ -1416,7 +1416,7 @@ public actor DaemonStateActor {
                     await uninstallHandler()
                 }
             }
-            return .actionApplied(message: "Uninstall authorized; removing CoreGuard protection and daemon.", snapshot: snapshot)
+            return .actionApplied(message: "Uninstall authorized; removing CoreVeto protection and daemon.", snapshot: snapshot)
         }
     }
 
@@ -1688,7 +1688,7 @@ public actor DaemonStateActor {
     private func recordVerifiedUpdateInstalled(version: String) {
         let now = checkClockTamperAndPrune()
         engine.recordEnforcementEvent(
-            summary: "Installed verified CoreGuard update v\(version) cleanly (TCC permissions preserved).",
+            summary: "Installed verified CoreVeto update v\(version) cleanly (TCC permissions preserved).",
             at: now
         )
         try? persistCurrentState()
@@ -1783,7 +1783,7 @@ public actor DaemonStateActor {
             guard matchesTeam || matchesLeaf else {
                 return (
                     false,
-                    "Refused automatic upgrade while CoreGuard shields are locked: incoming CoreGuardApp (\(targetVerStr)) signing identity does not match installed daemon."
+                    "Refused automatic upgrade while CoreVeto shields are locked: incoming CoreGuardApp (\(targetVerStr)) signing identity does not match installed daemon."
                 )
             }
         }

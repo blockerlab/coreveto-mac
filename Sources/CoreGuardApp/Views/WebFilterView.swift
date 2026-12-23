@@ -358,7 +358,7 @@ struct WebFilterView: View {
                         help: PolicyHelpContent(
                             title: "Blocked Keywords",
                             summary: "Blocks URLs and optionally on-screen window text containing specific words or phrases.",
-                            howToUse: "Pick where CoreGuard should scan, then add comma-separated keywords below.",
+                            howToUse: "Pick where CoreVeto should scan, then add comma-separated keywords below.",
                             cooldownNote: "Lowering scan scope or removing keywords requires Standard cooldown."
                         )
                     )

@@ -49,7 +49,7 @@ struct UnifiedDNSView: View {
         var summary: String {
             switch self {
             case .off:
-                return "Uses your Mac's normal network DNS without CoreGuard filtering or firewall locks."
+                return "Uses your Mac's normal network DNS without CoreVeto filtering or firewall locks."
             case .cleanBrowsingFamily:
                 return "Blocks adult sites, mixed adult platforms, proxies, and enforces SafeSearch."
             case .cloudflareFamily:
@@ -478,7 +478,7 @@ struct UnifiedDNSView: View {
                         )
                         enforcementDetailRow(
                             title: "Encrypted DoH bypass block",
-                            detail: "pf firewall blocks TCP/UDP port 443 to known unfiltered DoH resolver IPs (<coreguard_doh_bypass_ips>) and scopes active provider DoH to CoreGuard."
+                            detail: "pf firewall blocks TCP/UDP port 443 to known unfiltered DoH resolver IPs (<coreguard_doh_bypass_ips>) and scopes active provider DoH to CoreVeto."
                         )
                         enforcementDetailRow(
                             title: "QUIC / HTTP3 & ECH block",
@@ -486,7 +486,7 @@ struct UnifiedDNSView: View {
                         )
                         enforcementDetailRow(
                             title: "Managed browser DNS lock",
-                            detail: "Sets Chromium BuiltInDnsClientEnabled=false and routes browsers through CoreGuard's local filtering proxy."
+                            detail: "Sets Chromium BuiltInDnsClientEnabled=false and routes browsers through CoreVeto's local filtering proxy."
                         )
                     }
                 } label: {
@@ -564,7 +564,7 @@ struct UnifiedDNSView: View {
             TextField("Resolver IP addresses (comma-separated)", text: $customAddresses)
                 .textFieldStyle(.roundedBorder)
             HStack {
-                Text("At least one IPv4/IPv6 resolver address is required so CoreGuard can connect without bypassing the firewall.")
+                Text("At least one IPv4/IPv6 resolver address is required so CoreVeto can connect without bypassing the firewall.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -686,7 +686,7 @@ struct UnifiedDNSView: View {
                 ),
                 help: PolicyHelpContent(
                     title: "Block Third-Party VPN & Proxy Apps",
-                    summary: "Prevents VPN apps and proxy tunnels from routing around CoreGuard's DNS and domain filters.",
+                    summary: "Prevents VPN apps and proxy tunnels from routing around CoreVeto's DNS and domain filters.",
                     howToUse: "Recommended whenever DNS Filtering is ON.",
                     cooldownNote: "Terminates VPN/proxy apps, blocks pf ports 500/1194/1701/1723/4500/51820, and sets ProxyMode=direct in managed browsers. Disabling requires a Critical cooldown."
                 )
@@ -844,7 +844,7 @@ struct UnifiedDNSView: View {
 
                         PolicyToggleRow(
                             title: "Force Direct Browser DoH",
-                            subtitle: "Off by default so browsers use CoreGuard's local 127.0.0.1:53 proxy (needed for custom blocks & YouTube Split-DNS).",
+                            subtitle: "Off by default so browsers use CoreVeto's local 127.0.0.1:53 proxy (needed for custom blocks & YouTube Split-DNS).",
                             isOn: Binding(
                                 get: { viewModel.configuration.browserHardening.forceBrowserDoH },
                                 set: { value in
@@ -853,8 +853,8 @@ struct UnifiedDNSView: View {
                             ),
                             help: PolicyHelpContent(
                                 title: "Force Direct Browser DoH",
-                                summary: "When OFF (default), managed browsers set DnsOverHttpsMode=off and send DNS through CoreGuard's local DoH proxy so custom blocked domains, SafeSearch rewrites, and YouTube Split-DNS work.",
-                                howToUse: "Only turn ON if you intentionally want browsers to speak DoH directly to your DNS provider instead of CoreGuard's local proxy.",
+                                summary: "When OFF (default), managed browsers set DnsOverHttpsMode=off and send DNS through CoreVeto's local DoH proxy so custom blocked domains, SafeSearch rewrites, and YouTube Split-DNS work.",
+                                howToUse: "Only turn ON if you intentionally want browsers to speak DoH directly to your DNS provider instead of CoreVeto's local proxy.",
                                 cooldownNote: "Disabling after enabling requires a Critical cooldown."
                             )
                         )

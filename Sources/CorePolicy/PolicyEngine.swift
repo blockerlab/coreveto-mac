@@ -2070,7 +2070,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             if !configuration.browserHardening.companionExtensionID.isEmpty && configuration.hasActiveRestrictions {
                 return .loosening(tier: .standard, mutation: .setCompanionExtensionID(trimmed))
             }
-            return .immediate(summary: trimmed.isEmpty ? "Cleared Companion Extension ID" : "Configured CoreGuard Companion Extension ID") {
+            return .immediate(summary: trimmed.isEmpty ? "Cleared Companion Extension ID" : "Configured CoreVeto Extension ID") {
                 $0.configuration.browserHardening.companionExtensionID = trimmed
                 if !trimmed.isEmpty {
                     $0.configuration.browserHardening.managedBrowsersEnabled = true

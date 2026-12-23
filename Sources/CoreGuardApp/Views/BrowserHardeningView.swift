@@ -285,7 +285,7 @@ struct BrowserHardeningView: View {
                     ),
                     help: PolicyHelpContent(
                         title: "Block Unmanaged Browsers",
-                        summary: "Prevents bypassing CoreGuard's SafeSearch, blocklists, or extension rules by opening an unsupported or newly downloaded browser.",
+                        summary: "Prevents bypassing CoreVeto's SafeSearch, blocklists, or extension rules by opening an unsupported or newly downloaded browser.",
                         howToUse: "Recommended ON. Pair with Single-Browser Mode for maximum simplicity.",
                         cooldownNote: "Disabling requires a Critical cooldown."
                     )
@@ -455,7 +455,7 @@ struct BrowserHardeningView: View {
                     ),
                     help: PolicyHelpContent(
                         title: "Lock Browser Proxy Mode to Direct",
-                        summary: "Sets Chromium ProxyMode=direct and Firefox Proxy.Mode=none (locked) so VPN/proxy extensions and PAC scripts cannot tunnel traffic around CoreGuard.",
+                        summary: "Sets Chromium ProxyMode=direct and Firefox Proxy.Mode=none (locked) so VPN/proxy extensions and PAC scripts cannot tunnel traffic around CoreVeto.",
                         howToUse: "Recommended ON unless you specifically need a custom corporate HTTP proxy.",
                         cooldownNote: "Critical cooldown to disable."
                     )
@@ -516,7 +516,7 @@ struct BrowserHardeningView: View {
                         ),
                         help: PolicyHelpContent(
                             title: "Block iCloud Private Relay",
-                            summary: "Sinkholes Apple Private Relay canary domains so Safari cannot tunnel DNS/traffic past CoreGuard.",
+                            summary: "Sinkholes Apple Private Relay canary domains so Safari cannot tunnel DNS/traffic past CoreVeto.",
                             howToUse: "Recommended ON while Safari is allowed.",
                             cooldownNote: "Critical cooldown to disable."
                         )
@@ -666,7 +666,7 @@ struct BrowserHardeningView: View {
                     help: PolicyHelpContent(
                         title: "1-Click Distraction-Removal Presets",
                         summary: "Hide algorithmic feeds, Shorts, Reels, and sidebars while keeping Search and DMs usable.",
-                        howToUse: "URL-path presets (/shorts, /reels, /explore, /watch) block immediately with zero extensions. DOM hiding requires the CoreGuard Companion extension.",
+                        howToUse: "URL-path presets (/shorts, /reels, /explore, /watch) block immediately with zero extensions. DOM hiding requires the CoreVeto extension.",
                         cooldownNote: "Standard cooldown to disable."
                     )
                 )
@@ -733,7 +733,7 @@ struct BrowserHardeningView: View {
                     help: PolicyHelpContent(
                         title: "Per-Site Media & Element Rules",
                         summary: "Block images, video, or audio globally or per site, carve out allow exceptions, hide CSS elements, and choose how blocked pages appear.",
-                        howToUse: "Pushed via 3rdparty managed policy to the Apache-2.0 CoreGuard Companion MV3 extension. Allowed domains in DNS & Firewall automatically act as media exceptions.",
+                        howToUse: "Pushed via 3rdparty managed policy to the Apache-2.0 CoreVeto MV3 extension. Allowed domains in DNS & Firewall automatically act as media exceptions.",
                         cooldownNote: "Loosening or removing blocking rules follows cooldown."
                     )
                 )
@@ -1197,14 +1197,14 @@ struct BrowserHardeningView: View {
 
             PolicyToggleRow(
                 title: "Force Direct Browser DoH",
-                subtitle: "Off by default so browsers use CoreGuard's local DNS proxy (required for YouTube Split-DNS).",
+                subtitle: "Off by default so browsers use CoreVeto's local DNS proxy (required for YouTube Split-DNS).",
                 isOn: Binding(
                     get: { bh.forceBrowserDoH },
                     set: { value in Task { await viewModel.submit(.setForceBrowserDoH(value)) } }
                 ),
                 help: PolicyHelpContent(
                     title: "Force Direct Browser DoH",
-                    summary: "Configures DnsOverHttpsMode=secure directly inside browsers instead of routing through CoreGuard's local 127.0.0.1:53 proxy.",
+                    summary: "Configures DnsOverHttpsMode=secure directly inside browsers instead of routing through CoreVeto's local 127.0.0.1:53 proxy.",
                     howToUse: "Keep OFF unless diagnosing browser-level DoH.",
                     cooldownNote: "Critical cooldown to disable."
                 )

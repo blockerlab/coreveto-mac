@@ -218,7 +218,7 @@ struct DashboardView: View {
                         .font(.title3.bold())
                     statusCapsule("Sandbox Mode", color: .blue)
                 }
-                Text("Preview rules safely. Connect to the CoreGuard background service to enforce protection.")
+                Text("Preview rules safely. Connect to the CoreVeto background service to enforce protection.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -424,7 +424,7 @@ struct DashboardView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(viewModel.isCheckingForUpdates || viewModel.isInstallingAppUpdate)
-                .help("Check for CoreGuard updates")
+                .help("Check for CoreVeto updates")
             }
         }
     }
@@ -521,7 +521,7 @@ struct DashboardView: View {
                     .font(.subheadline.weight(.semibold))
                 Text(
                     viewModel.bootCircuitBreakerReason
-                        ?? "CoreGuard detected repeated restarts and temporarily moved New-App Guard / heuristic browser checks to audit-only. Core DNS, firewall, and tamper shields remain active."
+                        ?? "CoreVeto detected repeated restarts and temporarily moved New-App Guard / heuristic browser checks to audit-only. Core DNS, firewall, and tamper shields remain active."
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -543,7 +543,7 @@ struct DashboardView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "hand.raised.square.fill")
                         .foregroundStyle(.orange)
-                    Text("Full Disk Access is off for CoreGuard Background Service.")
+                    Text("Full Disk Access is off for CoreVeto Background Service.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -564,7 +564,7 @@ struct DashboardView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "figure.walk.circle.fill")
                         .foregroundStyle(.orange)
-                    Text("Accessibility is off for CoreGuard (needed for Safari URL guard, keyword scanning, and Settings locks).")
+                    Text("Accessibility is off for CoreVeto (needed for Safari URL guard, keyword scanning, and Settings locks).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -645,15 +645,15 @@ struct DashboardView: View {
                 .foregroundStyle(viewModel.pendingAppRelaunchVersion != nil ? .green : .blue)
             VStack(alignment: .leading, spacing: 2) {
                 if let newVer = viewModel.pendingAppRelaunchVersion {
-                    Text("CoreGuard v\(newVer) Installed")
+                    Text("CoreVeto v\(newVer) Installed")
                         .font(.subheadline.weight(.semibold))
-                    Text("Relaunch CoreGuard to load the updated app. Active shields stay enforced continuously.")
+                    Text("Relaunch CoreVeto to load the updated app. Active shields stay enforced continuously.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else if viewModel.appUpdateStatus?.updateAvailable == true,
                           let latest = viewModel.appUpdateStatus?.latestVersion
                 {
-                    Text("Update Available: CoreGuard v\(latest)")
+                    Text("Update Available: CoreVeto v\(latest)")
                         .font(.subheadline.weight(.semibold))
                     Text("Signature-verified with Ed25519 + SHA-256 while keeping all shields locked.")
                         .font(.caption)
@@ -670,7 +670,7 @@ struct DashboardView: View {
             }
             Spacer()
             if let newVer = viewModel.pendingAppRelaunchVersion {
-                Button("Relaunch CoreGuard v\(newVer)") {
+                Button("Relaunch CoreVeto v\(newVer)") {
                     viewModel.relaunchInstalledApp()
                 }
                 .buttonStyle(.borderedProminent)
@@ -858,7 +858,7 @@ struct DashboardView: View {
                     HStack(spacing: 10) {
                         Image(systemName: "checkmark.circle")
                             .foregroundStyle(.secondary)
-                        Text("No recent blocks or policy events — CoreGuard is guarding quietly in the background.")
+                        Text("No recent blocks or policy events — CoreVeto is guarding quietly in the background.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }

@@ -23,6 +23,7 @@ struct MobileConfigGeneratorTests {
 
         #expect(plist["PayloadType"] as? String == "Configuration")
         #expect(plist["PayloadIdentifier"] as? String == "com.blockerlab.coreguard.dns")
+        #expect(plist["PayloadOrganization"] as? String == "CoreVeto")
         #expect(plist["PayloadUUID"] as? String == profileUUID.uuidString)
         #expect(plist["PayloadRemovalDisallowed"] as? Bool == true)
         #expect(plist["HasRemovalPasscode"] == nil)

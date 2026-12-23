@@ -625,7 +625,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
         case let .setExtensionTamperWatchdogEnabled(enabled):
             return enabled ? "Enable browser extension tamper watchdog" : "Disable browser extension tamper watchdog"
         case let .setCompanionExtensionID(extID):
-            return extID.isEmpty ? "Clear CoreGuard Companion Extension ID" : "Set CoreGuard Companion Extension ID"
+            return extID.isEmpty ? "Clear CoreVeto Extension ID Override" : "Set CoreVeto Extension ID Override"
         case let .setFocusModeEnabled(enabled):
             return enabled ? "Enable Focus Mode" : "Disable Focus Mode"
         case let .removeAlwaysBlockedApps(apps):
@@ -710,7 +710,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
         case .authorizeProfileRemoval:
             return "Unlock .mobileconfig removal passwords (15m window)"
         case .authorizeUninstall:
-            return "Authorize CoreGuard uninstall"
+            return "Authorize CoreVeto uninstall"
         }
     }
 

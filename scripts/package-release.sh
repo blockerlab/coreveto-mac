@@ -121,7 +121,7 @@ if [[ -f "$SIG_PATH" ]]; then
   cp "$SIG_PATH" "$STAGE_DMG/ReleaseSignature.json"
 fi
 cat > "$STAGE_DMG/HOW TO INSTALL.txt" << 'TXT'
-CoreGuard for macOS — Zero-Gatekeeper Install Options
+CoreVeto for macOS — Zero-Gatekeeper Install Options
 ======================================================
 
 Option 1 (Recommended — No Gatekeeper Warning & Preserves Future Upgrades):
@@ -136,11 +136,11 @@ Option 2 (From this DMG):
 
   xattr -dr com.apple.quarantine /Applications/CoreGuardApp.app
 
-3. Open CoreGuard from Applications. Future updates can be installed with 1 click
-   from CoreGuard -> Check for Updates without touching Terminal or re-granting
+3. Open CoreVeto from Applications. Future updates can be installed with 1 click
+   from CoreVeto -> Check for Updates without touching Terminal or re-granting
    macOS Privacy permissions.
 TXT
-hdiutil create -volname "CoreGuard" -srcfolder "$STAGE_DMG" -ov -format UDZO "$DMG_PATH" >/dev/null
+hdiutil create -volname "CoreVeto" -srcfolder "$STAGE_DMG" -ov -format UDZO "$DMG_PATH" >/dev/null
 
 if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
   echo "7. Submitting DMG for Apple Notarization (keychain profile: $APPLE_NOTARY_PROFILE)..."

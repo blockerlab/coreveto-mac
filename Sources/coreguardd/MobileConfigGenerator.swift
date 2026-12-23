@@ -63,9 +63,9 @@ public struct MobileConfigGenerator: Sendable {
             "PayloadVersion": 1,
             "PayloadIdentifier": Self.rootIdentifier,
             "PayloadUUID": profileUUID.uuidString,
-            "PayloadDisplayName": "CoreGuard Filtering DNS (\(provider.displayName))",
+            "PayloadDisplayName": "CoreVeto Filtering DNS (\(provider.displayName))",
             "PayloadDescription": "Enforces \(provider.displayName) DNS-over-HTTPS (DoH) on macOS.",
-            "PayloadOrganization": "CoreGuard",
+            "PayloadOrganization": "CoreVeto",
             "PayloadScope": "System",
             "PayloadRemovalDisallowed": disallowRemoval,
             "PayloadContent": payloads,
@@ -113,7 +113,7 @@ public struct MobileConfigGenerator: Sendable {
             "PayloadVersion": 1,
             "PayloadIdentifier": Self.browserMCXIdentifier,
             "PayloadUUID": mcxUUID.uuidString,
-            "PayloadDisplayName": "CoreGuard Browser Policies",
+            "PayloadDisplayName": "CoreVeto Browser Policies",
             "PayloadEnabled": true,
             "PayloadContent": managedDomains,
         ]
@@ -131,9 +131,9 @@ public struct MobileConfigGenerator: Sendable {
             "PayloadVersion": 1,
             "PayloadIdentifier": Self.browserRootIdentifier,
             "PayloadUUID": profileUUID.uuidString,
-            "PayloadDisplayName": "CoreGuard Managed Browser Policies",
+            "PayloadDisplayName": "CoreVeto Managed Browser Policies",
             "PayloadDescription": "Locks browser structural protections (SafeSearch, DoH, Incognito, DevTools, Guest mode) across Chrome, Edge, and Brave while live blocklists update via Managed Preferences.",
-            "PayloadOrganization": "CoreGuard",
+            "PayloadOrganization": "CoreVeto",
             "PayloadScope": "System",
             "PayloadRemovalDisallowed": disallowRemoval,
             "PayloadContent": payloads,
@@ -165,12 +165,12 @@ public struct MobileConfigGenerator: Sendable {
             [
                 "RuleType": "BundleIdentifierPrefix",
                 "RuleValue": "com.blockerlab.coreguard",
-                "Comment": "Keep CoreGuard background protection enabled in Login Items & Extensions",
+                "Comment": "Keep CoreVeto background protection enabled in Login Items & Extensions",
             ],
             [
                 "RuleType": "LabelPrefix",
                 "RuleValue": "com.blockerlab.coreguard",
-                "Comment": "Keep CoreGuard LaunchDaemon and LaunchAgent locked enabled",
+                "Comment": "Keep CoreVeto LaunchDaemon and LaunchAgent locked enabled",
             ],
         ]
 
@@ -179,7 +179,7 @@ public struct MobileConfigGenerator: Sendable {
             "PayloadVersion": 1,
             "PayloadIdentifier": Self.serviceManagementPayloadIdentifier,
             "PayloadUUID": serviceManagementUUID.uuidString,
-            "PayloadDisplayName": "CoreGuard Managed Login Items Lock",
+            "PayloadDisplayName": "CoreVeto Managed Login Items Lock",
             "Rules": rules,
         ]
 
@@ -196,9 +196,9 @@ public struct MobileConfigGenerator: Sendable {
             "PayloadVersion": 1,
             "PayloadIdentifier": Self.serviceManagementRootIdentifier,
             "PayloadUUID": profileUUID.uuidString,
-            "PayloadDisplayName": "CoreGuard Service Management Lock (MDM)",
-            "PayloadDescription": "Locks CoreGuard LaunchDaemon and LaunchAgent toggles in System Settings (requires MDM enrollment).",
-            "PayloadOrganization": "CoreGuard",
+            "PayloadDisplayName": "CoreVeto Service Management Lock (MDM)",
+            "PayloadDescription": "Locks CoreVeto LaunchDaemon and LaunchAgent toggles in System Settings (requires MDM enrollment).",
+            "PayloadOrganization": "CoreVeto",
             "PayloadScope": "System",
             "PayloadRemovalDisallowed": disallowRemoval,
             "PayloadContent": payloads,
@@ -345,7 +345,7 @@ public struct MobileConfigGenerator: Sendable {
             "PayloadIdentifier": "\(rootIdentifier).removal",
             "PayloadUUID": payloadUUID.uuidString,
             "PayloadDisplayName": "Profile Removal Lock",
-            "PayloadDescription": "Requires a CoreGuard removal password to remove this profile.",
+            "PayloadDescription": "Requires a CoreVeto removal password to remove this profile.",
             "RemovalPassword": cleaned,
         ])
         return true

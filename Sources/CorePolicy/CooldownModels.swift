@@ -168,7 +168,7 @@ public enum PolicyError: Error, Equatable, Sendable, LocalizedError {
         case let .invalidRemoteFeedURL(reason):
             return reason
         case let .protectedTargetCannotBeBlocked(target):
-            return "'\(target)' is protected by CoreGuard or macOS (App Protector / core system service) and cannot be added to app blocklists."
+            return "'\(target)' is protected by CoreVeto or macOS (App Protector / core system service) and cannot be added to app blocklists."
         case let .unsafeProtectedFolderPath(path):
             return "'\(path)' cannot be locked directly because protecting system roots or an entire user home directory would break macOS. Choose a specific subfolder or .app bundle instead."
         case let .inboxEntryNotFound(groupKey):
