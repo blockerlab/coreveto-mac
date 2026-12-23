@@ -1,0 +1,29 @@
+# Privacy Policy — CoreGuard Companion
+
+**Effective date:** December 23, 2026  
+**Publisher:** BlockerLab (`https://gitlab.com/blockerlab/coreguard-mac`)  
+**License:** Apache License 2.0
+
+## Summary
+
+**CoreGuard Companion collects, transmits, sells, or shares zero user data.** Everything runs 100% locally inside your browser.
+
+## Data Processing
+
+- **Managed Policy Storage (`storage.managed`):** Reads distraction-removal presets, per-site media blocking rules, CSS blot selectors, block page style, and Flee keyword rules pushed locally by your device's CoreGuard app or administrator via browser enterprise policy (`3rdparty`).
+- **Local Verdicts Log (`storage.session`):** Stores up to the 100 most recent local rule-match events in browser session memory so you can inspect them in the popup's **Verdicts** tab and clear them at any time. Session verdicts are never uploaded and are wiped when the browser closes.
+- **No Network Calls:** CoreGuard Companion makes **zero** outbound HTTP/HTTPS/WebSocket requests, uses no analytics or crash-reporting SDKs, and loads no remote code.
+- **No Tracking or Advertising:** We do not collect browsing history, personally identifiable information, cookies, location, keystrokes, or telemetry of any kind.
+
+## Permissions Used
+
+- `declarativeNetRequest`: Compiles local redirect and media-blocking rules for configured sites.
+- `storage`: Reads local enterprise managed policy (`managed`) and stores ephemeral verdicts (`session`).
+- `tabs`: Filters the Verdicts tab to the active tab and redirects tabs matching local Flee keyword rules.
+- `alarms`: Schedules local re-synchronization when a temporary media rule expires.
+- `<all_urls>`: Applies configured per-site media blocking, CSS blotting, and distraction-removal presets across user-selected sites.
+
+## Contact & Source Code
+
+CoreGuard Companion is open source under Apache 2.0:  
+https://gitlab.com/blockerlab/coreguard-mac

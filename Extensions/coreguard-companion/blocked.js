@@ -7,6 +7,28 @@
   const reason = params.get("reason") || "CoreGuard policy rule";
   const targetURL = params.get("url") || "";
 
+  // Record DNR-triggered redirects in the local Verdicts ring buffer without
+  // needing the unpacked-only `declarativeNetRequestFeedback` permission.
+  // Skip Flee redirects because `background.js` logs those before redirecting.
+  if (
+    !reason.startsWith("Flee keyword:") &&
+    typeof chrome !== "undefined" &&
+    chrome.runtime &&
+    chrome.runtime.sendMessage
+  ) {
+    try {
+      chrome.runtime.sendMessage({
+        type: "cg_record_verdict",
+        action: "redirect",
+        reason: reason,
+        url: targetURL,
+        resourceType: "main_frame",
+      });
+    } catch (_err) {
+      // Ignore if background worker is unavailable.
+    }
+  }
+
   if (style === "blank") {
     document.title = "";
     document.body.className = "blank";

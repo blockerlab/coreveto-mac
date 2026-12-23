@@ -3,9 +3,15 @@
   "name": "CoreGuard Companion",
   "version": "1.6.0",
   "description": "Local-only CoreGuard companion for distraction removal, per-site media blocking, CSS blotting, Flee keyword redirects, and live verdicts.",
+  "homepage_url": "https://gitlab.com/blockerlab/coreguard-mac",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": [
     "declarativeNetRequest",
-    "declarativeNetRequestFeedback",
     "storage",
     "tabs",
     "alarms"
@@ -29,7 +35,13 @@
   ],
   "action": {
     "default_title": "CoreGuard Companion",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   },
   "web_accessible_resources": [
     {
@@ -40,6 +52,12 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "coreguard-companion@blockerlab.org",
+      "strict_min_version": "121.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    },
+    "gecko_android": {
       "strict_min_version": "121.0"
     }
   }
