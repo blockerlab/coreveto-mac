@@ -184,6 +184,8 @@ public struct DNSFilterEngine: Sendable {
     public init(
         configuration: PolicyConfiguration,
         remoteBundle: RemoteBlocklistBundle = .empty,
+        dynamicDoHBypassDomains: Set<String> = [],
+        extraBlockedDomains: Set<String> = [],
         captivePortalGraceActive: Bool = false,
         scheduleActiveBlackout: Bool = false
     ) {
@@ -238,7 +240,44 @@ public struct DNSFilterEngine: Sendable {
                 blocked.insert(norm)
             }
         }
+        for raw in extraBlockedDomains {
+            let norm = Self.normalizeHost(raw)
+            if !norm.isEmpty && norm != "*" && !allowed.contains(norm) && !spared.contains(norm) {
+                blocked.insert(norm)
+            }
+        }
         if configuration.dns.enforcementEnabled {
+            let antiBypassActive = configuration.dns.blockQUICAndDoHBypassIPs || configuration.dns.firewallMode != .standard
+            let youtubeOverrideHost: String? = {
+                guard configuration.browserHardening.youtubeMode == .unrestricted,
+                      let override = SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: configuration.dns.provider),
+                      let host = URL(string: override.url)?.host.map(Self.normalizeHost),
+                      !host.isEmpty
+                else { return nil }
+                return host
+            }()
+            let emptyCustomDoHHost: String? = {
+                if case let .customDoH(_, serverURL, serverAddresses) = configuration.dns.provider,
+                   serverAddresses.isEmpty,
+                   let host = URL(string: serverURL)?.host.map(Self.normalizeHost),
+                   !host.isEmpty
+                {
+                    return host
+                }
+                return nil
+            }()
+
+            if antiBypassActive && !dynamicDoHBypassDomains.isEmpty {
+                for raw in dynamicDoHBypassDomains {
+                    let norm = Self.normalizeHost(raw)
+                    guard !norm.isEmpty, norm != "*" else { continue }
+                    if allowed.contains(norm) || spared.contains(norm) { continue }
+                    if let emptyCustomDoHHost, norm == emptyCustomDoHHost { continue }
+                    if let youtubeOverrideHost, norm == youtubeOverrideHost { continue }
+                    blocked.insert(norm)
+                }
+            }
+
             for canary in Self.canaryAndSharedDohHosts {
                 if !allowed.contains(canary) && !spared.contains(canary) {
                     blocked.insert(canary)

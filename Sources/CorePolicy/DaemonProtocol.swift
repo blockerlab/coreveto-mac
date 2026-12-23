@@ -50,6 +50,9 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
     public let appInbox: [BlockedOrQuarantinedAppEntry]
     public let bootCircuitBreakerTripped: Bool
     public let bootCircuitBreakerReason: String?
+    public let blockSetStatuses: [UUID: BlockSetRuntimeStatus]
+    public let exhaustedRollingBlockedDomains: Set<String>
+    public let frozenScreen: FrozenScreenSnapshot
 
     public init(
         daemonVersion: String,
@@ -68,7 +71,10 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         nativeSystemSettingsStatus: [String: NativeSystemSettingStatus] = [:],
         appInbox: [BlockedOrQuarantinedAppEntry]? = nil,
         bootCircuitBreakerTripped: Bool? = nil,
-        bootCircuitBreakerReason: String? = nil
+        bootCircuitBreakerReason: String? = nil,
+        blockSetStatuses: [UUID: BlockSetRuntimeStatus]? = nil,
+        exhaustedRollingBlockedDomains: Set<String>? = nil,
+        frozenScreen: FrozenScreenSnapshot = .inactive
     ) {
         self.daemonVersion = daemonVersion
         self.pid = pid
@@ -95,6 +101,9 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.appInbox = appInbox ?? engine.appInbox
         self.bootCircuitBreakerTripped = bootCircuitBreakerTripped ?? engine.bootCircuitBreaker.isTripped
         self.bootCircuitBreakerReason = bootCircuitBreakerReason ?? engine.bootCircuitBreaker.tripReason
+        self.blockSetStatuses = blockSetStatuses ?? engine.computeBlockSetStatuses(at: serverTimestamp)
+        self.exhaustedRollingBlockedDomains = exhaustedRollingBlockedDomains ?? engine.exhaustedRollingBlockSetDomains(at: serverTimestamp)
+        self.frozenScreen = frozenScreen
     }
 
     public init(from decoder: Decoder) throws {
@@ -124,6 +133,44 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.appInbox = try container.decodeIfPresent([BlockedOrQuarantinedAppEntry].self, forKey: .appInbox) ?? []
         self.bootCircuitBreakerTripped = try container.decodeIfPresent(Bool.self, forKey: .bootCircuitBreakerTripped) ?? false
         self.bootCircuitBreakerReason = try container.decodeIfPresent(String.self, forKey: .bootCircuitBreakerReason)
+        self.blockSetStatuses = try container.decodeIfPresent([UUID: BlockSetRuntimeStatus].self, forKey: .blockSetStatuses) ?? [:]
+        self.exhaustedRollingBlockedDomains = try container.decodeIfPresent(Set<String>.self, forKey: .exhaustedRollingBlockedDomains) ?? []
+        self.frozenScreen = try container.decodeIfPresent(FrozenScreenSnapshot.self, forKey: .frozenScreen) ?? .inactive
+    }
+}
+
+public enum SystemPowerAction: String, Codable, Equatable, Sendable {
+    case sleep
+    case restart
+}
+
+public struct FrozenScreenSnapshot: Codable, Equatable, Sendable {
+    public static let inactive = FrozenScreenSnapshot(
+        isActive: false,
+        reasonText: nil,
+        lockedUntil: nil,
+        canEmergencyUnlockWithPasscode: false,
+        bootGraceRemainingSeconds: nil
+    )
+
+    public let isActive: Bool
+    public let reasonText: String?
+    public let lockedUntil: Date?
+    public let canEmergencyUnlockWithPasscode: Bool
+    public let bootGraceRemainingSeconds: TimeInterval?
+
+    public init(
+        isActive: Bool,
+        reasonText: String? = nil,
+        lockedUntil: Date? = nil,
+        canEmergencyUnlockWithPasscode: Bool = false,
+        bootGraceRemainingSeconds: TimeInterval? = nil
+    ) {
+        self.isActive = isActive
+        self.reasonText = reasonText
+        self.lockedUntil = lockedUntil
+        self.canEmergencyUnlockWithPasscode = canEmergencyUnlockWithPasscode
+        self.bootGraceRemainingSeconds = bootGraceRemainingSeconds
     }
 }
 
@@ -164,6 +211,16 @@ public enum DaemonRequest: Codable, Equatable, Sendable {
     case getAppUpdateStatus
     case installVerifiedAppUpdate
     case rearmBootCircuitBreaker
+    case requestDaemonSelfRepair
+    case reportForegroundActivity(
+        bundleIdentifier: String?,
+        processName: String?,
+        pid: Int32?,
+        activeBrowserURL: String?,
+        isUserActive: Bool
+    )
+    case unlockFrozenScreenWithPasscode(String)
+    case requestSystemPowerAction(SystemPowerAction)
     case executeUninstall
 }
 
@@ -304,10 +361,13 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case addBlockedApps([String])
     case removeBlockedApps([String])
     case lockFocusSession(until: Date)
+    case lockFrozenScreen(until: Date)
     case setDailySchedule(DailyScheduleWindow)
     case setDailyAllowance(DailyAllowanceConfig)
     case startAllowanceBreak(minutes: Int)
     case endAllowanceBreakEarly
+    case upsertBlockSet(IndependentBlockSet)
+    case removeBlockSet(id: UUID)
     case setNewAppGuardMode(NewAppGuardMode, baselineApprovedApps: Set<String>)
     case setAppProtectionMode(AppProtectionMode, baselineApprovedApps: Set<String>)
     case requestInstallWindow(durationMinutes: Int, baselineBundleIDs: Set<String>)
@@ -425,10 +485,13 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .addBlockedApps(value): self = .addBlockedApps(value)
         case let .removeBlockedApps(value): self = .removeBlockedApps(value)
         case let .lockFocusSession(until): self = .lockFocusSession(until: until)
+        case let .lockFrozenScreen(until): self = .lockFrozenScreen(until: until)
         case let .setDailySchedule(schedule): self = .setDailySchedule(schedule)
         case let .setDailyAllowance(allowance): self = .setDailyAllowance(allowance)
         case let .startAllowanceBreak(minutes): self = .startAllowanceBreak(minutes: minutes)
         case .endAllowanceBreakEarly: self = .endAllowanceBreakEarly
+        case let .upsertBlockSet(set): self = .upsertBlockSet(set)
+        case let .removeBlockSet(id): self = .removeBlockSet(id: id)
         case let .setNewAppGuardMode(mode, baseline):
             self = .setNewAppGuardMode(mode, baselineApprovedApps: baseline)
         case let .setAppProtectionMode(mode, baseline):
@@ -577,10 +640,13 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .addBlockedApps(value): return .addBlockedApps(value)
         case let .removeBlockedApps(value): return .removeBlockedApps(value)
         case let .lockFocusSession(until): return .lockFocusSession(until: until)
+        case let .lockFrozenScreen(until): return .lockFrozenScreen(until: until)
         case let .setDailySchedule(schedule): return .setDailySchedule(schedule)
         case let .setDailyAllowance(allowance): return .setDailyAllowance(allowance)
         case let .startAllowanceBreak(minutes): return .startAllowanceBreak(minutes: minutes)
         case .endAllowanceBreakEarly: return .endAllowanceBreakEarly
+        case let .upsertBlockSet(set): return .upsertBlockSet(set)
+        case let .removeBlockSet(id): return .removeBlockSet(id: id)
         case let .setNewAppGuardMode(mode, baseline):
             return .setNewAppGuardMode(mode, baselineApprovedApps: baseline)
         case let .setAppProtectionMode(mode, baseline):
@@ -654,6 +720,7 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
 /// Typed IPC responses returned by `coreguardd`.
 public enum DaemonResponse: Codable, Equatable, Sendable {
     case pong(version: String)
+    case ok
     case snapshot(DaemonSnapshot)
     case actionApplied(message: String, snapshot: DaemonSnapshot)
     case actionQueued(PendingChange, snapshot: DaemonSnapshot)

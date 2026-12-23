@@ -58,6 +58,7 @@ public struct BlockedEventRecord: Codable, Equatable, Identifiable, Sendable {
     public let executablePath: String?
     public let isBrowserOrWebEngine: Bool?
     public let canApproveFromQuarantine: Bool?
+    public let ancestryChain: String?
 
     public init(
         id: UUID = UUID(),
@@ -69,7 +70,8 @@ public struct BlockedEventRecord: Codable, Equatable, Identifiable, Sendable {
         displayName: String? = nil,
         executablePath: String? = nil,
         isBrowserOrWebEngine: Bool? = nil,
-        canApproveFromQuarantine: Bool? = nil
+        canApproveFromQuarantine: Bool? = nil,
+        ancestryChain: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -81,6 +83,7 @@ public struct BlockedEventRecord: Codable, Equatable, Identifiable, Sendable {
         self.executablePath = executablePath
         self.isBrowserOrWebEngine = isBrowserOrWebEngine
         self.canApproveFromQuarantine = canApproveFromQuarantine
+        self.ancestryChain = ancestryChain
     }
 }
 

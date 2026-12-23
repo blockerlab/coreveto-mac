@@ -11,10 +11,12 @@ struct AuditLogView: View {
     @State private var didCopyFeedback: Bool = false
     @State private var installedApps: [InstalledApplicationInfo] = []
     @State private var pendingEmbeddedWebEngineExemption: (bundleID: String, appName: String)? = nil
+    @State private var hideRawTargetsInInsights: Bool = false
 
     private enum AuditLogTab: String, CaseIterable, Identifiable {
         case auditLog
         case blockedEvents
+        case insights
 
         var id: String { rawValue }
     }
@@ -192,38 +194,48 @@ struct AuditLogView: View {
                     Picker("Audit View", selection: $selectedTab) {
                         Text("Audit Log (\(viewModel.auditLog.count.formatted()))").tag(AuditLogTab.auditLog)
                         Text("Blocked Events (\(viewModel.stats.recentBlockedEvents.count.formatted()))").tag(AuditLogTab.blockedEvents)
+                        Text("Insights").tag(AuditLogTab.insights)
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(maxWidth: 320)
+                    .frame(maxWidth: 440)
 
                     Spacer(minLength: 8)
 
-                    Button {
-                        copyCurrentLog()
-                    } label: {
-                        Label(didCopyFeedback ? "Copied" : "Copy", systemImage: didCopyFeedback ? "checkmark" : "doc.on.doc")
-                    }
-                    .controlSize(.small)
+                    if selectedTab == .insights {
+                        Toggle("Hide raw targets", isOn: $hideRawTargetsInInsights)
+                            .toggleStyle(.checkbox)
+                            .font(.caption)
+                    } else {
+                        Button {
+                            copyCurrentLog()
+                        } label: {
+                            Label(didCopyFeedback ? "Copied" : "Copy", systemImage: didCopyFeedback ? "checkmark" : "doc.on.doc")
+                        }
+                        .controlSize(.small)
 
-                    Button {
-                        exportCurrentLog()
-                    } label: {
-                        Label("Export…", systemImage: "square.and.arrow.up")
+                        Button {
+                            exportCurrentLog()
+                        } label: {
+                            Label("Export…", systemImage: "square.and.arrow.up")
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                 }
 
-                HStack {
-                    TextField("Filter events or keywords...", text: $searchText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 320)
-                    Spacer()
+                if selectedTab != .insights {
+                    HStack {
+                        TextField("Filter events or keywords...", text: $searchText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 320)
+                        Spacer()
+                    }
                 }
             }
             .padding([.horizontal, .top])
 
-            if selectedTab == .auditLog {
+            switch selectedTab {
+            case .auditLog:
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(AuditFilter.allCases) { filter in
@@ -288,7 +300,7 @@ struct AuditLogView: View {
                         .padding(.vertical, 2)
                     }
                 }
-            } else {
+            case .blockedEvents:
                 if filteredBlockedEvents.isEmpty {
                     ContentUnavailableView(
                         "No Blocked Events Recorded",
@@ -321,6 +333,12 @@ struct AuditLogView: View {
                                 Text(event.reason)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+
+                                if let chain = event.ancestryChain, !chain.isEmpty {
+                                    Text("Spawn chain: \(chain)")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
 
                                 Text(event.timestamp.formatted(date: .abbreviated, time: .standard))
                                     .font(.caption2)
@@ -400,6 +418,8 @@ struct AuditLogView: View {
                         .padding(.vertical, 2)
                     }
                 }
+            case .insights:
+                insightsView
             }
         }
         .task {
@@ -428,6 +448,204 @@ struct AuditLogView: View {
             Text(
                 "\(pending.appName) (\(pending.bundleID)) embeds a web engine (Chromium/Electron) and may include a built-in browser. Exempting it disables window keyword scanning for the entire app—including any built-in browser tabs—while DNS/hosts blocking remains active. This change requires the Standard cooldown delay."
             )
+        }
+    }
+
+    private static let weekdayLabels = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+    @ViewBuilder
+    private var insightsView: some View {
+        let report = HabitInsightsEngine.analyze(
+            blockedEvents: viewModel.stats.recentBlockedEvents,
+            auditLog: viewModel.auditLog,
+            configuration: viewModel.configuration
+        )
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    insightMetricCard(
+                        title: "Cooldown Saves",
+                        value: report.cooldownSavesCount.formatted(),
+                        subtitle: "Cancelled or expired unlocks",
+                        icon: "hourglass.badge.checkmark",
+                        color: .green
+                    )
+                    insightMetricCard(
+                        title: "Attempt Episodes",
+                        value: report.totalEpisodes.formatted(),
+                        subtitle: "From \(report.totalRawEvents.formatted()) raw event(s) (5m bursts)",
+                        icon: "chart.bar.fill",
+                        color: .blue
+                    )
+                    insightMetricCard(
+                        title: "Peak Window",
+                        value: report.peakWindow?.formattedWindow ?? "—",
+                        subtitle: report.peakWindow.map { "\(Int(($0.shareOfTotal * 100).rounded()))% of episodes" } ?? "Need 3+ episodes",
+                        icon: "clock.badge.exclamationmark",
+                        color: .orange
+                    )
+                    insightMetricCard(
+                        title: "Tamper Episodes",
+                        value: report.tamperAttemptsCount.formatted(),
+                        subtitle: "Defended locally",
+                        icon: "lock.shield.fill",
+                        color: report.tamperAttemptsCount > 0 ? .red : .secondary
+                    )
+                }
+
+                GroupBox("Vulnerability Heatmap (100% Local & Offline)") {
+                    if report.totalEpisodes == 0 {
+                        Text("No blocked episodes yet. Once CoreGuard stops distractions or tamper attempts, your weekday × hour heatmap appears here.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 8)
+                    } else {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 2) {
+                                Text("")
+                                    .frame(width: 34, alignment: .leading)
+                                ForEach(0..<24, id: \.self) { hour in
+                                    Text(hour % 3 == 0 ? String(format: "%02d", hour) : "")
+                                        .font(.system(size: 9, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity)
+                                }
+                            }
+                            ForEach(1...7, id: \.self) { weekday in
+                                HStack(spacing: 2) {
+                                    Text(Self.weekdayLabels[weekday - 1])
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 34, alignment: .leading)
+                                    ForEach(0..<24, id: \.self) { hour in
+                                        let count = report.cellCount(weekday: weekday, hour: hour)
+                                        RoundedRectangle(cornerRadius: 2)
+                                            .fill(heatmapColor(count: count, maxCount: report.maxCellCount))
+                                            .frame(height: 16)
+                                            .help("\(Self.weekdayLabels[weekday - 1]) \(String(format: "%02d:00", hour)): \(count) episode(s)")
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                if !report.suggestions.isEmpty {
+                    GroupBox("Local Habit Coaching") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(report.suggestions) { suggestion in
+                                HStack(alignment: .center, spacing: 12) {
+                                    Image(systemName: "lightbulb.fill")
+                                        .foregroundStyle(.yellow)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(suggestion.title)
+                                            .font(.subheadline.weight(.semibold))
+                                        Text(suggestion.detail)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if let label = suggestion.actionLabel, let action = suggestion.action {
+                                        Button(label) {
+                                            applyCoachingAction(action)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                    }
+                                }
+                                if suggestion.id != report.suggestions.last?.id {
+                                    Divider()
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                GroupBox("Top Trigger Categories") {
+                    if report.topTriggers.isEmpty {
+                        Text("No recurring triggers recorded yet.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 4)
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(report.topTriggers) { stat in
+                                HStack {
+                                    Image(systemName: blockedIconName(for: stat.kind))
+                                        .foregroundStyle(blockedIconColor(for: stat.kind))
+                                        .frame(width: 18)
+                                    Text(hideRawTargetsInInsights ? stat.categoryLabel : stat.target)
+                                        .font(.subheadline.weight(.medium))
+                                    Spacer()
+                                    Text("\(stat.episodeCount) episode(s)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+            .padding()
+        }
+    }
+
+    private func insightMetricCard(
+        title: String,
+        value: String,
+        subtitle: String,
+        icon: String,
+        color: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label(title, systemImage: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(color)
+            Text(value)
+                .font(.title2.bold().monospacedDigit())
+            Text(subtitle)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func heatmapColor(count: Int, maxCount: Int) -> Color {
+        guard count > 0, maxCount > 0 else {
+            return Color.secondary.opacity(0.12)
+        }
+        let ratio = Double(count) / Double(maxCount)
+        return Color.orange.opacity(0.25 + 0.75 * ratio)
+    }
+
+    private func applyCoachingAction(_ action: HabitCoachingAction) {
+        Task {
+            switch action {
+            case let .scheduleBedtimeOrPeakLock(startHour, startMinute, endHour, endMinute, weekdays):
+                let schedule = DailyScheduleWindow(
+                    enabled: true,
+                    startHour: startHour,
+                    startMinute: startMinute,
+                    endHour: endHour,
+                    endMinute: endMinute,
+                    activeWeekdays: weekdays,
+                    enforcesInternetBlackout: viewModel.configuration.appBlocker.dailySchedule.enforcesInternetBlackout,
+                    enforcesFocusAppsAndWeb: true,
+                    enforcesScreenLock: viewModel.configuration.appBlocker.dailySchedule.enforcesScreenLock
+                )
+                await viewModel.submit(.setDailySchedule(schedule))
+            case let .raiseTamperProtection(tier):
+                await viewModel.submit(.setTamperProtectionTier(tier))
+            case let .addAlwaysBlockedApp(app):
+                await viewModel.submit(.addAlwaysBlockedApps([app]))
+            }
         }
     }
 

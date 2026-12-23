@@ -59,6 +59,11 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
     public private(set) var auditLog: [AuditEntry]
     public private(set) var appInbox: [BlockedOrQuarantinedAppEntry]
     public private(set) var bootCircuitBreaker: BootHealthCircuitBreakerState
+    public var lastBootedDaemonVersion: String?
+    public private(set) var blockSetUsageLedger: [UUID: BlockSetRollingUsageState]
+    public private(set) var monotonicUsageCursorSeconds: TimeInterval
+    private var lastUsageContinuousSeconds: TimeInterval?
+    private var lastUsageBootSessionID: String?
 
     public var isUninstallAuthorized: Bool {
         uninstallAuthorizedAt != nil
@@ -99,7 +104,10 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         protectedResourceOwnerships: [String: ProtectedResourceOwnership] = [:],
         auditLog: [AuditEntry] = [],
         appInbox: [BlockedOrQuarantinedAppEntry] = [],
-        bootCircuitBreaker: BootHealthCircuitBreakerState = BootHealthCircuitBreakerState()
+        bootCircuitBreaker: BootHealthCircuitBreakerState = BootHealthCircuitBreakerState(),
+        lastBootedDaemonVersion: String? = nil,
+        blockSetUsageLedger: [UUID: BlockSetRollingUsageState] = [:],
+        monotonicUsageCursorSeconds: TimeInterval = 0
     ) {
         self.configuration = configuration
         self.cooldown = cooldown
@@ -114,6 +122,11 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         self.auditLog = auditLog
         self.appInbox = appInbox
         self.bootCircuitBreaker = bootCircuitBreaker
+        self.lastBootedDaemonVersion = lastBootedDaemonVersion
+        self.blockSetUsageLedger = blockSetUsageLedger
+        self.monotonicUsageCursorSeconds = max(0, monotonicUsageCursorSeconds)
+        self.lastUsageContinuousSeconds = nil
+        self.lastUsageBootSessionID = nil
     }
 
     public init(from decoder: Decoder) throws {
@@ -132,6 +145,11 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         self.appInbox = try c.decodeIfPresent([BlockedOrQuarantinedAppEntry].self, forKey: .appInbox) ?? []
         self.bootCircuitBreaker = try c.decodeIfPresent(BootHealthCircuitBreakerState.self, forKey: .bootCircuitBreaker)
             ?? BootHealthCircuitBreakerState()
+        self.lastBootedDaemonVersion = try c.decodeIfPresent(String.self, forKey: .lastBootedDaemonVersion)
+        self.blockSetUsageLedger = try c.decodeIfPresent([UUID: BlockSetRollingUsageState].self, forKey: .blockSetUsageLedger) ?? [:]
+        self.monotonicUsageCursorSeconds = max(0, try c.decodeIfPresent(TimeInterval.self, forKey: .monotonicUsageCursorSeconds) ?? 0)
+        self.lastUsageContinuousSeconds = nil
+        self.lastUsageBootSessionID = nil
     }
 
     /// Convenience initializer accepting an optional plaintext override passcode during setup.
@@ -641,6 +659,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
     private mutating func shiftTimers(by skew: TimeInterval) -> Bool {
         let hasActiveTimers = !pendingChanges.isEmpty
             || configuration.appBlocker.lockedUntil != nil
+            || configuration.appBlocker.frozenScreenLockedUntil != nil
+            || configuration.appBlocker.frozenScreenScheduleOverrideUntil != nil
             || configuration.appBlocker.auditLearningEndsAt != nil
             || appInbox.contains(where: { !$0.wasDryRunAudit && $0.isReversibleViaAllow })
             || profileRemovalAuthorizedUntil != nil
@@ -650,6 +670,12 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             pendingChanges = pendingChanges.map { $0.shifted(by: skew) }
             if let lockedUntil = configuration.appBlocker.lockedUntil {
                 configuration.appBlocker.lockedUntil = lockedUntil.addingTimeInterval(skew)
+            }
+            if let frozenUntil = configuration.appBlocker.frozenScreenLockedUntil {
+                configuration.appBlocker.frozenScreenLockedUntil = frozenUntil.addingTimeInterval(skew)
+            }
+            if let frozenOverride = configuration.appBlocker.frozenScreenScheduleOverrideUntil {
+                configuration.appBlocker.frozenScreenScheduleOverrideUntil = frozenOverride.addingTimeInterval(skew)
             }
             if let learningEndsAt = configuration.appBlocker.auditLearningEndsAt {
                 configuration.appBlocker.auditLearningEndsAt = learningEndsAt.addingTimeInterval(skew)
@@ -680,7 +706,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         at now: Date = Date()
     ) -> (appliedCount: Int, queuedCount: Int) {
         let target = backup.configuration
-        let candidateActions: [PolicyAction] = [
+        var candidateActions: [PolicyAction] = [
             .setStandardDelay(backup.cooldown.standardDelay),
             .setCriticalMinimumDelay(backup.cooldown.criticalMinimumDelay),
             .setPermitDirectTightening(backup.cooldown.permitDirectTightening),
@@ -748,6 +774,14 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .setDailySchedule(target.appBlocker.dailySchedule),
             .setDailyAllowance(target.appBlocker.dailyAllowance),
         ]
+
+        let targetBlockSetIDs = Set(target.appBlocker.blockSets.map(\.id))
+        for set in target.appBlocker.blockSets {
+            candidateActions.append(.upsertBlockSet(set))
+        }
+        for existing in configuration.appBlocker.blockSets where !targetBlockSetIDs.contains(existing.id) {
+            candidateActions.append(.removeBlockSet(id: existing.id))
+        }
 
         var allActions = candidateActions
         // Apply trust rules BEFORE protectionMode/newAppGuardMode so backups with .lockCompletely / .strictLockdown do not drop trust rules.
@@ -1966,6 +2000,64 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 }
             }
 
+        case let .lockFrozenScreen(until):
+            let clamped = min(until, now.addingTimeInterval(24 * 60 * 60))
+            let currentLock = configuration.appBlocker.frozenScreenLockedUntil ?? now
+            guard clamped > currentLock else { return .noOp }
+            return .immediate(summary: "Locked Frozen Screen until \(clamped.formatted(date: .abbreviated, time: .shortened))") {
+                $0.configuration.appBlocker.frozenScreenLockedUntil = clamped
+                $0.configuration.appBlocker.frozenScreenScheduleOverrideUntil = nil
+            }
+
+        case let .upsertBlockSet(rawSet):
+            let normalized = rawSet.normalized()
+            guard !normalized.effectiveDomains.isEmpty || !normalized.effectiveApps.isEmpty || !normalized.enabled else {
+                // Allow saving empty disabled draft; disallow empty enabled set from throwing unexpectedly? Keep idempotent.
+                if let idx = configuration.appBlocker.blockSets.firstIndex(where: { $0.id == normalized.id }) {
+                    let existing = configuration.appBlocker.blockSets[idx]
+                    if existing == normalized { return .noOp }
+                    if existing.enabled && !normalized.enabled {
+                        return .loosening(tier: existing.cooldownTier, mutation: .upsertBlockSet(normalized))
+                    }
+                }
+                return .immediate(summary: "Saved Block Set '\(normalized.name)'") {
+                    if let idx = $0.configuration.appBlocker.blockSets.firstIndex(where: { $0.id == normalized.id }) {
+                        $0.configuration.appBlocker.blockSets[idx] = normalized
+                    } else {
+                        $0.configuration.appBlocker.blockSets.append(normalized)
+                    }
+                }
+            }
+            if let existing = configuration.appBlocker.blockSets.first(where: { $0.id == normalized.id }) {
+                if existing == normalized { return .noOp }
+                if normalized.hasTighterOrEqualRules(than: existing) {
+                    return .immediate(summary: "Updated Block Set '\(normalized.name)'") {
+                        if let idx = $0.configuration.appBlocker.blockSets.firstIndex(where: { $0.id == normalized.id }) {
+                            $0.configuration.appBlocker.blockSets[idx] = normalized
+                        }
+                        $0.cancelPendingChanges(matchingKey: "app.blockSet:\(normalized.id.uuidString.lowercased())", at: now)
+                    }
+                }
+                let tier: DelayTier = (existing.cooldownTier == .critical || normalized.cooldownTier == .critical) ? .critical : .standard
+                return .loosening(tier: tier, mutation: .upsertBlockSet(normalized))
+            } else {
+                return .immediate(summary: "Added Block Set '\(normalized.name)' (\(normalized.budget.displaySummary))") {
+                    $0.configuration.appBlocker.blockSets.append(normalized)
+                }
+            }
+
+        case let .removeBlockSet(id):
+            guard let existing = configuration.appBlocker.blockSets.first(where: { $0.id == id }) else {
+                return .noOp
+            }
+            if !existing.enabled {
+                return .immediate(summary: "Removed disabled Block Set '\(existing.name)'") {
+                    $0.configuration.appBlocker.blockSets.removeAll { $0.id == id }
+                    $0.blockSetUsageLedger.removeValue(forKey: id)
+                }
+            }
+            return .loosening(tier: existing.cooldownTier, mutation: .removeBlockSet(id: id))
+
         case let .setDailySchedule(schedule):
             let current = configuration.appBlocker.dailySchedule
             if current == schedule {
@@ -1975,6 +2067,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 || (current.enforcesInternetBlackout && !schedule.enforcesInternetBlackout)
                 || (current.enforcesFocusAppsAndWeb && !schedule.enforcesFocusAppsAndWeb)
                 || (current.enforcesScreenLock && !schedule.enforcesScreenLock)
+                || (current.enforcesFrozenScreenOverlay && !schedule.enforcesFrozenScreenOverlay)
                 || (current.enabled && !current.activeWeekdays.subtracting(schedule.activeWeekdays).isEmpty)
             if schedule.enabled && !loosensFlags {
                 return .immediate(summary: "Updated daily schedule (\(schedule.formattedRange))") {
@@ -3051,6 +3144,16 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.appBlocker.dailySchedule = schedule
         case let .setDailyAllowance(allowance):
             configuration.appBlocker.dailyAllowance = allowance
+        case let .upsertBlockSet(rawSet):
+            let normalized = rawSet.normalized()
+            if let idx = configuration.appBlocker.blockSets.firstIndex(where: { $0.id == normalized.id }) {
+                configuration.appBlocker.blockSets[idx] = normalized
+            } else {
+                configuration.appBlocker.blockSets.append(normalized)
+            }
+        case let .removeBlockSet(id):
+            configuration.appBlocker.blockSets.removeAll { $0.id == id }
+            blockSetUsageLedger.removeValue(forKey: id)
         case let .setNewAppGuardMode(mode):
             configuration.appBlocker.protectionMode = nil
             configuration.appBlocker.newAppGuardMode = mode
@@ -3507,6 +3610,276 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             auditLog.removeFirst(auditLog.count - Self.maxAuditEntries)
         }
         return entry
+    }
+
+    public mutating func markIntentionalRestart(at now: Date) {
+        bootCircuitBreaker.lastIntentionalRestartAt = now
+    }
+
+    public mutating func consumeIntentionalRestartIfRecent(at now: Date, windowSeconds: TimeInterval = 90) -> Bool {
+        guard let markedAt = bootCircuitBreaker.lastIntentionalRestartAt,
+              now.timeIntervalSince(markedAt) >= 0,
+              now.timeIntervalSince(markedAt) <= windowSeconds
+        else {
+            return false
+        }
+        bootCircuitBreaker.lastIntentionalRestartAt = nil
+        return true
+    }
+
+    // MARK: - Block Sets & Rolling Budgets (v1.6)
+
+    public mutating func advanceMonotonicUsageCursor(
+        continuousSeconds: TimeInterval,
+        bootSessionID: String,
+        verifiedWallDelta: TimeInterval = 0
+    ) {
+        let clampedContinuous = max(0, continuousSeconds)
+        if let lastBoot = lastUsageBootSessionID,
+           let lastCont = lastUsageContinuousSeconds,
+           lastBoot == bootSessionID
+        {
+            let delta = clampedContinuous - lastCont
+            if delta > 0 {
+                monotonicUsageCursorSeconds += min(delta, 60.0)
+            }
+        } else if lastUsageBootSessionID != nil && verifiedWallDelta > 0 {
+            monotonicUsageCursorSeconds += min(verifiedWallDelta, 24 * 3600)
+        }
+        lastUsageBootSessionID = bootSessionID
+        lastUsageContinuousSeconds = clampedContinuous
+    }
+
+    public mutating func setMonotonicUsageCursorForTesting(_ seconds: TimeInterval) {
+        monotonicUsageCursorSeconds = max(monotonicUsageCursorSeconds, seconds)
+    }
+
+    /// Charges active usage seconds against all schedule-active rolling/daily Block Sets whose app or domain matches.
+    /// Returns `true` if any set's `isBudgetExhausted` state transitioned.
+    @discardableResult
+    public mutating func recordBlockSetUsage(
+        bundleIdentifier: String?,
+        processName: String?,
+        activeBrowserHost: String?,
+        runningAppTokens: Set<String>? = nil,
+        isUserActive: Bool,
+        deltaSeconds: Int,
+        at now: Date,
+        calendar: Calendar = .current
+    ) -> Bool {
+        guard deltaSeconds > 0, !configuration.appBlocker.blockSets.isEmpty else { return false }
+        let dayKey = TemporaryAllowanceLease.dayKey(for: now, calendar: calendar)
+        let normBundle = bundleIdentifier.map(PolicyConfiguration.canonicalAppToken)
+        let normProc = processName.map(PolicyConfiguration.canonicalAppToken)
+        let normHost = activeBrowserHost.map(DNSFilterEngine.normalizeHost)
+        let prevStatuses = computeBlockSetStatuses(at: now, calendar: calendar)
+
+        var chargedAny = false
+        for set in configuration.appBlocker.blockSets where set.isScheduleActive(at: now, calendar: calendar) {
+            switch set.budget {
+            case .alwaysBlock:
+                continue
+            case .daily, .rolling:
+                break
+            }
+
+            let appTokens = Set(set.effectiveApps.map(PolicyConfiguration.canonicalAppToken).filter { !$0.isEmpty })
+            let domainSet = Set(set.effectiveDomains.map(DNSFilterEngine.normalizeHost).filter { !$0.isEmpty })
+
+            var matched = false
+            if isUserActive {
+                if !appTokens.isEmpty {
+                    if let normBundle, !normBundle.isEmpty, appTokens.contains(normBundle) { matched = true }
+                    if !matched, let normProc, !normProc.isEmpty, appTokens.contains(normProc) { matched = true }
+                }
+                if !matched, let normHost, !normHost.isEmpty, !domainSet.isEmpty {
+                    if DNSFilterEngine.matchesDomainSet(normHost, in: domainSet) {
+                        matched = true
+                    }
+                }
+            }
+            if !matched, let runningAppTokens, !appTokens.isEmpty {
+                if !runningAppTokens.isDisjoint(with: appTokens) {
+                    matched = true
+                }
+            }
+
+            if matched {
+                var state = blockSetUsageLedger[set.id] ?? BlockSetRollingUsageState()
+                state.recordActiveSeconds(deltaSeconds, atMonotonicSeconds: monotonicUsageCursorSeconds, dayKey: dayKey)
+                blockSetUsageLedger[set.id] = state
+                chargedAny = true
+            }
+        }
+
+        guard chargedAny else { return false }
+        let nextStatuses = computeBlockSetStatuses(at: now, calendar: calendar)
+        for set in configuration.appBlocker.blockSets {
+            if prevStatuses[set.id]?.isBudgetExhausted != nextStatuses[set.id]?.isBudgetExhausted {
+                return true
+            }
+        }
+        return false
+    }
+
+    public func computeBlockSetStatuses(
+        at now: Date,
+        calendar: Calendar = .current
+    ) -> [UUID: BlockSetRuntimeStatus] {
+        guard !configuration.appBlocker.blockSets.isEmpty else { return [:] }
+        let dayKey = TemporaryAllowanceLease.dayKey(for: now, calendar: calendar)
+        var result: [UUID: BlockSetRuntimeStatus] = [:]
+        result.reserveCapacity(configuration.appBlocker.blockSets.count)
+
+        for set in configuration.appBlocker.blockSets {
+            let schedActive = set.isScheduleActive(at: now, calendar: calendar)
+            let usage = blockSetUsageLedger[set.id] ?? BlockSetRollingUsageState()
+            switch set.budget.normalized {
+            case .alwaysBlock:
+                result[set.id] = BlockSetRuntimeStatus(
+                    blockSetID: set.id,
+                    isScheduleActive: schedActive,
+                    isCurrentlyEnforcing: schedActive,
+                    isBudgetExhausted: schedActive,
+                    usedSecondsInWindow: 0,
+                    budgetSeconds: nil,
+                    nextAllowanceAvailableInSeconds: nil
+                )
+            case let .daily(minutes):
+                let budgetSec = minutes * 60
+                let used = usage.dailyUsedSeconds(forDayKey: dayKey)
+                let exhausted = used >= budgetSec
+                result[set.id] = BlockSetRuntimeStatus(
+                    blockSetID: set.id,
+                    isScheduleActive: schedActive,
+                    isCurrentlyEnforcing: schedActive && exhausted,
+                    isBudgetExhausted: exhausted,
+                    usedSecondsInWindow: used,
+                    budgetSeconds: budgetSec,
+                    nextAllowanceAvailableInSeconds: nil
+                )
+            case let .rolling(allowedMinutes, windowMinutes):
+                let budgetSec = allowedMinutes * 60
+                let used = usage.rollingUsedSeconds(
+                    windowMinutes: windowMinutes,
+                    atMonotonicSeconds: monotonicUsageCursorSeconds
+                )
+                let exhausted = used >= budgetSec
+                let nextIn = exhausted
+                    ? usage.nextAllowanceAvailableInSeconds(
+                        allowedMinutes: allowedMinutes,
+                        windowMinutes: windowMinutes,
+                        atMonotonicSeconds: monotonicUsageCursorSeconds
+                    )
+                    : 0
+                result[set.id] = BlockSetRuntimeStatus(
+                    blockSetID: set.id,
+                    isScheduleActive: schedActive,
+                    isCurrentlyEnforcing: schedActive && exhausted,
+                    isBudgetExhausted: exhausted,
+                    usedSecondsInWindow: used,
+                    budgetSeconds: budgetSec,
+                    nextAllowanceAvailableInSeconds: nextIn
+                )
+            }
+        }
+        return result
+    }
+
+    public func activeEnforcingBlockSetDomains(at now: Date, calendar: Calendar = .current) -> Set<String> {
+        let statuses = computeBlockSetStatuses(at: now, calendar: calendar)
+        var domains = Set<String>()
+        for set in configuration.appBlocker.blockSets where statuses[set.id]?.isCurrentlyEnforcing == true {
+            domains.formUnion(set.effectiveDomains)
+        }
+        return domains
+    }
+
+    public func exhaustedRollingBlockSetDomains(at now: Date, calendar: Calendar = .current) -> Set<String> {
+        let statuses = computeBlockSetStatuses(at: now, calendar: calendar)
+        var domains = Set<String>()
+        for set in configuration.appBlocker.blockSets
+        where set.budget.isRolling && statuses[set.id]?.isCurrentlyEnforcing == true {
+            domains.formUnion(set.effectiveDomains)
+        }
+        return domains
+    }
+
+    public func activeEnforcingBlockSetApps(at now: Date, calendar: Calendar = .current) -> (apps: Set<String>, reasons: [String: String]) {
+        let statuses = computeBlockSetStatuses(at: now, calendar: calendar)
+        var apps = Set<String>()
+        var reasons: [String: String] = [:]
+        for set in configuration.appBlocker.blockSets where statuses[set.id]?.isCurrentlyEnforcing == true {
+            let label: String
+            if set.budget == .alwaysBlock {
+                label = "Block Set '\(set.name)'"
+            } else {
+                label = "Budget Exhausted (\(set.budget.displaySummary)): '\(set.name)'"
+            }
+            for rawApp in set.effectiveApps {
+                apps.insert(rawApp)
+                reasons[PolicyConfiguration.canonicalAppToken(rawApp)] = label
+            }
+        }
+        return (apps, reasons)
+    }
+
+    // MARK: - Frozen Screen Lock (v1.6)
+
+    public func rawFrozenScreenDemand(
+        at now: Date,
+        calendar: Calendar = .current
+    ) -> (active: Bool, reason: String?, until: Date?) {
+        let evalNow = effectiveVerificationNow(from: now)
+        if let lockedUntil = configuration.appBlocker.frozenScreenLockedUntil, evalNow < lockedUntil {
+            return (true, "Frozen Screen Lock active", lockedUntil)
+        }
+        let schedule = configuration.appBlocker.dailySchedule
+        if schedule.enabled && schedule.enforcesFrozenScreenOverlay && schedule.isActive(at: evalNow, calendar: calendar) {
+            if let overrideUntil = configuration.appBlocker.frozenScreenScheduleOverrideUntil, evalNow < overrideUntil {
+                return (false, nil, nil)
+            }
+            return (true, "Scheduled Frozen Lock (\(schedule.formattedRange))", nil)
+        }
+        return (false, nil, nil)
+    }
+
+    public mutating func unlockFrozenScreen(
+        passcode: String,
+        at now: Date,
+        calendar: Calendar = .current
+    ) throws {
+        guard let digest = passcodeDigest, digest.verify(passcode: passcode) else {
+            recordAudit(
+                kind: .overrideFailedInvalidPasscode,
+                tier: .critical,
+                summary: "Rejected invalid passcode attempt to unlock Frozen Screen.",
+                at: now
+            )
+            throw PolicyError.invalidPasscode
+        }
+        configuration.appBlocker.frozenScreenLockedUntil = nil
+        let schedule = configuration.appBlocker.dailySchedule
+        if schedule.enabled && schedule.enforcesFrozenScreenOverlay && schedule.isActive(at: now, calendar: calendar) {
+            // Compute end of the current active schedule window so it doesn't immediately re-lock.
+            let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: now)
+            let curTotal = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+            let endTotal = schedule.endHour * 60 + schedule.endMinute
+            var endComps = DateComponents()
+            endComps.year = comps.year
+            endComps.month = comps.month
+            endComps.day = (comps.day ?? 1) + (endTotal <= curTotal ? 1 : 0)
+            endComps.hour = schedule.endHour
+            endComps.minute = schedule.endMinute
+            configuration.appBlocker.frozenScreenScheduleOverrideUntil = calendar.date(from: endComps)
+                ?? now.addingTimeInterval(8 * 3600)
+        }
+        recordAudit(
+            kind: .overriddenWithPasscode,
+            tier: .critical,
+            summary: "Unlocked Frozen Screen via emergency override passcode.",
+            at: now
+        )
     }
 
     private static func normalizeLowercaseDomains(_ raw: [String]) -> Set<String> {

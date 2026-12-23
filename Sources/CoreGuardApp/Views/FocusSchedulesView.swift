@@ -16,9 +16,12 @@ struct FocusSchedulesView: View {
     @State private var scheduleInternetBlackout: Bool = false
     @State private var scheduleWeekdays: Set<Int> = Set(1 ... 7)
     @State private var scheduleScreenLock: Bool = false
+    @State private var scheduleFrozenOverlay: Bool = false
     @State private var allowanceEnabled: Bool = false
     @State private var allowanceBudgetMinutes: Double = 15
     @State private var newAllowanceTarget: String = ""
+    @State private var showBlockSetEditor: Bool = false
+    @State private var editingBlockSet: IndependentBlockSet? = nil
 
     private static let weekdayLabels: [(day: Int, label: String)] = [
         (1, "Sun"), (2, "Mon"), (3, "Tue"), (4, "Wed"), (5, "Thu"), (6, "Fri"), (7, "Sat"),
@@ -110,6 +113,9 @@ struct FocusSchedulesView: View {
                     }
                     .padding(.vertical, 4)
                 }
+
+                blockSetsSection
+                frozenScreenSection
 
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
@@ -322,6 +328,16 @@ struct FocusSchedulesView: View {
                                 cooldownNote: "Disabling an active Screen-Lock curfew waits out Standard Delay."
                             )
                         )
+                        PolicyToggleRow(
+                            title: "Show Multi-Monitor Frozen Screen Overlay during Schedule",
+                            isOn: $scheduleFrozenOverlay,
+                            help: PolicyHelpContent(
+                                title: "Frozen Screen Overlay",
+                                summary: "Displays a full-screen lock across every connected monitor during this schedule, with Sleep/Restart buttons and Emergency Passcode unlock (gated by the 90s boot-health safety window).",
+                                howToUse: "Use for Bedtime or Deep Work locks. Overrides display sleep so you can see the countdown and power buttons.",
+                                cooldownNote: "Disabling an active Frozen Screen schedule waits out Standard Delay."
+                            )
+                        )
 
                         HStack {
                             Spacer()
@@ -335,7 +351,8 @@ struct FocusSchedulesView: View {
                                     activeWeekdays: scheduleWeekdays,
                                     enforcesInternetBlackout: scheduleInternetBlackout,
                                     enforcesFocusAppsAndWeb: scheduleFocusApps,
-                                    enforcesScreenLock: scheduleScreenLock
+                                    enforcesScreenLock: scheduleScreenLock,
+                                    enforcesFrozenScreenOverlay: scheduleFrozenOverlay
                                 )
                                 Task { await viewModel.submit(.setDailySchedule(window)) }
                             }
@@ -463,6 +480,177 @@ struct FocusSchedulesView: View {
         .onChange(of: viewModel.configuration.appBlocker.dailyAllowance) { _, _ in
             syncScheduleState()
         }
+        .sheet(isPresented: $showBlockSetEditor) {
+            BlockSetEditorSheet(
+                initial: editingBlockSet,
+                onSave: { set in
+                    Task { await viewModel.submit(.upsertBlockSet(set)) }
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var blockSetsSection: some View {
+        let sets = viewModel.configuration.appBlocker.blockSets
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    PolicySectionHeader(
+                        "Independent Block Sets & Rolling Budgets (\(sets.count))",
+                        systemImage: "square.stack.3d.up.fill",
+                        help: PolicyHelpContent(
+                            title: "Block Sets & Rolling Budgets",
+                            summary: "Create separate groups of websites/apps with their own schedule, cooldown tier, and rolling allowance (e.g. '10 min per hour'). Usage only counts while active and frontmost using monotonic clocks.",
+                            howToUse: "Click '+ New Block Set' to add Work, Social, or Late-Night shields. Loosening or removing a set respects its configured cooldown tier.",
+                            cooldownNote: "Critical-tier sets require the Critical Shield cooldown floor to relax."
+                        )
+                    )
+                    Spacer()
+                    Button {
+                        editingBlockSet = nil
+                        showBlockSetEditor = true
+                    } label: {
+                        Label("New Block Set", systemImage: "plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+
+                if sets.isEmpty {
+                    Text("No independent Block Sets yet. Add one for rolling allowances like '10m / hour' on distracting sites or apps.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
+                } else {
+                    ForEach(sets) { set in
+                        let status = viewModel.blockSetStatuses[set.id]
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Toggle(isOn: Binding(
+                                    get: { set.enabled },
+                                    set: { value in
+                                        var updated = set
+                                        updated.enabled = value
+                                        Task { await viewModel.submit(.upsertBlockSet(updated)) }
+                                    }
+                                )) {
+                                    Text(set.name)
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+
+                                Text(set.cooldownTier == .critical ? "Critical" : "Standard")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background((set.cooldownTier == .critical ? Color.red : Color.blue).opacity(0.14), in: Capsule())
+                                    .foregroundStyle(set.cooldownTier == .critical ? .red : .blue)
+
+                                Text(set.budget.displaySummary)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+
+                                Spacer()
+
+                                Button("Edit") {
+                                    editingBlockSet = set
+                                    showBlockSetEditor = true
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Button(role: .destructive) {
+                                    Task { await viewModel.submit(.removeBlockSet(id: set.id)) }
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+
+                            HStack(spacing: 12) {
+                                let schedLabel = (set.schedule?.enabled == true) ? set.schedule!.formattedRange : "24/7"
+                                Text("Schedule: \(schedLabel)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Text("Targets: \(set.blockedDomains.count) domain(s), \(set.blockedApps.count) app(s), \(set.categoryPacks.count) pack(s)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            if let status, let budgetSec = status.budgetSeconds, budgetSec > 0 {
+                                let used = min(budgetSec, status.usedSecondsInWindow)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ProgressView(value: Double(used), total: Double(budgetSec))
+                                        .tint(status.isBudgetExhausted ? .red : .accentColor)
+                                    HStack {
+                                        Text("\(status.usedSecondsInWindow / 60)m \(status.usedSecondsInWindow % 60)s / \(budgetSec / 60)m used")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(status.isBudgetExhausted ? .red : .secondary)
+                                        Spacer()
+                                        if status.isBudgetExhausted, let nextIn = status.nextAllowanceAvailableInSeconds, nextIn > 0 {
+                                            Text("Next slot in \(CoreGuardFormatters.formatCountdown(TimeInterval(nextIn)))")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.orange)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(Color.secondary.opacity(0.06))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    @ViewBuilder
+    private var frozenScreenSection: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                PolicySectionHeader(
+                    "Frozen Screen Lock (Bedtime / Deep Work)",
+                    systemImage: "moon.stars.fill",
+                    help: PolicyHelpContent(
+                        title: "Multi-Monitor Frozen Screen Lock",
+                        summary: "Covers every connected display with a calm lock screen showing your countdown, Sleep/Restart buttons, and optional Emergency Passcode unlock.",
+                        howToUse: "Start a quick timed lock below, or enable the Frozen Screen toggle inside your Recurring Daily Schedule. Protected by a 90s boot-health grace window.",
+                        cooldownNote: "Can only be ended early using your Emergency Override Passcode (if set)."
+                    )
+                )
+
+                if viewModel.frozenScreen.isActive {
+                    Label(viewModel.frozenScreen.reasonText ?? "Frozen Screen active", systemImage: "lock.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.blue)
+                } else if let grace = viewModel.frozenScreen.bootGraceRemainingSeconds, grace > 0 {
+                    Label("Boot safety grace active (\(Int(ceil(grace)))s remaining before overlay engages).", systemImage: "shield.checkmark")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text("Start a calm full-screen lock across all monitors for Deep Work or bedtime.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 8) {
+                    ForEach([("+15m", 15 * 60.0), ("+30m", 30 * 60.0), ("+1h", 3600.0), ("+2h", 7200.0)], id: \.0) { label, secs in
+                        Button("Freeze \(label)") {
+                            let base = max(viewModel.now, viewModel.configuration.appBlocker.frozenScreenLockedUntil ?? viewModel.now)
+                            Task { await viewModel.submit(.lockFrozenScreen(until: base.addingTimeInterval(secs))) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
     }
 
     private func syncScheduleState() {
@@ -476,6 +664,7 @@ struct FocusSchedulesView: View {
         scheduleFocusApps = sched.enforcesFocusAppsAndWeb
         scheduleInternetBlackout = sched.enforcesInternetBlackout
         scheduleScreenLock = sched.enforcesScreenLock
+        scheduleFrozenOverlay = sched.enforcesFrozenScreenOverlay
 
         let allowance = viewModel.configuration.appBlocker.dailyAllowance
         allowanceEnabled = allowance.enabled
@@ -501,6 +690,124 @@ struct FocusSchedulesView: View {
             let apps = CoreGuardViewModel.scanInstalledApplications()
             await MainActor.run {
                 discoveredApps = apps
+            }
+        }
+    }
+}
+
+private struct BlockSetEditorSheet: View {
+    let initial: IndependentBlockSet?
+    let onSave: (IndependentBlockSet) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name: String = ""
+    @State private var enabled: Bool = true
+    @State private var domainsText: String = ""
+    @State private var appsText: String = ""
+    @State private var selectedPacks: Set<BlocklistCategoryPack> = []
+    @State private var budgetMode: String = "rolling"
+    @State private var allowedMinutes: Int = 10
+    @State private var windowMinutes: Int = 60
+    @State private var dailyMinutes: Int = 30
+    @State private var cooldownTier: DelayTier = .standard
+    @State private var hasSchedule: Bool = false
+    @State private var startHour: Int = 9
+    @State private var endHour: Int = 17
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(initial == nil ? "New Block Set" : "Edit Block Set")
+                .font(.title3.bold())
+
+            Form {
+                TextField("Name (e.g. Workday Social)", text: $name)
+                Toggle("Enabled", isOn: $enabled)
+                Picker("Cooldown Tier", selection: $cooldownTier) {
+                    Text("Standard Delay").tag(DelayTier.standard)
+                    Text("Critical Shield Floor").tag(DelayTier.critical)
+                }
+
+                Picker("Budget Mode", selection: $budgetMode) {
+                    Text("Rolling (X min per Y min)").tag("rolling")
+                    Text("Daily (X min / day)").tag("daily")
+                    Text("Always Block").tag("always")
+                }
+                if budgetMode == "rolling" {
+                    Stepper("Allow \(allowedMinutes) min", value: $allowedMinutes, in: 1...max(1, windowMinutes - 1))
+                    Stepper("Per every \(windowMinutes) min", value: $windowMinutes, in: max(2, allowedMinutes + 1)...1440, step: 15)
+                } else if budgetMode == "daily" {
+                    Stepper("Allow \(dailyMinutes) min / day", value: $dailyMinutes, in: 1...240, step: 5)
+                }
+
+                Toggle("Limit to Daily Schedule Window", isOn: $hasSchedule)
+                if hasSchedule {
+                    HStack {
+                        Stepper("Start \(String(format: "%02d:00", startHour))", value: $startHour, in: 0...23)
+                        Stepper("End \(String(format: "%02d:00", endHour))", value: $endHour, in: 0...23)
+                    }
+                }
+
+                TextField("Domains (comma separated)", text: $domainsText)
+                TextField("Apps / Bundle IDs (comma separated)", text: $appsText)
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save") {
+                    let domains = Set(domainsText.split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == " " }).map(String.init))
+                    let apps = Set(appsText.split(whereSeparator: { $0 == "," || $0 == "\n" }).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+                    let budget: BlockSetBudget = switch budgetMode {
+                    case "rolling": .rolling(allowedMinutes: allowedMinutes, windowMinutes: windowMinutes)
+                    case "daily": .daily(minutes: dailyMinutes)
+                    default: .alwaysBlock
+                    }
+                    let sched: DailyScheduleWindow? = hasSchedule
+                        ? DailyScheduleWindow(enabled: true, startHour: startHour, startMinute: 0, endHour: endHour, endMinute: 0, enforcesFocusAppsAndWeb: true)
+                        : nil
+                    let saved = IndependentBlockSet(
+                        id: initial?.id ?? UUID(),
+                        name: name.isEmpty ? "Block Set" : name,
+                        enabled: enabled,
+                        blockedDomains: domains,
+                        blockedApps: apps,
+                        categoryPacks: selectedPacks,
+                        schedule: sched,
+                        budget: budget,
+                        cooldownTier: cooldownTier
+                    )
+                    onSave(saved)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(18)
+        .frame(width: 480, height: 470)
+        .onAppear {
+            guard let initial else { return }
+            name = initial.name
+            enabled = initial.enabled
+            domainsText = initial.blockedDomains.sorted().joined(separator: ", ")
+            appsText = initial.blockedApps.sorted().joined(separator: ", ")
+            selectedPacks = initial.categoryPacks
+            cooldownTier = initial.cooldownTier
+            switch initial.budget {
+            case .alwaysBlock:
+                budgetMode = "always"
+            case let .daily(minutes):
+                budgetMode = "daily"
+                dailyMinutes = minutes
+            case let .rolling(allowed, window):
+                budgetMode = "rolling"
+                allowedMinutes = allowed
+                windowMinutes = window
+            }
+            if let s = initial.schedule, s.enabled {
+                hasSchedule = true
+                startHour = s.startHour
+                endHour = s.endHour
             }
         }
     }

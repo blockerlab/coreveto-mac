@@ -1,14 +1,42 @@
 import AppKit
 import CorePolicy
+import Security
 import SwiftUI
 
 enum SingleInstanceGuard {
     static let activateMainWindowNotification = Notification.Name("com.blockerlab.coreguard.app.activateMainWindow")
+    static let replaceStaleInstanceNotification = Notification.Name("com.blockerlab.coreguard.app.replaceStaleInstance")
 
     struct RunningAppDescriptor: Equatable, Sendable {
         let pid: pid_t
         let bundlePath: String?
         let isTerminated: Bool
+    }
+
+    static func shouldReplaceExistingInstance(
+        existingCodeInvalidOnDisk: Bool,
+        newExecutableMTime: Date?,
+        existingLaunchDate: Date?
+    ) -> Bool {
+        if existingCodeInvalidOnDisk {
+            return true
+        }
+        if let mtime = newExecutableMTime, let launched = existingLaunchDate, mtime > launched {
+            return true
+        }
+        return false
+    }
+
+    private static func isRunningProcessCodeStale(pid: pid_t) -> Bool {
+        var guest: SecCode?
+        let attrs: [CFString: Any] = [kSecGuestAttributePid: pid]
+        guard SecCodeCopyGuestWithAttributes(nil, attrs as CFDictionary, [], &guest) == errSecSuccess,
+              let guest
+        else {
+            return false
+        }
+        let status = SecCodeCheckValidity(guest, [], nil)
+        return status == errSecCSStaticCodeChanged
     }
 
     static func selectPrimaryInstance(
@@ -66,6 +94,30 @@ enum SingleInstanceGuard {
         }
 
         if !isBackgroundAgent {
+            let newExecMTime: Date? = Bundle.main.executableURL.flatMap { url in
+                (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+            }
+            let stale = shouldReplaceExistingInstance(
+                existingCodeInvalidOnDisk: isRunningProcessCodeStale(pid: primaryApp.processIdentifier),
+                newExecutableMTime: newExecMTime,
+                existingLaunchDate: primaryApp.launchDate
+            )
+            if stale {
+                DistributedNotificationCenter.default().postNotificationName(
+                    replaceStaleInstanceNotification,
+                    object: nil,
+                    userInfo: ["newPID": currentPID],
+                    deliverImmediately: true
+                )
+                for _ in 0..<30 where Darwin.kill(primaryApp.processIdentifier, 0) == 0 {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                if Darwin.kill(primaryApp.processIdentifier, 0) == 0 {
+                    _ = primaryApp.forceTerminate()
+                }
+                return false
+            }
+
             DistributedNotificationCenter.default().postNotificationName(
                 activateMainWindowNotification,
                 object: nil,
@@ -102,6 +154,7 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate {
     var didSuppressInitialBackgroundWindow = false
     private var isSystemShuttingDown = false
     private var activationObserver: NSObjectProtocol?
+    private var replaceStaleObserver: NSObjectProtocol?
     private var powerOffObserver: NSObjectProtocol?
     private var windowCloseObserver: NSObjectProtocol?
     private var backgroundProtectionActivity: NSObjectProtocol?
@@ -139,6 +192,19 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.showMainWindow()
+            }
+        }
+
+        replaceStaleObserver = DistributedNotificationCenter.default().addObserver(
+            forName: SingleInstanceGuard.replaceStaleInstanceNotification,
+            object: nil,
+            queue: .main
+        ) { note in
+            let incomingPID = (note.userInfo?["newPID"] as? pid_t) ?? -1
+            guard incomingPID != ProcessInfo.processInfo.processIdentifier else { return }
+            Task { @MainActor in
+                FrozenScreenOverlayController.shared.forceReleaseOverlay()
+                Darwin.exit(0)
             }
         }
 
@@ -202,6 +268,7 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        FrozenScreenOverlayController.shared.forceReleaseOverlay()
         if let backgroundProtectionActivity {
             ProcessInfo.processInfo.endActivity(backgroundProtectionActivity)
             self.backgroundProtectionActivity = nil
@@ -212,6 +279,10 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate {
         if let activationObserver {
             DistributedNotificationCenter.default().removeObserver(activationObserver)
             self.activationObserver = nil
+        }
+        if let replaceStaleObserver {
+            DistributedNotificationCenter.default().removeObserver(replaceStaleObserver)
+            self.replaceStaleObserver = nil
         }
         if let powerOffObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(powerOffObserver)

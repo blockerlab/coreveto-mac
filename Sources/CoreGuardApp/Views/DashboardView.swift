@@ -308,13 +308,13 @@ struct DashboardView: View {
                     }
 
                     if isFullyProtected {
-                        Button("Quick Setup...") {
+                        Button("Quick Setup & Profiles...") {
                             viewModel.showQuickSetupSheet = true
                         }
                         .buttonStyle(.bordered)
                         .disabled(viewModel.isBusy)
                     } else {
-                        Button("Quick Setup...") {
+                        Button("Quick Setup & Profiles...") {
                             viewModel.showQuickSetupSheet = true
                         }
                         .buttonStyle(.borderedProminent)

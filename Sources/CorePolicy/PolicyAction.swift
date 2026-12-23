@@ -93,10 +93,13 @@ public enum PolicyAction: Equatable, Sendable {
     case addBlockedApps([String])
     case removeBlockedApps([String])
     case lockFocusSession(until: Date)
+    case lockFrozenScreen(until: Date)
     case setDailySchedule(DailyScheduleWindow)
     case setDailyAllowance(DailyAllowanceConfig)
     case startAllowanceBreak(minutes: Int)
     case endAllowanceBreakEarly
+    case upsertBlockSet(IndependentBlockSet)
+    case removeBlockSet(id: UUID)
     case setNewAppGuardMode(NewAppGuardMode, baselineApprovedApps: Set<String>)
     case setAppProtectionMode(AppProtectionMode, baselineApprovedApps: Set<String>)
     case requestInstallWindow(durationMinutes: Int, baselineBundleIDs: Set<String>)
@@ -214,6 +217,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case removeBlockedApps([String])
     case setDailySchedule(DailyScheduleWindow)
     case setDailyAllowance(DailyAllowanceConfig)
+    case upsertBlockSet(IndependentBlockSet)
+    case removeBlockSet(id: UUID)
     case setNewAppGuardMode(NewAppGuardMode)
     case setAppProtectionMode(AppProtectionMode)
     case requestInstallWindow(durationMinutes: Int, baselineBundleIDs: Set<String>)
@@ -378,6 +383,10 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "app.dailySchedule"
         case .setDailyAllowance:
             return "app.dailyAllowance"
+        case let .upsertBlockSet(set):
+            return "app.blockSet:\(set.id.uuidString.lowercased())"
+        case let .removeBlockSet(id):
+            return "app.blockSet:\(id.uuidString.lowercased())"
         case .setNewAppGuardMode:
             return "app.newAppGuard"
         case .setAppProtectionMode:
@@ -591,6 +600,10 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Update or disable recurring daily schedule"
         case .setDailyAllowance:
             return "Enable or expand daily break allowance"
+        case let .upsertBlockSet(set):
+            return "Loosen Block Set '\(set.name)'"
+        case let .removeBlockSet(id):
+            return "Remove Block Set (\(id.uuidString.prefix(8)))"
         case let .setNewAppGuardMode(mode):
             return "Change New-App Guard mode to \(mode.displayName)"
         case let .setAppProtectionMode(mode):

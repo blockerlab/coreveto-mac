@@ -154,7 +154,9 @@ public struct PFAnchorManager: Sendable {
                     lines.append("pass out quick proto tcp from any to <coreguard_yt_override_dns> port 443 user root")
                 }
             }
-            let allowedCanonical = Set(cleaned.compactMap { Self.canonicalIPAddress($0) })
+            let allowedCanonical = Set(
+                (cleaned + youtubeOverrideDNSIPs).compactMap { Self.canonicalIPAddress($0) }
+            )
             if let tablePath = dohBypassTableFilePath,
                !tablePath.isEmpty,
                !tablePath.contains("\""),
@@ -258,7 +260,9 @@ public struct PFAnchorManager: Sendable {
             var resolvedTablePath: String?
             var dohTableChanged = false
             if antiBypassActive && !dynamicDoHBypassIPs.isEmpty {
-                let allowedCanonical = Set(dnsPolicy.provider.serverAddresses.compactMap { Self.canonicalIPAddress($0) })
+                let allowedCanonical = Set(
+                    (dnsPolicy.provider.serverAddresses + youtubeOverrideDNSIPs).compactMap { Self.canonicalIPAddress($0) }
+                )
                 let mergedIPs = Array(
                     Set((Self.knownUnfilteredDoHIPs + dynamicDoHBypassIPs).compactMap { Self.canonicalIPAddress($0) })
                         .filter { !allowedCanonical.contains($0) }
@@ -361,7 +365,7 @@ public struct PFAnchorManager: Sendable {
                 )
             }
 
-            if rulesChanged || pfConfChanged {
+            if rulesChanged || pfConfChanged || dohTableChanged {
                 _ = try? runner.run(executable: Self.pfctlExecutable, arguments: ["-F", "states"])
             }
 

@@ -710,17 +710,20 @@ public struct BootHealthCircuitBreakerState: Codable, Equatable, Sendable {
     public var isTripped: Bool
     public var trippedAt: Date?
     public var tripReason: String?
+    public var lastIntentionalRestartAt: Date?
 
     public init(
         recentDaemonBootTimestamps: [Date] = [],
         isTripped: Bool = false,
         trippedAt: Date? = nil,
-        tripReason: String? = nil
+        tripReason: String? = nil,
+        lastIntentionalRestartAt: Date? = nil
     ) {
         self.recentDaemonBootTimestamps = recentDaemonBootTimestamps
         self.isTripped = isTripped
         self.trippedAt = trippedAt
         self.tripReason = tripReason
+        self.lastIntentionalRestartAt = lastIntentionalRestartAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -729,5 +732,6 @@ public struct BootHealthCircuitBreakerState: Codable, Equatable, Sendable {
         self.isTripped = try c.decodeIfPresent(Bool.self, forKey: .isTripped) ?? false
         self.trippedAt = try c.decodeIfPresent(Date.self, forKey: .trippedAt)
         self.tripReason = try c.decodeIfPresent(String.self, forKey: .tripReason)
+        self.lastIntentionalRestartAt = try c.decodeIfPresent(Date.self, forKey: .lastIntentionalRestartAt)
     }
 }

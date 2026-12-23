@@ -5965,6 +5965,55 @@ public enum ContentKeywordScanner {
         }
     }
 
+    public struct ForegroundActivitySnapshot: Sendable {
+        public let bundleIdentifier: String?
+        public let processName: String?
+        public let pid: pid_t?
+        public let activeBrowserURL: String?
+        public let isUserActive: Bool
+
+        public init(
+            bundleIdentifier: String?,
+            processName: String?,
+            pid: pid_t?,
+            activeBrowserURL: String?,
+            isUserActive: Bool
+        ) {
+            self.bundleIdentifier = bundleIdentifier
+            self.processName = processName
+            self.pid = pid
+            self.activeBrowserURL = activeBrowserURL
+            self.isUserActive = isUserActive
+        }
+    }
+
+    /// Lightweight frontmost app + active browser tab URL probe for rolling Block Set budgets.
+    @MainActor
+    public static func captureForegroundActivity() -> ForegroundActivitySnapshot {
+        let idleSeconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+        let isUserActive = idleSeconds < 120.0
+        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier > 1 else {
+            return ForegroundActivitySnapshot(bundleIdentifier: nil, processName: nil, pid: nil, activeBrowserURL: nil, isUserActive: isUserActive)
+        }
+        let pid = app.processIdentifier
+        let bundleID = app.bundleIdentifier
+        let lowerID = bundleID?.lowercased() ?? ""
+        var activeURL: String?
+        if isAccessibilityGranted() && (isManagedBrowserBundleID(lowerID) || lowerID == "com.apple.safari" || isEmbeddedWebEngineApp(app)) {
+            let axApp = AXUIElementCreateApplication(pid)
+            if let window = resolveTargetBrowserWindow(for: axApp) {
+                activeURL = extractActiveBrowserTabURL(from: window, webArea: nil)
+            }
+        }
+        return ForegroundActivitySnapshot(
+            bundleIdentifier: bundleID,
+            processName: app.localizedName,
+            pid: pid,
+            activeBrowserURL: activeURL,
+            isUserActive: isUserActive
+        )
+    }
+
     private static func extractActiveBrowserTabURL(
         from window: AXUIElement,
         webArea: AXUIElement?

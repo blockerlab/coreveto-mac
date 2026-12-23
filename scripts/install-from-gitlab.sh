@@ -31,6 +31,10 @@ if [[ "$MODE" == "source-build" ]]; then
     rm -rf "$INSTALL_DEST"
   fi
   cp -R "dist/CoreGuardApp.app" "$INSTALL_DEST"
+  if [[ -x "/Library/PrivilegedHelperTools/coreguardd" ]]; then
+    echo "Existing CoreGuard daemon detected — syncing background service..."
+    sudo "$INSTALL_DEST/Contents/Helpers/coreguardd" --install --source "$INSTALL_DEST/Contents/Helpers/coreguardd" || true
+  fi
 else
   WORK_DIR="$(mktemp -d)"
   trap 'rm -rf "$WORK_DIR"' EXIT

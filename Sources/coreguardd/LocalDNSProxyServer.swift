@@ -250,9 +250,10 @@ public final class DirectIPDoHTransport: UpstreamDoHTransport, @unchecked Sendab
 public final class LocalDNSProxyServer: @unchecked Sendable {
     private static let logger = Logger(subsystem: "com.blockerlab.coreguard", category: "local-dns")
     private static let maxCachedResponses = 4096
+    private static let maxDispatchedAllowlistIPs = 4096
     private static let safeSearchCacheTTL: TimeInterval = 300
 
-    private struct CacheKey: Hashable {
+    private struct CacheKey: Hashable, Sendable {
         let qname: String
         let qtype: UInt16
         let qclass: UInt16
@@ -261,7 +262,11 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
 
     private struct CachedDNSResponse {
         let wirePacket: Data
+        let storedAt: Date
         let expiresAt: Date
+        let staleUntil: Date
+        let originalTTL: UInt32
+        var lastAccessSeq: UInt64
     }
 
     private struct SafeSearchIPCacheEntry {
@@ -272,6 +277,12 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
 
     private struct ActiveState {
         var filterEngine: DNSFilterEngine
+        var lastConfiguration: PolicyConfiguration = .default
+        var lastRemoteBundle: RemoteBlocklistBundle = .empty
+        var lastDynamicDoHBypassDomains: Set<String> = []
+        var lastExtraBlockedDomains: Set<String> = []
+        var lastCaptiveGrace: Bool = false
+        var lastScheduleBlackout: Bool = false
         var providerURL: String
         var providerAddresses: [String]
         var youtubeMode: YouTubeRestrictionMode
@@ -279,11 +290,19 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
         var onAllowlistIPsResolved: (@Sendable ([String]) -> Void)?
         var responseCache: [CacheKey: CachedDNSResponse] = [:]
         var safeSearchIPCache: [String: SafeSearchIPCacheEntry] = [:]
+        var dispatchedAllowlistIPs: Set<String> = []
+        var inFlightRefreshes: Set<CacheKey> = []
+        var cacheAccessSeq: UInt64 = 0
         var policyGeneration: Int = 0
     }
 
     private let requestedPort: UInt16
     private let transport: any UpstreamDoHTransport
+    private let staleGraceSeconds: TimeInterval
+    private let staleResponseTTL: UInt32
+    private let staleUpstreamTimeoutSeconds: TimeInterval
+    private let optimisticRefreshFraction: Double
+    private let nowProvider: @Sendable () -> Date
     private let stateLock = OSAllocatedUnfairLock<ActiveState>(
         initialState: ActiveState(
             filterEngine: DNSFilterEngine(configuration: .default),
@@ -303,9 +322,22 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
     private var actualBoundV6 = false
     private let acceptQueue = DispatchQueue(label: "com.blockerlab.coreguard.dns.accept", qos: .userInitiated, attributes: .concurrent)
 
-    public init(port: UInt16 = 53, transport: any UpstreamDoHTransport = DirectIPDoHTransport()) {
+    public init(
+        port: UInt16 = 53,
+        transport: any UpstreamDoHTransport = DirectIPDoHTransport(),
+        staleGraceSeconds: TimeInterval = 24 * 3600,
+        staleResponseTTL: UInt32 = 30,
+        staleUpstreamTimeoutSeconds: TimeInterval = 1.5,
+        optimisticRefreshFraction: Double = 0.15,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) {
         self.requestedPort = port
         self.transport = transport
+        self.staleGraceSeconds = max(0, staleGraceSeconds)
+        self.staleResponseTTL = max(1, staleResponseTTL)
+        self.staleUpstreamTimeoutSeconds = max(0.05, staleUpstreamTimeoutSeconds)
+        self.optimisticRefreshFraction = min(0.5, max(0.0, optimisticRefreshFraction))
+        self.nowProvider = nowProvider
     }
 
     public var isRunning: Bool {
@@ -329,6 +361,8 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
     public func updatePolicy(
         configuration: PolicyConfiguration,
         remoteBundle: RemoteBlocklistBundle = .empty,
+        dynamicDoHBypassDomains: Set<String> = [],
+        extraBlockedDomains: Set<String> = [],
         captivePortalGraceActive: Bool = false,
         scheduleActiveBlackout: Bool = false,
         onAllowlistIPsResolved: (@Sendable ([String]) -> Void)? = nil
@@ -336,17 +370,47 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
         let engine = DNSFilterEngine(
             configuration: configuration,
             remoteBundle: remoteBundle,
+            dynamicDoHBypassDomains: dynamicDoHBypassDomains,
+            extraBlockedDomains: extraBlockedDomains,
             captivePortalGraceActive: captivePortalGraceActive,
             scheduleActiveBlackout: scheduleActiveBlackout
         )
         stateLock.withLock { st in
             st.filterEngine = engine
+            st.lastConfiguration = configuration
+            st.lastRemoteBundle = remoteBundle
+            st.lastDynamicDoHBypassDomains = dynamicDoHBypassDomains
+            st.lastExtraBlockedDomains = extraBlockedDomains
+            st.lastCaptiveGrace = captivePortalGraceActive
+            st.lastScheduleBlackout = scheduleActiveBlackout
             st.provider = configuration.dns.provider
             st.providerURL = configuration.dns.provider.serverURL
             st.providerAddresses = configuration.dns.provider.serverAddresses
             st.youtubeMode = configuration.browserHardening.youtubeMode
             st.onAllowlistIPsResolved = onAllowlistIPsResolved
             st.responseCache.removeAll()
+            st.dispatchedAllowlistIPs.removeAll()
+            st.inFlightRefreshes.removeAll()
+            st.policyGeneration += 1
+        }
+    }
+
+    /// Fast in-memory update for dynamically exhausted rolling-budget Block Set domains.
+    public func updateDynamicBlockedDomains(_ domains: Set<String>) {
+        let normalized = Set(domains.map(DNSFilterEngine.normalizeHost).filter { !$0.isEmpty && $0 != "*" })
+        stateLock.withLock { st in
+            guard st.lastExtraBlockedDomains != normalized else { return }
+            st.lastExtraBlockedDomains = normalized
+            st.filterEngine = DNSFilterEngine(
+                configuration: st.lastConfiguration,
+                remoteBundle: st.lastRemoteBundle,
+                dynamicDoHBypassDomains: st.lastDynamicDoHBypassDomains,
+                extraBlockedDomains: normalized,
+                captivePortalGraceActive: st.lastCaptiveGrace,
+                scheduleActiveBlackout: st.lastScheduleBlackout
+            )
+            st.responseCache.removeAll()
+            st.inFlightRefreshes.removeAll()
             st.policyGeneration += 1
         }
     }
@@ -474,7 +538,20 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
                         let ips = DNSWireCodec.extractAnswerIPAddresses(forwarded)
                         let allResolved = ips.ipv4s + ips.ipv6s
                         if !allResolved.isEmpty {
-                            snapshot.onAllowlistIPsResolved?(allResolved)
+                            let newlyObserved = stateLock.withLock { st -> [String] in
+                                guard st.policyGeneration == snapshot.generation else { return [] }
+                                if st.dispatchedAllowlistIPs.count >= Self.maxDispatchedAllowlistIPs {
+                                    st.dispatchedAllowlistIPs.removeAll()
+                                }
+                                var fresh: [String] = []
+                                for ip in allResolved where st.dispatchedAllowlistIPs.insert(ip).inserted {
+                                    fresh.append(ip)
+                                }
+                                return fresh
+                            }
+                            if !newlyObserved.isEmpty {
+                                snapshot.onAllowlistIPsResolved?(newlyObserved)
+                            }
                         }
                     }
                     response = forwarded
@@ -582,6 +659,113 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
         return packet
     }
 
+    private func storeCachedResponse(
+        _ normalizedResp: Data,
+        key: CacheKey,
+        policyGeneration: Int,
+        now: Date
+    ) {
+        let bytes = [UInt8](normalizedResp)
+        guard bytes.count >= DNSWireCodec.headerSize else { return }
+        let tc = (bytes[2] & 0x02) != 0
+        let rcode = bytes[3] & 0x0F
+        guard !tc && rcode == DNSResponseCode.noError else { return }
+
+        let ttl = DNSWireCodec.extractMinimumAnswerTTL(normalizedResp)
+        let expiresAt = now.addingTimeInterval(TimeInterval(ttl))
+        let staleUntil = expiresAt.addingTimeInterval(staleGraceSeconds)
+        stateLock.withLock { st in
+            guard st.policyGeneration == policyGeneration else { return }
+            if st.responseCache.count >= Self.maxCachedResponses {
+                st.responseCache = st.responseCache.filter { now < $0.value.staleUntil }
+                if st.responseCache.count >= Self.maxCachedResponses {
+                    let dropCount = max(1, st.responseCache.count / 10)
+                    let oldestKeys = st.responseCache
+                        .sorted { $0.value.lastAccessSeq < $1.value.lastAccessSeq }
+                        .prefix(dropCount)
+                        .map(\.key)
+                    for oldKey in oldestKeys {
+                        st.responseCache.removeValue(forKey: oldKey)
+                    }
+                }
+            }
+            st.cacheAccessSeq &+= 1
+            st.responseCache[key] = CachedDNSResponse(
+                wirePacket: normalizedResp,
+                storedAt: now,
+                expiresAt: expiresAt,
+                staleUntil: staleUntil,
+                originalTTL: ttl,
+                lastAccessSeq: st.cacheAccessSeq
+            )
+        }
+    }
+
+    private func scheduleBackgroundRefresh(
+        rawQuery: Data,
+        txID: UInt16,
+        key: CacheKey,
+        upstreamURL: String,
+        upstreamAddresses: [String],
+        policyGeneration: Int
+    ) {
+        let shouldLaunch = stateLock.withLock { st -> Bool in
+            guard st.policyGeneration == policyGeneration else { return false }
+            return st.inFlightRefreshes.insert(key).inserted
+        }
+        guard shouldLaunch else { return }
+
+        let transport = self.transport
+        let nowProvider = self.nowProvider
+        Task.detached(priority: .utility) { [weak self] in
+            defer {
+                _ = self?.stateLock.withLock { st in
+                    st.inFlightRefreshes.remove(key)
+                }
+            }
+            guard let upstreamResp = await transport.query(
+                wireQuery: rawQuery,
+                providerURL: upstreamURL,
+                serverAddresses: upstreamAddresses
+            ) else {
+                return
+            }
+            let normalized = DNSWireCodec.rewriteTransactionID(upstreamResp, to: txID)
+            self?.storeCachedResponse(
+                normalized,
+                key: key,
+                policyGeneration: policyGeneration,
+                now: nowProvider()
+            )
+        }
+    }
+
+    private func queryUpstreamWithTimeout(
+        rawQuery: Data,
+        upstreamURL: String,
+        upstreamAddresses: [String],
+        timeoutSeconds: TimeInterval
+    ) async -> Data? {
+        let transport = self.transport
+        let timeoutNanos = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000)
+        return await withTaskGroup(of: Data?.self) { group in
+            group.addTask {
+                await transport.query(
+                    wireQuery: rawQuery,
+                    providerURL: upstreamURL,
+                    serverAddresses: upstreamAddresses
+                )
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: timeoutNanos)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
     private func forwardWithCache(
         rawQuery: Data,
         query: DNSQueryInfo,
@@ -589,57 +773,100 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
         upstreamAddresses: [String],
         policyGeneration: Int
     ) async -> Data? {
-        let now = Date()
+        let now = nowProvider()
         let key = CacheKey(
             qname: DNSFilterEngine.normalizeHost(query.qname),
             qtype: query.qtype,
             qclass: query.qclass,
             providerURL: upstreamURL
         )
-        if let cached = stateLock.withLock({ st -> Data? in
+
+        enum CacheLookup {
+            case fresh(CachedDNSResponse, needsRefresh: Bool)
+            case stale(CachedDNSResponse)
+            case miss
+        }
+
+        let lookup = stateLock.withLock { st -> CacheLookup in
             guard st.policyGeneration == policyGeneration,
-                  let entry = st.responseCache[key],
-                  entry.expiresAt > now
+                  var entry = st.responseCache[key]
             else {
-                st.responseCache.removeValue(forKey: key)
+                return .miss
+            }
+            if now < entry.expiresAt {
+                st.cacheAccessSeq &+= 1
+                entry.lastAccessSeq = st.cacheAccessSeq
+                st.responseCache[key] = entry
+                let remaining = entry.expiresAt.timeIntervalSince(now)
+                let threshold = max(5.0, Double(entry.originalTTL) * optimisticRefreshFraction)
+                return .fresh(entry, needsRefresh: remaining <= threshold)
+            }
+            if now < entry.staleUntil {
+                st.cacheAccessSeq &+= 1
+                entry.lastAccessSeq = st.cacheAccessSeq
+                st.responseCache[key] = entry
+                return .stale(entry)
+            }
+            st.responseCache.removeValue(forKey: key)
+            return .miss
+        }
+
+        switch lookup {
+        case let .fresh(entry, needsRefresh):
+            if needsRefresh {
+                scheduleBackgroundRefresh(
+                    rawQuery: rawQuery,
+                    txID: query.transactionID,
+                    key: key,
+                    upstreamURL: upstreamURL,
+                    upstreamAddresses: upstreamAddresses,
+                    policyGeneration: policyGeneration
+                )
+            }
+            let elapsed = UInt32(max(0, floor(now.timeIntervalSince(entry.storedAt))))
+            return DNSWireCodec.rewriteTransactionIDAndTTLs(
+                entry.wirePacket,
+                transactionID: query.transactionID,
+                ttlDecrement: elapsed
+            )
+
+        case let .stale(entry):
+            if let upstreamResp = await queryUpstreamWithTimeout(
+                rawQuery: rawQuery,
+                upstreamURL: upstreamURL,
+                upstreamAddresses: upstreamAddresses,
+                timeoutSeconds: staleUpstreamTimeoutSeconds
+            ) {
+                let normalizedResp = DNSWireCodec.rewriteTransactionID(upstreamResp, to: query.transactionID)
+                storeCachedResponse(normalizedResp, key: key, policyGeneration: policyGeneration, now: nowProvider())
+                return normalizedResp
+            }
+            scheduleBackgroundRefresh(
+                rawQuery: rawQuery,
+                txID: query.transactionID,
+                key: key,
+                upstreamURL: upstreamURL,
+                upstreamAddresses: upstreamAddresses,
+                policyGeneration: policyGeneration
+            )
+            return DNSWireCodec.rewriteTransactionIDAndTTLs(
+                entry.wirePacket,
+                transactionID: query.transactionID,
+                fixedTTL: staleResponseTTL
+            )
+
+        case .miss:
+            guard let upstreamResp = await transport.query(
+                wireQuery: rawQuery,
+                providerURL: upstreamURL,
+                serverAddresses: upstreamAddresses
+            ) else {
                 return nil
             }
-            return entry.wirePacket
-        }) {
-            return DNSWireCodec.rewriteTransactionID(cached, to: query.transactionID)
+            let normalizedResp = DNSWireCodec.rewriteTransactionID(upstreamResp, to: query.transactionID)
+            storeCachedResponse(normalizedResp, key: key, policyGeneration: policyGeneration, now: nowProvider())
+            return normalizedResp
         }
-
-        guard let upstreamResp = await transport.query(
-            wireQuery: rawQuery,
-            providerURL: upstreamURL,
-            serverAddresses: upstreamAddresses
-        ) else {
-            return nil
-        }
-
-        let normalizedResp = DNSWireCodec.rewriteTransactionID(upstreamResp, to: query.transactionID)
-        let bytes = [UInt8](normalizedResp)
-        if bytes.count >= DNSWireCodec.headerSize {
-            let tc = (bytes[2] & 0x02) != 0
-            let rcode = bytes[3] & 0x0F
-            if !tc && rcode == DNSResponseCode.noError {
-                let ttl = TimeInterval(DNSWireCodec.extractMinimumAnswerTTL(normalizedResp))
-                stateLock.withLock { st in
-                    guard st.policyGeneration == policyGeneration else { return }
-                    if st.responseCache.count >= Self.maxCachedResponses {
-                        st.responseCache = st.responseCache.filter { $0.value.expiresAt > now }
-                        if st.responseCache.count >= Self.maxCachedResponses {
-                            st.responseCache.removeAll()
-                        }
-                    }
-                    st.responseCache[key] = CachedDNSResponse(
-                        wirePacket: normalizedResp,
-                        expiresAt: now.addingTimeInterval(ttl)
-                    )
-                }
-            }
-        }
-        return normalizedResp
     }
 
     private func runUDPLoop(fd: Int32, isIPv6: Bool) {

@@ -166,6 +166,8 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         let bundleMTimeNSec: Int
         let plistMTimeSec: Int
         let plistMTimeNSec: Int
+        let plistCTimeSec: Int
+        let plistCTimeNSec: Int
         let sigMTimeSec: Int
         let sigMTimeNSec: Int
         let frameworksMTimeSec: Int
@@ -174,6 +176,8 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         let execIno: UInt64
         let execMTimeSec: Int
         let execMTimeNSec: Int
+        let execCTimeSec: Int
+        let execCTimeNSec: Int
         let execSize: Int64
         let execNLink: UInt32
     }
@@ -184,19 +188,28 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         let ino: UInt64
         let mtimeSec: Int
         let mtimeNSec: Int
+        let ctimeSec: Int
+        let ctimeNSec: Int
         let size: Int64
         let nlink: UInt32
     }
 
+    private struct StandaloneStampEntry {
+        let inspection: AppBundleInspector.BundleInspection?
+        var lastAccessSeq: UInt64
+    }
+
     private static let staggeredReverifyIntervalSeconds: TimeInterval = 60.0
     private static let maxStaggeredReverificationsPerScan = 8
+    private static let maxStandaloneStampEntries = 2_048
 
     private let pinnedLocalCertSHA256: String?
     private let lock = NSLock()
     private var cachedProcesses: [KernelProcessKey: CachedProcessEntry] = [:]
     private var processInspectionCache: [ProcessLifetimeKey: AppBundleInspector.BundleInspection?] = [:]
     private var bundleStampCache: [BundleStampKey: AppBundleInspector.BundleInspection?] = [:]
-    private var standaloneStampCache: [StandaloneStampKey: AppBundleInspector.BundleInspection?] = [:]
+    private var standaloneStampCache: [StandaloneStampKey: StandaloneStampEntry] = [:]
+    private var standaloneStampSeq: UInt64 = 0
 
     public init(pinnedLocalCertSHA256: String? = nil) {
         if let pinnedLocalCertSHA256 {
@@ -239,7 +252,20 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                 }
                 reverifiesRemaining -= 1
                 if let currentPath = Self.readProcessPath(pid: kernelKey.pid, buffer: &pathBuffer) {
-                    if currentPath == entry.info.executablePath {
+                    var csFlagsStable = true
+                    if currentPath == entry.info.executablePath,
+                       let previousFlags = entry.info.dynamicCSFlags,
+                       let liveFlags = ProcessArgsInspector.readDynamicCSFlags(pid: kernelKey.pid)
+                    {
+                        let hadValid = (previousFlags & ProcessArgsInspector.csValid) != 0
+                        let hasValid = (liveFlags & ProcessArgsInspector.csValid) != 0
+                        let wasDebugged = (previousFlags & ProcessArgsInspector.csDebugged) != 0
+                        let isDebugged = (liveFlags & ProcessArgsInspector.csDebugged) != 0
+                        if (hadValid && !hasValid) || (!wasDebugged && isDebugged) {
+                            csFlagsStable = false
+                        }
+                    }
+                    if currentPath == entry.info.executablePath && csFlagsStable {
                         entry.lastPathVerifiedUptime = uptimeNow
                         lock.lock()
                         cachedProcesses[kernelKey] = entry
@@ -247,7 +273,7 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                         results.append(entry.info)
                         continue
                     }
-                    // Path changed under the same PID/startTime/comm (edge case): re-inspect.
+                    // Path or dynamic CS_VALID/CS_DEBUGGED flags changed under the same PID/startTime/comm: re-inspect.
                     let lifetimeKey = ProcessLifetimeKey(
                         pid: kernelKey.pid,
                         startSec: kernelKey.startSec,
@@ -682,7 +708,15 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         let inspection: AppBundleInspector.BundleInspection?
         if let stamp = makeStandaloneStampKey(executablePath: path) {
             lock.lock()
-            let cachedByStamp = standaloneStampCache[stamp]
+            let cachedByStamp: AppBundleInspector.BundleInspection??
+            if var entry = standaloneStampCache[stamp] {
+                standaloneStampSeq &+= 1
+                entry.lastAccessSeq = standaloneStampSeq
+                standaloneStampCache[stamp] = entry
+                cachedByStamp = entry.inspection
+            } else {
+                cachedByStamp = nil
+            }
             lock.unlock()
             if let cachedByStamp {
                 inspection = cachedByStamp
@@ -708,10 +742,21 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                     isIOSAppWrapper: false
                 )
                 lock.lock()
-                if standaloneStampCache.count > 1024 {
-                    standaloneStampCache.removeAll()
+                if standaloneStampCache.count >= Self.maxStandaloneStampEntries {
+                    let dropCount = max(1, standaloneStampCache.count / 4)
+                    let oldestKeys = standaloneStampCache
+                        .sorted { $0.value.lastAccessSeq < $1.value.lastAccessSeq }
+                        .prefix(dropCount)
+                        .map(\.key)
+                    for oldKey in oldestKeys {
+                        standaloneStampCache.removeValue(forKey: oldKey)
+                    }
                 }
-                standaloneStampCache[stamp] = built
+                standaloneStampSeq &+= 1
+                standaloneStampCache[stamp] = StandaloneStampEntry(
+                    inspection: built,
+                    lastAccessSeq: standaloneStampSeq
+                )
                 lock.unlock()
                 inspection = built
             }
@@ -734,6 +779,8 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
             ino: UInt64(st.st_ino),
             mtimeSec: Int(st.st_mtimespec.tv_sec),
             mtimeNSec: Int(st.st_mtimespec.tv_nsec),
+            ctimeSec: Int(st.st_ctimespec.tv_sec),
+            ctimeNSec: Int(st.st_ctimespec.tv_nsec),
             size: Int64(st.st_size),
             nlink: UInt32(st.st_nlink)
         )
@@ -745,10 +792,18 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
             guard Darwin.lstat(path, &st) == 0 else { return (-1, -1) }
             return (Int(st.st_mtimespec.tv_sec), Int(st.st_mtimespec.tv_nsec))
         }
+        func mtimeAndCtime(at path: String) -> (Int, Int, Int, Int) {
+            var st = stat()
+            guard Darwin.lstat(path, &st) == 0 else { return (-1, -1, -1, -1) }
+            return (
+                Int(st.st_mtimespec.tv_sec), Int(st.st_mtimespec.tv_nsec),
+                Int(st.st_ctimespec.tv_sec), Int(st.st_ctimespec.tv_nsec)
+            )
+        }
 
         let (bSec, bNSec) = mtime(at: bundlePath)
         guard bSec >= 0 else { return nil }
-        let (pSec, pNSec) = mtime(at: bundlePath + "/Contents/Info.plist")
+        let (pSec, pNSec, pCSec, pCNSec) = mtimeAndCtime(at: bundlePath + "/Contents/Info.plist")
         let (sSec, sNSec) = mtime(at: bundlePath + "/Contents/_CodeSignature/CodeResources")
         let (fSec, fNSec) = mtime(at: bundlePath + "/Contents/Frameworks")
         var execSt = stat()
@@ -759,6 +814,8 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
             bundleMTimeNSec: bNSec,
             plistMTimeSec: pSec,
             plistMTimeNSec: pNSec,
+            plistCTimeSec: pCSec,
+            plistCTimeNSec: pCNSec,
             sigMTimeSec: sSec,
             sigMTimeNSec: sNSec,
             frameworksMTimeSec: fSec,
@@ -767,6 +824,8 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
             execIno: hasExecStat ? UInt64(execSt.st_ino) : 0,
             execMTimeSec: hasExecStat ? Int(execSt.st_mtimespec.tv_sec) : -1,
             execMTimeNSec: hasExecStat ? Int(execSt.st_mtimespec.tv_nsec) : -1,
+            execCTimeSec: hasExecStat ? Int(execSt.st_ctimespec.tv_sec) : -1,
+            execCTimeNSec: hasExecStat ? Int(execSt.st_ctimespec.tv_nsec) : -1,
             execSize: hasExecStat ? Int64(execSt.st_size) : -1,
             execNLink: hasExecStat ? UInt32(execSt.st_nlink) : 0
         )
@@ -790,6 +849,7 @@ public struct TerminatedProcessEvent: Equatable, Sendable {
     public let isAdHocSignature: Bool
     public let parentDisplayName: String?
     public let parentAppGroupKey: String?
+    public let ancestryChain: String?
     public let deepLinkTab: String?
 
     public init(
@@ -809,6 +869,7 @@ public struct TerminatedProcessEvent: Equatable, Sendable {
         isAdHocSignature: Bool = false,
         parentDisplayName: String? = nil,
         parentAppGroupKey: String? = nil,
+        ancestryChain: String? = nil,
         deepLinkTab: String? = nil
     ) {
         self.pid = pid
@@ -827,6 +888,7 @@ public struct TerminatedProcessEvent: Equatable, Sendable {
         self.isAdHocSignature = isAdHocSignature
         self.parentDisplayName = parentDisplayName
         self.parentAppGroupKey = parentAppGroupKey
+        self.ancestryChain = ancestryChain
         self.deepLinkTab = deepLinkTab
     }
 }
@@ -1090,6 +1152,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
 
     private struct CleanProcessKey: Hashable {
         let pid: pid_t
+        let ppid: pid_t
         let startSec: UInt64
         let startUsec: UInt64
         let executablePath: String
@@ -1110,9 +1173,12 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let commandLineArgs: [String]
         let suspiciousDyldReason: String?
         let hardlinkCount: UInt32
+        let dynamicCSFlags: UInt32?
+        let hasQuarantineXattr: Bool
 
         init(_ proc: RunningProcessInfo) {
             self.pid = proc.pid
+            self.ppid = proc.ppid
             self.startSec = proc.startSec
             self.startUsec = proc.startUsec
             self.executablePath = proc.executablePath
@@ -1133,6 +1199,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
             self.commandLineArgs = proc.commandLineArgs
             self.suspiciousDyldReason = proc.suspiciousDyldReason
             self.hardlinkCount = proc.hardlinkCount
+            self.dynamicCSFlags = proc.dynamicCSFlags
+            self.hasQuarantineXattr = proc.hasQuarantineXattr
         }
     }
 
@@ -1230,6 +1298,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
         remoteBundle: RemoteBlocklistBundle = .empty,
         settingsGuardContext: SettingsExtensionGuardContext = SettingsExtensionGuardContext(),
         demoteTier6ToAudit: Bool = false,
+        extraBlockedApps: Set<String> = [],
+        extraBlockedAppReasons: [String: String] = [:],
         at now: Date = Date()
     ) -> ProcessEnforcementOutcome {
         let combinedBrowserTargets = config.browserHardening.blockedBrowserNames.union(remoteBundle.unmanagedBrowserTokens)
@@ -1242,6 +1312,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
 
         let alwaysApps = config.appBlocker.alwaysBlockedAppIdentifiers
             .union(config.webFilter.mixedServiceBlockedAppTokens)
+            .union(extraBlockedApps)
         let blockAlwaysApps = !alwaysApps.isEmpty
 
         let focusActive = config.appBlocker.focusModeEnabled
@@ -1300,7 +1371,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
             effectiveProtectionMode: config.appBlocker.effectiveProtectionMode,
             approvedAppIdentifiers: config.appBlocker.approvedAppIdentifiers,
             appTrustRules: config.appBlocker.appTrustRules,
-            alwaysBlockedAppIdentifiers: config.appBlocker.alwaysBlockedAppIdentifiers,
+            alwaysBlockedAppIdentifiers: alwaysApps,
             mixedServiceBlockedAppTokens: config.webFilter.mixedServiceBlockedAppTokens,
             focusActive: focusActive,
             blockedAppIdentifiers: config.appBlocker.blockedAppIdentifiers,
@@ -1329,6 +1400,27 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let procByPIDForSelfUpdate: [pid_t: RunningProcessInfo] = newAppGuard
             ? Dictionary(running.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
             : [:]
+        var ancestryTable: [pid_t: ProcessAncestryNode] = [:]
+        ancestryTable.reserveCapacity(running.count)
+        for item in running {
+            let itemHasTrustedSig = item.codeSignatureStatus == .validTrusted && item.hasTrustedSigningAuthorityEffective
+            let itemVerifiedID = itemHasTrustedSig
+                ? (item.signingIdentifier ?? item.bundleIdentifier)?.lowercased()
+                : nil
+            let itemManagedBrowser = itemVerifiedID.flatMap { ManagedBrowserKind.matchingKind(forBundleOrSigningID: $0) }
+            let itemAllowedManaged = itemManagedBrowser.map { config.browserHardening.allowedManagedBrowsers.contains($0) } ?? false
+            let itemIsAppleSystem = itemHasTrustedSig
+                && item.trustOrigin == .applePlatform
+                && AppBundleInspector.isSystemLocation(item.executablePath)
+            let itemBlockedUnmanaged = (item.declaresHTTPHandler && !itemAllowedManaged && !itemIsAppleSystem)
+                || (itemManagedBrowser != nil && !itemAllowedManaged)
+            ancestryTable[item.pid] = ProcessAncestryResolver.makeNode(
+                from: item,
+                isBlockedOrUnmanagedBrowser: itemBlockedUnmanaged,
+                isAllowedManagedBrowser: itemAllowedManaged,
+                isVerifiedAppleSystem: itemIsAppleSystem
+            )
+        }
         let evalContextKey = EvaluationContextKey(
             ruleKey: ruleKey,
             settingsGuardContext: settingsGuardContext,
@@ -1548,9 +1640,14 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 underAllowanceBreak = false
             }
 
+            let ancestryChain = ProcessAncestryResolver.resolve(for: proc.pid, in: ancestryTable)
+            let hasTaintedDropAncestor = ancestryChain.hasQuarantinedOrTransientAncestor
+                || ancestryChain.hasUnmanagedBrowserAncestor
+
             let isDevWorkspaceExempt: Bool = {
                 guard !safeWorkspaces.isEmpty,
                       !proc.hasQuarantineXattr,
+                      !hasTaintedDropAncestor,
                       proc.hardlinkCount == 1,
                       !AppBundleInspector.isTransientDownloadLocation(proc.executablePath)
                 else {
@@ -1579,7 +1676,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
                     for item in running { map[item.pid] = item }
                     lazyProcByPID = map
                 }
-                let parentExec = lazyProcByPID?[proc.ppid]?.executablePath
+                let parentExec = ancestryChain.nearestNonWrapperParent?.executablePath
+                    ?? lazyProcByPID?[proc.ppid]?.executablePath
                 return BrowserLaunchFlagGuard.evaluate(
                     executablePath: proc.executablePath,
                     bundleIdentifier: proc.bundleIdentifier,
@@ -1605,6 +1703,17 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 && !isVerifiedAppleSystemLocation
                 && !trustEval.allowsEmbeddedWebEngine
                 && !underAllowanceBreak
+            let selfUpdateParent: RunningProcessInfo? = {
+                if let direct = proc.ppid > 1 ? procByPIDForSelfUpdate[proc.ppid] : nil {
+                    if !ProcessAncestryChain.wrapperProcessNamesLower.contains(direct.processName.lowercased()) {
+                        return direct
+                    }
+                }
+                if let unwrapped = ancestryChain.nearestNonWrapperParent {
+                    return procByPIDForSelfUpdate[unwrapped.pid]
+                }
+                return nil
+            }()
             let isSafeSelfUpdate: Bool = newAppGuard
                 && !installWindowActive
                 && !isDevWorkspaceExempt
@@ -1614,7 +1723,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 && !trustEval.allowsNewAppGuard
                 && SafeSelfUpdateEvaluator.matchChannel(
                     for: proc,
-                    parent: proc.ppid > 1 ? procByPIDForSelfUpdate[proc.ppid] : nil,
+                    parent: selfUpdateParent,
                     config: config
                 ) != nil
             let isTransientLocation = AppBundleInspector.isTransientDownloadLocation(proc.executablePath)
@@ -1622,6 +1731,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
             let isNewAppGuardTarget = proc.isInsideAppBundle
                 || isTransientLocation
                 || proc.hasQuarantineXattr
+                || hasTaintedDropAncestor
                 || proc.declaresHTTPHandler
                 || proc.hasEmbeddedWebEngine
                 || isStrictLockdownMode
@@ -1716,8 +1826,20 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 reasonTag = "VPN & Proxy Bypass Shield"
                 deepLinkTab = "cooldownShield"
             } else if hitAlwaysApp {
-                reasonTag = "24/7 App Block"
-                deepLinkTab = "appBlocker"
+                let candidateKeys = [
+                    proc.bundleIdentifier,
+                    proc.signingIdentifier,
+                    proc.processName,
+                    proc.bundleName,
+                    proc.bundleDisplayName,
+                ].compactMap { $0 }.map(PolicyConfiguration.canonicalAppToken)
+                if let customReason = candidateKeys.compactMap({ extraBlockedAppReasons[$0] }).first {
+                    reasonTag = customReason
+                    deepLinkTab = "focusSchedules"
+                } else {
+                    reasonTag = "24/7 App Block"
+                    deepLinkTab = "appBlocker"
+                }
             } else if hitFocusApp {
                 reasonTag = "Focus App Block"
                 deepLinkTab = "focusSchedules"
@@ -1761,7 +1883,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
                     }
                     lazyProcByPID = map
                 }
-                let parent = Self.resolveParentAttribution(for: proc, procByPID: lazyProcByPID ?? [:])
+                let chosenParent = ancestryChain.nearestNonWrapperParent
                 return TerminatedProcessEvent(
                     pid: proc.pid,
                     displayName: displayName,
@@ -1777,8 +1899,9 @@ public final class ProcessEnforcer: @unchecked Sendable {
                     isValidCodeSignature: proc.hasValidCodeSignature,
                     isTrustedSigningAuthority: hasTrustedSig,
                     isAdHocSignature: proc.isAdHocSignature,
-                    parentDisplayName: parent.name,
-                    parentAppGroupKey: parent.groupKey,
+                    parentDisplayName: chosenParent?.displayName,
+                    parentAppGroupKey: chosenParent?.appGroupKey,
+                    ancestryChain: ancestryChain.displayChain,
                     deepLinkTab: deepLinkTab
                 )
             }
@@ -1846,7 +1969,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
 
         lock.lock()
         pendingGraceSince = pendingGraceSince.filter { matchedInstanceKeys.contains($0.key) }
-        auditedDryRunKeys = isAuditLearningMode ? activeDryRunKeys : []
+        auditedDryRunKeys = (isAuditLearningMode || demoteTier6ToAudit) ? activeDryRunKeys : []
         cachedEvalContextKey = evalContextKey
         if localCleanCache.count > running.count * 2 + 64 {
             cleanProcessCache = activeCleanKeys

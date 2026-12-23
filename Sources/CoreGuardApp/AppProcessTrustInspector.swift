@@ -3,12 +3,25 @@ import Darwin
 import Foundation
 @preconcurrency import Security
 
+@_silgen_name("csops")
+private func appTrustCSOps(
+    _ pid: pid_t,
+    _ ops: UInt32,
+    _ useraddr: UnsafeMutableRawPointer?,
+    _ usersize: Int
+) -> Int32
+
 /// Cryptographic code-signing trust verifier for running macOS UI applications and extensions
 /// inspected by `ContentKeywordScanner` and `SettingsInputInterceptor` (`SEC-11`).
 ///
-/// Replaces plain bundle-ID / path string checks with verified `SecCode` / `SecStaticCode`
-/// trust evaluation cached for 60 seconds per `(pid, canonicalPath, dev, ino, mtime)`.
+/// Uses a 2-tier Santa-inspired cache:
+/// - **L1 (Live Process):** keyed by `(pid, startSec, startUsec, canonicalPath)` + fast `csops(CS_OPS_STATUS)` check.
+/// - **L2 (Vnode LRU):** keyed by `(canonicalPath, dev, ino, mtime, ctime, size)` with bounded LRU eviction.
 public enum AppProcessTrustInspector {
+    private static let csOpsStatus: UInt32 = 0
+    private static let csValid: UInt32 = 0x0000_0001
+    private static let csDebugged: UInt32 = 0x1000_0000
+
     public struct TrustProfile: Equatable, Sendable {
         public let canonicalPath: String
         public let isValidSignature: Bool
@@ -25,48 +38,123 @@ public enum AppProcessTrustInspector {
         }
     }
 
-    private struct CacheKey: Hashable {
+    private struct LiveProcessKey: Hashable {
         let pid: pid_t
+        let startSec: UInt64
+        let startUsec: UInt64
+        let canonicalPath: String
+    }
+
+    private struct VnodeKey: Hashable {
         let canonicalPath: String
         let dev: Int32
         let ino: UInt64
         let mtimeSec: Int
         let mtimeNSec: Int
+        let ctimeSec: Int
+        let ctimeNSec: Int
+        let size: Int64
     }
 
-    private struct CacheEntry {
+    private struct L1Entry {
+        let profile: TrustProfile
+        let hadValidCSFlag: Bool
+        let wasDebugged: Bool
+        var lastAccessSeq: UInt64
+    }
+
+    private struct L2Entry {
         let profile: TrustProfile
         let expiresAt: Date
+        var lastAccessSeq: UInt64
     }
 
     private final class CacheBox: @unchecked Sendable {
         private let lock = NSLock()
-        private var entries: [CacheKey: CacheEntry] = [:]
+        private var l1Entries: [LiveProcessKey: L1Entry] = [:]
+        private var l2Entries: [VnodeKey: L2Entry] = [:]
+        private var accessSeq: UInt64 = 0
 
-        func lookup(key: CacheKey, now: Date) -> TrustProfile? {
+        func lookupL1(key: LiveProcessKey, currentCSFlags: UInt32?) -> TrustProfile? {
             lock.withLock {
-                if let entry = entries[key], now < entry.expiresAt {
-                    return entry.profile
+                guard var entry = l1Entries[key] else { return nil }
+                if let flags = currentCSFlags {
+                    let isValid = (flags & AppProcessTrustInspector.csValid) != 0
+                    let isDebugged = (flags & AppProcessTrustInspector.csDebugged) != 0
+                    if (entry.hadValidCSFlag && !isValid) || (!entry.wasDebugged && isDebugged) {
+                        l1Entries.removeValue(forKey: key)
+                        return nil
+                    }
                 }
-                return nil
+                accessSeq &+= 1
+                entry.lastAccessSeq = accessSeq
+                l1Entries[key] = entry
+                return entry.profile
             }
         }
 
-        func store(key: CacheKey, profile: TrustProfile, now: Date, ttl: TimeInterval, maxEntries: Int) {
+        func lookupL2(key: VnodeKey, now: Date) -> TrustProfile? {
             lock.withLock {
-                if entries.count >= maxEntries {
-                    entries = entries.filter { $0.value.expiresAt > now }
-                    if entries.count >= maxEntries {
-                        entries.removeAll(keepingCapacity: true)
+                guard var entry = l2Entries[key] else { return nil }
+                if now >= entry.expiresAt {
+                    l2Entries.removeValue(forKey: key)
+                    return nil
+                }
+                accessSeq &+= 1
+                entry.lastAccessSeq = accessSeq
+                l2Entries[key] = entry
+                return entry.profile
+            }
+        }
+
+        func storeL1(key: LiveProcessKey, profile: TrustProfile, currentCSFlags: UInt32?, maxEntries: Int) {
+            lock.withLock {
+                if l1Entries.count >= maxEntries {
+                    let dropCount = max(1, l1Entries.count / 4)
+                    let oldest = l1Entries
+                        .sorted { $0.value.lastAccessSeq < $1.value.lastAccessSeq }
+                        .prefix(dropCount)
+                        .map(\.key)
+                    for k in oldest { l1Entries.removeValue(forKey: k) }
+                }
+                accessSeq &+= 1
+                let hadValid = currentCSFlags.map { ($0 & AppProcessTrustInspector.csValid) != 0 } ?? profile.isValidSignature
+                let wasDebugged = currentCSFlags.map { ($0 & AppProcessTrustInspector.csDebugged) != 0 } ?? false
+                l1Entries[key] = L1Entry(
+                    profile: profile,
+                    hadValidCSFlag: hadValid,
+                    wasDebugged: wasDebugged,
+                    lastAccessSeq: accessSeq
+                )
+            }
+        }
+
+        func storeL2(key: VnodeKey, profile: TrustProfile, now: Date, ttl: TimeInterval, maxEntries: Int) {
+            lock.withLock {
+                if l2Entries.count >= maxEntries {
+                    l2Entries = l2Entries.filter { now < $0.value.expiresAt }
+                    if l2Entries.count >= maxEntries {
+                        let dropCount = max(1, l2Entries.count / 4)
+                        let oldest = l2Entries
+                            .sorted { $0.value.lastAccessSeq < $1.value.lastAccessSeq }
+                            .prefix(dropCount)
+                            .map(\.key)
+                        for k in oldest { l2Entries.removeValue(forKey: k) }
                     }
                 }
-                entries[key] = CacheEntry(profile: profile, expiresAt: now.addingTimeInterval(ttl))
+                accessSeq &+= 1
+                l2Entries[key] = L2Entry(
+                    profile: profile,
+                    expiresAt: now.addingTimeInterval(ttl),
+                    lastAccessSeq: accessSeq
+                )
             }
         }
 
         func clear() {
             lock.withLock {
-                entries.removeAll()
+                l1Entries.removeAll()
+                l2Entries.removeAll()
             }
         }
     }
@@ -87,10 +175,29 @@ public enum AppProcessTrustInspector {
         }
     }
 
-    private static let cacheTTLSeconds: TimeInterval = 60.0
-    private static let maxCacheEntries = 512
+    private static let l2CacheTTLSeconds: TimeInterval = 300.0
+    private static let maxL1Entries = 512
+    private static let maxL2Entries = 1_024
     private static let cache = CacheBox()
     private static let requirements = RequirementsBox()
+
+    private static func readStartTime(pid: pid_t) -> (UInt64, UInt64)? {
+        guard pid > 1 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let rc = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        guard rc == size else { return nil }
+        return (UInt64(info.pbi_start_tvsec), UInt64(info.pbi_start_tvusec))
+    }
+
+    private static func readCSFlags(pid: pid_t) -> UInt32? {
+        guard pid > 1 else { return nil }
+        var flags: UInt32 = 0
+        let rc = withUnsafeMutablePointer(to: &flags) { ptr in
+            appTrustCSOps(pid, csOpsStatus, ptr, MemoryLayout<UInt32>.size)
+        }
+        return rc == 0 ? flags : nil
+    }
 
     private static let selfSigningInfo: (signingID: String?, teamID: String?, cdHashHex: String?, bundlePath: String?) = {
         var staticCode: SecStaticCode?
@@ -165,21 +272,42 @@ public enum AppProcessTrustInspector {
             || resolved.hasPrefix("/Library/Apple/")
         var st = stat()
         let statOK = stat(resolved, &st) == 0 && (isSystemSIPPath ? st.st_nlink >= 1 : st.st_nlink == 1)
-        let key = CacheKey(
-            pid: pid,
-            canonicalPath: resolved,
-            dev: statOK ? st.st_dev : 0,
-            ino: statOK ? UInt64(st.st_ino) : 0,
-            mtimeSec: statOK ? Int(st.st_mtimespec.tv_sec) : 0,
-            mtimeNSec: statOK ? Int(st.st_mtimespec.tv_nsec) : 0
-        )
+        let startTime = readStartTime(pid: pid)
+        let liveFlags = startTime != nil ? readCSFlags(pid: pid) : nil
 
-        if let hit = cache.lookup(key: key, now: now) {
+        let l1Key: LiveProcessKey? = startTime.map {
+            LiveProcessKey(pid: pid, startSec: $0.0, startUsec: $0.1, canonicalPath: resolved)
+        }
+        if let l1Key, let hit = cache.lookupL1(key: l1Key, currentCSFlags: liveFlags) {
+            return hit
+        }
+
+        let l2Key: VnodeKey? = statOK
+            ? VnodeKey(
+                canonicalPath: resolved,
+                dev: st.st_dev,
+                ino: UInt64(st.st_ino),
+                mtimeSec: Int(st.st_mtimespec.tv_sec),
+                mtimeNSec: Int(st.st_mtimespec.tv_nsec),
+                ctimeSec: Int(st.st_ctimespec.tv_sec),
+                ctimeNSec: Int(st.st_ctimespec.tv_nsec),
+                size: Int64(st.st_size)
+            )
+            : nil
+        if let l2Key, let hit = cache.lookupL2(key: l2Key, now: now) {
+            if let l1Key {
+                cache.storeL1(key: l1Key, profile: hit, currentCSFlags: liveFlags, maxEntries: maxL1Entries)
+            }
             return hit
         }
 
         let evaluated = evaluateTrust(pid: pid, canonicalPath: resolved, hardlinkSingle: statOK)
-        cache.store(key: key, profile: evaluated, now: now, ttl: cacheTTLSeconds, maxEntries: maxCacheEntries)
+        if let l2Key {
+            cache.storeL2(key: l2Key, profile: evaluated, now: now, ttl: l2CacheTTLSeconds, maxEntries: maxL2Entries)
+        }
+        if let l1Key {
+            cache.storeL1(key: l1Key, profile: evaluated, currentCSFlags: liveFlags, maxEntries: maxL1Entries)
+        }
         return evaluated
     }
 

@@ -261,6 +261,7 @@ public actor EnforcementCoordinator {
         with config: PolicyConfiguration,
         remoteBundle: RemoteBlocklistBundle = .empty,
         dynamicDoHBypassIPs: [String] = [],
+        dynamicDoHBypassDomains: Set<String> = [],
         uninstallAuthorized: Bool,
         dnsRemovalPasscode: String? = nil,
         browserRemovalPasscode: String? = nil,
@@ -472,6 +473,7 @@ public actor EnforcementCoordinator {
                 localDNSProxy.updatePolicy(
                     configuration: config,
                     remoteBundle: remoteBundle,
+                    dynamicDoHBypassDomains: dynamicDoHBypassDomains,
                     captivePortalGraceActive: inCaptiveGrace,
                     scheduleActiveBlackout: scheduleBlackout,
                     onAllowlistIPsResolved: { ips in
@@ -709,7 +711,10 @@ public actor EnforcementCoordinator {
             }
         }
 
-        if config.appBlocker.dailySchedule.isActive(at: now) && config.appBlocker.dailySchedule.enforcesScreenLock {
+        if config.appBlocker.dailySchedule.isActive(at: now)
+            && config.appBlocker.dailySchedule.enforcesScreenLock
+            && !config.appBlocker.dailySchedule.enforcesFrozenScreenOverlay
+        {
             let canSleep = lastScreenLockAttemptAt.map { now.timeIntervalSince($0) >= 20 } ?? true
             if canSleep {
                 lastScreenLockAttemptAt = now
@@ -845,6 +850,8 @@ public actor EnforcementCoordinator {
         uninstallAuthorized: Bool,
         settingsGuardContext: SettingsExtensionGuardContext = SettingsExtensionGuardContext(),
         demoteTier6ToAudit: Bool = false,
+        extraBlockedApps: Set<String> = [],
+        extraBlockedAppReasons: [String: String] = [:],
         at now: Date = Date()
     ) -> ProcessEnforcementOutcome {
         guard !uninstallAuthorized else {
@@ -859,8 +866,14 @@ public actor EnforcementCoordinator {
             remoteBundle: remoteBundle,
             settingsGuardContext: settingsGuardContext,
             demoteTier6ToAudit: demoteTier6ToAudit,
+            extraBlockedApps: extraBlockedApps,
+            extraBlockedAppReasons: extraBlockedAppReasons,
             at: now
         )
+    }
+
+    public func updateLocalDNSDynamicBlockedDomains(_ domains: Set<String>) {
+        localDNSProxy?.updateDynamicBlockedDomains(domains)
     }
 
     @discardableResult

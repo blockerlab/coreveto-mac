@@ -95,10 +95,30 @@ public actor DaemonStateActor {
     private var latestCaptiveGraceActive: Bool = false
     private var latestCaptiveGraceRemainingSeconds: TimeInterval? = nil
     private var latestNativeSystemSettingsStatus: [String: NativeSystemSettingStatus] = [:]
+    private struct ForegroundActivityState: Sendable {
+        let bundleIdentifier: String?
+        let processName: String?
+        let pid: Int32?
+        let activeBrowserHost: String?
+        let isUserActive: Bool
+        let observedAt: Date
+    }
+
     private let updateManager: AppUpdateManager
     private let updateInstallHandler: (@Sendable () async throws -> ReleaseManifest)?
     private let uninstallHandler: (@Sendable () async -> Void)?
+    private let restartDaemonHandler: (@Sendable () -> Void)?
     private let bootCircuitBreaker: BootHealthCircuitBreaker
+    private let isProductionRoot: Bool
+    private let runningExecutableCDHashHex: String?
+    private var lastAutoRepairCheckAt: Date?
+    private var needsPostUpgradeForceReapply: Bool = false
+    private var latestForegroundActivity: ForegroundActivityState?
+    private var lastUsageTickAt: Date?
+    private var lastPushedDynamicBlockedDomains: Set<String> = []
+    private var recentFrozenScreenKickstarts: [Date] = []
+    private var frozenScreenCrashLoopPausedForBoot: Bool = false
+    private var lastKnownFrozenScreenActive: Bool = false
 
     public init(
         stateDirectoryPath: String,
@@ -117,6 +137,7 @@ public actor DaemonStateActor {
         updateManager: AppUpdateManager? = nil,
         updateInstallHandler: (@Sendable () async throws -> ReleaseManifest)? = nil,
         uninstallHandler: (@Sendable () async -> Void)? = nil,
+        restartDaemonHandler: (@Sendable () -> Void)? = nil,
         bootCircuitBreaker: BootHealthCircuitBreaker? = nil
     ) throws {
         let stateDirURL = URL(fileURLWithPath: stateDirectoryPath, isDirectory: true)
@@ -135,6 +156,9 @@ public actor DaemonStateActor {
             fetcher: remoteURLFetcher
         )
         let isProductionRoot = stateDirectoryPath == CoreGuardPaths.stateDirectoryPath && geteuid() == 0
+        self.isProductionRoot = isProductionRoot
+        let selfExeURL = URL(fileURLWithPath: ProcessInfo.processInfo.arguments.first ?? CoreGuardPaths.daemonBinaryPath)
+        self.runningExecutableCDHashHex = AppBundleInspector.inspectCodeSignature(at: selfExeURL).cdHashHex
         self.coordinator = coordinator ?? EnforcementCoordinator(
             environment: .production(stateDirectoryURL: stateDirURL),
             profileInspector: profileInspector,
@@ -153,6 +177,7 @@ public actor DaemonStateActor {
         self.updateManager = updateManager ?? AppUpdateManager(fetcher: remoteURLFetcher)
         self.updateInstallHandler = updateInstallHandler
         self.uninstallHandler = uninstallHandler
+        self.restartDaemonHandler = restartDaemonHandler
         self.bootCircuitBreaker = bootCircuitBreaker ?? BootHealthCircuitBreaker()
 
         try FileManager.default.createDirectory(
@@ -239,14 +264,21 @@ public actor DaemonStateActor {
 
         if !loadedEngine.isUninstallAuthorized && isProductionRoot {
             let startupNow = Date()
-            loadedEngine.recordDaemonBootStart(at: startupNow)
-            if !loadedEngine.bootCircuitBreaker.isTripped,
-               loadedEngine.bootCircuitBreaker.recentDaemonBootTimestamps.count >= BootHealthCircuitBreaker.daemonBootTripThreshold
-            {
-                loadedEngine.tripBootCircuitBreaker(
-                    reason: "Detected \(loadedEngine.bootCircuitBreaker.recentDaemonBootTimestamps.count) daemon restarts within 10 minutes",
-                    at: startupNow
-                )
+            let isIntentionalRestart = loadedEngine.consumeIntentionalRestartIfRecent(at: startupNow)
+            if !isIntentionalRestart {
+                loadedEngine.recordDaemonBootStart(at: startupNow)
+                if !loadedEngine.bootCircuitBreaker.isTripped,
+                   loadedEngine.bootCircuitBreaker.recentDaemonBootTimestamps.count >= BootHealthCircuitBreaker.daemonBootTripThreshold
+                {
+                    loadedEngine.tripBootCircuitBreaker(
+                        reason: "Detected \(loadedEngine.bootCircuitBreaker.recentDaemonBootTimestamps.count) daemon restarts within 10 minutes",
+                        at: startupNow
+                    )
+                }
+            }
+            if loadedEngine.lastBootedDaemonVersion != Self.version {
+                loadedEngine.lastBootedDaemonVersion = Self.version
+                self.needsPostUpgradeForceReapply = true
             }
             let lockImmutable = loadedEngine.configuration.shields.daemonProtectionEnabled
             try? Self.persist(
@@ -301,6 +333,7 @@ public actor DaemonStateActor {
             _ = await dohBypassSyncManager.syncNow(at: now)
         }
         let dynamicDoHIPs = needsDoHBypassList ? dohBypassSyncManager.currentIPs() : []
+        let dynamicDoHDomains = needsDoHBypassList ? dohBypassSyncManager.currentBypassDomains() : []
         let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
         fileTamperWatcher?.beginInternalWrite()
         let installedProfiles = currentInstalledProfilesFailClosed(force: true)
@@ -325,10 +358,15 @@ public actor DaemonStateActor {
         } else if preBreaker.healthyBootConfirmed && engine.confirmHealthyBoot() {
             try? persistCurrentState()
         }
+        let shouldForceProtector = forceProtectorReapply || needsPostUpgradeForceReapply
+        if needsPostUpgradeForceReapply {
+            needsPostUpgradeForceReapply = false
+        }
         let report = await coordinator.reconcile(
             with: engine.configuration,
             remoteBundle: remoteBundle,
             dynamicDoHBypassIPs: dynamicDoHIPs,
+            dynamicDoHBypassDomains: dynamicDoHDomains,
             uninstallAuthorized: engine.isUninstallAuthorized,
             dnsRemovalPasscode: lockbox.passcode(for: .dns),
             browserRemovalPasscode: lockbox.passcode(for: .browsers),
@@ -336,10 +374,18 @@ public actor DaemonStateActor {
             trackedResourceOwnerships: engine.protectedResourceOwnerships,
             settingsGuardContext: guardContext,
             installedProfilesOverride: installedProfiles,
-            forceProtectorReapply: forceProtectorReapply,
+            forceProtectorReapply: shouldForceProtector,
             demoteTier6ToAudit: preBreaker.demoteTier6ToAudit || engine.bootCircuitBreaker.isTripped,
             at: now
         )
+        let activeBlockSetDomains = engine.activeEnforcingBlockSetDomains(at: now)
+        if activeBlockSetDomains != lastPushedDynamicBlockedDomains {
+            lastPushedDynamicBlockedDomains = activeBlockSetDomains
+            await coordinator.updateLocalDNSDynamicBlockedDomains(activeBlockSetDomains)
+        }
+        if isProductionRoot && (lastAutoRepairCheckAt.map { now.timeIntervalSince($0) >= 60 } ?? true) {
+            _ = await checkAndAutoRepairDaemonIfNeeded(at: now, forceCheck: false)
+        }
         let postBreaker = await bootCircuitBreaker.evaluate(
             runningProcesses: runningSnapshot,
             processOutcome: report.processOutcome,
@@ -465,12 +511,14 @@ public actor DaemonStateActor {
         guard enableAgentWatchdog, !engine.isUninstallAuthorized else {
             return
         }
-        let needsAXContinuity = engine.configuration.hasActiveRestrictions
-            && (engine.configuration.webFilter.keywordScope == .browsersAndWindowContent
-                || engine.configuration.shields.protectSensitiveSettingsPanesWhenLocked
-                || engine.configuration.shields.hasActiveScreenTimeLocks
-                || (engine.configuration.browserHardening.allowSafari
-                    && (engine.configuration.webFilter.hasActiveRestrictions || engine.configuration.remoteLists.hasActiveRestrictions)))
+        let needsAXContinuity = lastKnownFrozenScreenActive
+            || (engine.configuration.hasActiveRestrictions
+                && (engine.configuration.webFilter.keywordScope == .browsersAndWindowContent
+                    || engine.configuration.shields.protectSensitiveSettingsPanesWhenLocked
+                    || engine.configuration.shields.hasActiveScreenTimeLocks
+                    || engine.configuration.appBlocker.blockSets.contains(where: { $0.enabled && $0.budget != .alwaysBlock })
+                    || (engine.configuration.browserHardening.allowSafari
+                        && (engine.configuration.webFilter.hasActiveRestrictions || engine.configuration.remoteLists.hasActiveRestrictions))))
         guard needsAXContinuity,
               let consoleUser = consoleUserProvider(),
               FileManager.default.fileExists(atPath: launchAgentPlistURL.path)
@@ -510,6 +558,19 @@ public actor DaemonStateActor {
             summary: "Restarted CoreGuard GUI AX scanner agent for user '\(consoleUser.username)' after missed heartbeat",
             at: now
         )
+        if lastKnownFrozenScreenActive {
+            recentFrozenScreenKickstarts.append(now)
+            recentFrozenScreenKickstarts = recentFrozenScreenKickstarts.filter { now.timeIntervalSince($0) <= 120 }
+            if recentFrozenScreenKickstarts.count >= 3 {
+                frozenScreenCrashLoopPausedForBoot = true
+                lastKnownFrozenScreenActive = false
+                engine.recordEnforcementEvent(
+                    summary: "Anti-brick guard paused Frozen Screen overlay for this boot after 3 rapid GUI restarts.",
+                    kind: .tamperDefended,
+                    at: now
+                )
+            }
+        }
         try? persistCurrentState()
     }
 
@@ -521,11 +582,13 @@ public actor DaemonStateActor {
             _ = await dohBypassSyncManager.syncNow(at: now)
         }
         let dynamicDoHIPs = needsDoHBypassList ? dohBypassSyncManager.currentIPs() : []
+        let dynamicDoHDomains = needsDoHBypassList ? dohBypassSyncManager.currentBypassDomains() : []
         let guardContext = settingsGuardContext(at: now)
         let report = await coordinator.reconcile(
             with: engine.configuration,
             remoteBundle: result.bundle,
             dynamicDoHBypassIPs: dynamicDoHIPs,
+            dynamicDoHBypassDomains: dynamicDoHDomains,
             uninstallAuthorized: engine.isUninstallAuthorized,
             dnsRemovalPasscode: lockbox.passcode(for: .dns),
             browserRemovalPasscode: lockbox.passcode(for: .browsers),
@@ -591,6 +654,49 @@ public actor DaemonStateActor {
             try? persistCurrentState()
         }
         let runningSnapshot = await coordinator.currentRunningProcesses()
+        let clockReading = clockReader()
+        let elapsedTickSeconds: Int = {
+            guard let prev = lastUsageTickAt else {
+                lastUsageTickAt = now
+                return 0
+            }
+            lastUsageTickAt = now
+            return max(0, min(5, Int(now.timeIntervalSince(prev).rounded())))
+        }()
+        engine.advanceMonotonicUsageCursor(
+            continuousSeconds: clockReading.continuousSeconds,
+            bootSessionID: clockReading.bootSessionID,
+            verifiedWallDelta: TimeInterval(elapsedTickSeconds)
+        )
+        if elapsedTickSeconds > 0 && engine.configuration.appBlocker.blockSets.contains(where: { $0.enabled && $0.budget != .alwaysBlock }) {
+            let fgFresh = latestForegroundActivity.flatMap { now.timeIntervalSince($0.observedAt) <= 4 ? $0 : nil }
+            let runningTokens: Set<String>? = fgFresh == nil
+                ? Set(runningSnapshot.flatMap {
+                    [$0.bundleIdentifier, $0.signingIdentifier, $0.processName].compactMap { $0 }.map(PolicyConfiguration.canonicalAppToken)
+                })
+                : nil
+            let transitioned = engine.recordBlockSetUsage(
+                bundleIdentifier: fgFresh?.bundleIdentifier,
+                processName: fgFresh?.processName,
+                activeBrowserHost: fgFresh?.activeBrowserHost,
+                runningAppTokens: runningTokens,
+                isUserActive: fgFresh?.isUserActive ?? false,
+                deltaSeconds: elapsedTickSeconds,
+                at: now
+            )
+            if transitioned {
+                try? persistCurrentState()
+            }
+        }
+        let activeBlockSetDomains = engine.activeEnforcingBlockSetDomains(at: now)
+        if activeBlockSetDomains != lastPushedDynamicBlockedDomains {
+            lastPushedDynamicBlockedDomains = activeBlockSetDomains
+            await coordinator.updateLocalDNSDynamicBlockedDomains(activeBlockSetDomains)
+        }
+        let blockSetApps = engine.activeEnforcingBlockSetApps(at: now)
+        let frozenSnap = await computeFrozenScreenSnapshot(at: now)
+        lastKnownFrozenScreenActive = frozenSnap.isActive
+
         let preBreaker = await bootCircuitBreaker.evaluate(
             runningProcesses: runningSnapshot,
             processOutcome: nil,
@@ -609,6 +715,8 @@ public actor DaemonStateActor {
             uninstallAuthorized: engine.isUninstallAuthorized,
             settingsGuardContext: settingsGuardContext(at: now),
             demoteTier6ToAudit: preBreaker.demoteTier6ToAudit || engine.bootCircuitBreaker.isTripped,
+            extraBlockedApps: blockSetApps.apps,
+            extraBlockedAppReasons: blockSetApps.reasons,
             at: now
         )
         let postBreaker = await bootCircuitBreaker.evaluate(
@@ -649,12 +757,14 @@ public actor DaemonStateActor {
                         displayName: ev.displayName,
                         executablePath: ev.executablePath,
                         isBrowserOrWebEngine: ev.isBrowserOrWebEngine,
-                        canApproveFromQuarantine: ev.canApproveFromQuarantine
+                        canApproveFromQuarantine: ev.canApproveFromQuarantine,
+                        ancestryChain: ev.ancestryChain
                     )
                 )
                 engine.recordInboxEntry(buildInboxEntry(from: ev, reasonText: reasonText, at: now), at: now)
+                let chainSuffix = ev.ancestryChain.map { " via \($0)" } ?? ""
                 engine.recordEnforcementEvent(
-                    summary: "Blocked '\(ev.displayName)' (\(ev.reasonTag))",
+                    summary: "Blocked '\(ev.displayName)' (\(ev.reasonTag))\(chainSuffix)",
                     kind: ev.isTamperEvent ? .tamperDefended : .appliedImmediately,
                     at: now
                 )
@@ -745,7 +855,7 @@ public actor DaemonStateActor {
             return .pong(version: Self.version)
 
         case .getSnapshot:
-            return .snapshot(makeSnapshot(at: now, installedProfiles: currentInstalledProfilesFailClosed(force: true)))
+            return .snapshot(await makeSnapshotAsync(at: now, installedProfiles: currentInstalledProfilesFailClosed(force: true)))
 
         case let .submitAction(dto):
             do {
@@ -1138,8 +1248,56 @@ public actor DaemonStateActor {
             scheduleAsyncReconcile()
             return .actionApplied(
                 message: "Boot Health Circuit Breaker re-armed. Tier-6 enforcement restored.",
-                snapshot: makeSnapshot(at: now)
+                snapshot: await makeSnapshotAsync(at: now)
             )
+
+        case .requestDaemonSelfRepair:
+            let result = await checkAndAutoRepairDaemonIfNeeded(at: now, forceCheck: true)
+            return .actionApplied(
+                message: result.message,
+                snapshot: await makeSnapshotAsync(at: now)
+            )
+
+        case let .reportForegroundActivity(bundleIdentifier, processName, pid, activeBrowserURL, isUserActive):
+            let host = activeBrowserURL.flatMap { WebFilterPolicy.extractHost(from: $0) }
+            latestForegroundActivity = ForegroundActivityState(
+                bundleIdentifier: bundleIdentifier,
+                processName: processName,
+                pid: pid,
+                activeBrowserHost: host,
+                isUserActive: isUserActive,
+                observedAt: now
+            )
+            return .ok
+
+        case let .unlockFrozenScreenWithPasscode(passcode):
+            do {
+                try engine.unlockFrozenScreen(passcode: passcode, at: now)
+                lastKnownFrozenScreenActive = false
+                try? persistCurrentState()
+                return .actionApplied(
+                    message: "Frozen Screen unlocked.",
+                    snapshot: await makeSnapshotAsync(at: now)
+                )
+            } catch {
+                try? persistCurrentState()
+                return .error(message: error.localizedDescription)
+            }
+
+        case let .requestSystemPowerAction(action):
+            let frozenSnap = await computeFrozenScreenSnapshot(at: now)
+            guard frozenSnap.isActive || engine.rawFrozenScreenDemand(at: now).active else {
+                return .error(message: "Power action is only available during an active Frozen Screen lock.")
+            }
+            if isProductionRoot {
+                switch action {
+                case .sleep:
+                    _ = try? agentRunner.run(executable: "/usr/bin/pmset", arguments: ["sleepnow"])
+                case .restart:
+                    _ = try? agentRunner.run(executable: "/sbin/shutdown", arguments: ["-r", "now"])
+                }
+            }
+            return .ok
 
         case .executeUninstall:
             guard engine.isUninstallAuthorized else {
@@ -1298,6 +1456,7 @@ public actor DaemonStateActor {
                 _ = await dohBypassSyncManager.syncNow(at: Date())
             }
             let dynamicDoHIPs = needsDoHBypassList ? dohBypassSyncManager.currentIPs() : []
+            let dynamicDoHDomains = needsDoHBypassList ? dohBypassSyncManager.currentBypassDomains() : []
             let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: config.remoteLists)
             watcher?.beginInternalWrite()
             let reconcileAt = Date()
@@ -1305,6 +1464,7 @@ public actor DaemonStateActor {
                 with: config,
                 remoteBundle: remoteBundle,
                 dynamicDoHBypassIPs: dynamicDoHIPs,
+                dynamicDoHBypassDomains: dynamicDoHDomains,
                 uninstallAuthorized: uninstallAuthorized,
                 dnsRemovalPasscode: dnsPasscode,
                 browserRemovalPasscode: browserPasscode,
@@ -1460,11 +1620,126 @@ public actor DaemonStateActor {
         try? persistCurrentState()
     }
 
-    private func makeSnapshot(
+    private func computeFrozenScreenSnapshot(at now: Date) async -> FrozenScreenSnapshot {
+        let demand = engine.rawFrozenScreenDemand(at: now)
+        guard demand.active else { return .inactive }
+        if engine.bootCircuitBreaker.isTripped || frozenScreenCrashLoopPausedForBoot {
+            return .inactive
+        }
+        let grace = await bootCircuitBreaker.bootGraceRemainingSeconds(at: now)
+        if grace > 0 {
+            return FrozenScreenSnapshot(
+                isActive: false,
+                reasonText: demand.reason,
+                lockedUntil: demand.until,
+                canEmergencyUnlockWithPasscode: engine.passcodeDigest != nil,
+                bootGraceRemainingSeconds: grace
+            )
+        }
+        return FrozenScreenSnapshot(
+            isActive: true,
+            reasonText: demand.reason,
+            lockedUntil: demand.until,
+            canEmergencyUnlockWithPasscode: engine.passcodeDigest != nil,
+            bootGraceRemainingSeconds: nil
+        )
+    }
+
+    /// Root-daemon self-healing for upgrades: restarts cleanly when the on-disk binary changed,
+    /// or syncs a verified newer bundled `coreguardd` from `/Applications/CoreGuardApp.app` without Touch ID.
+    /// Strictly refuses unverified/ad-hoc overwrites while anti-tamper shields are locked.
+    public func checkAndAutoRepairDaemonIfNeeded(
+        at now: Date = Date(),
+        forceCheck: Bool = false
+    ) async -> (repaired: Bool, message: String) {
+        if !forceCheck, let last = lastAutoRepairCheckAt, now.timeIntervalSince(last) < 60 {
+            return (false, "Auto-repair check skipped (recently checked).")
+        }
+        lastAutoRepairCheckAt = now
+
+        guard isProductionRoot else {
+            return (false, "Auto-repair is active only when running as root system daemon.")
+        }
+
+        let installedDaemonURL = URL(fileURLWithPath: CoreGuardPaths.daemonBinaryPath)
+        let onDiskDetails = AppBundleInspector.inspectCodeSignatureDetails(at: installedDaemonURL)
+        let onDiskSummary = AppBundleInspector.readSigningIdentitySummary(at: installedDaemonURL)
+        if let runningCD = runningExecutableCDHashHex,
+           let diskCD = onDiskDetails.cdHashHex,
+           runningCD != diskCD,
+           !onDiskDetails.isAdHocSignature
+        {
+            markIntentionalRestartAndTrigger(
+                summary: "Auto-repaired background service: restarting to load upgraded daemon binary.",
+                at: now
+            )
+            return (true, "Restarting background service to load the upgraded binary.")
+        }
+
+        let appURL = URL(fileURLWithPath: CoreGuardPaths.installedAppPath)
+        let bundledDaemonURL = appURL.appendingPathComponent("Contents/Helpers/coreguardd", isDirectory: false)
+        let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: bundledDaemonURL.path) else {
+            return (false, "Background service is up to date.")
+        }
+
+        let infoPlistURL = appURL.appendingPathComponent("Contents/Info.plist", isDirectory: false)
+        let bundledVersion: String? = {
+            guard let data = try? Data(contentsOf: infoPlistURL),
+                  let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            else { return nil }
+            return dict["CFBundleShortVersionString"] as? String
+        }()
+
+        guard let targetVerStr = bundledVersion,
+              let targetVer = SemanticVersion(targetVerStr),
+              let currentVer = SemanticVersion(Self.version),
+              targetVer > currentVer
+        else {
+            return (false, "Background service (\(Self.version)) is already up to date.")
+        }
+
+        let isLocked = engine.configuration.shields.daemonProtectionEnabled
+            && engine.configuration.hasActiveRestrictions
+            && !engine.isUninstallAuthorized
+        if isLocked {
+            let bundledSig = AppBundleInspector.readSigningIdentitySummary(at: bundledDaemonURL)
+            let matchesTeam = onDiskSummary.teamIdentifier != nil && onDiskSummary.teamIdentifier == bundledSig.teamIdentifier
+            let matchesLeaf = onDiskSummary.leafCertificateSHA256Hex != nil && onDiskSummary.leafCertificateSHA256Hex == bundledSig.leafCertificateSHA256Hex
+            guard matchesTeam || matchesLeaf else {
+                return (
+                    false,
+                    "Refused automatic upgrade while CoreGuard shields are locked: incoming CoreGuardApp (\(targetVerStr)) signing identity does not match installed daemon."
+                )
+            }
+        }
+
+        do {
+            let manager = DaemonLifecycleManager(environment: .production)
+            try manager.install(from: bundledDaemonURL, skipSelfBootout: true)
+            markIntentionalRestartAndTrigger(
+                summary: "Auto-repaired background service to v\(targetVerStr) matching CoreGuardApp.",
+                at: now
+            )
+            return (true, "Upgraded background service to v\(targetVerStr) automatically; restarting.")
+        } catch {
+            return (false, "Automatic service repair declined: \(error.localizedDescription)")
+        }
+    }
+
+    private func markIntentionalRestartAndTrigger(summary: String, at now: Date) {
+        engine.markIntentionalRestart(at: now)
+        engine.recordEnforcementEvent(summary: summary, at: now)
+        try? persistCurrentState()
+        restartDaemonHandler?()
+    }
+
+    private func makeSnapshotAsync(
         at now: Date,
         installedProfiles: Set<String>? = nil,
         remoteStatus: RemoteBlocklistStatus? = nil
-    ) -> DaemonSnapshot {
+    ) async -> DaemonSnapshot {
+        let frozenSnap = await computeFrozenScreenSnapshot(at: now)
         let installed = installedProfiles ?? currentInstalledProfilesFailClosed()
         let resolvedRemoteStatus = remoteStatus ?? remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists).status
         let hasFDA = refreshFullDiskAccessStatus(at: now)
@@ -1482,7 +1757,43 @@ public actor DaemonStateActor {
             daemonHasFullDiskAccess: hasFDA,
             captivePortalGraceActive: latestCaptiveGraceActive,
             captivePortalGraceRemainingSeconds: latestCaptiveGraceRemainingSeconds,
-            nativeSystemSettingsStatus: latestNativeSystemSettingsStatus
+            nativeSystemSettingsStatus: latestNativeSystemSettingsStatus,
+            frozenScreen: frozenSnap
+        )
+    }
+
+    private func makeSnapshot(
+        at now: Date,
+        installedProfiles: Set<String>? = nil,
+        remoteStatus: RemoteBlocklistStatus? = nil
+    ) -> DaemonSnapshot {
+        let installed = installedProfiles ?? currentInstalledProfilesFailClosed()
+        let resolvedRemoteStatus = remoteStatus ?? remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists).status
+        let hasFDA = refreshFullDiskAccessStatus(at: now)
+        let demand = engine.rawFrozenScreenDemand(at: now)
+        let syncFrozen = FrozenScreenSnapshot(
+            isActive: demand.active && !engine.bootCircuitBreaker.isTripped && !frozenScreenCrashLoopPausedForBoot && lastKnownFrozenScreenActive,
+            reasonText: demand.reason,
+            lockedUntil: demand.until,
+            canEmergencyUnlockWithPasscode: engine.passcodeDigest != nil,
+            bootGraceRemainingSeconds: nil
+        )
+        return DaemonSnapshot(
+            daemonVersion: Self.version,
+            pid: getpid(),
+            isRunningAsRoot: geteuid() == 0,
+            serverTimestamp: now,
+            engine: engine,
+            installedProfileIdentifiers: installed,
+            dnsProfileRemovalPasscodeConfigured: lockbox.passcode(for: .dns) != nil,
+            browserProfileRemovalPasscodeConfigured: lockbox.passcode(for: .browsers) != nil,
+            remoteListsStatus: resolvedRemoteStatus,
+            resourceProtectorErrors: latestResourceProtectorErrors,
+            daemonHasFullDiskAccess: hasFDA,
+            captivePortalGraceActive: latestCaptiveGraceActive,
+            captivePortalGraceRemainingSeconds: latestCaptiveGraceRemainingSeconds,
+            nativeSystemSettingsStatus: latestNativeSystemSettingsStatus,
+            frozenScreen: syncFrozen
         )
     }
 

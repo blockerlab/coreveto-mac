@@ -301,6 +301,10 @@ public final class CoreGuardViewModel {
     public private(set) var bootCircuitBreakerReason: String?
     public private(set) var isRearmingBootCircuitBreaker: Bool = false
     public private(set) var lastEncryptedICloudBackupAt: Date?
+    public private(set) var blockSetStatuses: [UUID: BlockSetRuntimeStatus] = [:]
+    public private(set) var exhaustedRollingBlockedDomains: Set<String> = []
+    public private(set) var frozenScreen: FrozenScreenSnapshot = .inactive
+    private var hasAttemptedAutoSelfRepair: Bool = false
 
     public var statusBannerMessage: String?
     public var errorBannerMessage: String?
@@ -495,38 +499,59 @@ public final class CoreGuardViewModel {
 
         do {
             let response = try await client.send(.getSnapshot)
-            if case let .error(message) = response {
-                if message.contains("on disk was updated while PID") {
+            if case let .error(message) = response, message.contains("on disk was updated while PID") {
+                // Retry bundle signature validity briefly to bridge atomic moveItem swap — never force Touch ID prompt.
+                for _ in 0..<5 {
                     checkAndAutoRelaunchIfBinaryUpdatedOnDisk(force: true)
-                    if !isRelaunchingUpdatedApp && startBackgroundSyncEnabled && !isInstallingOSProtection {
-                        await updateHelperDaemon()
-                    }
-                    return
+                    if isRelaunchingUpdatedApp { return }
+                    try? await Task.sleep(for: .milliseconds(400))
                 }
                 connectionMode = .disconnected(reason: message)
+                return
+            }
+            if case let .error(message) = response {
+                connectionMode = .disconnected(reason: message)
                 errorBannerMessage = message
-            } else {
-                applyResponse(response)
-                let axNow = ContentKeywordScanner.isAccessibilityGranted()
-                if isConnectedToDaemon, lastReportedAXGranted != axNow {
-                    lastReportedAXGranted = axNow
-                    _ = try? await client.send(.reportAXHeartbeat(accessibilityGranted: axNow))
+                return
+            }
+            applyResponse(response)
+            let axNow = ContentKeywordScanner.isAccessibilityGranted()
+            if isConnectedToDaemon, lastReportedAXGranted != axNow {
+                lastReportedAXGranted = axNow
+                _ = try? await client.send(.reportAXHeartbeat(accessibilityGranted: axNow))
+            }
+            if isConnectedToDaemon,
+               isDaemonUpdateAvailable,
+               startBackgroundSyncEnabled,
+               !hasAttemptedAutoSelfRepair,
+               !isInstallingOSProtection,
+               !isCompletingOnboardingPermissions,
+               !isExecutingUninstall
+            {
+                // Ask the root daemon to self-repair silently BEFORE ever showing a Repair/Touch ID prompt.
+                hasAttemptedAutoSelfRepair = true
+                if let repairResp = try? await client.send(.requestDaemonSelfRepair) {
+                    applyResponse(repairResp)
                 }
-                if isConnectedToDaemon,
-                   isDaemonUpdateAvailable,
-                   startBackgroundSyncEnabled,
-                   !hasAutoTriggeredHelperUpdate,
-                   !isInstallingOSProtection,
-                   !isCompletingOnboardingPermissions,
-                   !isExecutingUninstall
-                {
-                    hasAutoTriggeredHelperUpdate = true
-                    Task { @MainActor [weak self] in
-                        await self?.updateHelperDaemon()
+                for _ in 0..<6 {
+                    try? await Task.sleep(for: .milliseconds(450))
+                    if let poll = try? await client.send(.getSnapshot), case .snapshot = poll {
+                        applyResponse(poll)
+                        if !isDaemonUpdateAvailable { break }
                     }
                 }
             }
         } catch {
+            // Brief grace retries while launchd restarts an upgraded coreguardd so the Repair banner doesn't flash.
+            if isOSProtectionInstalled && startBackgroundSyncEnabled {
+                for _ in 0..<3 {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    if let retryResp = try? await client.send(.getSnapshot) {
+                        applyResponse(retryResp)
+                        return
+                    }
+                }
+            }
             connectionMode = .disconnected(reason: error.localizedDescription)
         }
     }
@@ -556,7 +581,8 @@ public final class CoreGuardViewModel {
         criticalMinimumDelay: TimeInterval,
         passcode: String?,
         applyHardening: Bool,
-        enterPermissionsStepIfNeeded: Bool = false
+        enterPermissionsStepIfNeeded: Bool = false,
+        starterProfile: StarterProfilePreset? = nil
     ) async {
         do {
             guard try await performPrivilegedDaemonInstall() else { return }
@@ -571,7 +597,13 @@ public final class CoreGuardViewModel {
             if let passcode, !passcode.isEmpty {
                 await submit(.setPasscode(newPasscode: passcode, currentPasscode: nil))
             }
-            if applyHardening {
+            if let starterProfile {
+                await applyStarterProfile(
+                    starterProfile,
+                    standardDelayOverride: standardDelay,
+                    criticalDelayOverride: criticalMinimumDelay
+                )
+            } else if applyHardening {
                 await applyRecommendedHardening()
             }
 
@@ -1024,20 +1056,60 @@ public final class CoreGuardViewModel {
         return try CoreGuardCodec.makePrettyEncoder().encode(payload)
     }
 
+    public func exportStarterProfileJSON(_ preset: StarterProfilePreset) throws -> Data {
+        let payload = preset.makeBackupPayload(at: now)
+        return try CoreGuardCodec.makePrettyEncoder().encode(payload)
+    }
+
+    public func applyStarterProfile(
+        _ preset: StarterProfilePreset,
+        standardDelayOverride: TimeInterval? = nil,
+        criticalDelayOverride: TimeInterval? = nil
+    ) async {
+        let baseCooldown = preset.makeCooldownSettings()
+        let resolvedCooldown = (try? CooldownSettings(
+            standardDelay: standardDelayOverride ?? baseCooldown.standardDelay,
+            criticalMinimumDelay: criticalDelayOverride ?? baseCooldown.criticalMinimumDelay,
+            permitDirectTightening: baseCooldown.permitDirectTightening
+        )) ?? baseCooldown
+        let payload = CoreGuardBackupPayload(
+            exportedAt: Date(),
+            configuration: preset.makeConfiguration(),
+            cooldown: resolvedCooldown
+        )
+        await importBackupPayload(payload, contextLabel: "Starter profile '\(preset.displayName)'")
+    }
+
+    public func importBackupPayload(
+        _ backup: CoreGuardBackupPayload,
+        contextLabel: String = "Backup"
+    ) async {
+        errorBannerMessage = nil
+        now = Date()
+        if case .localSandbox = connectionMode {
+            let (applied, queued) = sandboxEngine.importBackup(backup, at: now)
+            syncFromSandbox()
+            statusBannerMessage = "\(contextLabel) imported: \(applied) rule(s) applied immediately, \(queued) loosening change(s) queued under Cooldown."
+            autoSyncICloudBackupIfEnabled()
+            return
+        }
+        do {
+            let response = try await client.send(.importBackup(backup))
+            applyResponse(response)
+            if errorBannerMessage == nil, contextLabel != "Backup" {
+                statusBannerMessage = "\(contextLabel) applied."
+            }
+        } catch {
+            errorBannerMessage = "Failed to import \(contextLabel.lowercased()) JSON: \(error.localizedDescription)"
+        }
+    }
+
     public func importBackupData(_ data: Data) async {
         errorBannerMessage = nil
         now = Date()
         do {
             let backup = try CoreGuardCodec.makeDecoder().decode(CoreGuardBackupPayload.self, from: data)
-            if case .localSandbox = connectionMode {
-                let (applied, queued) = sandboxEngine.importBackup(backup, at: now)
-                syncFromSandbox()
-                statusBannerMessage = "Backup imported: \(applied) rule(s) applied immediately, \(queued) loosening change(s) queued under Cooldown."
-                autoSyncICloudBackupIfEnabled()
-                return
-            }
-            let response = try await client.send(.importBackup(backup))
-            applyResponse(response)
+            await importBackupPayload(backup, contextLabel: "Backup")
         } catch {
             errorBannerMessage = "Failed to import backup JSON: \(error.localizedDescription)"
         }
@@ -2258,6 +2330,8 @@ public final class CoreGuardViewModel {
                 return
             }
             errorBannerMessage = message
+        case .ok:
+            break
         }
     }
 
@@ -2357,6 +2431,10 @@ public final class CoreGuardViewModel {
         auditLog = snapshot.auditLog
         bootCircuitBreakerTripped = snapshot.bootCircuitBreakerTripped
         bootCircuitBreakerReason = snapshot.bootCircuitBreakerReason
+        blockSetStatuses = snapshot.blockSetStatuses
+        exhaustedRollingBlockedDomains = snapshot.exhaustedRollingBlockedDomains
+        frozenScreen = snapshot.frozenScreen
+        syncFrozenScreenOverlay()
         handleBlockedEventNotifications(events: snapshot.stats.recentBlockedEvents)
 
         if !configuration.remoteLists.enabled || remoteListsStatus.revisionID == "empty" {
@@ -2393,8 +2471,58 @@ public final class CoreGuardViewModel {
         stats = sandboxEngine.stats
         appInbox = sandboxEngine.appInbox
         auditLog = sandboxEngine.auditLog
+        blockSetStatuses = sandboxEngine.computeBlockSetStatuses(at: now)
+        exhaustedRollingBlockedDomains = sandboxEngine.exhaustedRollingBlockSetDomains(at: now)
+        let demand = sandboxEngine.rawFrozenScreenDemand(at: now)
+        frozenScreen = FrozenScreenSnapshot(
+            isActive: demand.active,
+            reasonText: demand.reason,
+            lockedUntil: demand.until,
+            canEmergencyUnlockWithPasscode: sandboxEngine.passcodeDigest != nil,
+            bootGraceRemainingSeconds: nil
+        )
+        syncFrozenScreenOverlay()
         handleBlockedEventNotifications(events: sandboxEngine.stats.recentBlockedEvents)
         syncInputInterceptorState()
+    }
+
+    public func unlockFrozenScreen(passcode: String) async -> String? {
+        if case .localSandbox = connectionMode {
+            do {
+                try sandboxEngine.unlockFrozenScreen(passcode: passcode, at: Date())
+                syncFromSandbox()
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        do {
+            let response = try await client.send(.unlockFrozenScreenWithPasscode(passcode))
+            if case let .error(message) = response {
+                return message
+            }
+            applyResponse(response)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    public func requestFrozenScreenPowerAction(_ action: SystemPowerAction) async {
+        _ = try? await client.send(.requestSystemPowerAction(action))
+    }
+
+    private func syncFrozenScreenOverlay() {
+        FrozenScreenOverlayController.shared.update(
+            snapshot: frozenScreen,
+            onUnlockPasscode: { [weak self] code in
+                guard let self else { return "Unavailable" }
+                return await self.unlockFrozenScreen(passcode: code)
+            },
+            onPowerAction: { [weak self] action in
+                await self?.requestFrozenScreenPowerAction(action)
+            }
+        )
     }
 
     private func syncInputInterceptorState() {
@@ -2494,6 +2622,8 @@ public final class CoreGuardViewModel {
                     }
                 } else if self.isCompletingOnboardingPermissions
                     || self.remoteListsStatus.isSyncing
+                    || self.frozenScreen.isActive
+                    || self.frozenScreen.bootGraceRemainingSeconds != nil
                     || crossedBoundary
                     || (!self.isConnectedToDaemon && self.tickCounter % 2 == 0)
                     || self.tickCounter % 5 == 0
@@ -2530,6 +2660,30 @@ public final class CoreGuardViewModel {
                 }
 
                 let current = Date()
+                if self.isConnectedToDaemon,
+                   fastTick % 2 == 0,
+                   self.configuration.appBlocker.blockSets.contains(where: \.enabled)
+                {
+                    let fg = ContentKeywordScanner.captureForegroundActivity()
+                    _ = try? await self.client.send(
+                        .reportForegroundActivity(
+                            bundleIdentifier: fg.bundleIdentifier,
+                            processName: fg.processName,
+                            pid: fg.pid,
+                            activeBrowserURL: fg.activeBrowserURL,
+                            isUserActive: fg.isUserActive
+                        )
+                    )
+                    if !self.exhaustedRollingBlockedDomains.isEmpty,
+                       let pid = fg.pid,
+                       let urlStr = fg.activeBrowserURL,
+                       let host = WebFilterPolicy.extractHost(from: urlStr).map(DNSFilterEngine.normalizeHost),
+                       DNSFilterEngine.matchesDomainSet(host, in: self.exhaustedRollingBlockedDomains)
+                    {
+                        await ContentKeywordScanner.redirectBrowserToBlank(pid: pid)
+                    }
+                }
+
                 let hasAnyKeywords = !self.configuration.webFilter.blockedKeywords.isEmpty
                     || !self.cachedRemoteBundle.keywords.isEmpty
                 if self.isConnectedToDaemon,

@@ -371,6 +371,68 @@ public enum DNSWireCodec {
         return copy
     }
 
+    /// Rewrites transaction ID and updates resource-record TTLs across Answer, Authority, and Additional sections.
+    /// Never modifies EDNS0 `OPT` (type 41) pseudo-RR bytes, which encode extended RCODE/version/flags in the TTL slot.
+    public static func rewriteTransactionIDAndTTLs(
+        _ response: Data,
+        transactionID: UInt16,
+        ttlDecrement: UInt32? = nil,
+        fixedTTL: UInt32? = nil
+    ) -> Data {
+        let base = rewriteTransactionID(response, to: transactionID)
+        guard ttlDecrement != nil || fixedTTL != nil else { return base }
+        var bytes = [UInt8](base)
+        guard bytes.count >= headerSize else { return base }
+
+        let qdCount = Int(readUInt16(bytes, at: 4))
+        let anCount = Int(readUInt16(bytes, at: 6))
+        let nsCount = Int(readUInt16(bytes, at: 8))
+        let arCount = Int(readUInt16(bytes, at: 10))
+        let totalRRs = anCount + nsCount + arCount
+        guard totalRRs > 0 else { return base }
+
+        var offset = headerSize
+        for _ in 0..<qdCount {
+            guard skipDomainName(bytes, offset: &offset), offset + 4 <= bytes.count else {
+                return base
+            }
+            offset += 4
+        }
+
+        for _ in 0..<totalRRs {
+            guard skipDomainName(bytes, offset: &offset), offset + 10 <= bytes.count else {
+                return base
+            }
+            let rtype = readUInt16(bytes, at: offset)
+            let ttlOffset = offset + 4
+            let rdlen = Int(readUInt16(bytes, at: offset + 8))
+            guard offset + 10 + rdlen <= bytes.count else {
+                return base
+            }
+
+            if rtype != DNSRecordType.opt {
+                let existingTTL = readUInt32(bytes, at: ttlOffset)
+                let newTTL: UInt32
+                if let fixedTTL {
+                    let clampedFixed = max(1, fixedTTL)
+                    newTTL = existingTTL == 0 ? clampedFixed : min(existingTTL, clampedFixed)
+                } else if let ttlDecrement {
+                    newTTL = existingTTL > ttlDecrement ? max(1, existingTTL - ttlDecrement) : 1
+                } else {
+                    newTTL = existingTTL
+                }
+                bytes[ttlOffset] = UInt8((newTTL >> 24) & 0xFF)
+                bytes[ttlOffset + 1] = UInt8((newTTL >> 16) & 0xFF)
+                bytes[ttlOffset + 2] = UInt8((newTTL >> 8) & 0xFF)
+                bytes[ttlOffset + 3] = UInt8(newTTL & 0xFF)
+            }
+
+            offset += 10 + rdlen
+        }
+
+        return Data(bytes)
+    }
+
     private static func readEdnsMaxUdpPayload(
         _ bytes: [UInt8],
         qdCount: Int,

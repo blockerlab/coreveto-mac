@@ -1,5 +1,5 @@
 cask "coreguard" do
-  version "1.4.5"
+  version "1.5.0"
   sha256 :no_check # Updated automatically per tagged GitLab release in SHA256SUMS.txt
 
   url "https://gitlab.com/blockerlab/coreguard-mac/-/releases/v#{version}/downloads/CoreGuard-macOS.zip"

@@ -18,6 +18,7 @@ struct QuickSetupSheetView: View {
     @State private var includePluckyLite: Bool = true
 
     @State private var lockAutoDateTimeAndScreenTime: Bool = true
+    @State private var selectedPreset: StarterProfilePreset? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -35,6 +36,107 @@ struct QuickSetupSheetView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    GroupBox {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label("1-Click Starter Profiles (JSON Templates)", systemImage: "square.grid.2x2.fill")
+                                .font(.headline)
+                            Text("Preview and apply a curated profile in one click, or copy its portable JSON template. Tighter rules apply immediately; looser changes obey Cooldown.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                                ForEach(StarterProfileCatalog.allPresets) { preset in
+                                    let isSelected = selectedPreset == preset
+                                    Button {
+                                        selectedPreset = (isSelected ? nil : preset)
+                                    } label: {
+                                        HStack(alignment: .top, spacing: 8) {
+                                            Image(systemName: preset.systemImage)
+                                                .foregroundStyle(isSelected ? .blue : .secondary)
+                                                .frame(width: 20)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(preset.displayName)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                Text(preset.shortTagline)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                    .multilineTextAlignment(.leading)
+                                            }
+                                            Spacer(minLength: 0)
+                                        }
+                                        .padding(8)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(isSelected ? Color.blue.opacity(0.12) : Color.secondary.opacity(0.06))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .stroke(isSelected ? Color.blue : Color.secondary.opacity(0.2), lineWidth: isSelected ? 1.5 : 1)
+                                        )
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            if let preset = selectedPreset {
+                                let preview = StarterProfileCatalog.previewDiff(
+                                    preset: preset,
+                                    against: viewModel.configuration,
+                                    currentCooldown: viewModel.cooldown
+                                )
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text("\(preset.displayName) Preview")
+                                            .font(.subheadline.weight(.semibold))
+                                        Spacer()
+                                        Text(preview.cooldownSummary)
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    ForEach(preview.highlights, id: \.self) { bullet in
+                                        Text("• \(bullet)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if let warning = preview.warningMessage {
+                                        Label(warning, systemImage: "exclamationmark.triangle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.orange)
+                                    }
+                                    HStack(spacing: 8) {
+                                        Button("Copy JSON Template") {
+                                            if let data = try? viewModel.exportStarterProfileJSON(preset),
+                                               let json = String(data: data, encoding: .utf8)
+                                            {
+                                                viewModel.copyToPasteboard(json)
+                                                viewModel.statusBannerMessage = "Copied '\(preset.displayName)' JSON template."
+                                            }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+
+                                        Spacer()
+
+                                        Button(viewModel.isBusy ? "Applying..." : "Apply Profile") {
+                                            Task {
+                                                await viewModel.applyStarterProfile(preset)
+                                                dismiss()
+                                            }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        .disabled(viewModel.isBusy)
+                                    }
+                                    .padding(.top, 2)
+                                }
+                                .padding(10)
+                                .background(Color.blue.opacity(0.05))
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+
                     GroupBox {
                         VStack(alignment: .leading, spacing: 8) {
                             Label("1. Cooldown & Balanced Anti-Tampering", systemImage: "hourglass.circle.fill")

@@ -1,3 +1,4 @@
+import CorePolicy
 import Foundation
 import Testing
 @testable import CoreGuardApp
@@ -33,5 +34,46 @@ struct BatchM2AppTrustTests {
         // 4. Verified Apple system executable helper enforces /System/ canonical prefix.
         #expect(AppProcessTrustInspector.isVerifiedAppleSystemExecutable(pid: 1, executablePath: finderPath) == true)
         #expect(AppProcessTrustInspector.isVerifiedAppleSystemExecutable(pid: 1, executablePath: fakePath) == false)
+    }
+
+    @Test("L2 vnode cache serves distinct PIDs for identical canonical binary and clearCache resets cleanly")
+    func vnodeCacheAndClearWork() throws {
+        AppProcessTrustInspector.clearCache()
+        let finderPath = "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
+        guard FileManager.default.fileExists(atPath: finderPath) else {
+            return
+        }
+        let now = Date()
+        let p1 = AppProcessTrustInspector.trustProfile(pid: 100_001, path: finderPath, now: now)
+        let p2 = AppProcessTrustInspector.trustProfile(pid: 100_002, path: finderPath, now: now.addingTimeInterval(30))
+        #expect(p1 == p2)
+        #expect(p2.isApplePlatform == true)
+
+        AppProcessTrustInspector.clearCache()
+        let p3 = AppProcessTrustInspector.trustProfile(pid: 100_003, path: finderPath, now: now.addingTimeInterval(31))
+        #expect(p3 == p1)
+    }
+
+    @Test("CoreGuardViewModel.applyStarterProfile applies cleanly in local sandbox")
+    @MainActor
+    func applyStarterProfileInSandbox() async throws {
+        let vm = CoreGuardViewModel(
+            client: DaemonClient(socketPath: "/tmp/cg-unused-\(UUID().uuidString.prefix(8)).sock"),
+            startBackgroundSync: false
+        )
+        vm.skipOnboardingToLocalSandbox()
+        await vm.applyStarterProfile(.focusAndStudy)
+        #expect(vm.errorBannerMessage == nil)
+        #expect(vm.configuration.dns.enforcementEnabled == true)
+        #expect(vm.configuration.dns.provider == .cleanBrowsingFamily)
+        #expect(vm.configuration.webFilter.enabledCategoryPacks.contains(.socialMedia))
+        #expect(vm.configuration.webFilter.enabledCategoryPacks.contains(.gamingAndChat))
+        #expect(vm.configuration.browserHardening.forceExtensions.contains("uBlock Origin"))
+        #expect(vm.cooldown.standardDelay == 15 * 60)
+        #expect(vm.cooldown.criticalMinimumDelay == 60 * 60)
+
+        let json = try vm.exportStarterProfileJSON(.digitalMinimalist)
+        let decoded = try CoreGuardCodec.makeDecoder().decode(CoreGuardBackupPayload.self, from: json)
+        #expect(decoded.configuration.dns.provider == .adGuardFamily)
     }
 }

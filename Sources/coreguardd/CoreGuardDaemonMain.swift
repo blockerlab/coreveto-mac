@@ -146,22 +146,25 @@ struct CoreGuardDaemonMain {
             let isProductionPaths = options.stateDirectoryPath == CoreGuardPaths.stateDirectoryPath
             let updateManager = AppUpdateManager()
 
+            let restartDaemonClosure: @Sendable () -> Void = {
+                guard isProductionPaths && Darwin.geteuid() == 0 else { return }
+                // Delay daemon restart slightly so UnixSocketServer finishes flushing the IPC response.
+                Task.detached {
+                    try? await Task.sleep(for: .milliseconds(850))
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                    proc.arguments = ["kickstart", "-k", "system/\(CoreGuardPaths.launchDaemonLabel)"]
+                    try? proc.run()
+                }
+            }
+
             let stateActor = try DaemonStateActor(
                 stateDirectoryPath: options.stateDirectoryPath,
                 updateManager: updateManager,
                 updateInstallHandler: {
                     let manager = DaemonLifecycleManager(environment: .production)
                     let manifest = try await updateManager.downloadAndInstallVerifiedUpdate(lifecycle: manager)
-                    if isProductionPaths && Darwin.geteuid() == 0 {
-                        // Delay daemon restart slightly so UnixSocketServer finishes flushing `.appUpdateInstalled`.
-                        Task.detached {
-                            try? await Task.sleep(for: .milliseconds(450))
-                            let proc = Process()
-                            proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-                            proc.arguments = ["kickstart", "-k", "system/\(CoreGuardPaths.launchDaemonLabel)"]
-                            try? proc.run()
-                        }
-                    }
+                    restartDaemonClosure()
                     return manifest
                 },
                 uninstallHandler: {
@@ -180,7 +183,8 @@ struct CoreGuardDaemonMain {
                         try? proc.run()
                     }
                     shutdownBox.withLock { $0 }?.trigger()
-                }
+                },
+                restartDaemonHandler: restartDaemonClosure
             )
             let server = UnixSocketServer(socketPath: options.socketPath, stateActor: stateActor)
             try server.start()

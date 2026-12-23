@@ -8,6 +8,7 @@ struct OnboardingView: View {
     @State private var criticalDelayMinutes: Double = 240
     @State private var emergencyPasscode: String = ""
     @State private var confirmPasscode: String = ""
+    @State private var selectedStarterProfile: StarterProfilePreset? = .focusAndStudy
     @State private var applyRecommendedHardening: Bool = true
 
     private static let delayOptions: [(label: String, minutes: Double)] = [
@@ -56,6 +57,97 @@ struct OnboardingView: View {
                             title: "Cooldown & Passcode Enforcement",
                             detail: "Enforces your chosen cooldown delay (0m–48h) or optional emergency override passcode before loosening shields."
                         )
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                GroupBox("1-Click Starter Profile") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Pick a ready-made protection template to start protected in seconds, or choose Custom / Recommended.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                            ForEach(StarterProfileCatalog.allPresets) { preset in
+                                let isSelected = selectedStarterProfile == preset
+                                Button {
+                                    selectedStarterProfile = preset
+                                    standardDelayMinutes = Double(preset.suggestedStandardDelayMinutes)
+                                    criticalDelayMinutes = Double(preset.suggestedCriticalDelayMinutes)
+                                    applyRecommendedHardening = true
+                                } label: {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: preset.systemImage)
+                                            .font(.title3)
+                                            .foregroundStyle(isSelected ? .blue : .secondary)
+                                            .frame(width: 24)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(preset.displayName)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            Text(preset.shortTagline)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .multilineTextAlignment(.leading)
+                                        }
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(isSelected ? Color.blue.opacity(0.12) : Color.secondary.opacity(0.06))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .stroke(isSelected ? Color.blue : Color.secondary.opacity(0.2), lineWidth: isSelected ? 1.5 : 1)
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        if let preset = selectedStarterProfile {
+                            let preview = StarterProfileCatalog.previewDiff(
+                                preset: preset,
+                                against: viewModel.configuration,
+                                currentCooldown: viewModel.cooldown
+                            )
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("\(preset.displayName) includes:")
+                                        .font(.caption.weight(.semibold))
+                                    Spacer()
+                                    Text(preview.cooldownSummary)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                ForEach(preview.highlights, id: \.self) { bullet in
+                                    Text("• \(bullet)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if let warning = preview.warningMessage {
+                                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                        .padding(.top, 2)
+                                }
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.secondary.opacity(0.06))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+
+                        Button {
+                            selectedStarterProfile = nil
+                        } label: {
+                            Label(
+                                selectedStarterProfile == nil ? "Using Custom / Recommended Hardening" : "Switch to Custom / Recommended Hardening",
+                                systemImage: selectedStarterProfile == nil ? "checkmark.circle.fill" : "slider.horizontal.3"
+                            )
+                            .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
                     }
                     .padding(.vertical, 4)
                 }
@@ -129,17 +221,19 @@ struct OnboardingView: View {
                             }
                         }
 
-                        Divider()
+                        if selectedStarterProfile == nil {
+                            Divider()
 
-                        PolicyToggleRow(
-                            title: "Enable Recommended Hardening immediately (CleanBrowsing Family DoH, Network Firewall Lock, Browser Hardening, System Shields)",
-                            isOn: $applyRecommendedHardening,
-                            help: PolicyHelpContent(
-                                title: "Recommended Hardening Preset",
-                                summary: "Activates CleanBrowsing Family DNS, network firewall filtering, SafeSearch, domain filtering, Managed Browser policies + uBlock Origin, and System Shields right away.",
-                                howToUse: "Leave ON for immediate protection, or customize via Quick Setup right after installing OS Protection."
+                            PolicyToggleRow(
+                                title: "Enable Recommended Hardening immediately (CleanBrowsing Family DoH, Network Firewall Lock, Browser Hardening, System Shields)",
+                                isOn: $applyRecommendedHardening,
+                                help: PolicyHelpContent(
+                                    title: "Recommended Hardening Preset",
+                                    summary: "Activates CleanBrowsing Family DNS, network firewall filtering, SafeSearch, domain filtering, Managed Browser policies + uBlock Origin, and System Shields right away.",
+                                    howToUse: "Leave ON for immediate protection, or customize via Quick Setup right after installing OS Protection."
+                                )
                             )
-                        )
+                        }
                     }
                     .padding(.vertical, 4)
                 }
@@ -176,7 +270,8 @@ struct OnboardingView: View {
                                 criticalMinimumDelay: criticalDelayMinutes * 60,
                                 passcode: code,
                                 applyHardening: applyRecommendedHardening,
-                                enterPermissionsStepIfNeeded: true
+                                enterPermissionsStepIfNeeded: true,
+                                starterProfile: selectedStarterProfile
                             )
                         }
                     } label: {

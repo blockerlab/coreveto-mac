@@ -530,6 +530,7 @@ public struct DailyScheduleWindow: Codable, Equatable, Hashable, Sendable {
     public var enforcesInternetBlackout: Bool
     public var enforcesFocusAppsAndWeb: Bool
     public var enforcesScreenLock: Bool
+    public var enforcesFrozenScreenOverlay: Bool
 
     public init(
         enabled: Bool = false,
@@ -540,7 +541,8 @@ public struct DailyScheduleWindow: Codable, Equatable, Hashable, Sendable {
         activeWeekdays: Set<Int> = Set(1 ... 7),
         enforcesInternetBlackout: Bool = false,
         enforcesFocusAppsAndWeb: Bool = true,
-        enforcesScreenLock: Bool = false
+        enforcesScreenLock: Bool = false,
+        enforcesFrozenScreenOverlay: Bool = false
     ) {
         self.enabled = enabled
         self.startHour = max(0, min(23, startHour))
@@ -552,6 +554,7 @@ public struct DailyScheduleWindow: Codable, Equatable, Hashable, Sendable {
         self.enforcesInternetBlackout = enforcesInternetBlackout
         self.enforcesFocusAppsAndWeb = enforcesFocusAppsAndWeb
         self.enforcesScreenLock = enforcesScreenLock
+        self.enforcesFrozenScreenOverlay = enforcesFrozenScreenOverlay
     }
 
     public init(from decoder: Decoder) throws {
@@ -565,6 +568,7 @@ public struct DailyScheduleWindow: Codable, Equatable, Hashable, Sendable {
         let blackout = try c.decode(Bool.self, forKey: .enforcesInternetBlackout)
         let focus = try c.decode(Bool.self, forKey: .enforcesFocusAppsAndWeb)
         let screenLock = try c.decodeIfPresent(Bool.self, forKey: .enforcesScreenLock) ?? false
+        let frozenOverlay = try c.decodeIfPresent(Bool.self, forKey: .enforcesFrozenScreenOverlay) ?? false
         self.init(
             enabled: enabled,
             startHour: startHour,
@@ -574,7 +578,8 @@ public struct DailyScheduleWindow: Codable, Equatable, Hashable, Sendable {
             activeWeekdays: days,
             enforcesInternetBlackout: blackout,
             enforcesFocusAppsAndWeb: focus,
-            enforcesScreenLock: screenLock
+            enforcesScreenLock: screenLock,
+            enforcesFrozenScreenOverlay: frozenOverlay
         )
     }
 
@@ -1407,6 +1412,9 @@ public struct AppBlockerPolicy: Codable, Equatable, Sendable {
     public var auditLearningEndsAt: Date?
     public var dailyAllowance: DailyAllowanceConfig
     public var activeAllowanceLease: TemporaryAllowanceLease
+    public var blockSets: [IndependentBlockSet]
+    public var frozenScreenLockedUntil: Date?
+    public var frozenScreenScheduleOverrideUntil: Date?
 
     public var effectiveProtectionMode: AppProtectionMode {
         if let protectionMode {
@@ -1437,7 +1445,10 @@ public struct AppBlockerPolicy: Codable, Equatable, Sendable {
         auditLearningWindowPreset: AuditLearningWindowPreset = .hours72,
         auditLearningEndsAt: Date? = nil,
         dailyAllowance: DailyAllowanceConfig = DailyAllowanceConfig(),
-        activeAllowanceLease: TemporaryAllowanceLease = TemporaryAllowanceLease()
+        activeAllowanceLease: TemporaryAllowanceLease = TemporaryAllowanceLease(),
+        blockSets: [IndependentBlockSet] = [],
+        frozenScreenLockedUntil: Date? = nil,
+        frozenScreenScheduleOverrideUntil: Date? = nil
     ) {
         self.focusModeEnabled = focusModeEnabled
         self.alwaysBlockedAppIdentifiers = alwaysBlockedAppIdentifiers
@@ -1454,6 +1465,9 @@ public struct AppBlockerPolicy: Codable, Equatable, Sendable {
         self.auditLearningEndsAt = auditLearningEndsAt
         self.dailyAllowance = dailyAllowance
         self.activeAllowanceLease = activeAllowanceLease
+        self.blockSets = blockSets
+        self.frozenScreenLockedUntil = frozenScreenLockedUntil
+        self.frozenScreenScheduleOverrideUntil = frozenScreenScheduleOverrideUntil
     }
 
     public init(from decoder: Decoder) throws {
@@ -1473,6 +1487,9 @@ public struct AppBlockerPolicy: Codable, Equatable, Sendable {
         self.auditLearningEndsAt = try c.decodeIfPresent(Date.self, forKey: .auditLearningEndsAt)
         self.dailyAllowance = try c.decodeIfPresent(DailyAllowanceConfig.self, forKey: .dailyAllowance) ?? DailyAllowanceConfig()
         self.activeAllowanceLease = try c.decodeIfPresent(TemporaryAllowanceLease.self, forKey: .activeAllowanceLease) ?? TemporaryAllowanceLease()
+        self.blockSets = try c.decodeIfPresent([IndependentBlockSet].self, forKey: .blockSets) ?? []
+        self.frozenScreenLockedUntil = try c.decodeIfPresent(Date.self, forKey: .frozenScreenLockedUntil)
+        self.frozenScreenScheduleOverrideUntil = try c.decodeIfPresent(Date.self, forKey: .frozenScreenScheduleOverrideUntil)
     }
 
     public func isLocked(at date: Date) -> Bool {
@@ -1498,6 +1515,8 @@ public struct AppBlockerPolicy: Codable, Equatable, Sendable {
             || lockedUntil != nil
             || dailySchedule.enabled
             || newAppGuardMode != .off
+            || blockSets.contains(where: \.enabled)
+            || frozenScreenLockedUntil != nil
     }
 }
 

@@ -114,21 +114,29 @@ public actor BootHealthCircuitBreaker {
         return Date(timeIntervalSince1970: TimeInterval(tv.tv_sec) + TimeInterval(tv.tv_usec) / 1_000_000.0)
     }
 
-    public func isInBootGraceWindow(at now: Date) -> Bool {
-        if let bootAt = systemBootTimestampProvider(),
-           now.timeIntervalSince(bootAt) >= 0,
-           now.timeIntervalSince(bootAt) < Self.bootGraceDurationSeconds
-        {
-            return true
+    public func bootGraceRemainingSeconds(at now: Date) -> TimeInterval {
+        var maxRemaining: TimeInterval = 0
+        if let bootAt = systemBootTimestampProvider() {
+            let elapsed = now.timeIntervalSince(bootAt)
+            if elapsed >= 0 && elapsed < Self.bootGraceDurationSeconds {
+                maxRemaining = max(maxRemaining, Self.bootGraceDurationSeconds - elapsed)
+            }
         }
-        if let sessionAt = consoleSessionUnlockedAt,
-           now.timeIntervalSince(sessionAt) >= 0,
-           now.timeIntervalSince(sessionAt) < Self.bootGraceDurationSeconds
-        {
-            return true
+        if let sessionAt = consoleSessionUnlockedAt {
+            let elapsed = now.timeIntervalSince(sessionAt)
+            if elapsed >= 0 && elapsed < Self.bootGraceDurationSeconds {
+                maxRemaining = max(maxRemaining, Self.bootGraceDurationSeconds - elapsed)
+            }
         }
         let sinceDaemonStart = now.timeIntervalSince(daemonStartedAt)
-        return sinceDaemonStart >= 0 && sinceDaemonStart < Self.bootGraceDurationSeconds
+        if sinceDaemonStart >= 0 && sinceDaemonStart < Self.bootGraceDurationSeconds {
+            maxRemaining = max(maxRemaining, Self.bootGraceDurationSeconds - sinceDaemonStart)
+        }
+        return maxRemaining
+    }
+
+    public func isInBootGraceWindow(at now: Date) -> Bool {
+        bootGraceRemainingSeconds(at: now) > 0
     }
 
     /// Records a daemon startup against persistent state and returns a trip reason if
