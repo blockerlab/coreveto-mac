@@ -75,19 +75,21 @@ CHROME_ZIP="$OUT_DIR/coreveto-chromium-v${VERSION}.zip"
 # 2. Firefox package (Mozilla AMO — Desktop + Android)
 FF_STAGE="$STAGE_ROOT/firefox"
 copy_extension_files "$FF_STAGE"
+rm -f "$FF_STAGE/managed_schema.json"
 "$PYTHON_BIN" - "$FF_STAGE/manifest.json" << 'PYEOF'
 import json, sys
 path = sys.argv[1]
 with open(path, "r", encoding="utf-8") as fh:
     m = json.load(fh)
 m.pop("key", None)
+m.pop("storage", None)
 m["background"] = {"scripts": ["background.js"]}
 bss = m.setdefault("browser_specific_settings", {})
 gecko = bss.setdefault("gecko", {})
 gecko["id"] = "coreveto@blockerlab.com"
-gecko["strict_min_version"] = "121.0"
+gecko["strict_min_version"] = "140.0"
 gecko["data_collection_permissions"] = {"required": ["none"]}
-bss["gecko_android"] = {"strict_min_version": "121.0"}
+bss["gecko_android"] = {"strict_min_version": "142.0"}
 with open(path, "w", encoding="utf-8") as fh:
     json.dump(m, fh, indent=2)
     fh.write("\n")
@@ -370,7 +372,11 @@ for label, zpath, expect_bg_key in [
         for size, rel in manifest.get("action", {}).get("default_icon", {}).items():
             assert rel in names, f"{label}: default_icon {size} ({rel}) missing in ZIP"
         if label == "Firefox":
+            assert "storage" not in manifest, "Firefox: storage.managed_schema should be stripped"
+            assert "managed_schema.json" not in names, "Firefox: managed_schema.json should be excluded"
             gecko = manifest["browser_specific_settings"]["gecko"]
+            assert gecko["strict_min_version"] == "140.0", "Firefox: gecko strict_min_version must be 140.0"
+            assert manifest["browser_specific_settings"]["gecko_android"]["strict_min_version"] == "142.0", "Firefox: gecko_android strict_min_version must be 142.0"
             assert gecko["data_collection_permissions"]["required"] == ["none"], "Firefox: missing data_collection_permissions"
             assert "gecko_android" in manifest["browser_specific_settings"], "Firefox: missing gecko_android"
         else:
