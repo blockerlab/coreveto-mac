@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// CoreGuard Companion MV3 background worker.
-// 100% local-only: reads managed policy pushed by CoreGuard daemon, compiles
+// CoreVeto MV3 background worker.
+// 100% local-only: reads managed policy pushed locally on the device, compiles
 // declarativeNetRequest rules, tracks expiring rules, and records recent verdicts.
 
 "use strict";
 
 const MAX_VERDICTS = 100;
-const EXPIRY_ALARM_NAME = "coreguard-rule-expiry";
+const EXPIRY_ALARM_NAME = "coreveto-rule-expiry";
 const STORAGE_KEY_VERDICTS = "cg_verdicts";
 const STORAGE_KEY_POLICY_META = "cg_policy_meta";
 

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// CoreGuard Companion content script (document_start).
-// Injects clean-room distraction-removal CSS, per-site CSS blot selectors,
-// inline media hiding for blocked-media hosts, and Flee keyword redirect checks.
+// CoreVeto content script (document_start).
+// Injects clean-room distraction-removal CSS, per-site CSS element-hiding selectors,
+// inline media hiding for blocked-media hosts, and Keyword Guard redirect checks.
 
 "use strict";
 
 (function () {
-  const STYLE_ELEMENT_ID = "coreguard-blot-css";
+  const STYLE_ELEMENT_ID = "coreveto-element-css";
 
   // Clean-room CSS selectors for the 9 built-in distraction removal presets.
   const PRESET_CSS = {
