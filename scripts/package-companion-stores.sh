@@ -23,11 +23,13 @@ if [[ ! -x "$PYTHON_BIN" ]]; then
 fi
 
 VERSION="$("$PYTHON_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$EXT_DIR/manifest.json")"
-echo "Packaging CoreGuard Companion v${VERSION} for web stores..."
+echo "Packaging CoreVeto v${VERSION} for web stores..."
 
 mkdir -p "$OUT_DIR"
-rm -rf "$OUT_DIR/coreguard-companion-chromium-v${VERSION}.zip" \
-       "$OUT_DIR/coreguard-companion-firefox-v${VERSION}.zip" \
+rm -rf "$OUT_DIR/coreguard-companion-chromium-"*.zip \
+       "$OUT_DIR/coreguard-companion-firefox-"*.zip \
+       "$OUT_DIR/coreveto-chromium-v${VERSION}.zip" \
+       "$OUT_DIR/coreveto-firefox-v${VERSION}.zip" \
        "$OUT_DIR/store-logo-300x300.png" \
        "$OUT_DIR/store-icon-128x128.png" \
        "$OUT_DIR/screenshot-1280x800.png"
@@ -66,7 +68,7 @@ with open(path, "w", encoding="utf-8") as fh:
     json.dump(m, fh, indent=2)
     fh.write("\n")
 PYEOF
-CHROME_ZIP="$OUT_DIR/coreguard-companion-chromium-v${VERSION}.zip"
+CHROME_ZIP="$OUT_DIR/coreveto-chromium-v${VERSION}.zip"
 (cd "$CHROME_STAGE" && zip -q -r -X "$CHROME_ZIP" .)
 
 # 2. Firefox package (Mozilla AMO — Desktop + Android)
@@ -80,7 +82,7 @@ with open(path, "r", encoding="utf-8") as fh:
 m["background"] = {"scripts": ["background.js"]}
 bss = m.setdefault("browser_specific_settings", {})
 gecko = bss.setdefault("gecko", {})
-gecko["id"] = "coreguard-companion@blockerlab.org"
+gecko["id"] = "coreveto@blockerlab.com"
 gecko["strict_min_version"] = "121.0"
 gecko["data_collection_permissions"] = {"required": ["none"]}
 bss["gecko_android"] = {"strict_min_version": "121.0"}
@@ -88,7 +90,7 @@ with open(path, "w", encoding="utf-8") as fh:
     json.dump(m, fh, indent=2)
     fh.write("\n")
 PYEOF
-FF_ZIP="$OUT_DIR/coreguard-companion-firefox-v${VERSION}.zip"
+FF_ZIP="$OUT_DIR/coreveto-firefox-v${VERSION}.zip"
 (cd "$FF_STAGE" && zip -q -r -X "$FF_ZIP" .)
 
 # 3. Store icon & logo assets
@@ -178,7 +180,7 @@ let brandAttrs: [NSAttributedString.Key: Any] = [
     .font: NSFont.systemFont(ofSize: 48, weight: .bold),
     .foregroundColor: NSColor.white,
 ]
-NSString(string: "CoreGuard Companion").draw(at: NSPoint(x: 84, y: 500), withAttributes: brandAttrs)
+NSString(string: "CoreVeto").draw(at: NSPoint(x: 84, y: 500), withAttributes: brandAttrs)
 
 let subAttrs: [NSAttributedString.Key: Any] = [
     .font: NSFont.systemFont(ofSize: 22, weight: .medium),
@@ -236,7 +238,7 @@ headerRect.fill()
 // Status dot + header text + badge
 NSColor(calibratedRed: 0.06, green: 0.73, blue: 0.51, alpha: 1.0).setFill()
 NSBezierPath(ovalIn: NSRect(x: 806, y: 611, width: 12, height: 12)).fill()
-NSString(string: "CoreGuard Companion").draw(
+NSString(string: "CoreVeto").draw(
     at: NSPoint(x: 828, y: 606),
     withAttributes: [
         .font: NSFont.systemFont(ofSize: 18, weight: .semibold),
@@ -296,7 +298,7 @@ for (label, value, x, y) in stats {
 }
 
 // Footer notice inside card
-NSString(string: "Rules pushed locally from CoreGuard.\nNo analytics, cloud calls, or tracking.").draw(
+NSString(string: "Rules pushed locally on your device.\nNo analytics, cloud calls, or tracking.").draw(
     in: NSRect(x: 806, y: 248, width: 364, height: 54),
     withAttributes: [
         .font: NSFont.systemFont(ofSize: 14, weight: .regular),

@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "CoreGuard Companion",
+  "name": "CoreVeto",
   "version": "1.6.0",
-  "description": "Local-only CoreGuard companion for distraction removal, per-site media blocking, element hiding, keyword guard & activity log.",
-  "homepage_url": "https://gitlab.com/blockerlab/coreguard-mac",
+  "description": "Local-only companion for distraction removal, per-site media rules, element hiding, keyword guard & activity log.",
+  "homepage_url": "https://blockerlab.com",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -34,7 +34,7 @@
     }
   ],
   "action": {
-    "default_title": "CoreGuard Companion",
+    "default_title": "CoreVeto",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
@@ -51,7 +51,7 @@
   ],
   "browser_specific_settings": {
     "gecko": {
-      "id": "coreguard-companion@blockerlab.org",
+      "id": "coreveto@blockerlab.com",
       "strict_min_version": "121.0",
       "data_collection_permissions": {
         "required": ["none"]

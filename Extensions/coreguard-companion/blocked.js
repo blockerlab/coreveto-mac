@@ -4,7 +4,7 @@
 (function () {
   const params = new URLSearchParams(location.search);
   const style = params.get("style") || "standard";
-  const reason = params.get("reason") || "CoreGuard policy rule";
+  const reason = params.get("reason") || "CoreVeto policy rule";
   const targetURL = params.get("url") || "";
 
   // Record DNR-triggered redirects in the local Activity Log without
