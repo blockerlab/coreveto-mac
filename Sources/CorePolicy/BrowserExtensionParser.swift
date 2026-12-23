@@ -37,8 +37,12 @@ public struct ParsedBrowserExtension: Equatable, Sendable {
 public enum BrowserExtensionParser {
     public static let chromeUpdateURL = "https://clients2.google.com/service/update2/crx"
     public static let edgeUpdateURL = "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
+    public static let coreVetoEdgeExtensionID = "ojggippnioiklpoieenpbgkndnnmobel"
+    public static let coreVetoFirefoxExtensionID = "coreveto@blockerlab.com"
 
     private static let builtInPresets: [String: String] = [
+        "coreveto": "CoreVeto",
+        "coreveto companion": "CoreVeto",
         "ublock origin": "uBlock Origin",
         "ublock origin lite": "uBlock Origin Lite",
         "plucky lite": "Plucky Lite",
@@ -51,6 +55,8 @@ public enum BrowserExtensionParser {
     ]
 
     private static let builtInChromiumExtensionIDs: [String: Set<String>] = [
+        "coreveto": [coreVetoEdgeExtensionID],
+        "coreveto companion": [coreVetoEdgeExtensionID],
         "ublock origin": [
             "cjpalhdlnbpafiamejdnhcphjbkeiagm",
             "odfafepnkmbhccpbejgmiehpchacaeak",
@@ -75,6 +81,8 @@ public enum BrowserExtensionParser {
     ]
 
     public static let builtInFirefoxExtensionIDs: [String: String] = [
+        "coreveto": coreVetoFirefoxExtensionID,
+        "coreveto companion": coreVetoFirefoxExtensionID,
         "ublock origin": "uBlock0@raymondhill.net",
         "ublock origin lite": "uBOLite@raymondhill.net",
         "adguard adblocker": "adguardadblocker@adguard.com",

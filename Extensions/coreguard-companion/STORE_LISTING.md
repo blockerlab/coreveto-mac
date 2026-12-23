@@ -83,12 +83,13 @@ CoreVeto is an open-source, 100% offline focus companion extension by Blocker La
 
 ---
 
-## After Store Approval — Send Back Your Permanent IDs
+## Official Store IDs
 
-Share the approved ID(s) below so we can add **CoreVeto** as a 1-click force-installed extension in `coreguard-mac`, `coreguard-windows`, and `coredpc`:
-
-1. **Microsoft Edge Add-ons 32-char Extension ID:** `<paste here>`  
-   (Force-install entry: `<id>;https://edge.microsoft.com/extensionwebstorebase/v1/crx`)
-2. **Chrome Web Store 32-char Extension ID (optional):** `<paste here>`  
+1. **Microsoft Edge Add-ons:**
+   - **CRX ID (32-char):** `ojggippnioiklpoieenpbgkndnnmobel`
+   - **Store ID:** `0RDCKG9NTQPG`
+   - **Product ID:** `29631b9e-5e4e-4e56-bfe5-d5d2fd5a4c61`
+   - **Force-install entry:** `ojggippnioiklpoieenpbgkndnnmobel;https://edge.microsoft.com/extensionwebstorebase/v1/crx`
+2. **Chrome Web Store 32-char Extension ID (optional):** `<pending>`  
    (Force-install entry: `<id>;https://clients2.google.com/service/update2/crx`)
 3. **Mozilla AMO Gecko ID:** `coreveto@blockerlab.com`

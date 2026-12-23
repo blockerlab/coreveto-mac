@@ -63,6 +63,7 @@ path = sys.argv[1]
 with open(path, "r", encoding="utf-8") as fh:
     m = json.load(fh)
 m.pop("browser_specific_settings", None)
+m.pop("key", None)
 m["background"] = {"service_worker": "background.js"}
 with open(path, "w", encoding="utf-8") as fh:
     json.dump(m, fh, indent=2)
@@ -79,6 +80,7 @@ import json, sys
 path = sys.argv[1]
 with open(path, "r", encoding="utf-8") as fh:
     m = json.load(fh)
+m.pop("key", None)
 m["background"] = {"scripts": ["background.js"]}
 bss = m.setdefault("browser_specific_settings", {})
 gecko = bss.setdefault("gecko", {})
@@ -356,6 +358,7 @@ for label, zpath, expect_bg_key in [
         assert not any(n.endswith(".md") for n in names), f"{label}: unexpected markdown file in ZIP"
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         assert manifest.get("manifest_version") == 3, f"{label}: not MV3"
+        assert "key" not in manifest, f"{label}: manifest must not include public key in store ZIP"
         desc = manifest.get("description", "")
         assert 0 < len(desc) <= 132, f"{label}: description length {len(desc)} exceeds 132 chars"
         perms = manifest.get("permissions", [])

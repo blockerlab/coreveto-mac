@@ -210,4 +210,76 @@ struct BatchV16BrowserDaemonTests {
         #expect(terminated.browsersToTerminate.count == 1)
         #expect(terminated.browsersToTerminate.first?.pids == [5151])
     }
+
+    @Test("CoreVeto preset force-installs on Edge, auto-provisions 3rdparty policy, and scopes watchdog to Edge only")
+    func coreVetoBuiltInForceInstallAndWatchdog() throws {
+        let root = try makeTempDir("cg-v16-cv")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = EnforcementEnvironment.testing(rootURL: root)
+
+        var config = PolicyConfiguration.default
+        config.browserHardening.managedBrowsersEnabled = true
+        config.browserHardening.forceExtensions = ["CoreVeto"]
+        config.browserHardening.companionExtensionID = ""
+        config.browserHardening.blockUnapprovedExtensions = true
+        config.browserHardening.extensionTamperWatchdogEnabled = true
+
+        let writer = BrowserPolicyWriter()
+        try writer.sync(config: config, in: env, writeFirefoxIfMissingBundle: true)
+
+        // Edge: force-installed, allowlisted, and 3rdparty policy written automatically
+        let edgePlistURL = env.managedPreferencesDirectory.appendingPathComponent("com.microsoft.Edge.plist")
+        let edgeDict = try #require(try PropertyListSerialization.propertyList(from: Data(contentsOf: edgePlistURL), format: nil) as? [String: Any])
+        let edgeForce = edgeDict["ExtensionInstallForcelist"] as? [String] ?? []
+        #expect(edgeForce.contains("ojggippnioiklpoieenpbgkndnnmobel;https://edge.microsoft.com/extensionwebstorebase/v1/crx"))
+        let edgeAllow = edgeDict["ExtensionInstallAllowlist"] as? [String] ?? []
+        #expect(edgeAllow.contains("ojggippnioiklpoieenpbgkndnnmobel"))
+        let edge3rd = (edgeDict["3rdparty"] as? [String: Any])?["extensions"] as? [String: Any]
+        #expect(edge3rd?["ojggippnioiklpoieenpbgkndnnmobel"] != nil)
+
+        // Chrome: no force-install entry until Chrome Web Store ID is added
+        let chromePlistURL = env.managedPreferencesDirectory.appendingPathComponent("com.google.Chrome.plist")
+        let chromeDict = try #require(try PropertyListSerialization.propertyList(from: Data(contentsOf: chromePlistURL), format: nil) as? [String: Any])
+        let chromeForce = chromeDict["ExtensionInstallForcelist"] as? [String] ?? []
+        #expect(chromeForce.isEmpty)
+
+        // Firefox: auto-provisions 3rdparty policy for coreveto@blockerlab.com
+        let ffRoot = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: env.firefoxPoliciesURL)) as? [String: Any])
+        let ffPolicies = ffRoot["policies"] as? [String: Any]
+        let ff3rd = (ffPolicies?["3rdparty"] as? [String: Any])?["Extensions"] as? [String: Any]
+        #expect(ff3rd?["coreveto@blockerlab.com"] != nil)
+
+        // Watchdog: watches Edge for missing CoreVeto, skips Chrome and Firefox
+        let home = try makeTempDir("cg-v16-cv-home")
+        defer { try? FileManager.default.removeItem(at: home) }
+        try writeJSON(["extensions": ["settings": [:]]], to: home.appendingPathComponent("Library/Application Support/Microsoft Edge/Default/Preferences"))
+        try writeJSON(["extensions": ["settings": [:]]], to: home.appendingPathComponent("Library/Application Support/Google/Chrome/Default/Preferences"))
+        try writeJSON(["addons": []], to: home.appendingPathComponent("Library/Application Support/Firefox/Profiles/test.default/extensions.json"))
+
+        let startAt = Date(timeIntervalSince1970: 1_760_000_000)
+        let edgeProc = RunningProcessInfo(
+            pid: 6101, ppid: 1, startSec: UInt64(startAt.timeIntervalSince1970), startUsec: 0,
+            executablePath: "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            processName: "Microsoft Edge", bundleIdentifier: "com.microsoft.edgemac",
+            hasValidCodeSignature: true, hasTrustedSigningAuthority: true, codeSignatureStatus: .validTrusted
+        )
+        let chromeProc = RunningProcessInfo(
+            pid: 6102, ppid: 1, startSec: UInt64(startAt.timeIntervalSince1970), startUsec: 0,
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            processName: "Google Chrome", bundleIdentifier: "com.google.Chrome",
+            hasValidCodeSignature: true, hasTrustedSigningAuthority: true, codeSignatureStatus: .validTrusted
+        )
+        let ffProc = RunningProcessInfo(
+            pid: 6103, ppid: 1, startSec: UInt64(startAt.timeIntervalSince1970), startUsec: 0,
+            executablePath: "/Applications/Firefox.app/Contents/MacOS/firefox",
+            processName: "firefox", bundleIdentifier: "org.mozilla.firefox",
+            hasValidCodeSignature: true, hasTrustedSigningAuthority: true, codeSignatureStatus: .validTrusted
+        )
+
+        let watchdog = BrowserExtensionWatchdog(launchGraceSeconds: 60, terminationGraceSeconds: 10)
+        let outcome = watchdog.evaluate(runningProcesses: [edgeProc, chromeProc, ffProc], config: config, consoleHomeURL: home, at: startAt.addingTimeInterval(90))
+        #expect(outcome.activeAlerts.count == 1)
+        #expect(outcome.activeAlerts.first?.browserKind == .edge)
+        #expect(outcome.activeAlerts.first?.extensionID == "ojggippnioiklpoieenpbgkndnnmobel")
+    }
 }

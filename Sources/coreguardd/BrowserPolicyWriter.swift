@@ -41,6 +41,18 @@ public struct BrowserPolicyWriter: Sendable {
     ]
 
     private static let knownExtensions: [String: ExtensionMapping] = [
+        "coreveto": ExtensionMapping(
+            chromiumID: nil,
+            edgeID: BrowserExtensionParser.coreVetoEdgeExtensionID,
+            firefoxID: BrowserExtensionParser.coreVetoFirefoxExtensionID,
+            firefoxInstallURL: nil
+        ),
+        "coreveto companion": ExtensionMapping(
+            chromiumID: nil,
+            edgeID: BrowserExtensionParser.coreVetoEdgeExtensionID,
+            firefoxID: BrowserExtensionParser.coreVetoFirefoxExtensionID,
+            firefoxInstallURL: nil
+        ),
         "ublock origin": ExtensionMapping(
             chromiumID: "cjpalhdlnbpafiamejdnhcphjbkeiagm",
             edgeID: "odfafepnkmbhccpbejgmiehpchacaeak",
@@ -360,12 +372,19 @@ public struct BrowserPolicyWriter: Sendable {
                 policy["ExtensionInstallForcelist"] = forceList
             }
 
+            var companionIDs = Set<String>()
             let companionID = config.browserHardening.companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if BrowserExtensionParser.isValidChromiumExtensionID(companionID) {
+                companionIDs.insert(companionID)
+            }
+            if Self.shouldProvisionBuiltInCoreVetoPolicy(for: config) {
+                companionIDs.insert(BrowserExtensionParser.coreVetoEdgeExtensionID)
+            }
+            if !companionIDs.isEmpty {
+                let companionPayload = Self.buildCompanionManagedPolicy(for: config)
+                let extensionsMap = Dictionary(uniqueKeysWithValues: companionIDs.sorted().map { ($0, companionPayload) })
                 policy["3rdparty"] = [
-                    "extensions": [
-                        companionID: Self.buildCompanionManagedPolicy(for: config),
-                    ],
+                    "extensions": extensionsMap,
                 ]
             }
 
@@ -375,9 +394,7 @@ public struct BrowserPolicyWriter: Sendable {
                     let id = entry.split(separator: ";", maxSplits: 1).first.map(String.init) ?? ""
                     return BrowserExtensionParser.isValidChromiumExtensionID(id) ? id : nil
                 }
-                if BrowserExtensionParser.isValidChromiumExtensionID(companionID) {
-                    allowedIDs.append(companionID)
-                }
+                allowedIDs.append(contentsOf: companionIDs)
                 if !allowedIDs.isEmpty {
                     policy["ExtensionInstallAllowlist"] = Array(Set(allowedIDs)).sorted()
                 }
@@ -456,8 +473,23 @@ public struct BrowserPolicyWriter: Sendable {
         return true
     }
 
+    private static func shouldProvisionBuiltInCoreVetoPolicy(for config: PolicyConfiguration) -> Bool {
+        if !config.browserHardening.distractionRemovalPresets.isEmpty || !config.browserHardening.mediaRules.isEmpty {
+            return true
+        }
+        let triggers: Set<String> = [
+            "coreveto",
+            "coreveto companion",
+            BrowserExtensionParser.coreVetoEdgeExtensionID,
+            BrowserExtensionParser.coreVetoFirefoxExtensionID,
+        ]
+        return config.browserHardening.forceExtensions.contains {
+            triggers.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+    }
+
     /// Builds the plist- and JSON-serializable managed storage dictionary pushed to the
-    /// Apache-2.0 CoreGuard Companion MV3 extension via Chromium/Firefox `3rdparty` policy.
+    /// Apache-2.0 CoreVeto MV3 extension via Chromium/Firefox `3rdparty` policy.
     public static func buildCompanionManagedPolicy(
         for config: PolicyConfiguration,
         at now: Date = Date()
@@ -651,24 +683,30 @@ public struct BrowserPolicyWriter: Sendable {
                 ]
             }
 
+            var companionGeckoIDs = Set<String>()
             let companionID = config.browserHardening.companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines)
-            let companionGeckoID = BrowserExtensionParser.knownFirefoxExtensionID(for: companionID)
+            if let geckoID = BrowserExtensionParser.knownFirefoxExtensionID(for: companionID) {
+                companionGeckoIDs.insert(geckoID)
+            }
+            if Self.shouldProvisionBuiltInCoreVetoPolicy(for: config) {
+                companionGeckoIDs.insert(BrowserExtensionParser.coreVetoFirefoxExtensionID)
+            }
 
             var extensionSettings = resolveFirefoxExtensionSettings(extensions: config.browserHardening.forceExtensions)
             if config.browserHardening.blockUnapprovedExtensions {
                 extensionSettings["*"] = ["installation_mode": "blocked"]
-                if let geckoID = companionGeckoID, extensionSettings[geckoID] == nil {
+                for geckoID in companionGeckoIDs.sorted() where extensionSettings[geckoID] == nil {
                     extensionSettings[geckoID] = ["installation_mode": "allowed"]
                 }
             }
             if !extensionSettings.isEmpty {
                 policies["ExtensionSettings"] = extensionSettings
             }
-            if let geckoID = companionGeckoID {
+            if !companionGeckoIDs.isEmpty {
+                let companionPayload = Self.buildCompanionManagedPolicy(for: config)
+                let extensionsMap = Dictionary(uniqueKeysWithValues: companionGeckoIDs.sorted().map { ($0, companionPayload) })
                 policies["3rdparty"] = [
-                    "Extensions": [
-                        geckoID: Self.buildCompanionManagedPolicy(for: config),
-                    ],
+                    "Extensions": extensionsMap,
                 ]
             }
         }

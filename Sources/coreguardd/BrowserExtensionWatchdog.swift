@@ -205,12 +205,16 @@ public final class BrowserExtensionWatchdog: @unchecked Sendable {
         for raw in forceExtensions.sorted() {
             let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if kind == .firefox {
+                // CoreVeto is not published on Mozilla AMO yet; only watch if explicitly entered as a Gecko ID.
+                if lower == "coreveto" || lower == "coreveto companion" {
+                    continue
+                }
                 if let geckoID = BrowserExtensionParser.knownFirefoxExtensionID(for: raw) {
                     result.append(ExpectedExtension(displayName: raw, candidateIDs: [geckoID]))
                 }
             } else {
-                // Plucky Lite is Edge-only on Chromium browsers.
-                if (lower == "plucky lite" || lower == "plucky") && kind != .edge {
+                // Plucky Lite and CoreVeto are Edge-only on Chromium browsers until Chrome Web Store approval.
+                if (lower == "plucky lite" || lower == "plucky" || lower == "coreveto" || lower == "coreveto companion") && kind != .edge {
                     continue
                 }
                 let ids = BrowserExtensionParser.knownExtensionIDs(for: raw)

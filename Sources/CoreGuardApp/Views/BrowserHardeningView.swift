@@ -19,6 +19,7 @@ struct BrowserHardeningView: View {
     @State private var companionIDInput: String = ""
 
     private static let recommendedExtensions = [
+        "CoreVeto",
         "uBlock Origin Lite",
         "AdGuard AdBlocker",
         "Blocksi",
@@ -912,11 +913,11 @@ struct BrowserHardeningView: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("CoreGuard Companion Extension ID")
+                    Text("CoreVeto Extension ID Override (Optional)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     HStack(spacing: 8) {
-                        TextField("32-char Chromium ID or coreguard-companion@blockerlab.org", text: $companionIDInput)
+                        TextField("Override ID (default: \(BrowserExtensionParser.coreVetoEdgeExtensionID))", text: $companionIDInput)
                             .textFieldStyle(.roundedBorder)
                             .font(.caption.monospaced())
                         Button("Save ID") {
@@ -948,7 +949,7 @@ struct BrowserHardeningView: View {
                         .controlSize(.small)
                     }
                     if savedIDTrimmed.isEmpty {
-                        Text("Load Extensions/coreguard-companion/ unpacked in your browser and paste its ID here to receive managed 3rdparty policy.")
+                        Text("Built-in CoreVeto ID (\(BrowserExtensionParser.coreVetoEdgeExtensionID)) receives managed policy automatically. Paste a custom ID here only for local dev overrides.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     } else if idRecognized {

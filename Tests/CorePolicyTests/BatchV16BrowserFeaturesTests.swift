@@ -44,6 +44,10 @@ struct BatchV16BrowserFeaturesTests {
         #expect(BrowserExtensionParser.knownFirefoxExtensionID(for: "AdGuard") == "adguardadblocker@adguard.com")
         #expect(BrowserExtensionParser.knownFirefoxExtensionID(for: "coreguard-companion@blockerlab.org") == "coreguard-companion@blockerlab.org")
         #expect(BrowserExtensionParser.knownFirefoxExtensionID(for: "Plucky Lite") == nil)
+
+        #expect(BrowserExtensionParser.parse("coreveto")?.normalizedRule == "CoreVeto")
+        #expect(BrowserExtensionParser.knownExtensionIDs(for: "CoreVeto") == ["ojggippnioiklpoieenpbgkndnnmobel"])
+        #expect(BrowserExtensionParser.knownFirefoxExtensionID(for: "CoreVeto") == "coreveto@blockerlab.com")
     }
 
     @Test("Distraction presets obey SEC-07 asymmetry: enable immediate, disable queued")
