@@ -25,10 +25,19 @@ static const char *const GECKO_APPS[] = {
 };
 
 static void write_chromium_plist(const char *path, int is_edge, const cv_policy_t *p) {
-    char xml[3072];
+    char xml[16384];
+    char companion_xml[8192];
+    const char *ext_id = is_edge ? COREVETO_EXT_EDGE_ID : COREVETO_EXT_CHROME_ID;
     const char *ext_entry = is_edge
         ? COREVETO_EXT_EDGE_ID ";" COREVETO_EXT_EDGE_URL
         : COREVETO_EXT_CHROME_ID ";" COREVETO_EXT_CHROME_URL;
+
+    int has_companion = 0;
+    if (p->force_coreveto_extension &&
+        cv_policy_build_companion_plist_xml(p, companion_xml, sizeof(companion_xml)) > 0) {
+        has_companion = 1;
+    }
+
     int len = snprintf(xml, sizeof(xml),
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -42,6 +51,7 @@ static void write_chromium_plist(const char *path, int is_edge, const cv_policy_
         "  <key>ForceGoogleSafeSearch</key>%s\n"
         "  <key>ForceYouTubeRestrict</key><integer>%d</integer>\n"
         "%s%s%s"
+        "%s%s%s%s%s"
         "  <key>URLBlocklist</key><array>\n"
         "    <string>chrome://flags</string>\n"
         "    <string>edge://flags</string>\n"
@@ -58,16 +68,29 @@ static void write_chromium_plist(const char *path, int is_edge, const cv_policy_
         p->youtube_restricted_mode,
         p->force_coreveto_extension ? "  <key>ExtensionInstallForcelist</key><array><string>" : "",
         p->force_coreveto_extension ? ext_entry : "",
-        p->force_coreveto_extension ? "</string></array>\n" : "");
-    if (len > 0) {
+        p->force_coreveto_extension ? "</string></array>\n" : "",
+        has_companion ? "  <key>3rdparty</key><dict><key>extensions</key><dict><key>" : "",
+        has_companion ? ext_id : "",
+        has_companion ? "</key>" : "",
+        has_companion ? companion_xml : "",
+        has_companion ? "</dict></dict>\n" : "");
+    if (len > 0 && (size_t)len < sizeof(xml)) {
         cv_set_schg(path, 0);
         cv_write_file_atomic(path, xml, (size_t)len, 0644);
     }
 }
 
 static void write_gecko_policies(const cv_policy_t *p) {
-    char json[1536];
+    char json[12288];
+    char companion_json[8192];
     const char *yt = (p->youtube_restricted_mode == 2) ? "Strict" : (p->youtube_restricted_mode == 1 ? "Moderate" : "Off");
+
+    int has_companion = 0;
+    if (p->force_coreveto_extension &&
+        cv_policy_build_companion_json(p, companion_json, sizeof(companion_json)) > 0) {
+        has_companion = 1;
+    }
+
     int len = snprintf(json, sizeof(json),
         "{\n"
         "  \"policies\": {\n"
@@ -81,13 +104,18 @@ static void write_gecko_policies(const cv_policy_t *p) {
         "        \"installation_mode\": \"%s\",\n"
         "        \"install_url\": \"%s\"\n"
         "      }\n"
-        "    }\n"
+        "    }%s%s%s%s%s\n"
         "  }\n"
         "}\n",
         yt, COREVETO_EXT_GECKO_ID,
         p->force_coreveto_extension ? "force_installed" : "allowed",
-        COREVETO_EXT_GECKO_URL);
-    if (len <= 0) return;
+        COREVETO_EXT_GECKO_URL,
+        has_companion ? ",\n    \"3rdparty\": {\n      \"Extensions\": {\n        \"" : "",
+        has_companion ? COREVETO_EXT_GECKO_ID : "",
+        has_companion ? "\": " : "",
+        has_companion ? companion_json : "",
+        has_companion ? "\n      }\n    }" : "");
+    if (len <= 0 || (size_t)len >= sizeof(json)) return;
 
     for (size_t i = 0; i < sizeof(GECKO_APPS) / sizeof(GECKO_APPS[0]); i++) {
         struct stat st;

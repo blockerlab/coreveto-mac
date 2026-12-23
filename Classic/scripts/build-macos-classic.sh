@@ -55,6 +55,7 @@ ENGINE_SRCS=(
   "${CLASSIC_DIR}/src/hosts_macos.c"
   "${CLASSIC_DIR}/src/browser_policy_macos.c"
   "${CLASSIC_DIR}/src/process_guard_macos.c"
+  "${CLASSIC_DIR}/src/extension_watchdog_macos.c"
   "${CLASSIC_DIR}/src/legacy_prereqs_macos.c"
   "${CLASSIC_DIR}/src/daemon_macos.c"
 )
@@ -125,9 +126,10 @@ for ARCH in x86_64 arm64; do
 
   clang "${COMMON_FLAGS[@]}" -fno-objc-arc \
     "${CORE_SRCS[@]}" "${ENGINE_SRCS[@]}" \
+    "${CLASSIC_DIR}/src/window_guard_macos.c" \
     "${CLASSIC_DIR}/src/ui_appkit.m" "${CLASSIC_DIR}/src/main_app.m" \
     "${BUILD_DIR}/mbedtls-${ARCH}/libmbedall.a" \
-    -framework Cocoa -lpthread \
+    -framework Cocoa -framework ApplicationServices -lpthread \
     -o "${BUILD_DIR}/CoreVetoClassic-${ARCH}"
 done
 

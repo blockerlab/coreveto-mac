@@ -13,6 +13,7 @@ int cv_state_save(const cv_policy_t *p);
 void cv_load_all_rules(const cv_policy_t *p, cv_blocklist_t *bl, cv_keyword_matcher_t *kw);
 int cv_sync_remote_lists(char *status_buf, size_t status_cap);
 int cv_check_latest_release(char *status_buf, size_t status_cap);
+int cv_download_verified_update(char *status_buf, size_t status_cap, char *staged_path_out, size_t path_cap);
 
 int cv_daemon_is_running(void);
 int cv_daemon_can_uninstall(void);

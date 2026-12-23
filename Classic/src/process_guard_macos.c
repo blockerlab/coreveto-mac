@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 static const char *const PROTECTED_BASENAMES[] = {
@@ -33,7 +34,22 @@ static int match_ci(const char *lower, const char *const *list, size_t n) {
 }
 
 int cv_process_guard_sweep(cv_policy_t *policy) {
-    if (!policy || (!policy->block_vpns_enabled && !policy->block_unmanaged_browsers)) return 0;
+    if (!policy) return 0;
+    int has_block_sets = 0;
+    for (int b = 0; b < CV_MAX_BLOCK_SETS; b++) {
+        if (policy->block_sets[b].active && policy->block_sets[b].enabled && policy->block_sets[b].apps[0]) {
+            has_block_sets = 1;
+            break;
+        }
+    }
+    if (!policy->block_vpns_enabled && !policy->block_unmanaged_browsers && !has_block_sets) return 0;
+
+    time_t now_t = time(NULL);
+    struct tm ltm;
+    localtime_r(&now_t, &ltm);
+    int cur_min = ltm.tm_hour * 60 + ltm.tm_min;
+    int cur_day_key = (ltm.tm_year + 1900) * 10000 + (ltm.tm_mon + 1) * 100 + ltm.tm_mday;
+    uint64_t now_ms = cv_monotonic_ms();
 
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
     size_t len = 0;
@@ -72,6 +88,8 @@ int cv_process_guard_sweep(cv_policy_t *policy) {
             reason = "Blocked VPN or DNS-bypass app";
         } else if (policy->block_unmanaged_browsers && match_ci(lower, UNMANAGED_BROWSERS, sizeof(UNMANAGED_BROWSERS) / sizeof(UNMANAGED_BROWSERS[0]))) {
             reason = "Blocked unmanaged browser";
+        } else if (has_block_sets && cv_policy_app_in_active_block_sets(policy, lower, cur_min, cur_day_key, now_ms, 3)) {
+            reason = "Blocked by active Block Set / budget";
         }
         if (reason && kill(pid, SIGTERM) == 0) {
             char ts[24];

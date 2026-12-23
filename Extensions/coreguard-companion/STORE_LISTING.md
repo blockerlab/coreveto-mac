@@ -88,6 +88,7 @@ CoreVeto is an open-source, 100% offline focus companion extension by Blocker La
 ## Official Store IDs
 
 1. **Microsoft Edge Add-ons:**
+   - **Live Listing:** [Microsoft Edge Add-ons Store](https://microsoftedge.microsoft.com/addons/detail/coreveto/ojggippnioiklpoieenpbgkndnnmobel)
    - **CRX ID (32-char):** `ojggippnioiklpoieenpbgkndnnmobel`
    - **Store ID:** `0RDCKG9NTQPG`
    - **Product ID:** `29631b9e-5e4e-4e56-bfe5-d5d2fd5a4c61`
