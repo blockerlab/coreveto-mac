@@ -689,7 +689,7 @@ struct BrowserHardeningView: View {
                                                 }
                                             )
                                         )
-                                        Text(preset.supportsZeroExtensionURLBlock ? "URL Block + Companion" : "Companion DOM Blot")
+                                        Text(preset.supportsZeroExtensionURLBlock ? "URL Block + Companion" : "Companion Element Hiding")
                                             .font(.caption2.weight(.medium))
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
@@ -727,11 +727,11 @@ struct BrowserHardeningView: View {
         return GroupBox {
             VStack(alignment: .leading, spacing: 12) {
                 PolicySectionHeader(
-                    "Per-Site Media & Blot Rules (Plucky-Style)",
+                    "Per-Site Media & Element Rules",
                     systemImage: "photo.on.rectangle.angled",
                     help: PolicyHelpContent(
-                        title: "Per-Site Media & Blot Rules",
-                        summary: "Block images, video, or audio globally or per site, carve out allow exceptions, blot CSS elements, and choose how blocked pages appear.",
+                        title: "Per-Site Media & Element Rules",
+                        summary: "Block images, video, or audio globally or per site, carve out allow exceptions, hide CSS elements, and choose how blocked pages appear.",
                         howToUse: "Pushed via 3rdparty managed policy to the Apache-2.0 CoreGuard Companion MV3 extension. Allowed domains in DNS & Firewall automatically act as media exceptions.",
                         cooldownNote: "Loosening or removing blocking rules follows cooldown."
                     )
@@ -904,7 +904,7 @@ struct BrowserHardeningView: View {
                         }
                     }
                 } else {
-                    Text("No custom media or blot rules yet. Use a Quick Starter or add a host above.")
+                    Text("No custom media or element rules yet. Use a Quick Starter or add a host above.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

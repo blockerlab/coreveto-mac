@@ -2012,7 +2012,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                     return true
                 }()
                 if tightens {
-                    return .immediate(summary: "Updated media/blot rule for '\(rule.hostPattern)'") {
+                    return .immediate(summary: "Updated media/element rule for '\(rule.hostPattern)'") {
                         if let idx = $0.configuration.browserHardening.mediaRules.firstIndex(where: { $0.id == rule.id }) {
                             $0.configuration.browserHardening.mediaRules[idx] = rule
                         }
@@ -2027,7 +2027,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 if rule.action == .allowMedia && rule.enabled {
                     return .loosening(tier: .standard, mutation: .upsertBrowserMediaRule(rule))
                 }
-                return .immediate(summary: "Added media/blot rule for '\(rule.hostPattern)' (\(rule.action.displayName))") {
+                return .immediate(summary: "Added media/element rule for '\(rule.hostPattern)' (\(rule.action.displayName))") {
                     $0.configuration.browserHardening.mediaRules.append(rule)
                     if rule.action != .allowMedia && rule.enabled {
                         $0.configuration.browserHardening.managedBrowsersEnabled = true
@@ -2040,7 +2040,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 return .noOp
             }
             if !existing.isActive(at: now) || existing.action == .allowMedia {
-                return .immediate(summary: "Removed media/blot rule for '\(existing.hostPattern)'") {
+                return .immediate(summary: "Removed media/element rule for '\(existing.hostPattern)'") {
                     $0.configuration.browserHardening.mediaRules.removeAll { $0.id == id }
                 }
             }

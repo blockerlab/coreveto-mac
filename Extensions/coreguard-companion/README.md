@@ -4,11 +4,11 @@ Clean-room Apache-2.0 browser companion for **CoreGuard**. 100% offline/local: z
 
 ## Features
 - **Distraction-Removal Presets**: Applies CSS rules at `document_start` to hide YouTube feeds/Shorts/sidebar/comments and social feeds while preserving Search and DMs.
-- **Per-Site Media & Blot Rules**: Compiles `declarativeNetRequest` rules for `blockMedia`, `blockImagesOnly`, `blockVideoAndAudio`, and `allowMedia` exceptions, plus inline CSS element blotting (`blotSelectors`).
+- **Per-Site Media & Element Rules**: Compiles `declarativeNetRequest` rules for `blockMedia`, `blockImagesOnly`, `blockVideoAndAudio`, and `allowMedia` exceptions, plus inline CSS element hiding (`blotSelectors` schema key).
 - **Temporary Rule Expiry**: Automatically resyncs via `chrome.alarms` when a rule's `expiresAtEpochMs` elapses.
-- **Flee Keyword Redirect**: Redirects tabs whose URL or title matches an active CoreGuard keyword (including SPA navigations).
+- **Keyword Guard**: Redirects tabs whose URL or title matches an active CoreGuard blocked keyword (including SPA navigations).
 - **Block Page Styles**: Supports `standard`, `simple`, and `blank`.
-- **Live Verdicts**: Keeps a local 100-entry ring buffer in `storage.session` with a "This Tab" filter.
+- **Activity Log**: Keeps a local 100-entry ring buffer in `storage.session` with a "This Tab" filter.
 
 ## Loading Unpacked (Dev / Testing)
 

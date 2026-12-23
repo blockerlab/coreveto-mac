@@ -190,7 +190,7 @@ NSString(string: "100% local focus, distraction removal & media rules.")
 let features = [
     ("Distraction Removal", "Hide YouTube Shorts, Feeds & Social timelines"),
     ("Per-Site Media Rules", "Block images, video, or audio with allow exceptions"),
-    ("CSS Blotting & Flee", "Hide elements at document_start & redirect keywords"),
+    ("Element Hiding & Keyword Guard", "Hide CSS elements at load & redirect blocked keywords"),
     ("Zero Telemetry", "Apache 2.0 open source — zero outbound network calls"),
 ]
 
@@ -265,7 +265,7 @@ NSString(string: "Status").draw(
     at: NSPoint(x: 860, y: 549),
     withAttributes: [.font: NSFont.systemFont(ofSize: 15, weight: .semibold), .foregroundColor: NSColor.black]
 )
-NSString(string: "Verdicts").draw(
+NSString(string: "Activity").draw(
     at: NSPoint(x: 1058, y: 549),
     withAttributes: [.font: NSFont.systemFont(ofSize: 15, weight: .semibold), .foregroundColor: NSColor.gray]
 )
@@ -275,7 +275,7 @@ let stats: [(String, String, CGFloat, CGFloat)] = [
     ("Block Page", "Standard", 806, 418),
     ("Presets", "9 Active", 996, 418),
     ("Media Rules", "Per-Site", 806, 326),
-    ("Verdicts", "Local Only", 996, 326),
+    ("Activity Log", "Local Only", 996, 326),
 ]
 for (label, value, x, y) in stats {
     let tile = NSRect(x: x, y: y, width: 174, height: 76)

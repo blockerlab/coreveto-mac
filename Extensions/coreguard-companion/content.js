@@ -202,7 +202,7 @@
           if (trimmed) blotSelectors.push(trimmed);
         }
         if (rule.cssSelectors.length > 0) {
-          appliedReasons.push(`Blot (${rule.hostPattern})`);
+          appliedReasons.push(`Element hidden (${rule.hostPattern})`);
         }
       }
     }
@@ -256,7 +256,7 @@
         chrome.runtime.sendMessage({
           type: "cg_flee_redirect",
           style: policy.blockPageStyle || "standard",
-          reason: `Flee keyword: ${kw}`,
+          reason: `Blocked keyword: ${kw}`,
           url: location.href,
         });
         return;
@@ -271,7 +271,7 @@
     if (reasons.length > 0 && window.top === window) {
       chrome.runtime.sendMessage({
         type: "cg_record_verdict",
-        action: "blotted",
+        action: "hidden",
         reason: reasons[0],
         url: location.href,
         resourceType: "dom",

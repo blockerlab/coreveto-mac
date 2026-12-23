@@ -17,7 +17,7 @@
     },
     "mediaRules": {
       "type": "array",
-      "title": "Per-Site Media and Blot Rules",
+      "title": "Per-Site Media and Element Rules",
       "items": {
         "type": "object",
         "properties": {
@@ -45,7 +45,7 @@
     "fleeKeywords": {
       "type": "array",
       "items": { "type": "string" },
-      "title": "Flee Keywords"
+      "title": "Blocked Keywords"
     },
     "ignoredKeywords": {
       "type": "array",

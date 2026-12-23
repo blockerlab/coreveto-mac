@@ -30,13 +30,13 @@ Output directory: `dist/stores/`
 
 - **Name:** `CoreGuard Companion`
 - **Short Summary (≤132 chars):**  
-  `Local-only CoreGuard companion for distraction removal, per-site media blocking, CSS blotting, Flee redirects & verdicts.`
-- **Category:** `Productivity` (or `Accessibility` / `Privacy & Security`)
+  `Local-only CoreGuard companion for distraction removal, per-site media blocking, element hiding, keyword guard & activity log.`
+- **Category:** `Productivity`
 - **Language:** `English`
-- **Homepage / Support URL:** `https://gitlab.com/blockerlab/coreguard-mac`
+- **Website:** `https://blockerlab.com`
 - **Privacy Policy URL:** `https://gitlab.com/blockerlab/coreguard-mac/-/blob/main/Extensions/coreguard-companion/PRIVACY.md`
 - **Single Purpose Statement:**  
-  `Enforces local distraction-removal presets, per-site media blocking, CSS element blotting, and keyword redirects configured via browser managed enterprise policy (3rdparty), with zero remote connections or telemetry.`
+  `Enforces local distraction-removal presets, per-site media blocking, CSS element hiding, and keyword redirects configured via browser managed enterprise policy (3rdparty) for CoreGuard, with zero remote connections or telemetry.`
 
 ### Full Description
 
@@ -45,12 +45,12 @@ CoreGuard Companion is the open-source (Apache 2.0), 100% local browser companio
 
 Features:
 • Distraction-Removal Presets: Hide YouTube Shorts, Home Feed, Up-Next sidebar/end screens, Comments, and Instagram/Facebook/Reddit/X/LinkedIn algorithmic feeds while keeping Search and DMs usable.
-• Per-Site Media & Blot Rules: Block images, video, or audio globally or per site, keep allow exceptions for work sites, and hide custom CSS selectors at document_start.
+• Per-Site Media & Element Rules: Block images, video, or audio globally or per site, keep allow exceptions for work sites, and hide custom CSS selectors when pages load.
 • Temporary Rule Expiry: Rules with an expiry timestamp automatically re-sync when they expire.
-• Flee Keyword Redirects: Redirects tabs (including SPA navigations) when the URL or page title matches an active keyword rule.
+• Keyword Guard: Redirects tabs (including SPA navigations) when the URL or page title matches a configured blocked keyword.
 • Block Page Styles: Choose Standard, Simple, or Blank blocked pages.
-• Live Verdicts Tab: Inspect up to 100 recent local rule matches in session memory with a "This Tab" filter and Clear button.
-• Preview Mode: When no CoreGuard managed enterprise policy is present, the popup runs safely in Preview mode showing status and local verdicts.
+• Local Activity Log: Inspect up to 100 recent local rule matches in session memory with a "This Tab" filter and Clear button.
+• Preview Mode: When no CoreGuard managed enterprise policy is present, the popup runs safely in Preview mode showing status and local activity.
 
 Source code & privacy policy:
 https://gitlab.com/blockerlab/coreguard-mac
@@ -60,11 +60,11 @@ https://gitlab.com/blockerlab/coreguard-mac
 
 ## Permission Justifications
 
-- **`declarativeNetRequest`:** Compiles local dynamic rules to redirect distraction URL paths (such as `/shorts`, `/reels`, `/explore`, `/watch`) and block images/video/audio on configured hosts while honoring higher-priority allow exceptions.
-- **`storage`:** Reads enterprise policy from `storage.managed` (CoreGuard's local `3rdparty` policy) and stores up to 100 recent verdicts locally in `storage.session`.
-- **`tabs`:** Identifies the active tab ID for the "This Tab" filter in the Verdicts popup and performs local tab redirects when a Flee keyword matches.
-- **`alarms`:** Schedules local rule re-synchronization when a temporary media rule's `expiresAtEpochMs` elapses.
-- **`host_permissions: <all_urls>`:** Allows per-site media blocking, allowlist exceptions, CSS blotting, and Flee keyword title/URL checks on whichever sites the user or administrator configures.
+- **`declarativeNetRequest`:** Compiles local dynamic rules from managed policy (`storage.managed`) to redirect configured distraction URL paths (such as `/shorts`, `/reels`, `/explore`, `/watch`) to the extension's local `blocked.html` page and block images, video, or audio on configured sites while honoring higher-priority allow exceptions.
+- **`storage`:** Reads local enterprise policy from `storage.managed` (CoreGuard's local `3rdparty` policy matching `managed_schema.json`) and keeps up to 100 recent local rule matches in `storage.session` for display in the popup's Activity tab.
+- **`tabs`:** Identifies the active tab ID so the popup's Activity tab can filter local events to "This Tab", and redirects the sender tab locally to `blocked.html` when a Keyword Guard rule matches the page URL or title.
+- **`alarms`:** Schedules a local alarm when a temporary media or element rule has an expiration timestamp (`expiresAtEpochMs`), so `declarativeNetRequest` rules automatically re-sync once the rule expires.
+- **`host_permissions: <all_urls>`:** Allows per-site media blocking, allowlist exceptions, CSS element hiding at `document_start`, distraction-removal presets, and Keyword Guard checks on whichever sites the user or administrator configures. All processing runs 100% locally with zero outbound network requests.
 - **Remote Code Usage:** **No.** All JavaScript, HTML, and CSS is bundled inside the package.
 - **Data Collection (AMO / Chrome / Edge):** **None.** No personal, browsing, or technical data is collected or transmitted off-device.
 
@@ -73,11 +73,11 @@ https://gitlab.com/blockerlab/coreguard-mac
 ## Reviewer Test Notes (Paste into "Notes for certification / reviewer")
 
 ```text
-CoreGuard Companion is an open-source, 100% offline companion extension for CoreGuard (https://gitlab.com/blockerlab/coreguard-mac). It makes zero network calls and contains no remotely hosted code.
+CoreGuard Companion is an open-source, 100% offline companion extension for CoreGuard (https://blockerlab.com | https://gitlab.com/blockerlab/coreguard-mac). It makes zero network calls and contains no remotely hosted code.
 
 1. When installed without enterprise managed policy (chrome.storage.managed), the extension runs cleanly in "Preview" mode.
-2. Click the toolbar icon to open the popup and inspect the "Status" tab (shows "Preview" badge, active block page style, rule counts, Incognito notice, and "Resync Policy" button) and the "Verdicts" tab (shows local session verdict log with "This Tab" filter and "Clear" button).
-3. When managed by CoreGuard via standard browser 3rdparty enterprise policy (matching managed_schema.json), the popup switches to "Managed" mode and applies the configured distraction presets, media blocking rules, CSS selectors, and Flee keyword redirects locally via declarativeNetRequest and content.js.
+2. Click the toolbar icon to open the popup and inspect the "Status" tab (shows "Preview" badge, active block page style, rule counts, Incognito notice, and "Resync Policy" button) and the "Activity" tab (shows local session activity log with "This Tab" filter and "Clear" button).
+3. When managed by CoreGuard via standard browser 3rdparty enterprise policy (matching managed_schema.json), the popup switches to "Managed" mode and applies the configured distraction presets, media blocking rules, CSS element-hiding selectors, and Keyword Guard redirects locally via declarativeNetRequest and content.js.
 ```
 
 ---

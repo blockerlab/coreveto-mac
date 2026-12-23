@@ -28,8 +28,8 @@ function renderVerdicts() {
     const empty = document.createElement("div");
     empty.className = "empty";
     empty.textContent = filterThisTab
-      ? "No verdicts for this tab."
-      : "No verdicts recorded yet.";
+      ? "No activity for this tab."
+      : "No blocked activity recorded yet.";
     listEl.appendChild(empty);
     return;
   }

@@ -337,7 +337,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "cg_record_verdict") {
     appendVerdict({
       tabId: sender && sender.tab ? sender.tab.id : -1,
-      action: message.action || "blotted",
+      action: message.action || "hidden",
       reason: message.reason || "Content rule",
       url: message.url || (sender && sender.tab ? sender.tab.url : ""),
       resourceType: message.resourceType || "dom",
@@ -352,7 +352,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const targetURL = message.url || (sender && sender.tab ? sender.tab.url : "");
     appendVerdict({
       tabId: typeof tabId === "number" ? tabId : -1,
-      action: "flee",
+      action: "keyword-redirect",
       reason,
       url: targetURL,
       resourceType: "main_frame",

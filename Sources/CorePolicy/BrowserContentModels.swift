@@ -82,7 +82,7 @@ public enum DistractionRemovalPreset: String, CaseIterable, Identifiable, Codabl
     }
 }
 
-/// Plucky-inspired per-site media & DOM blotting rule action.
+/// Per-site media & DOM element-hiding rule action.
 public enum BrowserMediaAction: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
     case blockMedia
     case blockImagesOnly
@@ -98,7 +98,7 @@ public enum BrowserMediaAction: String, CaseIterable, Identifiable, Codable, Has
         case .blockImagesOnly: return "Block Images Only"
         case .blockVideoAndAudio: return "Block Video & Audio"
         case .allowMedia: return "Allow Media (Exception)"
-        case .blotSelectors: return "Blot CSS Elements"
+        case .blotSelectors: return "Hide CSS Elements"
         }
     }
 
@@ -107,7 +107,7 @@ public enum BrowserMediaAction: String, CaseIterable, Identifiable, Codable, Has
     }
 }
 
-/// Per-site (or global `"*"`) media blocking, exception, or CSS element-blot rule with optional expiry.
+/// Per-site (or global `"*"`) media blocking, exception, or CSS element-hiding rule with optional expiry.
 public struct BrowserMediaRule: Codable, Equatable, Hashable, Identifiable, Sendable {
     public let id: UUID
     public var hostPattern: String

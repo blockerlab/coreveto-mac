@@ -7,10 +7,11 @@
   const reason = params.get("reason") || "CoreGuard policy rule";
   const targetURL = params.get("url") || "";
 
-  // Record DNR-triggered redirects in the local Verdicts ring buffer without
+  // Record DNR-triggered redirects in the local Activity Log without
   // needing the unpacked-only `declarativeNetRequestFeedback` permission.
-  // Skip Flee redirects because `background.js` logs those before redirecting.
+  // Skip keyword redirects because `background.js` logs those before redirecting.
   if (
+    !reason.startsWith("Blocked keyword:") &&
     !reason.startsWith("Flee keyword:") &&
     typeof chrome !== "undefined" &&
     chrome.runtime &&
