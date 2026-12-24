@@ -14,9 +14,18 @@ struct ContentView: View {
                     List(selection: sidebarSelection) {
                         Section {
                             ForEach(SidebarTab.primaryTabs, id: \.self) { tab in
-                                Label(tab.displayTitle, systemImage: tab.systemImage)
-                                    .tag(tab)
-                                    .badge(tab == .cooldownShield ? viewModel.pendingChanges.count : 0)
+                                HStack(spacing: 6) {
+                                    Label(tab.displayTitle, systemImage: tab.systemImage)
+                                    Spacer(minLength: 4)
+                                    if let isActive = sidebarShieldActive(for: tab) {
+                                        Circle()
+                                            .fill(isActive ? Color.green.opacity(0.85) : Color.secondary.opacity(0.25))
+                                            .frame(width: 6, height: 6)
+                                            .accessibilityLabel(isActive ? "Active" : "Inactive")
+                                    }
+                                }
+                                .tag(tab)
+                                .badge(tab == .cooldownShield ? viewModel.pendingChanges.count : 0)
                             }
                         }
 
@@ -155,6 +164,33 @@ struct ContentView: View {
                 .stroke(Color.orange.opacity(0.35), lineWidth: 1)
         )
         .shadow(radius: 6)
+    }
+
+    private func sidebarShieldActive(for tab: SidebarTab) -> Bool? {
+        switch tab {
+        case .dashboard:
+            return nil
+        case .dnsPresets:
+            return viewModel.configuration.dns.hasActiveRestrictions
+        case .webFilter:
+            return viewModel.configuration.webFilter.hasActiveRestrictions
+                || viewModel.configuration.remoteLists.hasActiveRestrictions
+        case .browserHardening:
+            return viewModel.configuration.browserHardening.hasActiveRestrictions
+        case .appBlocker:
+            return viewModel.configuration.appBlocker.hasActiveRestrictions
+        case .focusSchedules:
+            return viewModel.configuration.appBlocker.focusModeEnabled
+                || viewModel.configuration.appBlocker.isLocked(at: viewModel.now)
+                || viewModel.configuration.appBlocker.dailySchedule.enabled
+        case .elementPicker:
+            return viewModel.configuration.shields.protectSensitiveSettingsPanesWhenLocked
+                && !viewModel.configuration.shields.blockedSettingsItems.isEmpty
+        case .cooldownShield:
+            return viewModel.configuration.shields.hasAnyTamperShieldActive
+        default:
+            return nil
+        }
     }
 
     private func advancedTabBadge(for tab: SidebarTab) -> Int {

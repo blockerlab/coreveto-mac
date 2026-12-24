@@ -50,7 +50,6 @@ public enum SidebarTab: String, CaseIterable, Identifiable, Sendable {
         .focusSchedules,
         .elementPicker,
         .cooldownShield,
-        .auditLog,
     ]
 
     public static let advancedTabs: [SidebarTab] = [

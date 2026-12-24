@@ -1,3 +1,11 @@
+# Keep CI local by default to preserve GitLab compute quota.
+# Only run on GitLab when explicitly triggered from the Web UI with
+# COREGUARD_ALLOW_GITLAB_CI="true".
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web" && $COREGUARD_ALLOW_GITLAB_CI == "true"'
+    - when: never
+
 stages:
   - audit
   - test

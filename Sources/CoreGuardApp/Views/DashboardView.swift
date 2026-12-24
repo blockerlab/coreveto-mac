@@ -31,13 +31,12 @@ struct DashboardView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                heroCard
+                statusHeader
 
                 if hasNeedsAttention {
                     needsAttentionCard
                 }
 
-                protectionGrid
                 recentActivityCard
             }
             .padding(24)
@@ -123,9 +122,14 @@ struct DashboardView: View {
             || viewModel.pendingAppRelaunchVersion != nil
     }
 
+    private var needsInitialSetup: Bool {
+        viewModel.isConnectedToDaemon && viewModel.activeShieldCount == 0
+    }
+
     private var needsAttentionCount: Int {
         var count = 0
         if viewModel.bootCircuitBreakerTripped { count += 1 }
+        if needsInitialSetup { count += 1 }
         if needsPermissionsOrProtectorFix { count += 1 }
         if !viewModel.pendingChanges.isEmpty { count += 1 }
         if needsInboxAttention { count += 1 }
@@ -141,152 +145,32 @@ struct DashboardView: View {
         if viewModel.bootCircuitBreakerTripped {
             return .red
         }
-        if needsPermissionsOrProtectorFix || !viewModel.pendingChanges.isEmpty {
+        if needsPermissionsOrProtectorFix || !viewModel.pendingChanges.isEmpty || needsInitialSetup {
             return .orange
         }
         return .blue
     }
 
-    private var heroAccentColor: Color {
-        switch viewModel.connectionMode {
-        case .disconnected:
-            return .orange
-        case .localSandbox:
-            return .blue
-        case .connected:
-            return postureColor
-        }
-    }
+    // MARK: - Section 1: Compact Status Header
 
-    private var postureTitle: String {
-        if viewModel.activeShieldCount == viewModel.totalShieldCount {
-            return "Full Protection Active"
-        }
-        if viewModel.activeShieldCount > 0 {
-            return "Partial Protection"
-        }
-        return "Setup Needed"
-    }
+    private var statusHeader: some View {
+        HStack(alignment: .center, spacing: 12) {
+            if viewModel.isConnectedToDaemon {
+                let isHealthy = !hasNeedsAttention && viewModel.activeShieldCount > 0
+                let statusColor: Color = isHealthy ? .green : attentionAccentColor
+                let statusTitle = isHealthy
+                    ? "Protected"
+                    : (viewModel.activeShieldCount == 0 ? "Setup Needed" : "Action Needed")
 
-    private var postureColor: Color {
-        if viewModel.activeShieldCount == viewModel.totalShieldCount {
-            return .green
-        }
-        if viewModel.activeShieldCount > 0 {
-            return .orange
-        }
-        return .secondary
-    }
+                Image(systemName: isHealthy ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                    .font(.title2)
+                    .foregroundStyle(statusColor)
+                    .accessibilityHidden(true)
 
-    private var heroSubtitle: String {
-        let ab = viewModel.configuration.appBlocker
-        if let until = ab.lockedUntil, ab.isLocked(at: viewModel.now) {
-            let remaining = max(0, until.timeIntervalSince(viewModel.now))
-            return "Commitment Lock active · \(CoreGuardFormatters.formatCountdown(remaining)) remaining"
-        }
-        if ab.focusModeEnabled {
-            return "Focus Mode active · distractions and loosening locked"
-        }
-        if viewModel.activeShieldCount == viewModel.totalShieldCount {
-            return "All protection shields armed · tightening applies immediately"
-        }
-        return "Finish enabling shields to lock down DNS, browsers, and apps."
-    }
-
-    // MARK: - Section 1: Protection Hero + Quick Actions
-
-    private var heroCard: some View {
-        DashboardCard(accentColor: heroAccentColor, padding: 20) {
-            switch viewModel.connectionMode {
-            case .localSandbox:
-                sandboxHeroContent
-            case let .disconnected(reason):
-                disconnectedHeroContent(reason: reason)
-            case .connected:
-                connectedHeroContent
-            }
-        }
-    }
-
-    private var sandboxHeroContent: some View {
-        HStack(alignment: .center, spacing: 14) {
-            heroIconBadge(systemName: "testtube.2", color: .blue)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text("Local Policy Preview (Not Enforced)")
-                        .font(.title3.bold())
-                    statusCapsule("Sandbox Mode", color: .blue)
-                }
-                Text("Preview rules safely. Connect to the CoreVeto background service to enforce protection.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Button("Reconnect Service") {
-                Task { await viewModel.retryDaemonConnection() }
-            }
-            .buttonStyle(.borderedProminent)
-        }
-    }
-
-    private func disconnectedHeroContent(reason: String) -> some View {
-        HStack(alignment: .center, spacing: 14) {
-            heroIconBadge(systemName: "exclamationmark.shield.fill", color: .orange)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text("Background Service Disconnected")
-                        .font(.title3.bold())
-                    statusCapsule("Saved Rules Intact", color: .orange)
-                }
-                Text(reason)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-
-            Spacer()
-
-            if viewModel.isOSProtectionInstalled {
-                Button(viewModel.isInstallingOSProtection ? "Repairing..." : "Start / Repair Helper") {
-                    Task { await viewModel.updateHelperDaemon() }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(viewModel.isInstallingOSProtection)
-            } else {
-                Button("Enable OS Protection...") {
-                    viewModel.explicitOnboardingRequested = true
-                }
-                .buttonStyle(.borderedProminent)
-            }
-        }
-    }
-
-    private var connectedHeroContent: some View {
-        let ab = viewModel.configuration.appBlocker
-        let isCommitmentLocked = ab.isLocked(at: viewModel.now)
-        let isFullyProtected = viewModel.activeShieldCount == viewModel.totalShieldCount
-
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 14) {
-                heroIconBadge(
-                    systemName: isFullyProtected ? "checkmark.shield.fill" : "shield.lefthalf.filled",
-                    color: postureColor
-                )
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text(postureTitle)
-                            .font(.title3.bold())
-                        statusCapsule(
-                            "\(viewModel.activeShieldCount)/\(viewModel.totalShieldCount) Shields",
-                            color: postureColor
-                        )
-                    }
-                    Text(heroSubtitle)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(statusTitle)
+                        .font(.title2.weight(.semibold))
+                    Text("\(viewModel.activeShieldCount)/\(viewModel.totalShieldCount) shields active")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
@@ -295,150 +179,60 @@ struct DashboardView: View {
                 Spacer(minLength: 12)
 
                 HStack(spacing: 8) {
-                    if totalBlocksCount > 0 {
+                    if viewModel.isInstallWindowActive {
+                        HStack(spacing: 6) {
+                            Label(
+                                "Install Window · \(viewModel.installWindowRemainingText ?? "Active")",
+                                systemImage: "arrow.down.app.fill"
+                            )
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.orange)
+                            Button("End") {
+                                Task { await viewModel.endInstallWindowEarly() }
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.orange)
+                            .controlSize(.mini)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.orange.opacity(0.12), in: Capsule())
+                    }
+
+                    let ab = viewModel.configuration.appBlocker
+                    if let until = ab.lockedUntil, ab.isLocked(at: viewModel.now) {
+                        let remaining = max(0, until.timeIntervalSince(viewModel.now))
                         Button {
-                            viewModel.selectedTab = .auditLog
+                            viewModel.selectedTab = .focusSchedules
                         } label: {
-                            Text("\(totalBlocksCount.formatted()) blocked")
-                                .font(.caption.weight(.semibold).monospacedDigit())
+                            Label(
+                                "Commitment Locked · \(CoreGuardFormatters.formatCountdown(remaining))",
+                                systemImage: "lock.fill"
+                            )
+                            .font(.caption.weight(.semibold).monospacedDigit())
                         }
                         .buttonStyle(.bordered)
+                        .tint(.indigo)
                         .controlSize(.small)
-                        .help("View blocked events in Activity Log")
-                    }
-
-                    if isFullyProtected {
-                        Button("Quick Setup & Profiles...") {
-                            viewModel.showQuickSetupSheet = true
+                    } else if ab.focusModeEnabled {
+                        Button {
+                            viewModel.selectedTab = .focusSchedules
+                        } label: {
+                            Label("Focus Active", systemImage: "moon.stars.fill")
+                                .font(.caption.weight(.semibold))
                         }
                         .buttonStyle(.bordered)
-                        .disabled(viewModel.isBusy)
-                    } else {
-                        Button("Quick Setup & Profiles...") {
-                            viewModel.showQuickSetupSheet = true
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(viewModel.isBusy)
+                        .tint(.green)
+                        .controlSize(.small)
                     }
                 }
-            }
-
-            if !isFullyProtected {
-                ProgressView(
-                    value: Double(viewModel.activeShieldCount),
-                    total: Double(max(1, viewModel.totalShieldCount))
-                )
-                .tint(postureColor)
-            }
-
-            Divider()
-
-            HStack(spacing: 8) {
-                // Focus / Commitment Lock quick action
-                if isCommitmentLocked {
-                    Button {
-                        viewModel.selectedTab = .focusSchedules
-                    } label: {
-                        Label("Commitment Locked", systemImage: "lock.fill")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.indigo)
-                    .controlSize(.small)
-                } else if ab.focusModeEnabled {
-                    Button {
-                        viewModel.selectedTab = .focusSchedules
-                    } label: {
-                        Label("Focus Mode Active", systemImage: "moon.stars.fill")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.green)
-                    .controlSize(.small)
-                } else {
-                    Button {
-                        viewModel.selectedTab = .focusSchedules
-                    } label: {
-                        Label("Focus & Schedules", systemImage: "calendar.badge.clock")
-                            .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                // Install Window quick action
-                if viewModel.isInstallWindowActive {
-                    HStack(spacing: 6) {
-                        Label(
-                            "Install Window · \(viewModel.installWindowRemainingText ?? "Active")",
-                            systemImage: "arrow.down.app.fill"
-                        )
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.orange)
-                        Button("End") {
-                            Task { await viewModel.endInstallWindowEarly() }
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.orange)
-                        .controlSize(.mini)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.orange.opacity(0.12), in: Capsule())
-                } else if viewModel.canStartInstallWindow {
-                    Button {
-                        viewModel.selectedTab = .appBlocker
-                    } label: {
-                        Label("Install Window", systemImage: "arrow.down.app")
-                            .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                // App Inbox / Audit Learning shortcut
-                if !viewModel.appInbox.isEmpty || viewModel.auditLearningStatusText() != nil {
-                    let inboxCount = viewModel.appInbox.count
-                    Button {
-                        viewModel.selectedTab = .appBlocker
-                    } label: {
-                        Label(
-                            inboxCount > 0 ? "App Inbox (\(inboxCount))" : "Audit Learning",
-                            systemImage: inboxCount > 0 ? "tray.full.fill" : "eye.fill"
-                        )
-                        .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(inboxCount > 0 ? .orange : .blue)
-                    .controlSize(.small)
-                }
-
+            } else {
+                Text("Dashboard")
+                    .font(.title2.weight(.semibold))
                 Spacer()
-
-                Button {
-                    Task { await viewModel.checkForUpdates() }
-                } label: {
-                    Text(viewModel.isCheckingForUpdates ? "Checking..." : "v\(CoreGuardPaths.daemonVersion)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-                .disabled(viewModel.isCheckingForUpdates || viewModel.isInstallingAppUpdate)
-                .help("Check for CoreVeto updates")
             }
         }
-    }
-
-    private func heroIconBadge(systemName: String, color: Color) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(color.opacity(0.14))
-                .frame(width: 44, height: 44)
-            Image(systemName: systemName)
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(color)
-                .accessibilityHidden(true)
-        }
+        .padding(.bottom, 2)
     }
 
     private func statusCapsule(_ text: String, color: Color) -> some View {
@@ -488,6 +282,9 @@ struct DashboardView: View {
         if viewModel.bootCircuitBreakerTripped {
             rows.append(AnyView(bootCircuitBreakerRow))
         }
+        if needsInitialSetup {
+            rows.append(AnyView(initialSetupRow))
+        }
         if needsPermissionsOrProtectorFix {
             rows.append(AnyView(permissionsAndProtectorRow))
         }
@@ -509,6 +306,28 @@ struct DashboardView: View {
         }
 
         return rows
+    }
+
+    private var initialSetupRow: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "shield.slash.fill")
+                .font(.title3)
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("No protection shields enabled yet")
+                    .font(.subheadline.weight(.semibold))
+                Text("Choose a starter profile to turn on DNS, web, and tamper protection.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Quick Setup…") {
+                viewModel.showQuickSetupSheet = true
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(viewModel.isBusy)
+        }
     }
 
     private var bootCircuitBreakerRow: some View {
@@ -694,143 +513,7 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Section 3: Balanced 2x2 Protection Overview
-
-    private var protectionGrid: some View {
-        let dns = viewModel.configuration.dns
-        let wf = viewModel.configuration.webFilter
-        let bh = viewModel.configuration.browserHardening
-        let ab = viewModel.configuration.appBlocker
-        let shields = viewModel.configuration.shields
-
-        let dnsSubtitle: String
-        if dns.isEmergencyLockdownActive {
-            dnsSubtitle = dns.firewallMode.displayName
-        } else if dns.isFullAntiBypassActive {
-            dnsSubtitle = "Firewall Lock · Anti-Bypass · QUIC Blocked"
-        } else if dns.hasActiveRestrictions && dns.allowQUICCompatibilityOptOut {
-            dnsSubtitle = "Firewall Lock · QUIC Allowed"
-        } else if dns.hasActiveRestrictions {
-            dnsSubtitle = "Partial DNS Protection"
-        } else {
-            dnsSubtitle = "Firewall Lock off"
-        }
-
-        let webActive = wf.hasActiveRestrictions || viewModel.configuration.remoteLists.enabled || bh.hasActiveRestrictions
-        let usedBrowserFallback = wf.blockedDomains.isEmpty && wf.blockedKeywords.isEmpty && bh.hasActiveRestrictions
-        let webValue: String
-        if usedBrowserFallback {
-            webValue = browserCardValue(bh)
-        } else {
-            webValue = "\(wf.blockedDomains.count.formatted()) sites · \(wf.blockedKeywords.count.formatted()) keywords"
-        }
-        let totalAllowedBrowsers = bh.allowedManagedBrowsers.count + (bh.allowSafari ? 1 : 0)
-        let webSubtitle: String
-        if usedBrowserFallback {
-            let livePrefix = viewModel.configuration.remoteLists.enabled ? "Live feeds on · " : ""
-            webSubtitle = "\(livePrefix)\(totalAllowedBrowsers)/5 browsers allowed · SafeSearch \(wf.safeSearchEnforced ? "On" : "Off")"
-        } else {
-            let browserSummary = bh.isSingleBrowserMode
-                ? (bh.allowedManagedBrowsers.first.map { "Single: \($0.displayName)" } ?? browserCardValue(bh))
-                : "\(browserCardValue(bh)) (\(totalAllowedBrowsers)/5)"
-            webSubtitle = "\(browserSummary) · SafeSearch \(wf.safeSearchEnforced ? "On" : "Off")"
-        }
-
-        let appsSubtitle: String
-        if let until = ab.lockedUntil, ab.isLocked(at: viewModel.now) {
-            let remaining = max(0, until.timeIntervalSince(viewModel.now))
-            appsSubtitle = "Commitment Lock · \(CoreGuardFormatters.formatCountdown(remaining))"
-        } else if ab.focusModeEnabled {
-            appsSubtitle = "Focus Mode active"
-        } else {
-            let blockedTotal = ab.alwaysBlockedAppIdentifiers.count + ab.blockedAppIdentifiers.count
-            appsSubtitle = "\(blockedTotal) blocked · \(ab.approvedAppIdentifiers.count) approved"
-        }
-
-        return LazyVGrid(
-            columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
-            spacing: 12
-        ) {
-            ProtectionTile(
-                title: "DNS & Firewall",
-                systemImage: "network.badge.shield.half.filled",
-                value: dns.hasActiveRestrictions ? dns.provider.displayName : "DNS Filtering Off",
-                subtitle: dnsSubtitle,
-                statusColor: dns.hasActiveRestrictions ? .green : .secondary
-            ) {
-                viewModel.selectedTab = .dnsPresets
-            }
-
-            ProtectionTile(
-                title: "Web & Browsers",
-                systemImage: "globe",
-                value: webValue,
-                subtitle: webSubtitle,
-                statusColor: webActive ? .green : .secondary,
-                secondaryActionTitle: "Browsers",
-                secondaryAction: {
-                    viewModel.selectedTab = .browserHardening
-                }
-            ) {
-                viewModel.selectedTab = .webFilter
-            }
-
-            ProtectionTile(
-                title: "Apps & Focus",
-                systemImage: "app.badge.checkmark",
-                value: ab.effectiveProtectionMode.displayTitle,
-                subtitle: appsSubtitle,
-                statusColor: (ab.hasActiveRestrictions || ab.focusModeEnabled || ab.isLocked(at: viewModel.now)) ? .green : .secondary
-            ) {
-                viewModel.selectedTab = .appBlocker
-            }
-
-            ProtectionTile(
-                title: "Tamper & Cooldown",
-                systemImage: "lock.shield.fill",
-                value: shields.effectiveTamperProtectionTier?.displayTitle ?? "Custom Tamper",
-                subtitle: cooldownSummarySubtitle,
-                statusColor: shields.hasAnyTamperShieldActive ? .green : .orange
-            ) {
-                viewModel.selectedTab = .cooldownShield
-            }
-        }
-    }
-
-    private var cooldownSummarySubtitle: String {
-        let std = viewModel.cooldown.standardDelay
-        let crit = viewModel.cooldown.effectiveDelay(for: .critical)
-        if std == crit {
-            return "\(CoreGuardFormatters.formatDelay(std)) cooldown"
-        }
-        return "\(CoreGuardFormatters.formatDelay(std)) / \(CoreGuardFormatters.formatDelay(crit)) cooldown"
-    }
-
-    private func browserCardValue(_ bh: BrowserHardeningPolicy) -> String {
-        if let level = bh.effectiveProtectionLevel, level == .off && !bh.lockBrowserProxyDirect {
-            return "Browsers Off"
-        }
-        let checks: [Bool] = [
-            bh.disableIncognito,
-            bh.disableGuestAndProfileCreation,
-            bh.lockBrowserProxyDirect,
-            bh.blockUnapprovedExtensions,
-            bh.blockInternalBrowserEscapeRoutes,
-            bh.lockSafeSearchURLParameters,
-            bh.blockICloudPrivateRelay,
-            bh.protectForcedExtensionSettingsOnDisk,
-            bh.disableHistoryDeletion,
-            bh.disableDeveloperTools,
-            bh.blockInstallerDownloads,
-        ]
-        let count = checks.filter { $0 }.count
-        if count == 0 {
-            return bh.hasActiveRestrictions ? "Managed" : "Browsers Off"
-        }
-        return "\(count) lock\(count == 1 ? "" : "s") active"
-    }
-
-    // MARK: - Section 4: Compact Unified Recent Activity Feed
+    // MARK: - Section 3: Compact Unified Recent Activity Feed
 
     private var recentActivityCard: some View {
         let feed = Self.buildRecentActivityFeed(
@@ -848,7 +531,7 @@ struct DashboardView: View {
                         statusCapsule("\(totalBlocksCount.formatted()) blocked", color: .secondary)
                     }
                     Spacer()
-                    Button("Full Activity Log →") {
+                    Button("Full Audit & Insights →") {
                         viewModel.selectedTab = .auditLog
                     }
                     .buttonStyle(.link)
@@ -1041,91 +724,5 @@ private struct DashboardCard<Content: View>: View {
                     )
             }
             .shadow(color: Color.black.opacity(0.04), radius: 6, y: 2)
-    }
-}
-
-private struct ProtectionTile: View {
-    let title: String
-    let systemImage: String
-    let value: String
-    let subtitle: String
-    let statusColor: Color
-    var secondaryActionTitle: String? = nil
-    var secondaryAction: (() -> Void)? = nil
-    let action: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: systemImage)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(statusColor)
-                        .accessibilityHidden(true)
-                    Text(title)
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if secondaryActionTitle != nil {
-                        // Reserve trailing room for the overlaid secondary button
-                        Color.clear.frame(width: 68, height: 1)
-                            .accessibilityHidden(true)
-                    }
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 8, height: 8)
-                        .accessibilityHidden(true)
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(value)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .monospacedDigit()
-                }
-            }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(
-                        isHovered ? Color.accentColor.opacity(0.45) : Color(nsColor: .separatorColor).opacity(0.45),
-                        lineWidth: 1
-                    )
-            }
-            .shadow(color: Color.black.opacity(isHovered ? 0.08 : 0.04), radius: isHovered ? 8 : 6, y: 2)
-            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(title): \(value), \(subtitle)")
-        .overlay(alignment: .topTrailing) {
-            if let secondaryActionTitle, let secondaryAction {
-                Button(secondaryActionTitle, action: secondaryAction)
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .padding(.top, 16)
-                    .padding(.trailing, 42)
-            }
-        }
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.12)) {
-                isHovered = hovering
-            }
-        }
     }
 }

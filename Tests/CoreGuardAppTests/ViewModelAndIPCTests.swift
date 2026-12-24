@@ -1596,9 +1596,11 @@ struct ViewModelAndIPCTests {
     @Test("SidebarTab grouping, display titles, PolicyActionDTO Phase 1 bundle/QUIC round-trip, and ViewModel DNS cooldown filtering")
     @MainActor
     func phase1SidebarGroupingAndViewModelDNSCooldowns() async throws {
-        // 1. Primary (9) + Advanced (2) partition active sidebar cleanly without changing rawValues
-        #expect(SidebarTab.primaryTabs.count == 9)
+        // 1. Primary (8) + Advanced (2) partition active sidebar cleanly; .auditLog stays routable as drill-down
+        #expect(SidebarTab.primaryTabs.count == 8)
         #expect(SidebarTab.primaryTabs.contains(.elementPicker))
+        #expect(!SidebarTab.primaryTabs.contains(.auditLog))
+        #expect(SidebarTab.allCases.contains(.auditLog))
         #expect(SidebarTab.advancedTabs == [.systemProfiles, .protector])
         #expect(Set(SidebarTab.primaryTabs).isDisjoint(with: Set(SidebarTab.advancedTabs)))
         #expect(SidebarTab.cooldownShield.displayTitle == "Protection & Cooldown")

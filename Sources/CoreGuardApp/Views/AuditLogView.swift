@@ -191,6 +191,25 @@ struct AuditLogView: View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
+                    Button {
+                        viewModel.selectedTab = .dashboard
+                    } label: {
+                        Label("Dashboard", systemImage: "chevron.left")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+
+                    Text("·")
+                        .foregroundStyle(.tertiary)
+
+                    Text("Activity & Insights")
+                        .font(.headline)
+
+                    Spacer()
+                }
+
+                HStack(spacing: 10) {
                     Picker("Audit View", selection: $selectedTab) {
                         Text("Audit Log (\(viewModel.auditLog.count.formatted()))").tag(AuditLogTab.auditLog)
                         Text("Blocked Events (\(viewModel.stats.recentBlockedEvents.count.formatted()))").tag(AuditLogTab.blockedEvents)
