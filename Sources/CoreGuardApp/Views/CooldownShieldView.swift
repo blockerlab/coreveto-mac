@@ -31,6 +31,10 @@ struct CooldownShieldView: View {
     @State private var commitmentNoteDraft: String = ""
     @State private var reflectionSecondsDraft: Int = 0
     @State private var isTestingWitness: Bool = false
+    @State private var showHardwareBootSection: Bool = false
+    @State private var apnsPassphraseDraft: String = ""
+    @State private var recoveryCardPassphraseDraft: String = ""
+    @State private var verifyCardPassphraseDraft: String = ""
 
     private static let adminDelayPresets: [(label: String, seconds: TimeInterval?)] = [
         ("Critical Default", nil),
@@ -66,6 +70,7 @@ struct CooldownShieldView: View {
                     cooldownDurationCard(proxy: proxy)
                     commitmentAndPasscodeCard
                     accountabilityAndFrictionCard
+                    hardwareBootLockCard
                     tamperProtectionTierCard(proxy: proxy)
                     advancedTamperCard
                     backupsCard
@@ -632,6 +637,297 @@ struct CooldownShieldView: View {
             }
         } catch {
             viewModel.errorBannerMessage = "Could not save signer file: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Block 2c: Hardware Boot & Recovery Lock (Advanced, Collapsed Disclosure)
+
+    private var hardwareBootLockCard: some View {
+        let mode = viewModel.configuration.accountability.hardwareBootLockMode
+        let status = viewModel.hardwareBootStatus
+        let mdm = viewModel.localSelfMDM
+        let preFlight = LocalMDMPreFlightReport.evaluate(bootStatus: status, localState: mdm, at: viewModel.now)
+
+        return GroupBox {
+            ClickableDisclosureGroup(isExpanded: $showHardwareBootSection) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Divider()
+
+                    HStack(spacing: 12) {
+                        Picker("Hardware Lock Mode", selection: Binding(
+                            get: { mode },
+                            set: { newMode in Task { await viewModel.submit(.setHardwareBootLockMode(newMode)) } }
+                        )) {
+                            Text("Off").tag(HardwareBootLockMode.off)
+                            Text("Partner MDM").tag(HardwareBootLockMode.partnerMDM)
+                            Text("Local Self-MDM").tag(HardwareBootLockMode.localSelfMDM)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 420)
+
+                        Spacer()
+
+                        Button("Refresh Status") {
+                            Task { await viewModel.refreshHardwareBootStatus() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!viewModel.isConnectedToDaemon)
+                    }
+
+                    // Live Hardware Status Strip
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Hardware Readiness")
+                            .font(.subheadline.weight(.semibold))
+                        HStack(spacing: 14) {
+                            hardwareBadge(
+                                label: status.architecture == .appleSilicon ? "Apple Silicon" : (status.architecture == .intel ? "Intel Mac" : "Unknown Arch"),
+                                ok: status.architecture != .unknown
+                            )
+                            hardwareBadge(label: "Supervised", ok: status.isSupervised)
+                            hardwareBadge(label: "Bootstrap Token", ok: status.bootstrapTokenEscrowed || mdm.bootstrapTokenEscrowedLocally)
+                            hardwareBadge(label: "Volume Owner", ok: status.hasFileVaultVolumeOwner)
+                            if let fw = status.intelFirmwarePasswordEnabled {
+                                hardwareBadge(label: "EFI Firmware Password", ok: fw)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+
+                    if mode == .partnerMDM {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Way 1 — Partner MDM (Recommended for Hardware Lock)")
+                                .font(.subheadline.weight(.semibold))
+                            Text("1. A trusted partner creates a free MDM account (Jamf Now Free or ManageEngine MDM Plus Free — no ABM needed).\n2. Enroll manually in System Settings → Device Management (marks Mac Supervised on macOS 11+).\n3. Partner pushes SetRecoveryLock and holds the password, plus disables Erase All Content and Settings.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                Button("Export Erase-Lock MDM Profile…") {
+                                    Task {
+                                        if let payload = await viewModel.exportMDMRestrictionsProfile(blockErase: true) {
+                                            saveProfilePayload(payload)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(!viewModel.isConnectedToDaemon)
+
+                                Button("Lock Profiles Settings Pane") {
+                                    Task {
+                                        await viewModel.submit(.setProtectSensitiveSettingsPanes(true))
+                                        await viewModel.submit(.addBlockedSettingsItems(["profiles", "device management"]))
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    } else if mode == .localSelfMDM {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Way 2 — Local Loopback Self-MDM (7 Safety Interlocks)")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Runs strictly on 127.0.0.1:\(mdm.port). APNs cert is used solely to wake macOS mdmclient via Apple's push gateway. Auto-disarms at ≤7 days before cert expiry.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                            // Step 1: APNs Cert Import
+                            HStack(spacing: 8) {
+                                SecureField("APNs .p12 passphrase", text: $apnsPassphraseDraft)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(maxWidth: 200)
+                                Button("Import APNs .p12…") {
+                                    importAPNSP12()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(!viewModel.isConnectedToDaemon)
+                                if let days = mdm.apnsDaysRemaining(at: viewModel.now) {
+                                    Text("\(days)d left")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(days <= 30 ? .orange : .green)
+                                }
+                            }
+
+                            // Step 2: Enrollment & Live Check-In
+                            HStack(spacing: 8) {
+                                Button("Export Loopback Enrollment Profile…") {
+                                    Task {
+                                        if let payload = await viewModel.exportLocalSelfMDMEnrollmentProfile() {
+                                            saveProfilePayload(payload)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(mdm.apnsTopic == nil || !viewModel.isConnectedToDaemon)
+
+                                Button("Test Live Check-In (SecurityInfo)") {
+                                    Task { await viewModel.triggerLocalMDMSecurityInfoCheck() }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(!mdm.hasPushToken || !viewModel.isConnectedToDaemon)
+                            }
+
+                            // Step 3: Verify-Before-Arm Recovery Card
+                            HStack(spacing: 8) {
+                                SecureField("Recovery Card passphrase", text: $recoveryCardPassphraseDraft)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(maxWidth: 200)
+                                Button("Export Recovery Card…") {
+                                    exportRecoveryLockCard()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(recoveryCardPassphraseDraft.isEmpty || !viewModel.isConnectedToDaemon)
+                                Button("Verify Saved Card…") {
+                                    verifyRecoveryLockCard()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(recoveryCardPassphraseDraft.isEmpty && verifyCardPassphraseDraft.isEmpty || !viewModel.isConnectedToDaemon)
+                            }
+
+                            // Live 6-Gate Pre-Flight List
+                            VStack(alignment: .leading, spacing: 3) {
+                                hardwareBadge(label: "Apple Silicon + macOS 11.5+", ok: preFlight.appleSiliconAndOSReady)
+                                hardwareBadge(label: "Supervised + Push Token", ok: preFlight.supervisedMDMReady)
+                                hardwareBadge(label: "Bootstrap Token Escrowed", ok: preFlight.bootstrapTokenReady)
+                                hardwareBadge(label: "FileVault Volume Owner", ok: preFlight.volumeOwnerReady)
+                                hardwareBadge(label: "APNs >30d + Live Check-In (<15m)", ok: preFlight.apnsAndLiveCheckInReady)
+                                hardwareBadge(label: "Recovery Lock Card Verified", ok: preFlight.recoveryCardVerified)
+                            }
+
+                            HStack(spacing: 8) {
+                                if mdm.recoveryLockVerifiedActive == true {
+                                    if viewModel.recoveryLockDisarmAuthorizedAt != nil {
+                                        Button("Execute Authorized Disarm") {
+                                            Task { await viewModel.executeAuthorizedRecoveryLockDisarm() }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.orange)
+                                        .controlSize(.small)
+                                    } else {
+                                        Button("Request Recovery Lock Disarm") {
+                                            Task { await viewModel.submit(.requestDisarmHardwareRecoveryLock) }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                } else {
+                                    Button("Arm Hardware Recovery Lock") {
+                                        Task { await viewModel.armLocalMDMRecoveryLock() }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.red)
+                                    .controlSize(.small)
+                                    .disabled(!preFlight.canArmRecoveryLock || !viewModel.isConnectedToDaemon)
+                                }
+                            }
+
+                            if let err = mdm.lastMDMError {
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 6)
+            } label: {
+                HStack(spacing: 8) {
+                    Label("Hardware Boot & Recovery Lock (Advanced)", systemImage: "cpu.fill")
+                        .font(.headline)
+                    if mode != .off {
+                        Text(mode == .partnerMDM ? "Partner MDM" : "Local Self-MDM")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.indigo.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.indigo)
+                    }
+                    Spacer()
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func hardwareBadge(label: String, ok: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "circle.dashed")
+                .font(.caption2)
+                .foregroundStyle(ok ? .green : .secondary)
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(ok ? .primary : .secondary)
+        }
+    }
+
+    private func saveProfilePayload(_ payload: MobileConfigExportPayload) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = payload.fileName
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try payload.profileData.write(to: url, options: [.atomic])
+            viewModel.statusBannerMessage = "Saved \(payload.fileName)."
+        } catch {
+            viewModel.errorBannerMessage = "Failed to save profile: \(error.localizedDescription)"
+        }
+    }
+
+    private func importAPNSP12() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.pkcs12]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: url)
+            let pass = apnsPassphraseDraft
+            apnsPassphraseDraft = ""
+            Task { await viewModel.importLocalMDMAPNSCert(data: data, passphrase: pass) }
+        } catch {
+            viewModel.errorBannerMessage = "Could not read .p12 file: \(error.localizedDescription)"
+        }
+    }
+
+    private func exportRecoveryLockCard() {
+        let pass = recoveryCardPassphraseDraft
+        Task {
+            guard let json = await viewModel.prepareRecoveryLockCard(passphrase: pass) else { return }
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "CoreVeto-RecoveryLock-Card.json"
+            panel.allowedContentTypes = [.json]
+            panel.canCreateDirectories = true
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            do {
+                try Data(json.utf8).write(to: url, options: [.atomic])
+                viewModel.statusBannerMessage = "Saved Recovery Lock Card. Now click 'Verify Saved Card…' to unlock arming."
+            } catch {
+                viewModel.errorBannerMessage = "Failed to save Recovery Lock Card: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func verifyRecoveryLockCard() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let json = try String(contentsOf: url, encoding: .utf8)
+            let pass = verifyCardPassphraseDraft.isEmpty ? recoveryCardPassphraseDraft : verifyCardPassphraseDraft
+            recoveryCardPassphraseDraft = ""
+            verifyCardPassphraseDraft = ""
+            Task { await viewModel.verifyRecoveryLockCard(cardJSON: json, passphrase: pass) }
+        } catch {
+            viewModel.errorBannerMessage = "Could not read Recovery Lock Card: \(error.localizedDescription)"
         }
     }
 

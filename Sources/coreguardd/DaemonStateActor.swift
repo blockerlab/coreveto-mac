@@ -109,6 +109,11 @@ public actor DaemonStateActor {
     private let uninstallHandler: (@Sendable () async -> Void)?
     private let restartDaemonHandler: (@Sendable () -> Void)?
     private let bootCircuitBreaker: BootHealthCircuitBreaker
+    private let bootStatusInspector: any HardwareBootStatusChecking
+    private let recoveryLockVault: RecoveryLockVault
+    private var localMDMHandler: LocalMDMProtocolHandler
+    private var localMDMServer: LocalMDMServer?
+    private var latestHardwareBootStatus: HardwareBootStatus = .unknown
     private let isProductionRoot: Bool
     private let runningExecutableCDHashHex: String?
     private var lastAutoRepairCheckAt: Date?
@@ -141,7 +146,8 @@ public actor DaemonStateActor {
         updateInstallHandler: (@Sendable () async throws -> ReleaseManifest)? = nil,
         uninstallHandler: (@Sendable () async -> Void)? = nil,
         restartDaemonHandler: (@Sendable () -> Void)? = nil,
-        bootCircuitBreaker: BootHealthCircuitBreaker? = nil
+        bootCircuitBreaker: BootHealthCircuitBreaker? = nil,
+        bootStatusInspector: any HardwareBootStatusChecking = MDMBootStatusInspector()
     ) throws {
         let stateDirURL = URL(fileURLWithPath: stateDirectoryPath, isDirectory: true)
         let localStateFileURL = stateDirURL.appendingPathComponent("state.json", isDirectory: false)
@@ -182,6 +188,9 @@ public actor DaemonStateActor {
         self.uninstallHandler = uninstallHandler
         self.restartDaemonHandler = restartDaemonHandler
         self.bootCircuitBreaker = bootCircuitBreaker ?? BootHealthCircuitBreaker()
+        self.bootStatusInspector = bootStatusInspector
+        self.recoveryLockVault = RecoveryLockVault(stateDirectoryURL: stateDirURL, fileFlags: resolvedFileFlags)
+        self.localMDMHandler = LocalMDMProtocolHandler()
 
         try FileManager.default.createDirectory(
             at: stateDirURL,
@@ -329,6 +338,11 @@ public actor DaemonStateActor {
             )
         }
         self.engine = loadedEngine
+        let loadedVault = self.recoveryLockVault.load()
+        self.localMDMHandler = LocalMDMProtocolHandler(state: loadedEngine.localSelfMDM, vaultData: loadedVault)
+        if isProductionRoot {
+            self.latestHardwareBootStatus = bootStatusInspector.inspect(at: Date())
+        }
 
         if enableFileTamperWatcher {
             final class ActorRefBox: @unchecked Sendable {
@@ -355,10 +369,12 @@ public actor DaemonStateActor {
 
     deinit {
         fileTamperWatcher?.stopAll()
+        localMDMServer?.stop()
     }
 
     public func stopWatchers() {
         fileTamperWatcher?.stopAll()
+        localMDMServer?.stop()
     }
 
     public func reconcileNow(forceProtectorReapply: Bool = false) async {
@@ -467,6 +483,130 @@ public actor DaemonStateActor {
         checkLaunchAgentWatchdogIfNeeded(at: now)
         ensureBackgroundServicesEnabledIfNeeded(at: now)
         ensureScreenTimeAgentRunningIfNeeded(at: now)
+        await syncLocalMDMAndExpiryInterlock(at: now)
+    }
+
+    /// Safety Interlock 3: Dead-man's switch automatically disarms Apple Silicon Recovery Lock
+    /// when the APNs push certificate has <= 7 days remaining so a Mac cannot be stranded by expiry.
+    private func syncLocalMDMAndExpiryInterlock(at now: Date) async {
+        guard !engine.isUninstallAuthorized else {
+            localMDMServer?.stop()
+            localMDMServer = nil
+            return
+        }
+
+        if engine.configuration.accountability.hardwareBootLockMode == .localSelfMDM
+            && isProductionRoot
+            && engine.localSelfMDM.apnsTopic != nil
+            && localMDMServer == nil
+        {
+            await startLocalMDMServerIfReady()
+        }
+
+        if engine.localSelfMDM.requiresAutoDisarmForAPNSExpiry(at: now),
+           engine.localSelfMDM.autoDisarmTriggeredAt == nil
+        {
+            let vault = recoveryLockVault.load()
+            let currentPass = vault.armedPassword ?? vault.pendingPassword
+            if let currentPass, !currentPass.isEmpty {
+                localMDMHandler.enqueue(LocalMDMQueuedCommand(kind: .clearRecoveryLock, currentPassword: currentPass))
+                localMDMHandler.enqueue(LocalMDMQueuedCommand(kind: .securityInfo))
+            }
+            engine.updateLocalSelfMDMState { $0.autoDisarmTriggeredAt = now }
+            let msg = "Safety auto-disarm: queued Apple Silicon Recovery Lock clear because APNs push certificate expires within 7 days."
+            engine.recordEnforcementEvent(summary: msg, at: now)
+            try? persistCurrentState()
+            dispatchWitnessEvent(.tamperDetected, summary: msg, at: now)
+            await dispatchAPNSWakeupIfReady(vault: vault)
+        }
+    }
+
+    private func startLocalMDMServerIfReady() async {
+        guard localMDMServer == nil else { return }
+        let certManager = LocalMDMCertificateManager(runner: agentRunner)
+        guard let identity = try? certManager.ensureLoopbackIdentity(in: recoveryLockVault) else {
+            engine.updateLocalSelfMDMState { $0.lastMDMError = "Could not prepare local loopback MDM TLS certificate." }
+            return
+        }
+        final class ActorBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private weak var _actor: DaemonStateActor?
+            var actor: DaemonStateActor? {
+                get { lock.withLock { _actor } }
+                set { lock.withLock { _actor = newValue } }
+            }
+        }
+        let box = ActorBox()
+        let server = LocalMDMServer(port: engine.localSelfMDM.port, handler: localMDMHandler) { state, vault, checkoutTamper in
+            guard let actor = box.actor else { return }
+            Task {
+                await actor.handleLocalMDMCallback(state: state, vault: vault, checkoutTamper: checkoutTamper)
+            }
+        }
+        box.actor = self
+        do {
+            try server.start(serverP12Data: identity.serverP12, passphrase: identity.serverPassphrase)
+            self.localMDMServer = server
+        } catch {
+            engine.updateLocalSelfMDMState { $0.lastMDMError = "Loopback MDM listener failed to start: \(error.localizedDescription)" }
+        }
+    }
+
+    private func handleLocalMDMCallback(state: LocalSelfMDMState, vault: RecoveryLockVaultData, checkoutTamper: Bool) {
+        let now = Date()
+        let prevArmed = engine.localSelfMDM.recoveryLockVerifiedActive
+        engine.updateLocalSelfMDMState { current in
+            current.enrolledDeviceUDID = state.enrolledDeviceUDID
+            current.hasPushToken = state.hasPushToken
+            current.bootstrapTokenEscrowedLocally = state.bootstrapTokenEscrowedLocally
+            current.lastSecurityInfoAt = state.lastSecurityInfoAt
+            current.recoveryLockVerifiedActive = state.recoveryLockVerifiedActive
+            current.recoveryLockArmedAt = state.recoveryLockArmedAt
+            current.autoDisarmTriggeredAt = state.autoDisarmTriggeredAt
+            current.lastMDMError = state.lastMDMError
+        }
+        var updatedVault = vault
+        if state.recoveryLockVerifiedActive == true, updatedVault.armedPassword == nil {
+            updatedVault.armedPassword = updatedVault.pendingPassword
+            updatedVault.armedCheckTag = updatedVault.pendingCheckTag
+        } else if state.recoveryLockVerifiedActive == false {
+            updatedVault.armedPassword = nil
+            updatedVault.armedCheckTag = nil
+        }
+        let shouldLock = state.recoveryLockVerifiedActive == true && !engine.isUninstallAuthorized
+        try? recoveryLockVault.save(updatedVault, lockImmutable: shouldLock)
+
+        if checkoutTamper {
+            let reason = "Local Self-MDM CheckOut detected while Recovery Lock was armed!"
+            engine.recordEnforcementEvent(summary: reason, at: now)
+            engine.recordBlockedEvent(BlockedEventRecord(timestamp: now, kind: .tamperAttempt, target: "Local Self-MDM", reason: reason))
+            dispatchWitnessEvent(.tamperDetected, summary: reason, at: now)
+        } else if prevArmed == true && state.recoveryLockVerifiedActive == false {
+            engine.clearRecoveryLockDisarmAuthorization()
+            engine.recordEnforcementEvent(summary: "Verified Apple Silicon Recovery Lock is now disarmed (RecoveryLock = false).", at: now)
+        }
+        try? persistCurrentState()
+    }
+
+    private func dispatchAPNSWakeupIfReady(vault: RecoveryLockVaultData) async {
+        guard let topic = engine.localSelfMDM.apnsTopic,
+              let tokenB64 = vault.devicePushTokenBase64,
+              let pushMagic = vault.pushMagic,
+              let p12Pass = vault.apnsPassphrase
+        else {
+            return
+        }
+        let res = await APNSWakeupClient.sendWakeup(
+            p12URL: recoveryLockVault.apnsP12URL,
+            p12Passphrase: p12Pass,
+            apnsTopic: topic,
+            deviceTokenBase64: tokenB64,
+            pushMagic: pushMagic
+        )
+        if !res.success {
+            engine.updateLocalSelfMDMState { $0.lastMDMError = res.message }
+            try? persistCurrentState()
+        }
     }
 
     /// Re-asserts `launchctl enable` for CoreGuard's LaunchDaemon and LaunchAgent on non-MDM Macs
@@ -1130,6 +1270,189 @@ public actor DaemonStateActor {
             )
             return .witnessTestResult(success: result.success, message: result.message)
 
+        case .refreshHardwareBootStatus:
+            latestHardwareBootStatus = bootStatusInspector.inspect(at: now)
+            return .snapshot(await makeSnapshotAsync(at: now))
+
+        case let .exportMDMRestrictionsProfile(blockErase):
+            do {
+                let data = try MobileConfigGenerator.generateMDMRestrictionsProfileData(
+                    blockEraseAllContentAndSettings: blockErase,
+                    disallowRemoval: true
+                )
+                return .mobileConfigExported(
+                    MobileConfigExportPayload(
+                        kind: .browsers,
+                        fileName: "coreveto-erase-lock-mdm.mobileconfig",
+                        profileData: data,
+                        hasRemovalPasscode: false,
+                        note: "Upload this profile to your Partner MDM to disable Erase All Content and Settings on supervised Macs."
+                    ),
+                    snapshot: makeSnapshot(at: now)
+                )
+            } catch {
+                return .error(message: error.localizedDescription)
+            }
+
+        case let .importLocalMDMAPNSCert(p12DataBase64, passphrase):
+            guard let p12Data = Data(base64Encoded: p12DataBase64), !p12Data.isEmpty else {
+                return .error(message: "Invalid APNs .p12 certificate data.")
+            }
+            do {
+                let info = try APNSIdentityParser.inspect(p12Data: p12Data, passphrase: passphrase, runner: agentRunner)
+                try recoveryLockVault.saveAPNSP12(p12Data)
+                var vault = recoveryLockVault.load()
+                vault.apnsPassphrase = passphrase
+                try recoveryLockVault.save(vault, lockImmutable: engine.localSelfMDM.recoveryLockVerifiedActive == true)
+                engine.updateLocalSelfMDMState {
+                    $0.apnsTopic = info.topic
+                    $0.apnsCertExpiresAt = info.expiresAt
+                    $0.lastMDMError = nil
+                }
+                try persistCurrentState()
+                await startLocalMDMServerIfReady()
+                return .actionApplied(
+                    message: "Imported APNs MDM certificate (\(info.topic)).",
+                    snapshot: makeSnapshot(at: now)
+                )
+            } catch {
+                return .error(message: error.localizedDescription)
+            }
+
+        case .exportLocalSelfMDMEnrollmentProfile:
+            guard let topic = engine.localSelfMDM.apnsTopic, !topic.isEmpty else {
+                return .error(message: "Import your APNs MDM push certificate (.p12) first.")
+            }
+            do {
+                let certManager = LocalMDMCertificateManager(runner: agentRunner)
+                let identity = try certManager.ensureLoopbackIdentity(in: recoveryLockVault)
+                await startLocalMDMServerIfReady()
+                let data = try MobileConfigGenerator.generateLocalSelfMDMEnrollmentProfileData(
+                    port: engine.localSelfMDM.port,
+                    apnsTopic: topic,
+                    caCertificateDER: identity.caDER
+                )
+                return .mobileConfigExported(
+                    MobileConfigExportPayload(
+                        kind: .dns,
+                        fileName: "coreveto-local-self-mdm.mobileconfig",
+                        profileData: data,
+                        hasRemovalPasscode: false,
+                        note: "Install and approve as Admin in System Settings → Device Management to enroll this Mac into CoreVeto's loopback-only MDM."
+                    ),
+                    snapshot: makeSnapshot(at: now)
+                )
+            } catch {
+                return .error(message: error.localizedDescription)
+            }
+
+        case .triggerLocalMDMSecurityInfoCheck:
+            localMDMHandler.enqueue(LocalMDMQueuedCommand(kind: .securityInfo))
+            let vault = recoveryLockVault.load()
+            await dispatchAPNSWakeupIfReady(vault: vault)
+            return .actionApplied(
+                message: "Queued SecurityInfo check-in and sent APNs wake-up.",
+                snapshot: makeSnapshot(at: now)
+            )
+
+        case let .prepareRecoveryLockCard(passphrase):
+            do {
+                let password = RecoveryLockCardCrypto.generateRecoveryLockPassword()
+                let checkTag = RecoveryLockCardCrypto.passwordCheckTag(for: password)
+                let payload = RecoveryLockCardPayload(
+                    createdAt: now,
+                    deviceUDID: engine.localSelfMDM.enrolledDeviceUDID,
+                    recoveryLockPassword: password,
+                    passwordCheckTag: checkTag
+                )
+                let card = try RecoveryLockCardCrypto.seal(payload: payload, passphrase: passphrase)
+                let cardData = try CoreGuardCodec.makePrettyEncoder().encode(card)
+                var vault = recoveryLockVault.load()
+                vault.pendingPassword = password
+                vault.pendingCheckTag = checkTag
+                try recoveryLockVault.save(vault, lockImmutable: engine.localSelfMDM.recoveryLockVerifiedActive == true)
+                engine.updateLocalSelfMDMState {
+                    $0.recoveryCardVerifiedAt = nil
+                    $0.recoveryCardCheckTag = nil
+                }
+                try persistCurrentState()
+                return .recoveryLockCardPrepared(
+                    cardJSON: String(decoding: cardData, as: UTF8.self),
+                    checkTag: checkTag,
+                    snapshot: makeSnapshot(at: now)
+                )
+            } catch {
+                return .error(message: error.localizedDescription)
+            }
+
+        case let .verifyRecoveryLockCard(cardJSON, passphrase):
+            do {
+                let card = try CoreGuardCodec.makeDecoder().decode(EncryptedProfileRecoveryCard.self, from: Data(cardJSON.utf8))
+                let payload = try RecoveryLockCardCrypto.open(card, passphrase: passphrase)
+                let vault = recoveryLockVault.load()
+                guard let expectedTag = vault.pendingCheckTag ?? vault.armedCheckTag,
+                      payload.passwordCheckTag == expectedTag
+                else {
+                    return .error(message: "That Recovery Lock Card does not match the currently generated password.")
+                }
+                engine.updateLocalSelfMDMState {
+                    $0.recoveryCardVerifiedAt = now
+                    $0.recoveryCardCheckTag = expectedTag
+                }
+                try persistCurrentState()
+                return .actionApplied(
+                    message: "Recovery Lock Card verified (tag \(expectedTag)).",
+                    snapshot: makeSnapshot(at: now)
+                )
+            } catch {
+                return .error(message: error.localizedDescription)
+            }
+
+        case .armLocalMDMRecoveryLock:
+            latestHardwareBootStatus = bootStatusInspector.inspect(at: now)
+            let preFlight = LocalMDMPreFlightReport.evaluate(
+                bootStatus: latestHardwareBootStatus,
+                localState: engine.localSelfMDM,
+                at: now
+            )
+            guard preFlight.canArmRecoveryLock else {
+                return .error(message: "Pre-flight safety check blocked Recovery Lock arming: \(preFlight.blockingReasons.joined(separator: " "))")
+            }
+            var vault = recoveryLockVault.load()
+            guard let password = vault.pendingPassword ?? vault.armedPassword else {
+                return .error(message: "No pending Recovery Lock password found in vault. Export and verify a Recovery Lock Card first.")
+            }
+            vault.armedPassword = password
+            vault.armedCheckTag = RecoveryLockCardCrypto.passwordCheckTag(for: password)
+            try? recoveryLockVault.save(vault, lockImmutable: true)
+            localMDMHandler.enqueue(LocalMDMQueuedCommand(kind: .setRecoveryLock, newPassword: password, currentPassword: nil))
+            localMDMHandler.enqueue(LocalMDMQueuedCommand(kind: .securityInfo))
+            await dispatchAPNSWakeupIfReady(vault: vault)
+            engine.recordEnforcementEvent(summary: "Queued Apple Silicon SetRecoveryLock (all 6 safety gates passed).", at: now)
+            try? persistCurrentState()
+            return .actionApplied(
+                message: "Queued SetRecoveryLock via Local Self-MDM (all 6 safety checks passed).",
+                snapshot: makeSnapshot(at: now)
+            )
+
+        case .executeAuthorizedRecoveryLockDisarm:
+            guard engine.recoveryLockDisarmAuthorizedAt != nil else {
+                return .error(message: "Recovery Lock disarm is not authorized yet. Request disarm and wait out Critical cooldown (or use Custodian/Passcode override).")
+            }
+            let vault = recoveryLockVault.load()
+            guard let currentPassword = vault.armedPassword ?? vault.pendingPassword else {
+                return .error(message: "No armed Recovery Lock password found in local vault. Use your saved Recovery Lock Card.")
+            }
+            localMDMHandler.enqueue(LocalMDMQueuedCommand(kind: .clearRecoveryLock, currentPassword: currentPassword))
+            localMDMHandler.enqueue(LocalMDMQueuedCommand(kind: .securityInfo))
+            await dispatchAPNSWakeupIfReady(vault: vault)
+            engine.recordEnforcementEvent(summary: "Queued authorized Apple Silicon Recovery Lock disarm.", at: now)
+            try? persistCurrentState()
+            return .actionApplied(
+                message: "Queued Recovery Lock disarm. Waiting for SecurityInfo confirmation (RecoveryLock = false).",
+                snapshot: makeSnapshot(at: now)
+            )
+
         case let .cancelPendingChange(id):
             do {
                 let entry = try engine.cancelPendingChange(id: id, at: now)
@@ -1479,6 +1802,17 @@ public actor DaemonStateActor {
         case .executeUninstall:
             guard engine.isUninstallAuthorized else {
                 return .error(message: "Uninstall is not authorized. Wait out the Cooldown Delay or verify your SHA-256 override passcode first.")
+            }
+
+            // Safety Interlock 4: Atomic pre-uninstall disarm — refuse uninstall while Recovery Lock is armed.
+            if engine.localSelfMDM.recoveryLockVerifiedActive == true {
+                let vault = recoveryLockVault.load()
+                if let currentPass = vault.armedPassword ?? vault.pendingPassword, !currentPass.isEmpty {
+                    localMDMHandler.enqueue(LocalMDMQueuedCommand(kind: .clearRecoveryLock, currentPassword: currentPass))
+                    localMDMHandler.enqueue(LocalMDMQueuedCommand(kind: .securityInfo))
+                    await dispatchAPNSWakeupIfReady(vault: vault)
+                }
+                return .error(message: "Apple Silicon Recovery Lock is still active. CoreVeto queued a clear command — wait for verified unlock (RecoveryLock = false) before uninstalling so your Mac is never stranded.")
             }
 
             let config = engine.configuration
@@ -1937,7 +2271,8 @@ public actor DaemonStateActor {
             captivePortalGraceRemainingSeconds: latestCaptiveGraceRemainingSeconds,
             nativeSystemSettingsStatus: latestNativeSystemSettingsStatus,
             frozenScreen: frozenSnap,
-            extensionTamperAlerts: latestExtensionTamperAlerts
+            extensionTamperAlerts: latestExtensionTamperAlerts,
+            hardwareBootStatus: latestHardwareBootStatus
         )
     }
 
@@ -1973,7 +2308,8 @@ public actor DaemonStateActor {
             captivePortalGraceRemainingSeconds: latestCaptiveGraceRemainingSeconds,
             nativeSystemSettingsStatus: latestNativeSystemSettingsStatus,
             frozenScreen: syncFrozen,
-            extensionTamperAlerts: latestExtensionTamperAlerts
+            extensionTamperAlerts: latestExtensionTamperAlerts,
+            hardwareBootStatus: latestHardwareBootStatus
         )
     }
 

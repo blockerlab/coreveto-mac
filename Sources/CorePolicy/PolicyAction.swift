@@ -162,6 +162,8 @@ public enum PolicyAction: Equatable, Sendable {
     )
     case setCommitmentNote(String)
     case setCooldownReflectionSeconds(Int)
+    case setHardwareBootLockMode(HardwareBootLockMode)
+    case requestDisarmHardwareRecoveryLock
 }
 
 /// Serializable, secret-free mutation stored inside a `PendingChange`.
@@ -287,6 +289,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     )
     case setCommitmentNote(String)
     case setCooldownReflectionSeconds(Int)
+    case setHardwareBootLockMode(HardwareBootLockMode)
+    case disarmHardwareRecoveryLock
 
     /// Stable deduplication key so identical loosening requests cannot stack confirmation windows.
     public var deduplicationKey: String {
@@ -507,6 +511,10 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "accountability.commitmentNote"
         case .setCooldownReflectionSeconds:
             return "accountability.reflectionSeconds"
+        case .setHardwareBootLockMode:
+            return "hardwareBootLock.mode"
+        case .disarmHardwareRecoveryLock:
+            return "hardwareBootLock.disarmRecoveryLock"
         }
     }
 
@@ -767,6 +775,10 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return note.isEmpty ? "Clear commitment note" : "Update commitment note"
         case let .setCooldownReflectionSeconds(seconds):
             return seconds == 0 ? "Disable reflection pause before unlock" : "Set reflection pause to \(seconds)s"
+        case let .setHardwareBootLockMode(mode):
+            return "Set hardware boot lock mode to \(mode.displayTitle)"
+        case .disarmHardwareRecoveryLock:
+            return "Authorize Apple Silicon Recovery Lock disarm"
         }
     }
 
@@ -992,7 +1004,8 @@ public extension PolicyAction {
              .setSettingsRuleCustomDelay, .setDemoteAdminWhileLocked,
              .setAdminPrivilegeCustomDelay, .requestTemporaryAdminWindow, .endTemporaryAdminWindow,
              .protectApp, .endProtectedAppUpdateWindow, .protectFolder,
-             .setCustodianPublicKey, .setWitnessWebhook:
+             .setCustodianPublicKey, .setWitnessWebhook,
+             .setHardwareBootLockMode, .requestDisarmHardwareRecoveryLock:
             return .critical
         default:
             return .standard

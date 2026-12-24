@@ -54,6 +54,9 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
     public let exhaustedRollingBlockedDomains: Set<String>
     public let frozenScreen: FrozenScreenSnapshot
     public let extensionTamperAlerts: [BrowserExtensionTamperAlert]
+    public let hardwareBootStatus: HardwareBootStatus
+    public let localSelfMDM: LocalSelfMDMState
+    public let recoveryLockDisarmAuthorizedAt: Date?
 
     public init(
         daemonVersion: String,
@@ -76,7 +79,10 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         blockSetStatuses: [UUID: BlockSetRuntimeStatus]? = nil,
         exhaustedRollingBlockedDomains: Set<String>? = nil,
         frozenScreen: FrozenScreenSnapshot = .inactive,
-        extensionTamperAlerts: [BrowserExtensionTamperAlert] = []
+        extensionTamperAlerts: [BrowserExtensionTamperAlert] = [],
+        hardwareBootStatus: HardwareBootStatus = .unknown,
+        localSelfMDM: LocalSelfMDMState? = nil,
+        recoveryLockDisarmAuthorizedAt: Date? = nil
     ) {
         self.daemonVersion = daemonVersion
         self.pid = pid
@@ -107,6 +113,9 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.exhaustedRollingBlockedDomains = exhaustedRollingBlockedDomains ?? engine.exhaustedRollingBlockSetDomains(at: serverTimestamp)
         self.frozenScreen = frozenScreen
         self.extensionTamperAlerts = extensionTamperAlerts
+        self.hardwareBootStatus = hardwareBootStatus
+        self.localSelfMDM = localSelfMDM ?? engine.localSelfMDM
+        self.recoveryLockDisarmAuthorizedAt = recoveryLockDisarmAuthorizedAt ?? engine.recoveryLockDisarmAuthorizedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -140,6 +149,9 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.exhaustedRollingBlockedDomains = try container.decodeIfPresent(Set<String>.self, forKey: .exhaustedRollingBlockedDomains) ?? []
         self.frozenScreen = try container.decodeIfPresent(FrozenScreenSnapshot.self, forKey: .frozenScreen) ?? .inactive
         self.extensionTamperAlerts = try container.decodeIfPresent([BrowserExtensionTamperAlert].self, forKey: .extensionTamperAlerts) ?? []
+        self.hardwareBootStatus = try container.decodeIfPresent(HardwareBootStatus.self, forKey: .hardwareBootStatus) ?? .unknown
+        self.localSelfMDM = try container.decodeIfPresent(LocalSelfMDMState.self, forKey: .localSelfMDM) ?? LocalSelfMDMState()
+        self.recoveryLockDisarmAuthorizedAt = try container.decodeIfPresent(Date.self, forKey: .recoveryLockDisarmAuthorizedAt)
     }
 }
 
@@ -188,6 +200,15 @@ public enum DaemonRequest: Codable, Equatable, Sendable {
     case overridePendingChangeWithCustodianToken(id: UUID, token: String)
     case recordLocalReflectionNote(changeSummary: String, note: String)
     case sendWitnessTestPing
+    case refreshHardwareBootStatus
+    case exportMDMRestrictionsProfile(blockEraseAllContentAndSettings: Bool)
+    case importLocalMDMAPNSCert(p12DataBase64: String, passphrase: String)
+    case exportLocalSelfMDMEnrollmentProfile
+    case triggerLocalMDMSecurityInfoCheck
+    case prepareRecoveryLockCard(passphrase: String)
+    case verifyRecoveryLockCard(cardJSON: String, passphrase: String)
+    case armLocalMDMRecoveryLock
+    case executeAuthorizedRecoveryLockDisarm
     case cancelPendingChange(id: UUID)
     case reportKeywordViolation(
         pid: Int32,
@@ -431,6 +452,8 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     )
     case setCommitmentNote(String)
     case setCooldownReflectionSeconds(Int)
+    case setHardwareBootLockMode(HardwareBootLockMode)
+    case requestDisarmHardwareRecoveryLock
 
     public init(_ action: PolicyAction) {
         switch action {
@@ -610,6 +633,10 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
             self = .setCommitmentNote(note)
         case let .setCooldownReflectionSeconds(seconds):
             self = .setCooldownReflectionSeconds(seconds)
+        case let .setHardwareBootLockMode(mode):
+            self = .setHardwareBootLockMode(mode)
+        case .requestDisarmHardwareRecoveryLock:
+            self = .requestDisarmHardwareRecoveryLock
         }
     }
 
@@ -791,6 +818,10 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
             return .setCommitmentNote(note)
         case let .setCooldownReflectionSeconds(seconds):
             return .setCooldownReflectionSeconds(seconds)
+        case let .setHardwareBootLockMode(mode):
+            return .setHardwareBootLockMode(mode)
+        case .requestDisarmHardwareRecoveryLock:
+            return .requestDisarmHardwareRecoveryLock
         }
     }
 }
@@ -808,6 +839,7 @@ public enum DaemonResponse: Codable, Equatable, Sendable {
     case appUpdateStatus(AppUpdateStatus)
     case appUpdateInstalled(newVersion: String, message: String)
     case witnessTestResult(success: Bool, message: String)
+    case recoveryLockCardPrepared(cardJSON: String, checkTag: String, snapshot: DaemonSnapshot)
     case noOp(snapshot: DaemonSnapshot)
     case error(message: String)
 }

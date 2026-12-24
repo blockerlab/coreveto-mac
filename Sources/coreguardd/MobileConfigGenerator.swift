@@ -149,6 +149,77 @@ public struct MobileConfigGenerator: Sendable {
         )
     }
 
+    /// Builds a Local Loopback Self-MDM enrollment `.mobileconfig` pointing exclusively to `127.0.0.1:<port>`.
+    /// Manual installation + Admin approval on macOS 11+ marks the Mac as `Supervised = YES`.
+    public static func generateLocalSelfMDMEnrollmentProfileData(
+        port: UInt16 = LocalSelfMDMState.defaultPort,
+        apnsTopic: String,
+        caCertificateDER: Data,
+        profileUUID: UUID = UUID(),
+        caPayloadUUID: UUID = UUID(),
+        mdmPayloadUUID: UUID = UUID()
+    ) throws -> Data {
+        var serverComponents = URLComponents()
+        serverComponents.scheme = "https"
+        serverComponents.host = "127.0.0.1"
+        serverComponents.port = Int(port)
+        serverComponents.path = "/mdm"
+
+        var checkInComponents = URLComponents()
+        checkInComponents.scheme = "https"
+        checkInComponents.host = "127.0.0.1"
+        checkInComponents.port = Int(port)
+        checkInComponents.path = "/checkin"
+
+        guard let serverURL = serverComponents.string,
+              let checkInURL = checkInComponents.string
+        else {
+            throw EnforcementError.validationFailed("Could not construct loopback MDM URLs.")
+        }
+
+        let rootIdentifier = "com.blockerlab.coreguard.localmdm"
+        let caPayload: [String: Any] = [
+            "PayloadType": "com.apple.security.root",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": "\(rootIdentifier).ca",
+            "PayloadUUID": caPayloadUUID.uuidString,
+            "PayloadDisplayName": "CoreVeto Local Loopback MDM CA",
+            "PayloadContent": caCertificateDER,
+        ]
+        let mdmPayload: [String: Any] = [
+            "PayloadType": "com.apple.mdm",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": "\(rootIdentifier).mdm",
+            "PayloadUUID": mdmPayloadUUID.uuidString,
+            "PayloadDisplayName": "CoreVeto Local Self-MDM Enrollment",
+            "IdentityCertificateUUID": caPayloadUUID.uuidString,
+            "Topic": apnsTopic,
+            "ServerURL": serverURL,
+            "CheckInURL": checkInURL,
+            "AccessRights": 8191,
+            "CheckOutWhenRemoved": true,
+            "ServerCapabilities": ["com.apple.mdm.bootstraptoken"],
+        ]
+
+        let rootProfile: [String: Any] = [
+            "PayloadType": "Configuration",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": rootIdentifier,
+            "PayloadUUID": profileUUID.uuidString,
+            "PayloadDisplayName": "CoreVeto Local Self-MDM (Experimental)",
+            "PayloadDescription": "Enrolls this Mac into CoreVeto's loopback-only MDM server on 127.0.0.1 to manage Apple Silicon Recovery Lock safely.",
+            "PayloadOrganization": "CoreVeto",
+            "PayloadScope": "System",
+            "PayloadContent": [caPayload, mdmPayload],
+        ]
+
+        return try PropertyListSerialization.data(
+            fromPropertyList: rootProfile,
+            format: .xml,
+            options: 0
+        )
+    }
+
     /// Builds a separate MDM-only `com.apple.applicationaccess` `.mobileconfig` profile disabling
     /// macOS "Erase All Content and Settings" on supervised Apple Silicon Macs.
     /// Kept separate from unsupervised DNS and Browser profiles.

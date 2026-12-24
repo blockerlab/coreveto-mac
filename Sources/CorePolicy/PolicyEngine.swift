@@ -62,6 +62,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
     public var lastBootedDaemonVersion: String?
     public private(set) var blockSetUsageLedger: [UUID: BlockSetRollingUsageState]
     public private(set) var monotonicUsageCursorSeconds: TimeInterval
+    public private(set) var localSelfMDM: LocalSelfMDMState
+    public private(set) var recoveryLockDisarmAuthorizedAt: Date?
     private var lastUsageContinuousSeconds: TimeInterval?
     private var lastUsageBootSessionID: String?
 
@@ -107,7 +109,9 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         bootCircuitBreaker: BootHealthCircuitBreakerState = BootHealthCircuitBreakerState(),
         lastBootedDaemonVersion: String? = nil,
         blockSetUsageLedger: [UUID: BlockSetRollingUsageState] = [:],
-        monotonicUsageCursorSeconds: TimeInterval = 0
+        monotonicUsageCursorSeconds: TimeInterval = 0,
+        localSelfMDM: LocalSelfMDMState = LocalSelfMDMState(),
+        recoveryLockDisarmAuthorizedAt: Date? = nil
     ) {
         self.configuration = configuration
         self.cooldown = cooldown
@@ -125,6 +129,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         self.lastBootedDaemonVersion = lastBootedDaemonVersion
         self.blockSetUsageLedger = blockSetUsageLedger
         self.monotonicUsageCursorSeconds = max(0, monotonicUsageCursorSeconds)
+        self.localSelfMDM = localSelfMDM
+        self.recoveryLockDisarmAuthorizedAt = recoveryLockDisarmAuthorizedAt
         self.lastUsageContinuousSeconds = nil
         self.lastUsageBootSessionID = nil
     }
@@ -148,6 +154,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         self.lastBootedDaemonVersion = try c.decodeIfPresent(String.self, forKey: .lastBootedDaemonVersion)
         self.blockSetUsageLedger = try c.decodeIfPresent([UUID: BlockSetRollingUsageState].self, forKey: .blockSetUsageLedger) ?? [:]
         self.monotonicUsageCursorSeconds = max(0, try c.decodeIfPresent(TimeInterval.self, forKey: .monotonicUsageCursorSeconds) ?? 0)
+        self.localSelfMDM = try c.decodeIfPresent(LocalSelfMDMState.self, forKey: .localSelfMDM) ?? LocalSelfMDMState()
+        self.recoveryLockDisarmAuthorizedAt = try c.decodeIfPresent(Date.self, forKey: .recoveryLockDisarmAuthorizedAt)
         self.lastUsageContinuousSeconds = nil
         self.lastUsageBootSessionID = nil
     }
@@ -879,6 +887,14 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             }
         }
         return (applied, queued)
+    }
+
+    public mutating func updateLocalSelfMDMState(_ mutate: (inout LocalSelfMDMState) -> Void) {
+        mutate(&localSelfMDM)
+    }
+
+    public mutating func clearRecoveryLockDisarmAuthorization() {
+        recoveryLockDisarmAuthorizedAt = nil
     }
 
     /// Queries the status of a pending change at `now` without mutating state.
@@ -3311,6 +3327,24 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             return .immediate(summary: normalized == 0 ? "Disabled reflection pause" : "Set reflection pause to \(normalized)s") { engine in
                 engine.configuration.accountability.cooldownReflectionSeconds = normalized
             }
+
+        case let .setHardwareBootLockMode(mode):
+            let current = configuration.accountability.hardwareBootLockMode
+            if mode == current {
+                return .noOp
+            }
+            if mode.strictnessRank > current.strictnessRank {
+                return .immediate(summary: "Set hardware boot lock mode to \(mode.displayTitle)") { engine in
+                    engine.configuration.accountability.hardwareBootLockMode = mode
+                }
+            }
+            return .loosening(tier: .critical, mutation: .setHardwareBootLockMode(mode))
+
+        case .requestDisarmHardwareRecoveryLock:
+            if recoveryLockDisarmAuthorizedAt != nil {
+                return .noOp
+            }
+            return .loosening(tier: .critical, mutation: .disarmHardwareRecoveryLock)
         }
     }
 
@@ -3697,6 +3731,10 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.accountability.commitmentNote = note
         case let .setCooldownReflectionSeconds(seconds):
             configuration.accountability.cooldownReflectionSeconds = AccountabilitySettings.normalizeReflectionSeconds(seconds)
+        case let .setHardwareBootLockMode(mode):
+            configuration.accountability.hardwareBootLockMode = mode
+        case .disarmHardwareRecoveryLock:
+            recoveryLockDisarmAuthorizedAt = now
         }
     }
 

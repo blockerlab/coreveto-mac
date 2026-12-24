@@ -126,10 +126,15 @@ struct DashboardView: View {
         viewModel.isConnectedToDaemon && viewModel.activeShieldCount == 0
     }
 
+    private var needsAPNSRenewal: Bool {
+        viewModel.localSelfMDM.isAPNSExpiringSoon(at: viewModel.now)
+    }
+
     private var needsAttentionCount: Int {
         var count = 0
         if viewModel.bootCircuitBreakerTripped { count += 1 }
         if needsInitialSetup { count += 1 }
+        if needsAPNSRenewal { count += 1 }
         if needsPermissionsOrProtectorFix { count += 1 }
         if !viewModel.pendingChanges.isEmpty { count += 1 }
         if needsInboxAttention { count += 1 }
@@ -285,6 +290,9 @@ struct DashboardView: View {
         if needsInitialSetup {
             rows.append(AnyView(initialSetupRow))
         }
+        if needsAPNSRenewal {
+            rows.append(AnyView(apnsRenewalRow))
+        }
         if needsPermissionsOrProtectorFix {
             rows.append(AnyView(permissionsAndProtectorRow))
         }
@@ -306,6 +314,29 @@ struct DashboardView: View {
         }
 
         return rows
+    }
+
+    private var apnsRenewalRow: some View {
+        let days = viewModel.localSelfMDM.apnsDaysRemaining(at: viewModel.now) ?? 0
+        return HStack(spacing: 12) {
+            Image(systemName: "key.radiowaves.forward.fill")
+                .font(.title3)
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Local MDM Push Certificate expires in \(max(0, days)) day\(days == 1 ? "" : "s")")
+                    .font(.subheadline.weight(.semibold))
+                Text("Renew soon. CoreVeto will automatically disarm Recovery Lock at ≤7 days left so your Mac is never stranded.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Manage") {
+                viewModel.selectedTab = .cooldownShield
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.small)
+        }
     }
 
     private var initialSetupRow: some View {

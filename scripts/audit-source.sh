@@ -52,7 +52,7 @@ if [[ -n "$URLS" ]]; then
   echo "$URLS" | sed 's/^/    • /'
 fi
 
-URL_ALLOWLIST='^http://captive\.apple\.com/hotspot-detect\.html$|^https://(doh\.cleanbrowsing\.org|family\.cloudflare-dns\.com|family\.adguard-dns\.com|family\.dns\.mullvad\.net|freedns\.controld\.com|dns\.quad9\.net|dns\.nextdns\.io|dns\.example|captive\.apple\.com|cdn\.jsdelivr\.net/gh/hagezi/dns-blocklists|raw\.githubusercontent\.com/hagezi/dns-blocklists|gitlab\.com/blockerlab|clients2\.google\.com/service/update2/crx|edge\.microsoft\.com/extensionwebstorebase/v1/crx|addons\.mozilla\.org/firefox/downloads|reddit\.com/r/swift|www\.apple\.com/DTDs)(/|$|@)'
+URL_ALLOWLIST='^http://captive\.apple\.com/hotspot-detect\.html$|^https://(api\.push\.apple\.com|doh\.cleanbrowsing\.org|family\.cloudflare-dns\.com|family\.adguard-dns\.com|family\.dns\.mullvad\.net|freedns\.controld\.com|dns\.quad9\.net|dns\.nextdns\.io|dns\.example|captive\.apple\.com|cdn\.jsdelivr\.net/gh/hagezi/dns-blocklists|raw\.githubusercontent\.com/hagezi/dns-blocklists|gitlab\.com/blockerlab|clients2\.google\.com/service/update2/crx|edge\.microsoft\.com/extensionwebstorebase/v1/crx|addons\.mozilla\.org/firefox/downloads|reddit\.com/r/swift|www\.apple\.com/DTDs)(/|$|@)'
 UNEXPECTED_URLS="$(printf '%s\n' "$URLS" | sed '/^$/d' | grep -vE "$URL_ALLOWLIST" || true)"
 if [[ -n "$UNEXPECTED_URLS" ]]; then
   echo "  [FAIL] Unrecognized outbound URL(s) found in Sources/ or Plugins/:"

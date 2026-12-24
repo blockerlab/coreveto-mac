@@ -17,6 +17,7 @@ public struct AccountabilitySettings: Codable, Equatable, Sendable {
     public var witnessNotifyOnUninstall: Bool
     public var commitmentNote: String
     public var cooldownReflectionSeconds: Int
+    public var hardwareBootLockMode: HardwareBootLockMode
 
     public init(
         custodianPublicKeyBase64: String? = nil,
@@ -27,7 +28,8 @@ public struct AccountabilitySettings: Codable, Equatable, Sendable {
         witnessNotifyOnOverride: Bool = true,
         witnessNotifyOnUninstall: Bool = true,
         commitmentNote: String = "",
-        cooldownReflectionSeconds: Int = 0
+        cooldownReflectionSeconds: Int = 0,
+        hardwareBootLockMode: HardwareBootLockMode = .off
     ) {
         self.custodianPublicKeyBase64 = Self.normalizeOptional(custodianPublicKeyBase64, maxLength: 256)
         self.custodianLabel = Self.normalizeOptional(custodianLabel, maxLength: Self.maxLabelLength)
@@ -38,6 +40,7 @@ public struct AccountabilitySettings: Codable, Equatable, Sendable {
         self.witnessNotifyOnUninstall = witnessNotifyOnUninstall
         self.commitmentNote = Self.normalizeCommitmentNote(commitmentNote)
         self.cooldownReflectionSeconds = Self.normalizeReflectionSeconds(cooldownReflectionSeconds)
+        self.hardwareBootLockMode = hardwareBootLockMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -64,6 +67,7 @@ public struct AccountabilitySettings: Codable, Equatable, Sendable {
         self.cooldownReflectionSeconds = Self.normalizeReflectionSeconds(
             try c.decodeIfPresent(Int.self, forKey: .cooldownReflectionSeconds) ?? 0
         )
+        self.hardwareBootLockMode = try c.decodeIfPresent(HardwareBootLockMode.self, forKey: .hardwareBootLockMode) ?? .off
     }
 
     public var hasCustodianConfigured: Bool {
@@ -86,6 +90,7 @@ public struct AccountabilitySettings: Codable, Equatable, Sendable {
             || hasWitnessWebhookConfigured
             || !commitmentNote.isEmpty
             || cooldownReflectionSeconds > 0
+            || hardwareBootLockMode != .off
     }
 
     public static func normalizeOptional(_ raw: String?, maxLength: Int) -> String? {

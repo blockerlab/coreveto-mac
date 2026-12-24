@@ -118,6 +118,7 @@ public actor EnforcementCoordinator {
         let scopeActiveDoHToSystemResolver: Bool
         let blockVPNTunnelPorts: Bool
         let youtubeOverrideDNSIPs: [String]
+        let allowRootAPNSForLocalMDM: Bool
     }
 
     private struct NetworkSetupCacheKey: Equatable {
@@ -413,7 +414,8 @@ public actor EnforcementCoordinator {
             lockImmutable: lockImmutableFiles,
             scopeActiveDoHToSystemResolver: scopeActiveDoH,
             blockVPNTunnelPorts: blockVPNPorts,
-            youtubeOverrideDNSIPs: youtubeOverrideDNSIPs
+            youtubeOverrideDNSIPs: youtubeOverrideDNSIPs,
+            allowRootAPNSForLocalMDM: config.accountability.hardwareBootLockMode == .localSelfMDM
         )
         let currentPFAnchorStamp = Self.fileStatStamp(at: environment.pfAnchorURL)
         let currentPFConfStamp = Self.fileStatStamp(at: environment.pfConfURL)
@@ -444,6 +446,7 @@ public actor EnforcementCoordinator {
                     scopeActiveDoHToSystemResolver: scopeActiveDoH,
                     blockVPNTunnelPorts: blockVPNPorts,
                     youtubeOverrideDNSIPs: youtubeOverrideDNSIPs,
+                    allowRootAPNSForLocalMDM: config.accountability.hardwareBootLockMode == .localSelfMDM,
                     skipReloadIfUnchangedAndEnabled: skipReloadIfUnchangedAndEnabled,
                     in: environment
                 )

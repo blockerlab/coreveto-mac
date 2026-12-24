@@ -836,6 +836,9 @@ struct ViewModelAndIPCTests {
             ),
             .setCommitmentNote("Stay focused."),
             .setCooldownReflectionSeconds(60),
+            .setHardwareBootLockMode(.partnerMDM),
+            .setHardwareBootLockMode(.localSelfMDM),
+            .requestDisarmHardwareRecoveryLock,
             .requestProtectedAppUpdateWindow(id: "com.example.App", durationMinutes: 15),
             .endProtectedAppUpdateWindow(id: "com.example.App"),
         ]
@@ -854,6 +857,15 @@ struct ViewModelAndIPCTests {
             .overridePendingChangeWithCustodianToken(id: UUID(), token: "CVTOK1.1234.abcd"),
             .recordLocalReflectionNote(changeSummary: "Test change", note: "Pause and think"),
             .sendWitnessTestPing,
+            .refreshHardwareBootStatus,
+            .exportMDMRestrictionsProfile(blockEraseAllContentAndSettings: true),
+            .importLocalMDMAPNSCert(p12DataBase64: "AQID", passphrase: "pw"),
+            .exportLocalSelfMDMEnrollmentProfile,
+            .triggerLocalMDMSecurityInfoCheck,
+            .prepareRecoveryLockCard(passphrase: "pw"),
+            .verifyRecoveryLockCard(cardJSON: "{}", passphrase: "pw"),
+            .armLocalMDMRecoveryLock,
+            .executeAuthorizedRecoveryLockDisarm,
         ]
         for req in requests {
             let data = try encoder.encode(req)

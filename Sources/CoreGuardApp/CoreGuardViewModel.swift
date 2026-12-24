@@ -303,6 +303,11 @@ public final class CoreGuardViewModel {
     public private(set) var blockSetStatuses: [UUID: BlockSetRuntimeStatus] = [:]
     public private(set) var exhaustedRollingBlockedDomains: Set<String> = []
     public private(set) var frozenScreen: FrozenScreenSnapshot = .inactive
+    public private(set) var hardwareBootStatus: HardwareBootStatus = .unknown
+    public private(set) var localSelfMDM: LocalSelfMDMState = LocalSelfMDMState()
+    public private(set) var recoveryLockDisarmAuthorizedAt: Date?
+    public private(set) var lastPreparedRecoveryCardJSON: String?
+    public private(set) var lastPreparedRecoveryCardCheckTag: String?
     private var hasAttemptedAutoSelfRepair: Bool = false
 
     public var statusBannerMessage: String?
@@ -981,6 +986,126 @@ public final class CoreGuardViewModel {
         do {
             let response = try await client.send(.sendWitnessTestPing)
             applyResponse(response)
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func refreshHardwareBootStatus() async {
+        errorBannerMessage = nil
+        guard isConnectedToDaemon else { return }
+        do {
+            applyResponse(try await client.send(.refreshHardwareBootStatus))
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func exportMDMRestrictionsProfile(blockErase: Bool = true) async -> MobileConfigExportPayload? {
+        errorBannerMessage = nil
+        guard isConnectedToDaemon else {
+            errorBannerMessage = "Connect the background service to export MDM profiles."
+            return nil
+        }
+        do {
+            let response = try await client.send(.exportMDMRestrictionsProfile(blockEraseAllContentAndSettings: blockErase))
+            applyResponse(response)
+            if case let .mobileConfigExported(payload, _) = response {
+                return payload
+            }
+            return nil
+        } catch {
+            errorBannerMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func importLocalMDMAPNSCert(data: Data, passphrase: String) async {
+        errorBannerMessage = nil
+        guard isConnectedToDaemon else {
+            errorBannerMessage = "Connect the background service to import the APNs certificate."
+            return
+        }
+        do {
+            applyResponse(try await client.send(.importLocalMDMAPNSCert(p12DataBase64: data.base64EncodedString(), passphrase: passphrase)))
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func exportLocalSelfMDMEnrollmentProfile() async -> MobileConfigExportPayload? {
+        errorBannerMessage = nil
+        guard isConnectedToDaemon else {
+            errorBannerMessage = "Connect the background service to export the enrollment profile."
+            return nil
+        }
+        do {
+            let response = try await client.send(.exportLocalSelfMDMEnrollmentProfile)
+            applyResponse(response)
+            if case let .mobileConfigExported(payload, _) = response {
+                return payload
+            }
+            return nil
+        } catch {
+            errorBannerMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func triggerLocalMDMSecurityInfoCheck() async {
+        errorBannerMessage = nil
+        guard isConnectedToDaemon else { return }
+        do {
+            applyResponse(try await client.send(.triggerLocalMDMSecurityInfoCheck))
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func prepareRecoveryLockCard(passphrase: String) async -> String? {
+        errorBannerMessage = nil
+        guard isConnectedToDaemon else {
+            errorBannerMessage = "Connect the background service to generate a Recovery Lock Card."
+            return nil
+        }
+        do {
+            let response = try await client.send(.prepareRecoveryLockCard(passphrase: passphrase))
+            applyResponse(response)
+            if case let .recoveryLockCardPrepared(cardJSON, _, _) = response {
+                return cardJSON
+            }
+            return nil
+        } catch {
+            errorBannerMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func verifyRecoveryLockCard(cardJSON: String, passphrase: String) async {
+        errorBannerMessage = nil
+        guard isConnectedToDaemon else { return }
+        do {
+            applyResponse(try await client.send(.verifyRecoveryLockCard(cardJSON: cardJSON, passphrase: passphrase)))
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func armLocalMDMRecoveryLock() async {
+        errorBannerMessage = nil
+        guard isConnectedToDaemon else { return }
+        do {
+            applyResponse(try await client.send(.armLocalMDMRecoveryLock))
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func executeAuthorizedRecoveryLockDisarm() async {
+        errorBannerMessage = nil
+        guard isConnectedToDaemon else { return }
+        do {
+            applyResponse(try await client.send(.executeAuthorizedRecoveryLockDisarm))
         } catch {
             errorBannerMessage = error.localizedDescription
         }
@@ -2402,6 +2527,11 @@ public final class CoreGuardViewModel {
             } else {
                 errorBannerMessage = message
             }
+        case let .recoveryLockCardPrepared(cardJSON, checkTag, snapshot):
+            applySnapshot(snapshot)
+            lastPreparedRecoveryCardJSON = cardJSON
+            lastPreparedRecoveryCardCheckTag = checkTag
+            statusBannerMessage = "Prepared Recovery Lock Card (tag \(checkTag)). Save it off-Mac and verify it before arming."
         case let .noOp(snapshot):
             applySnapshot(snapshot)
             statusBannerMessage = "No policy changes required."
@@ -2516,6 +2646,9 @@ public final class CoreGuardViewModel {
         exhaustedRollingBlockedDomains = snapshot.exhaustedRollingBlockedDomains
         frozenScreen = snapshot.frozenScreen
         extensionTamperAlerts = snapshot.extensionTamperAlerts
+        hardwareBootStatus = snapshot.hardwareBootStatus
+        localSelfMDM = snapshot.localSelfMDM
+        recoveryLockDisarmAuthorizedAt = snapshot.recoveryLockDisarmAuthorizedAt
         syncFrozenScreenOverlay()
         syncExtensionTamperHUD(serverTimestamp: snapshot.serverTimestamp)
         handleBlockedEventNotifications(events: snapshot.stats.recentBlockedEvents)

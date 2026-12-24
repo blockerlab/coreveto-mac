@@ -119,7 +119,8 @@ public struct PFAnchorManager: Sendable {
         dohBypassTableFilePath: String? = nil,
         scopeActiveDoHToSystemResolver: Bool = false,
         blockVPNTunnelPorts: Bool = false,
-        youtubeOverrideDNSIPs: [String] = []
+        youtubeOverrideDNSIPs: [String] = [],
+        allowRootAPNSForLocalMDM: Bool = false
     ) throws -> String {
         let cleaned = dnsPolicy.provider.serverAddresses.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         guard !cleaned.isEmpty else {
@@ -198,6 +199,10 @@ public struct PFAnchorManager: Sendable {
             }
             lines.append("table <coreguard_sntp> persist { \(Self.pinnedSntpServerIPs.joined(separator: ", ")) }")
             lines.append("pass out quick proto udp from any to <coreguard_sntp> port 123 user root")
+            if allowRootAPNSForLocalMDM {
+                lines.append("table <coreguard_apns> persist { 17.0.0.0/8 }")
+                lines.append("pass out quick proto tcp from any to <coreguard_apns> port { 443, 2197 } user root")
+            }
             lines.append("block return out quick proto { tcp, udp } from any to any port { 80, 443 }")
             lines.append("pass quick proto icmp6 all icmp6-type { routersol, routeradv, neighbrsol, neighbradv }")
             lines.append("pass out quick proto udp from any to any port { 67, 68, 546, 547 }")
@@ -211,6 +216,10 @@ public struct PFAnchorManager: Sendable {
             lines.append("table <coreguard_allowlist> persist { \(allowlistIPs) }")
             lines.append("table <coreguard_sntp> persist { \(Self.pinnedSntpServerIPs.joined(separator: ", ")) }")
             lines.append("pass out quick proto udp from any to <coreguard_sntp> port 123 user root")
+            if allowRootAPNSForLocalMDM {
+                lines.append("table <coreguard_apns> persist { 17.0.0.0/8 }")
+                lines.append("pass out quick proto tcp from any to <coreguard_apns> port { 443, 2197 } user root")
+            }
             lines.append("pass out quick proto tcp from any to <coreguard_allowlist> port { 80, 443 }")
             lines.append("block return out quick proto { tcp, udp } from any to any port { 80, 443 }")
             lines.append("pass quick proto icmp6 all icmp6-type { routersol, routeradv, neighbrsol, neighbradv }")
@@ -246,6 +255,7 @@ public struct PFAnchorManager: Sendable {
         scopeActiveDoHToSystemResolver: Bool = false,
         blockVPNTunnelPorts: Bool = false,
         youtubeOverrideDNSIPs: [String] = [],
+        allowRootAPNSForLocalMDM: Bool = false,
         skipReloadIfUnchangedAndEnabled: Bool = false,
         in env: EnforcementEnvironment
     ) throws -> Bool {
@@ -288,7 +298,8 @@ public struct PFAnchorManager: Sendable {
                 dohBypassTableFilePath: resolvedTablePath,
                 scopeActiveDoHToSystemResolver: scopeActiveDoHToSystemResolver,
                 blockVPNTunnelPorts: blockVPNTunnelPorts,
-                youtubeOverrideDNSIPs: youtubeOverrideDNSIPs
+                youtubeOverrideDNSIPs: youtubeOverrideDNSIPs,
+                allowRootAPNSForLocalMDM: allowRootAPNSForLocalMDM
             )
             let anchorDir = env.pfAnchorURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: anchorDir, withIntermediateDirectories: true)
