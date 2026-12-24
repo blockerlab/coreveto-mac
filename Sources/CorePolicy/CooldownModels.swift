@@ -132,6 +132,10 @@ public enum PolicyError: Error, Equatable, Sendable, LocalizedError {
     case invalidTrustScope(String)
     case unsafeDeveloperWorkspacePath(String)
     case installWindowBlockedByCommitmentLock(until: Date)
+    case noCustodianConfigured
+    case invalidCustodianPublicKey
+    case invalidCustodianToken
+    case invalidWitnessWebhookURL
 
     public var errorDescription: String? {
         switch self {
@@ -185,6 +189,14 @@ public enum PolicyError: Error, Equatable, Sendable, LocalizedError {
             return "'\(path)' is a broad user directory or system folder and cannot be added as a Developer Workspace. Choose a dedicated subfolder such as ~/Projects/my-app."
         case let .installWindowBlockedByCommitmentLock(until):
             return "Install New App window is disabled while Commitment Lock is active until \(until.formatted(date: .abbreviated, time: .shortened))."
+        case .noCustodianConfigured:
+            return "No offline custodian public key is configured."
+        case .invalidCustodianPublicKey:
+            return "The supplied custodian public key is invalid (expected P-256 X9.63 base64)."
+        case .invalidCustodianToken:
+            return "The supplied custodian unlock token is invalid, expired, or does not match this pending change."
+        case .invalidWitnessWebhookURL:
+            return "Witness webhook URL must be a valid https://... address."
         }
     }
 }

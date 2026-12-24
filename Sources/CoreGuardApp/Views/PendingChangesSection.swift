@@ -1,10 +1,11 @@
+import AppKit
 import CorePolicy
 import SwiftUI
 
 struct PendingChangesSection: View {
     @Bindable var viewModel: CoreGuardViewModel
     @State private var activeOverrideTarget: PendingChange?
-    @State private var passcodeInput: String = ""
+    @State private var activeReflectionTarget: PendingChange?
 
     var body: some View {
         GroupBox {
@@ -39,12 +40,15 @@ struct PendingChangesSection: View {
                         PendingChangeRow(
                             change: change,
                             now: viewModel.now,
-                            hasPasscodeConfigured: viewModel.hasPasscodeConfigured,
+                            canOverride: viewModel.hasPasscodeConfigured || viewModel.hasCustodianConfigured,
                             onConfirm: {
-                                Task { await viewModel.confirmPendingChange(change.id) }
+                                if viewModel.configuration.accountability.cooldownReflectionSeconds > 0 {
+                                    activeReflectionTarget = change
+                                } else {
+                                    Task { await viewModel.confirmPendingChange(change.id) }
+                                }
                             },
                             onRequestOverride: {
-                                passcodeInput = ""
                                 activeOverrideTarget = change
                             },
                             onCancel: {
@@ -60,41 +64,27 @@ struct PendingChangesSection: View {
             .padding(.vertical, 4)
         }
         .sheet(item: $activeOverrideTarget) { change in
-            VStack(alignment: .leading, spacing: 16) {
-                Label("Emergency Override", systemImage: "key.fill")
-                    .font(.headline)
-                Text("Apply immediate override for: \(change.mutation.summary)")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                SecureField("Enter override passcode", text: $passcodeInput)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit {
-                        submitOverride(for: change)
-                    }
-                HStack {
-                    Spacer()
-                    Button("Cancel", role: .cancel) {
-                        passcodeInput = ""
-                        activeOverrideTarget = nil
-                    }
-                    Button("Verify & Apply") {
-                        submitOverride(for: change)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(passcodeInput.isEmpty)
-                }
-            }
-            .padding()
-            .frame(width: 420)
+            PendingChangeOverrideSheet(
+                change: change,
+                viewModel: viewModel,
+                onDismiss: { activeOverrideTarget = nil }
+            )
         }
-    }
-
-    private func submitOverride(for change: PendingChange) {
-        guard !passcodeInput.isEmpty else { return }
-        let code = passcodeInput
-        passcodeInput = ""
-        activeOverrideTarget = nil
-        Task { await viewModel.overridePendingChange(change.id, passcode: code) }
+        .sheet(item: $activeReflectionTarget) { change in
+            ReflectionPauseSheet(
+                change: change,
+                reflectionSeconds: viewModel.configuration.accountability.cooldownReflectionSeconds,
+                commitmentNote: viewModel.configuration.accountability.commitmentNote,
+                onConfirm: { note in
+                    activeReflectionTarget = nil
+                    Task {
+                        await viewModel.recordLocalReflectionNote(changeSummary: change.mutation.summary, note: note)
+                        await viewModel.confirmPendingChange(change.id)
+                    }
+                },
+                onCancel: { activeReflectionTarget = nil }
+            )
+        }
     }
 }
 
@@ -106,7 +96,7 @@ struct InlinePendingCooldownsCard: View {
     var embedInGroupBox: Bool = true
 
     @State private var overrideTarget: PendingChange?
-    @State private var overridePasscode: String = ""
+    @State private var reflectionTarget: PendingChange?
 
     var body: some View {
         if !changes.isEmpty {
@@ -120,32 +110,26 @@ struct InlinePendingCooldownsCard: View {
                 }
             }
             .sheet(item: $overrideTarget) { change in
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Emergency Passcode Override")
-                        .font(.headline)
-                    Text("Enter your emergency passcode to apply \"\(change.mutation.summary)\" immediately without waiting for the cooldown.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    SecureField("Emergency passcode", text: $overridePasscode)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit {
-                            submitOverride(for: change)
+                PendingChangeOverrideSheet(
+                    change: change,
+                    viewModel: viewModel,
+                    onDismiss: { overrideTarget = nil }
+                )
+            }
+            .sheet(item: $reflectionTarget) { change in
+                ReflectionPauseSheet(
+                    change: change,
+                    reflectionSeconds: viewModel.configuration.accountability.cooldownReflectionSeconds,
+                    commitmentNote: viewModel.configuration.accountability.commitmentNote,
+                    onConfirm: { note in
+                        reflectionTarget = nil
+                        Task {
+                            await viewModel.recordLocalReflectionNote(changeSummary: change.mutation.summary, note: note)
+                            await viewModel.confirmPendingChange(change.id)
                         }
-                    HStack {
-                        Spacer()
-                        Button("Cancel") {
-                            overridePasscode = ""
-                            overrideTarget = nil
-                        }
-                        Button("Apply Override") {
-                            submitOverride(for: change)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(overridePasscode.isEmpty)
-                    }
-                }
-                .padding(20)
-                .frame(width: 420)
+                    },
+                    onCancel: { reflectionTarget = nil }
+                )
             }
         }
     }
@@ -153,6 +137,7 @@ struct InlinePendingCooldownsCard: View {
     private var contentBody: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let now = max(context.date, viewModel.now)
+            let canOverride = viewModel.hasPasscodeConfigured || viewModel.hasCustodianConfigured
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Label(title, systemImage: "hourglass.circle.fill")
@@ -176,15 +161,18 @@ struct InlinePendingCooldownsCard: View {
                             Spacer()
                             if case .readyToConfirm = status {
                                 Button("Confirm Change") {
-                                    Task { await viewModel.confirmPendingChange(change.id) }
+                                    if viewModel.configuration.accountability.cooldownReflectionSeconds > 0 {
+                                        reflectionTarget = change
+                                    } else {
+                                        Task { await viewModel.confirmPendingChange(change.id) }
+                                    }
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(.green)
                                 .controlSize(.small)
                             }
-                            if viewModel.hasPasscodeConfigured, status != .expired {
+                            if canOverride, status != .expired {
                                 Button("Override...") {
-                                    overridePasscode = ""
                                     overrideTarget = change
                                 }
                                 .buttonStyle(.bordered)
@@ -221,20 +209,192 @@ struct InlinePendingCooldownsCard: View {
             .padding(.vertical, 4)
         }
     }
+}
 
-    private func submitOverride(for change: PendingChange) {
-        guard !overridePasscode.isEmpty else { return }
-        let code = overridePasscode
-        overridePasscode = ""
-        overrideTarget = nil
-        Task { await viewModel.overridePendingChange(change.id, passcode: code) }
+private struct PendingChangeOverrideSheet: View {
+    let change: PendingChange
+    @Bindable var viewModel: CoreGuardViewModel
+    let onDismiss: () -> Void
+
+    @State private var passcodeInput: String = ""
+    @State private var custodianTokenInput: String = ""
+    @State private var copiedChallenge: Bool = false
+
+    private var challengeCode: String? {
+        guard let pubKey = viewModel.configuration.accountability.custodianPublicKeyBase64 else { return nil }
+        return CustodianCrypto.buildChallenge(changeID: change.id, publicKeyBase64: pubKey, at: viewModel.now)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("Unlock / Override", systemImage: "key.fill")
+                .font(.headline)
+            Text("Apply immediate override for: \(change.mutation.summary)")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            if viewModel.hasCustodianConfigured, let challenge = challengeCode {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Offline Custodian Challenge")
+                        .font(.subheadline.weight(.semibold))
+                    HStack(spacing: 8) {
+                        Text(challenge)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .padding(6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+                        Button(copiedChallenge ? "Copied" : "Copy Challenge") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(challenge, forType: .string)
+                            copiedChallenge = true
+                        }
+                        .controlSize(.small)
+                    }
+                    TextField("Paste Custodian Token (CVTOK1...)", text: $custodianTokenInput)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Unlock with Custodian Token") {
+                        let token = custodianTokenInput
+                        onDismiss()
+                        Task { await viewModel.overridePendingChangeWithCustodianToken(change.id, token: token) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(custodianTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+
+            if viewModel.hasCustodianConfigured && viewModel.hasPasscodeConfigured {
+                Divider()
+            }
+
+            if viewModel.hasPasscodeConfigured {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Emergency Passcode")
+                        .font(.subheadline.weight(.semibold))
+                    SecureField("Enter override passcode", text: $passcodeInput)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            guard !passcodeInput.isEmpty else { return }
+                            let code = passcodeInput
+                            onDismiss()
+                            Task { await viewModel.overridePendingChange(change.id, passcode: code) }
+                        }
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: onDismiss)
+                if viewModel.hasPasscodeConfigured {
+                    Button("Override Now") {
+                        let code = passcodeInput
+                        onDismiss()
+                        Task { await viewModel.overridePendingChange(change.id, passcode: code) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(passcodeInput.isEmpty)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+    }
+}
+
+private struct ReflectionPauseSheet: View {
+    let change: PendingChange
+    let reflectionSeconds: Int
+    let commitmentNote: String
+    let onConfirm: (String) -> Void
+    let onCancel: () -> Void
+
+    @State private var remainingSeconds: Int
+    @State private var reflectionNote: String = ""
+
+    init(
+        change: PendingChange,
+        reflectionSeconds: Int,
+        commitmentNote: String,
+        onConfirm: @escaping (String) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.change = change
+        self.reflectionSeconds = reflectionSeconds
+        self.commitmentNote = commitmentNote
+        self.onConfirm = onConfirm
+        self.onCancel = onCancel
+        _remainingSeconds = State(initialValue: max(0, reflectionSeconds))
+    }
+
+    private var canConfirm: Bool {
+        remainingSeconds <= 0 && reflectionNote.trimmingCharacters(in: .whitespacesAndNewlines).count >= 12
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Take a Moment Before Unlocking", systemImage: "pause.circle.fill")
+                .font(.headline)
+
+            Text("About to confirm: \(change.mutation.summary)")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            if !commitmentNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(commitmentNote)
+                    .font(.subheadline)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if remainingSeconds > 0 {
+                HStack(spacing: 8) {
+                    ProgressView(
+                        value: Double(max(0, reflectionSeconds - remainingSeconds)),
+                        total: Double(max(1, reflectionSeconds))
+                    )
+                    Text("\(remainingSeconds)s")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, alignment: .trailing)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Why do I want to loosen this right now? (min 12 chars, kept local only)")
+                    .font(.caption.weight(.medium))
+                TextField("Write a brief honest note…", text: $reflectionNote)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            HStack {
+                Spacer()
+                Button("Keep Protection", role: .cancel, action: onCancel)
+                Button(remainingSeconds > 0 ? "Wait \(remainingSeconds)s…" : "Confirm Change") {
+                    onConfirm(reflectionNote)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .disabled(!canConfirm)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .task {
+            while remainingSeconds > 0 {
+                try? await Task.sleep(for: .seconds(1))
+                if Task.isCancelled { return }
+                remainingSeconds = max(0, remainingSeconds - 1)
+            }
+        }
     }
 }
 
 private struct PendingChangeRow: View {
     let change: PendingChange
     let now: Date
-    let hasPasscodeConfigured: Bool
+    let canOverride: Bool
     let onConfirm: () -> Void
     let onRequestOverride: () -> Void
     let onCancel: () -> Void
@@ -255,7 +415,7 @@ private struct PendingChangeRow: View {
                         .tint(.green)
                 }
 
-                if hasPasscodeConfigured, status != .expired {
+                if canOverride, status != .expired {
                     Button("Override...", action: onRequestOverride)
                         .buttonStyle(.bordered)
                 }

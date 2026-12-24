@@ -2565,6 +2565,7 @@ public struct PolicyConfiguration: Codable, Equatable, Sendable {
     public var appBlocker: AppBlockerPolicy
     public var shields: ShieldProtectionPolicy
     public var resourceProtection: ResourceProtectionPolicy
+    public var accountability: AccountabilitySettings
 
     public init(
         dns: DNSPolicy = DNSPolicy(),
@@ -2573,7 +2574,8 @@ public struct PolicyConfiguration: Codable, Equatable, Sendable {
         browserHardening: BrowserHardeningPolicy = BrowserHardeningPolicy(),
         appBlocker: AppBlockerPolicy = AppBlockerPolicy(),
         shields: ShieldProtectionPolicy = ShieldProtectionPolicy(),
-        resourceProtection: ResourceProtectionPolicy = ResourceProtectionPolicy()
+        resourceProtection: ResourceProtectionPolicy = ResourceProtectionPolicy(),
+        accountability: AccountabilitySettings = AccountabilitySettings()
     ) {
         self.dns = dns
         self.webFilter = webFilter
@@ -2582,6 +2584,7 @@ public struct PolicyConfiguration: Codable, Equatable, Sendable {
         self.appBlocker = appBlocker
         self.shields = shields
         self.resourceProtection = resourceProtection
+        self.accountability = accountability
     }
 
     public init(from decoder: Decoder) throws {
@@ -2593,6 +2596,7 @@ public struct PolicyConfiguration: Codable, Equatable, Sendable {
         self.appBlocker = try c.decode(AppBlockerPolicy.self, forKey: .appBlocker)
         self.shields = try c.decode(ShieldProtectionPolicy.self, forKey: .shields)
         self.resourceProtection = try c.decodeIfPresent(ResourceProtectionPolicy.self, forKey: .resourceProtection) ?? ResourceProtectionPolicy()
+        self.accountability = try c.decodeIfPresent(AccountabilitySettings.self, forKey: .accountability) ?? AccountabilitySettings()
     }
 
     /// Clean unconfigured baseline with all shields off.

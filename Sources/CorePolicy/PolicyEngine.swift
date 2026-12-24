@@ -848,6 +848,21 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         for rule in configuration.shields.settingsRuleCustomDelays.keys where target.shields.settingsRuleCustomDelays[rule] == nil {
             allActions.append(.setSettingsRuleCustomDelay(rule: rule, delaySeconds: nil))
         }
+        allActions.append(contentsOf: [
+            .setCustodianPublicKey(
+                publicKeyBase64: target.accountability.custodianPublicKeyBase64,
+                label: target.accountability.custodianLabel
+            ),
+            .setWitnessWebhook(
+                url: target.accountability.witnessWebhookURL,
+                notifyOnTamper: target.accountability.witnessNotifyOnTamper,
+                notifyOnCooldown: target.accountability.witnessNotifyOnCooldown,
+                notifyOnOverride: target.accountability.witnessNotifyOnOverride,
+                notifyOnUninstall: target.accountability.witnessNotifyOnUninstall
+            ),
+            .setCommitmentNote(target.accountability.commitmentNote),
+            .setCooldownReflectionSeconds(target.accountability.cooldownReflectionSeconds),
+        ])
 
         var applied = 0
         var queued = 0
@@ -956,6 +971,83 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             kind: kind,
             tier: change.tier,
             summary: "Overridden with passcode: \(change.mutation.summary)",
+            at: now
+        )
+    }
+
+    /// Immediately approves a non-expired pending change using a one-time P-256 custodian unlock token.
+    @discardableResult
+    public mutating func overridePendingChangeWithCustodianToken(
+        id: UUID,
+        token: String,
+        at now: Date = Date()
+    ) throws -> AuditEntry {
+        guard let index = pendingChanges.firstIndex(where: { $0.id == id }) else {
+            throw PolicyError.pendingChangeNotFound(id)
+        }
+        let change = pendingChanges[index]
+
+        if change.status(at: now) == .expired {
+            pendingChanges.remove(at: index)
+            recordAudit(
+                kind: .expiredPending,
+                tier: change.tier,
+                summary: "Expired before custodian unlock: \(change.mutation.summary)",
+                at: now
+            )
+            throw PolicyError.confirmationWindowExpired
+        }
+
+        guard let pubKey = configuration.accountability.custodianPublicKeyBase64,
+              CustodianCrypto.validatePublicKeyBase64(pubKey) != nil
+        else {
+            throw PolicyError.noCustodianConfigured
+        }
+
+        let effectiveNow = effectiveVerificationNow(from: now)
+        guard CustodianCrypto.verifyUnlockToken(
+            token,
+            forChangeID: id,
+            publicKeyBase64: pubKey,
+            at: effectiveNow
+        ) else {
+            recordAudit(
+                kind: .overrideFailedInvalidPasscode,
+                tier: change.tier,
+                summary: "Rejected invalid custodian unlock token for: \(change.mutation.summary)",
+                at: now
+            )
+            throw PolicyError.invalidCustodianToken
+        }
+
+        pendingChanges.remove(at: index)
+        applyQueuedMutation(change.mutation, at: now)
+        let kind: AuditEventKind = change.mutation == .authorizeUninstall ? .uninstallAuthorized : .overriddenWithPasscode
+        return recordAudit(
+            kind: kind,
+            tier: change.tier,
+            summary: "Custodian token unlocked: \(change.mutation.summary)",
+            at: now
+        )
+    }
+
+    /// Records a local-only reflection note entered before loosening a rule (never transmitted off-device).
+    @discardableResult
+    public mutating func recordLocalReflectionNote(
+        changeSummary: String,
+        note: String,
+        at now: Date = Date()
+    ) -> AuditEntry? {
+        let trimmed = note
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let safeNote = String(trimmed.prefix(200))
+        let safeSummary = String(changeSummary.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))
+        return recordAudit(
+            kind: .appliedImmediately,
+            tier: nil,
+            summary: "Reflection before '\(safeSummary)': \(safeNote)",
             at: now
         )
     }
@@ -3116,6 +3208,109 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 return .noOp
             }
             return .loosening(tier: .critical, mutation: .authorizeUninstall)
+
+        case let .setCustodianPublicKey(rawKey, rawLabel):
+            let normalizedKey = AccountabilitySettings.normalizeOptional(rawKey, maxLength: 256)
+            let normalizedLabel = AccountabilitySettings.normalizeOptional(rawLabel, maxLength: AccountabilitySettings.maxLabelLength)
+            if let normalizedKey, CustodianCrypto.validatePublicKeyBase64(normalizedKey) == nil {
+                throw PolicyError.invalidCustodianPublicKey
+            }
+            let currentKey = configuration.accountability.custodianPublicKeyBase64
+            let currentLabel = configuration.accountability.custodianLabel
+            if normalizedKey == currentKey && normalizedLabel == currentLabel {
+                return .noOp
+            }
+            if currentKey == nil, normalizedKey != nil {
+                return .immediate(summary: "Configured offline custodian key") { engine in
+                    engine.configuration.accountability.custodianPublicKeyBase64 = normalizedKey
+                    engine.configuration.accountability.custodianLabel = normalizedLabel
+                }
+            }
+            return .loosening(
+                tier: .critical,
+                mutation: .setCustodianPublicKey(publicKeyBase64: normalizedKey, label: normalizedLabel)
+            )
+
+        case let .setWitnessWebhook(rawURL, tamper, cooldownFlag, overrideFlag, uninstallFlag):
+            let normalizedURL: String?
+            if let rawURL, !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard let valid = WitnessWebhookValidator.validateHTTPSURL(rawURL) else {
+                    throw PolicyError.invalidWitnessWebhookURL
+                }
+                normalizedURL = valid
+            } else {
+                normalizedURL = nil
+            }
+            let cur = configuration.accountability
+            if cur.witnessWebhookURL == normalizedURL
+                && cur.witnessNotifyOnTamper == tamper
+                && cur.witnessNotifyOnCooldown == cooldownFlag
+                && cur.witnessNotifyOnOverride == overrideFlag
+                && cur.witnessNotifyOnUninstall == uninstallFlag
+            {
+                return .noOp
+            }
+            let isLoosening: Bool = {
+                guard let existingURL = cur.witnessWebhookURL else { return false }
+                if normalizedURL == nil || normalizedURL != existingURL {
+                    return true
+                }
+                if (cur.witnessNotifyOnTamper && !tamper)
+                    || (cur.witnessNotifyOnCooldown && !cooldownFlag)
+                    || (cur.witnessNotifyOnOverride && !overrideFlag)
+                    || (cur.witnessNotifyOnUninstall && !uninstallFlag)
+                {
+                    return true
+                }
+                return false
+            }()
+            if isLoosening {
+                return .loosening(
+                    tier: .critical,
+                    mutation: .setWitnessWebhook(
+                        url: normalizedURL,
+                        notifyOnTamper: tamper,
+                        notifyOnCooldown: cooldownFlag,
+                        notifyOnOverride: overrideFlag,
+                        notifyOnUninstall: uninstallFlag
+                    )
+                )
+            }
+            return .immediate(summary: normalizedURL == nil ? "Updated Witness settings" : "Configured Witness webhook") { engine in
+                engine.configuration.accountability.witnessWebhookURL = normalizedURL
+                engine.configuration.accountability.witnessNotifyOnTamper = tamper
+                engine.configuration.accountability.witnessNotifyOnCooldown = cooldownFlag
+                engine.configuration.accountability.witnessNotifyOnOverride = overrideFlag
+                engine.configuration.accountability.witnessNotifyOnUninstall = uninstallFlag
+            }
+
+        case let .setCommitmentNote(rawNote):
+            let normalized = AccountabilitySettings.normalizeCommitmentNote(rawNote)
+            if normalized == configuration.accountability.commitmentNote {
+                return .noOp
+            }
+            if normalized.isEmpty,
+               !configuration.accountability.commitmentNote.isEmpty,
+               configuration.hasActiveRestrictions
+            {
+                return .loosening(tier: .standard, mutation: .setCommitmentNote(""))
+            }
+            return .immediate(summary: normalized.isEmpty ? "Cleared commitment note" : "Saved commitment note") { engine in
+                engine.configuration.accountability.commitmentNote = normalized
+            }
+
+        case let .setCooldownReflectionSeconds(rawSeconds):
+            let normalized = AccountabilitySettings.normalizeReflectionSeconds(rawSeconds)
+            let current = configuration.accountability.cooldownReflectionSeconds
+            if normalized == current {
+                return .noOp
+            }
+            if normalized < current && configuration.hasActiveRestrictions {
+                return .loosening(tier: .standard, mutation: .setCooldownReflectionSeconds(normalized))
+            }
+            return .immediate(summary: normalized == 0 ? "Disabled reflection pause" : "Set reflection pause to \(normalized)s") { engine in
+                engine.configuration.accountability.cooldownReflectionSeconds = normalized
+            }
         }
     }
 
@@ -3489,6 +3684,19 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             profileRemovalAuthorizedUntil = now.addingTimeInterval(15 * 60)
         case .authorizeUninstall:
             uninstallAuthorizedAt = now
+        case let .setCustodianPublicKey(pubKey, label):
+            configuration.accountability.custodianPublicKeyBase64 = pubKey
+            configuration.accountability.custodianLabel = label
+        case let .setWitnessWebhook(url, tamper, cooldownFlag, overrideFlag, uninstallFlag):
+            configuration.accountability.witnessWebhookURL = url
+            configuration.accountability.witnessNotifyOnTamper = tamper
+            configuration.accountability.witnessNotifyOnCooldown = cooldownFlag
+            configuration.accountability.witnessNotifyOnOverride = overrideFlag
+            configuration.accountability.witnessNotifyOnUninstall = uninstallFlag
+        case let .setCommitmentNote(note):
+            configuration.accountability.commitmentNote = note
+        case let .setCooldownReflectionSeconds(seconds):
+            configuration.accountability.cooldownReflectionSeconds = AccountabilitySettings.normalizeReflectionSeconds(seconds)
         }
     }
 

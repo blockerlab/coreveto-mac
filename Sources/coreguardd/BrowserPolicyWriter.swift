@@ -475,7 +475,10 @@ public struct BrowserPolicyWriter: Sendable {
     }
 
     private static func shouldProvisionBuiltInCoreVetoPolicy(for config: PolicyConfiguration) -> Bool {
-        if !config.browserHardening.distractionRemovalPresets.isEmpty || !config.browserHardening.mediaRules.isEmpty {
+        if !config.browserHardening.distractionRemovalPresets.isEmpty
+            || !config.browserHardening.mediaRules.isEmpty
+            || !config.accountability.commitmentNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
             return true
         }
         let triggers: Set<String> = [
@@ -520,6 +523,7 @@ public struct BrowserPolicyWriter: Sendable {
             "ignoredKeywords": Array(config.webFilter.ignoredKeywords.sorted().prefix(250)),
             "allowedDomains": Array(config.dns.allowedDomains.sorted().prefix(250)),
             "requireIncognitoNotice": !config.browserHardening.disableIncognito,
+            "commitmentNote": config.accountability.commitmentNote,
         ]
     }
 

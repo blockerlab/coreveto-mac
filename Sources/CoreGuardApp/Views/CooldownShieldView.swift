@@ -1,5 +1,7 @@
+import AppKit
 import CorePolicy
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct CooldownShieldView: View {
     @Bindable var viewModel: CoreGuardViewModel
@@ -17,6 +19,18 @@ struct CooldownShieldView: View {
     @State private var showAdminDemotionConfirmation: Bool = false
     @State private var showBackupsSection: Bool = false
     @State private var encryptedBackupPassphrase: String = ""
+    @State private var showAccountabilitySection: Bool = false
+    @State private var custodianLabelDraft: String = ""
+    @State private var custodianPubKeyDraft: String = ""
+    @State private var showExistingCustodianKeyField: Bool = false
+    @State private var witnessURLDraft: String = ""
+    @State private var witnessTamperDraft: Bool = true
+    @State private var witnessCooldownDraft: Bool = true
+    @State private var witnessOverrideDraft: Bool = true
+    @State private var witnessUninstallDraft: Bool = true
+    @State private var commitmentNoteDraft: String = ""
+    @State private var reflectionSecondsDraft: Int = 0
+    @State private var isTestingWitness: Bool = false
 
     private static let adminDelayPresets: [(label: String, seconds: TimeInterval?)] = [
         ("Critical Default", nil),
@@ -51,6 +65,7 @@ struct CooldownShieldView: View {
                     pendingSection
                     cooldownDurationCard(proxy: proxy)
                     commitmentAndPasscodeCard
+                    accountabilityAndFrictionCard
                     tamperProtectionTierCard(proxy: proxy)
                     advancedTamperCard
                     backupsCard
@@ -61,12 +76,16 @@ struct CooldownShieldView: View {
         }
         .onAppear {
             syncDelayDrafts()
+            syncAccountabilityDrafts()
             if !viewModel.hasPasscodeConfigured {
                 showPasscodeEditor = true
             }
         }
         .onChange(of: viewModel.cooldown) { _, _ in
             syncDelayDrafts()
+        }
+        .onChange(of: viewModel.configuration.accountability) { _, _ in
+            syncAccountabilityDrafts()
         }
         .onChange(of: viewModel.hasPasscodeConfigured) { _, configured in
             showPasscodeEditor = !configured
@@ -378,6 +397,241 @@ struct CooldownShieldView: View {
                 }
             }
             .padding(.vertical, 4)
+        }
+    }
+
+    // MARK: - Block 2b: Accountability & Relapse Friction (Collapsed Disclosure)
+
+    private var accountabilityAndFrictionCard: some View {
+        let acc = viewModel.configuration.accountability
+        return GroupBox {
+            ClickableDisclosureGroup(isExpanded: $showAccountabilitySection) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Divider()
+
+                    // 1. Offline Custodian Challenge-Response
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Offline Custodian Challenge-Response")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Zero-server P-256 ECDSA unlock. Save the generated offline HTML signer for a trusted partner; CoreVeto only keeps the public key.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        if acc.hasCustodianConfigured, let fp = acc.custodianFingerprint {
+                            HStack(spacing: 8) {
+                                Image(systemName: "person.badge.key.fill")
+                                    .foregroundStyle(.green)
+                                Text("\(acc.custodianLabel ?? "Trusted Custodian") · CV1:\(fp)")
+                                    .font(.caption.weight(.semibold).monospaced())
+                                Spacer()
+                                Button("Remove Custodian", role: .destructive) {
+                                    Task { await viewModel.submit(.setCustodianPublicKey(publicKeyBase64: nil, label: nil)) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        } else {
+                            HStack(spacing: 8) {
+                                TextField("Custodian name (optional)", text: $custodianLabelDraft)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(maxWidth: 220)
+                                Button("Generate Keypair & Save Signer HTML…") {
+                                    generateAndSaveCustodianSigner()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                Button(showExistingCustodianKeyField ? "Hide Key Input" : "Enter Existing Public Key") {
+                                    showExistingCustodianKeyField.toggle()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            if showExistingCustodianKeyField {
+                                HStack(spacing: 8) {
+                                    TextField("P-256 X9.63 public key (base64)", text: $custodianPubKeyDraft)
+                                        .textFieldStyle(.roundedBorder)
+                                    Button("Save Key") {
+                                        let key = custodianPubKeyDraft
+                                        let label = custodianLabelDraft.isEmpty ? nil : custodianLabelDraft
+                                        custodianPubKeyDraft = ""
+                                        Task { await viewModel.submit(.setCustodianPublicKey(publicKeyBase64: key, label: label)) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(custodianPubKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                }
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    // 2. Opt-In Witness Webhook
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Opt-In Witness Webhook")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Pings your own HTTPS webhook only on tamper, cooldown, override, or uninstall events. Zero URLs or browsing history are ever sent.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        TextField("ntfy.sh/your-private-topic (HTTPS URL)", text: $witnessURLDraft)
+                            .textFieldStyle(.roundedBorder)
+
+                        HStack(spacing: 16) {
+                            Toggle("Tamper", isOn: $witnessTamperDraft).toggleStyle(.checkbox)
+                            Toggle("Cooldowns", isOn: $witnessCooldownDraft).toggleStyle(.checkbox)
+                            Toggle("Overrides", isOn: $witnessOverrideDraft).toggleStyle(.checkbox)
+                            Toggle("Uninstall", isOn: $witnessUninstallDraft).toggleStyle(.checkbox)
+                        }
+                        .font(.caption)
+
+                        HStack(spacing: 8) {
+                            Button("Save Webhook") {
+                                let cleaned = witnessURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                Task {
+                                    await viewModel.submit(.setWitnessWebhook(
+                                        url: cleaned.isEmpty ? nil : cleaned,
+                                        notifyOnTamper: witnessTamperDraft,
+                                        notifyOnCooldown: witnessCooldownDraft,
+                                        notifyOnOverride: witnessOverrideDraft,
+                                        notifyOnUninstall: witnessUninstallDraft
+                                    ))
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+
+                            Button(isTestingWitness ? "Sending…" : "Send Test Ping") {
+                                isTestingWitness = true
+                                Task {
+                                    await viewModel.sendWitnessTestPing()
+                                    isTestingWitness = false
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isTestingWitness || !acc.hasWitnessWebhookConfigured)
+
+                            if acc.hasWitnessWebhookConfigured {
+                                Button("Remove Webhook", role: .destructive) {
+                                    Task {
+                                        await viewModel.submit(.setWitnessWebhook(
+                                            url: nil,
+                                            notifyOnTamper: true,
+                                            notifyOnCooldown: true,
+                                            notifyOnOverride: true,
+                                            notifyOnUninstall: true
+                                        ))
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    // 3. Relapse-Moment Friction
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Relapse-Moment Friction")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Shows your sober-self reminder on CoreVeto block pages and adds an optional calm reflection pause before confirming cooldown unlocks.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 8) {
+                            TextField("Why I locked this (shown on block screen)", text: $commitmentNoteDraft)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Save Note") {
+                                Task { await viewModel.submit(.setCommitmentNote(commitmentNoteDraft)) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        HStack(spacing: 12) {
+                            Text("Reflection Pause Before Unlock")
+                                .font(.caption.weight(.medium))
+                            Picker("Reflection Pause", selection: $reflectionSecondsDraft) {
+                                Text("Off").tag(0)
+                                Text("30s").tag(30)
+                                Text("60s").tag(60)
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .frame(maxWidth: 180)
+                            .onChange(of: reflectionSecondsDraft) { _, newValue in
+                                guard newValue != viewModel.configuration.accountability.cooldownReflectionSeconds else { return }
+                                Task { await viewModel.submit(.setCooldownReflectionSeconds(newValue)) }
+                            }
+                            Spacer()
+                        }
+                    }
+                }
+                .padding(.top, 6)
+            } label: {
+                HStack(spacing: 8) {
+                    Label("Accountability & Relapse Friction", systemImage: "person.2.badge.key.fill")
+                        .font(.headline)
+                    if acc.hasAnyAccountabilityFeatureActive {
+                        Text("Active")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.green)
+                    }
+                    Spacer()
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func syncAccountabilityDrafts() {
+        let acc = viewModel.configuration.accountability
+        custodianLabelDraft = acc.custodianLabel ?? ""
+        witnessURLDraft = acc.witnessWebhookURL ?? ""
+        witnessTamperDraft = acc.witnessNotifyOnTamper
+        witnessCooldownDraft = acc.witnessNotifyOnCooldown
+        witnessOverrideDraft = acc.witnessNotifyOnOverride
+        witnessUninstallDraft = acc.witnessNotifyOnUninstall
+        commitmentNoteDraft = acc.commitmentNote
+        reflectionSecondsDraft = acc.cooldownReflectionSeconds
+    }
+
+    private func generateAndSaveCustodianSigner() {
+        let pair = CustodianCrypto.generateKeypair()
+        let label = custodianLabelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let html = CustodianCrypto.generateOfflineCustodianHTML(
+            privateKeyJWKJSON: pair.privateKeyJWKJSON,
+            fingerprint: pair.fingerprint,
+            label: label.isEmpty ? nil : label
+        )
+
+        let panel = NSSavePanel()
+        panel.title = "Save Offline Custodian Signer"
+        panel.message = "Send this file to your trusted custodian or store it offline. CoreVeto keeps only the public key."
+        panel.nameFieldStringValue = "CoreVeto-Custodian.html"
+        panel.allowedContentTypes = [.html]
+        panel.canCreateDirectories = true
+
+        guard panel.runModal() == .OK, let destinationURL = panel.url else {
+            return
+        }
+
+        do {
+            try html.write(to: destinationURL, atomically: true, encoding: .utf8)
+            Task {
+                await viewModel.submit(
+                    .setCustodianPublicKey(
+                        publicKeyBase64: pair.publicKeyBase64,
+                        label: label.isEmpty ? nil : label
+                    )
+                )
+            }
+        } catch {
+            viewModel.errorBannerMessage = "Could not save signer file: \(error.localizedDescription)"
         }
     }
 

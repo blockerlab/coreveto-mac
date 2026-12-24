@@ -825,6 +825,17 @@ struct ViewModelAndIPCTests {
             .setBlockVMsAndRemoteDesktop(false),
             .setBlockSSHTunnels(true),
             .setBlockSSHTunnels(false),
+            .setCustodianPublicKey(publicKeyBase64: "sampleKey==", label: "Partner"),
+            .setCustodianPublicKey(publicKeyBase64: nil, label: nil),
+            .setWitnessWebhook(
+                url: "https://ntfy.example/topic",
+                notifyOnTamper: true,
+                notifyOnCooldown: false,
+                notifyOnOverride: true,
+                notifyOnUninstall: true
+            ),
+            .setCommitmentNote("Stay focused."),
+            .setCooldownReflectionSeconds(60),
             .requestProtectedAppUpdateWindow(id: "com.example.App", durationMinutes: 15),
             .endProtectedAppUpdateWindow(id: "com.example.App"),
         ]
@@ -837,6 +848,17 @@ struct ViewModelAndIPCTests {
             let decodedDTO = try decoder.decode(PolicyActionDTO.self, from: data)
             let rehydrated = decodedDTO.policyAction
             #expect(PolicyActionDTO(rehydrated) == dto)
+        }
+
+        let requests: [DaemonRequest] = [
+            .overridePendingChangeWithCustodianToken(id: UUID(), token: "CVTOK1.1234.abcd"),
+            .recordLocalReflectionNote(changeSummary: "Test change", note: "Pause and think"),
+            .sendWitnessTestPing,
+        ]
+        for req in requests {
+            let data = try encoder.encode(req)
+            let decoded = try decoder.decode(DaemonRequest.self, from: data)
+            #expect(decoded == req)
         }
     }
 

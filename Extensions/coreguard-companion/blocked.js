@@ -51,4 +51,20 @@
   } else {
     detailEl.style.display = "none";
   }
+
+  const noteEl = document.getElementById("commitment-note");
+  if (noteEl && typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
+    try {
+      chrome.runtime.sendMessage({ type: "cg_get_policy" }, (res) => {
+        if (chrome.runtime.lastError || !res || !res.policy) return;
+        const note = typeof res.policy.commitmentNote === "string" ? res.policy.commitmentNote.trim() : "";
+        if (note) {
+          noteEl.textContent = note;
+          noteEl.hidden = false;
+        }
+      });
+    } catch (_err) {
+      // Ignore if background worker is unavailable.
+    }
+  }
 })();

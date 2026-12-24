@@ -20,6 +20,7 @@ const DEFAULT_POLICY = {
   ignoredKeywords: [],
   allowedDomains: [],
   requireIncognitoNotice: true,
+  commitmentNote: "",
 };
 
 const DISTRACTION_URL_PATTERNS = {
@@ -83,6 +84,8 @@ async function loadManagedPolicy() {
             ? items.allowedDomains
             : [],
           requireIncognitoNotice: Boolean(items.requireIncognitoNotice),
+          commitmentNote:
+            typeof items.commitmentNote === "string" ? items.commitmentNote : "",
         });
       });
     } catch (_err) {

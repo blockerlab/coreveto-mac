@@ -60,6 +60,10 @@
     "requireIncognitoNotice": {
       "type": "boolean",
       "title": "Show Incognito Permission Notice"
+    },
+    "commitmentNote": {
+      "type": "string",
+      "title": "Personal reminder note shown on block screen"
     }
   }
 }

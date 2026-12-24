@@ -877,6 +877,14 @@ public final class CoreGuardViewModel {
         }
     }
 
+    public var hasCustodianConfigured: Bool {
+        configuration.accountability.hasCustodianConfigured
+    }
+
+    public var custodianFingerprint: String? {
+        configuration.accountability.custodianFingerprint
+    }
+
     public func overridePendingChange(_ id: UUID, passcode: String) async {
         errorBannerMessage = nil
         now = Date()
@@ -907,6 +915,72 @@ public final class CoreGuardViewModel {
             } else if uninstallAuthorizedAt != nil, isConnectedToDaemon {
                 await completeAuthorizedUninstall()
             }
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func overridePendingChangeWithCustodianToken(_ id: UUID, token: String) async {
+        errorBannerMessage = nil
+        now = Date()
+
+        if case .localSandbox = connectionMode {
+            do {
+                let wasProfileUnlock = sandboxEngine.pendingChanges.first(where: { $0.id == id })?.mutation == .authorizeProfileRemoval
+                let entry = try sandboxEngine.overridePendingChangeWithCustodianToken(id: id, token: token, at: now)
+                syncFromSandbox()
+                statusBannerMessage = entry.summary
+                autoSyncICloudBackupIfEnabled()
+                if wasProfileUnlock {
+                    await revealProfileRemovalPasscodes()
+                }
+            } catch {
+                syncFromSandbox()
+                errorBannerMessage = error.localizedDescription
+            }
+            return
+        }
+
+        do {
+            let wasProfileUnlock = pendingChanges.first(where: { $0.id == id })?.mutation == .authorizeProfileRemoval
+            let response = try await client.send(.overridePendingChangeWithCustodianToken(id: id, token: token))
+            applyResponse(response)
+            if wasProfileUnlock {
+                await revealProfileRemovalPasscodes()
+            } else if uninstallAuthorizedAt != nil, isConnectedToDaemon {
+                await completeAuthorizedUninstall()
+            }
+        } catch {
+            errorBannerMessage = error.localizedDescription
+        }
+    }
+
+    public func recordLocalReflectionNote(changeSummary: String, note: String) async {
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        now = Date()
+
+        if case .localSandbox = connectionMode {
+            _ = sandboxEngine.recordLocalReflectionNote(changeSummary: changeSummary, note: trimmed, at: now)
+            syncFromSandbox()
+            return
+        }
+
+        if let response = try? await client.send(.recordLocalReflectionNote(changeSummary: changeSummary, note: trimmed)) {
+            applyResponse(response)
+        }
+    }
+
+    public func sendWitnessTestPing() async {
+        errorBannerMessage = nil
+        statusBannerMessage = nil
+        if case .localSandbox = connectionMode {
+            statusBannerMessage = "Sandbox mode does not send external webhooks. Connect the background service to test Witness delivery."
+            return
+        }
+        do {
+            let response = try await client.send(.sendWitnessTestPing)
+            applyResponse(response)
         } catch {
             errorBannerMessage = error.localizedDescription
         }
@@ -2322,6 +2396,12 @@ public final class CoreGuardViewModel {
             )
             appUpdateMessage = message
             statusBannerMessage = message
+        case let .witnessTestResult(success, message):
+            if success {
+                statusBannerMessage = message
+            } else {
+                errorBannerMessage = message
+            }
         case let .noOp(snapshot):
             applySnapshot(snapshot)
             statusBannerMessage = "No policy changes required."

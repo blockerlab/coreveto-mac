@@ -283,6 +283,42 @@ public actor DaemonStateActor {
                 loadedEngine.lastBootedDaemonVersion = Self.version
                 self.needsPostUpgradeForceReapply = true
             }
+            if loadedEngine.configuration.hasActiveRestrictions,
+               loadedEngine.configuration.shields.lockEnforcementFilesImmutable || loadedEngine.configuration.shields.daemonProtectionEnabled
+            {
+                let tripwireURLs: [URL] = [
+                    localStateFileURL,
+                    URL(fileURLWithPath: CoreGuardPaths.launchDaemonPlistPath),
+                    URL(fileURLWithPath: "/etc/sudoers.d/coreguard"),
+                ]
+                let stripped = Self.detectOfflineImmutableTamper(in: tripwireURLs, fileFlags: resolvedFileFlags)
+                if !stripped.isEmpty {
+                    let names = stripped.joined(separator: ", ")
+                    let reason = "Offline tamper tripwire: immutable lock stripped while CoreVeto was offline (possible Safe Mode or Recovery edit): \(names)"
+                    loadedEngine.recordEnforcementEvent(summary: reason, at: startupNow)
+                    loadedEngine.recordBlockedEvent(
+                        BlockedEventRecord(
+                            timestamp: startupNow,
+                            kind: .tamperAttempt,
+                            target: "Offline Integrity Tripwire",
+                            reason: reason
+                        )
+                    )
+                    let acc = loadedEngine.configuration.accountability
+                    if WitnessNotifier.shouldSend(.tamperDetected, settings: acc),
+                       let url = acc.witnessWebhookURL
+                    {
+                        Task.detached(priority: .utility) {
+                            _ = await WitnessNotifier.send(
+                                urlString: url,
+                                kind: .tamperDetected,
+                                summary: "Offline immutable flag stripped (\(names))",
+                                at: startupNow
+                            )
+                        }
+                    }
+                }
+            }
             let lockImmutable = loadedEngine.configuration.shields.daemonProtectionEnabled
             try? Self.persist(
                 engine: loadedEngine,
@@ -425,6 +461,7 @@ public actor DaemonStateActor {
                 )
             )
             try? persistCurrentState()
+            dispatchWitnessEvent(.tamperDetected, summary: "Firewall anchor drift repaired automatically", at: now)
         }
 
         checkLaunchAgentWatchdogIfNeeded(at: now)
@@ -488,6 +525,33 @@ public actor DaemonStateActor {
         )
     }
 
+    /// Detects existing protected files whose `SF_IMMUTABLE` (`schg`) flag was cleared while CoreVeto was offline.
+    public static func detectOfflineImmutableTamper(
+        in urls: [URL],
+        fileFlags: FileFlagControlling
+    ) -> [String] {
+        var stripped: [String] = []
+        for url in urls {
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            if !fileFlags.isSystemImmutable(at: url) {
+                stripped.append(url.lastPathComponent)
+            }
+        }
+        return stripped
+    }
+
+    private func dispatchWitnessEvent(_ kind: WitnessEventKind, summary: String, at now: Date = Date()) {
+        let settings = engine.configuration.accountability
+        guard WitnessNotifier.shouldSend(kind, settings: settings),
+              let url = settings.witnessWebhookURL
+        else {
+            return
+        }
+        Task.detached(priority: .utility) {
+            _ = await WitnessNotifier.send(urlString: url, kind: kind, summary: summary, at: now)
+        }
+    }
+
     private func handleExternalFileTamper(path: String) async {
         guard !engine.isUninstallAuthorized, engine.configuration.hasActiveRestrictions else {
             return
@@ -507,6 +571,7 @@ public actor DaemonStateActor {
             )
         )
         try? persistCurrentState()
+        dispatchWitnessEvent(.tamperDetected, summary: "Protected file modified externally (\(fileName))", at: now)
         await reconcileNow(forceProtectorReapply: true)
     }
 
@@ -994,6 +1059,11 @@ public actor DaemonStateActor {
                 case let .appliedImmediately(entry):
                     return .actionApplied(message: entry.summary, snapshot: makeSnapshot(at: now))
                 case let .queuedPending(change):
+                    if change.mutation == .authorizeUninstall {
+                        dispatchWitnessEvent(.uninstallRequested, summary: change.mutation.summary, at: now)
+                    } else {
+                        dispatchWitnessEvent(.cooldownRequested, summary: change.mutation.summary, at: now)
+                    }
                     return .actionQueued(change, snapshot: makeSnapshot(at: now))
                 case .noOp:
                     return .noOp(snapshot: makeSnapshot(at: now))
@@ -1019,6 +1089,7 @@ public actor DaemonStateActor {
             do {
                 let entry = try engine.overridePendingChange(id: id, passcode: passcode, at: now)
                 try persistCurrentState()
+                dispatchWitnessEvent(.overrideUsed, summary: entry.summary, at: now)
                 await syncResourceProtectorImmediately(forceReapply: false, at: now)
                 scheduleAsyncReconcile()
                 return .actionApplied(message: entry.summary, snapshot: makeSnapshot(at: now))
@@ -1026,6 +1097,38 @@ public actor DaemonStateActor {
                 try? persistCurrentState()
                 return .error(message: error.localizedDescription)
             }
+
+        case let .overridePendingChangeWithCustodianToken(id, token):
+            do {
+                let entry = try engine.overridePendingChangeWithCustodianToken(id: id, token: token, at: now)
+                try persistCurrentState()
+                dispatchWitnessEvent(.overrideUsed, summary: entry.summary, at: now)
+                await syncResourceProtectorImmediately(forceReapply: false, at: now)
+                scheduleAsyncReconcile()
+                return .actionApplied(message: entry.summary, snapshot: makeSnapshot(at: now))
+            } catch {
+                try? persistCurrentState()
+                return .error(message: error.localizedDescription)
+            }
+
+        case let .recordLocalReflectionNote(changeSummary, note):
+            _ = engine.recordLocalReflectionNote(changeSummary: changeSummary, note: note, at: now)
+            try? persistCurrentState()
+            return .snapshot(makeSnapshot(at: now))
+
+        case .sendWitnessTestPing:
+            guard let url = engine.configuration.accountability.witnessWebhookURL,
+                  WitnessWebhookValidator.validateHTTPSURL(url) != nil
+            else {
+                return .witnessTestResult(success: false, message: "Save a valid HTTPS Witness webhook URL first.")
+            }
+            let result = await WitnessNotifier.send(
+                urlString: url,
+                kind: .testPing,
+                summary: "Test alert from CoreVeto (zero browsing history included).",
+                at: now
+            )
+            return .witnessTestResult(success: result.success, message: result.message)
 
         case let .cancelPendingChange(id):
             do {
@@ -1399,6 +1502,7 @@ public actor DaemonStateActor {
                 try? lockbox.clearAll()
             }
             let snapshot = makeSnapshot(at: now, installedProfiles: installedIDs)
+            dispatchWitnessEvent(.uninstallRequested, summary: "CoreVeto uninstall execution started", at: now)
             Task {
                 // Allow socket server to flush the final response frame before removing socket & booting out.
                 try? await Task.sleep(for: .milliseconds(150))

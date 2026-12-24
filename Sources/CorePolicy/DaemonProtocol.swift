@@ -185,6 +185,9 @@ public enum DaemonRequest: Codable, Equatable, Sendable {
     case submitAction(PolicyActionDTO)
     case confirmPendingChange(id: UUID)
     case overridePendingChange(id: UUID, passcode: String)
+    case overridePendingChangeWithCustodianToken(id: UUID, token: String)
+    case recordLocalReflectionNote(changeSummary: String, note: String)
+    case sendWitnessTestPing
     case cancelPendingChange(id: UUID)
     case reportKeywordViolation(
         pid: Int32,
@@ -418,6 +421,16 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case endTemporaryAdminWindow
     case requestProfileRemovalPasscode
     case requestUninstall
+    case setCustodianPublicKey(publicKeyBase64: String?, label: String?)
+    case setWitnessWebhook(
+        url: String?,
+        notifyOnTamper: Bool,
+        notifyOnCooldown: Bool,
+        notifyOnOverride: Bool,
+        notifyOnUninstall: Bool
+    )
+    case setCommitmentNote(String)
+    case setCooldownReflectionSeconds(Int)
 
     public init(_ action: PolicyAction) {
         switch action {
@@ -583,6 +596,20 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
             self = .endTemporaryAdminWindow
         case .requestProfileRemovalPasscode: self = .requestProfileRemovalPasscode
         case .requestUninstall: self = .requestUninstall
+        case let .setCustodianPublicKey(pubKey, label):
+            self = .setCustodianPublicKey(publicKeyBase64: pubKey, label: label)
+        case let .setWitnessWebhook(url, tamper, cooldown, override, uninstall):
+            self = .setWitnessWebhook(
+                url: url,
+                notifyOnTamper: tamper,
+                notifyOnCooldown: cooldown,
+                notifyOnOverride: override,
+                notifyOnUninstall: uninstall
+            )
+        case let .setCommitmentNote(note):
+            self = .setCommitmentNote(note)
+        case let .setCooldownReflectionSeconds(seconds):
+            self = .setCooldownReflectionSeconds(seconds)
         }
     }
 
@@ -750,6 +777,20 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
             return .endTemporaryAdminWindow
         case .requestProfileRemovalPasscode: return .requestProfileRemovalPasscode
         case .requestUninstall: return .requestUninstall
+        case let .setCustodianPublicKey(pubKey, label):
+            return .setCustodianPublicKey(publicKeyBase64: pubKey, label: label)
+        case let .setWitnessWebhook(url, tamper, cooldown, override, uninstall):
+            return .setWitnessWebhook(
+                url: url,
+                notifyOnTamper: tamper,
+                notifyOnCooldown: cooldown,
+                notifyOnOverride: override,
+                notifyOnUninstall: uninstall
+            )
+        case let .setCommitmentNote(note):
+            return .setCommitmentNote(note)
+        case let .setCooldownReflectionSeconds(seconds):
+            return .setCooldownReflectionSeconds(seconds)
         }
     }
 }
@@ -766,6 +807,7 @@ public enum DaemonResponse: Codable, Equatable, Sendable {
     case remoteBlocklistBundle(RemoteBlocklistBundle, snapshot: DaemonSnapshot)
     case appUpdateStatus(AppUpdateStatus)
     case appUpdateInstalled(newVersion: String, message: String)
+    case witnessTestResult(success: Bool, message: String)
     case noOp(snapshot: DaemonSnapshot)
     case error(message: String)
 }

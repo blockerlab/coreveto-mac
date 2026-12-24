@@ -44,6 +44,17 @@
         color: #374151;
         word-break: break-all;
       }
+      .commitment-note {
+        margin: 14px 0 0;
+        padding: 10px 12px;
+        border-left: 3px solid #2563eb;
+        background: #eff6ff;
+        border-radius: 0 6px 6px 0;
+        font-size: 13px;
+        line-height: 1.5;
+        color: #1e3a8a;
+        white-space: pre-wrap;
+      }
       body.simple {
         background: #ffffff;
         align-items: flex-start;
@@ -67,6 +78,7 @@
     <main class="card" id="card">
       <h1 id="title">Blocked by CoreVeto</h1>
       <p id="message">This page matches an active CoreVeto rule.</p>
+      <blockquote class="commitment-note" id="commitment-note" hidden></blockquote>
       <div class="detail" id="detail"></div>
     </main>
     <script src="blocked.js"></script>

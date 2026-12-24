@@ -149,6 +149,58 @@ public struct MobileConfigGenerator: Sendable {
         )
     }
 
+    /// Builds a separate MDM-only `com.apple.applicationaccess` `.mobileconfig` profile disabling
+    /// macOS "Erase All Content and Settings" on supervised Apple Silicon Macs.
+    /// Kept separate from unsupervised DNS and Browser profiles.
+    public static func generateMDMRestrictionsProfileData(
+        profileUUID: UUID = UUID(),
+        restrictionsUUID: UUID = UUID(),
+        removalPasswordUUID: UUID = UUID(),
+        blockEraseAllContentAndSettings: Bool = true,
+        disallowRemoval: Bool = true,
+        removalPasscode: String? = nil
+    ) throws -> Data {
+        let rootIdentifier = "com.blockerlab.coreguard.mdm.restrictions"
+        let restrictionsPayload: [String: Any] = [
+            "PayloadType": "com.apple.applicationaccess",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": "\(rootIdentifier).applicationaccess",
+            "PayloadUUID": restrictionsUUID.uuidString,
+            "PayloadDisplayName": "CoreVeto Supervised Erase Lock",
+            "allowEraseContentAndSettings": !blockEraseAllContentAndSettings,
+        ]
+
+        var payloads: [[String: Any]] = [restrictionsPayload]
+        let hasPasscode = Self.appendRemovalPasswordIfPresent(
+            removalPasscode,
+            rootIdentifier: rootIdentifier,
+            payloadUUID: removalPasswordUUID,
+            to: &payloads
+        )
+
+        var rootProfile: [String: Any] = [
+            "PayloadType": "Configuration",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": rootIdentifier,
+            "PayloadUUID": profileUUID.uuidString,
+            "PayloadDisplayName": "CoreVeto Erase Lock (Supervised MDM)",
+            "PayloadDescription": "Blocks Erase All Content and Settings on supervised Apple Silicon Macs.",
+            "PayloadOrganization": "CoreVeto",
+            "PayloadScope": "System",
+            "PayloadRemovalDisallowed": disallowRemoval,
+            "PayloadContent": payloads,
+        ]
+        if hasPasscode {
+            rootProfile["HasRemovalPasscode"] = true
+        }
+
+        return try PropertyListSerialization.data(
+            fromPropertyList: rootProfile,
+            format: .xml,
+            options: 0
+        )
+    }
+
     /// Builds a separate MDM-only `com.apple.servicemanagement` `.mobileconfig` profile locking the
     /// macOS 13+/14+ System Settings -> Login Items & Extensions toggle for CoreGuard's daemon and agent.
     ///

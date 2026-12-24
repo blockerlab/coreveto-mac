@@ -150,6 +150,18 @@ public enum PolicyAction: Equatable, Sendable {
     case endTemporaryAdminWindow
     case requestProfileRemovalPasscode
     case requestUninstall
+
+    // Accountability & relapse-moment friction
+    case setCustodianPublicKey(publicKeyBase64: String?, label: String?)
+    case setWitnessWebhook(
+        url: String?,
+        notifyOnTamper: Bool,
+        notifyOnCooldown: Bool,
+        notifyOnOverride: Bool,
+        notifyOnUninstall: Bool
+    )
+    case setCommitmentNote(String)
+    case setCooldownReflectionSeconds(Int)
 }
 
 /// Serializable, secret-free mutation stored inside a `PendingChange`.
@@ -265,6 +277,16 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case openTemporaryAdminWindow(durationMinutes: Int)
     case authorizeProfileRemoval
     case authorizeUninstall
+    case setCustodianPublicKey(publicKeyBase64: String?, label: String?)
+    case setWitnessWebhook(
+        url: String?,
+        notifyOnTamper: Bool,
+        notifyOnCooldown: Bool,
+        notifyOnOverride: Bool,
+        notifyOnUninstall: Bool
+    )
+    case setCommitmentNote(String)
+    case setCooldownReflectionSeconds(Int)
 
     /// Stable deduplication key so identical loosening requests cannot stack confirmation windows.
     public var deduplicationKey: String {
@@ -477,6 +499,14 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "profiles.authorizeRemoval"
         case .authorizeUninstall:
             return "uninstall"
+        case .setCustodianPublicKey:
+            return "accountability.custodian"
+        case .setWitnessWebhook:
+            return "accountability.witnessWebhook"
+        case .setCommitmentNote:
+            return "accountability.commitmentNote"
+        case .setCooldownReflectionSeconds:
+            return "accountability.reflectionSeconds"
         }
     }
 
@@ -729,6 +759,14 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Unlock .mobileconfig removal passwords (15m window)"
         case .authorizeUninstall:
             return "Authorize CoreVeto uninstall"
+        case let .setCustodianPublicKey(pubKey, _):
+            return pubKey == nil ? "Remove offline custodian key" : "Update offline custodian key"
+        case let .setWitnessWebhook(url, _, _, _, _):
+            return url == nil ? "Remove Witness webhook" : "Update Witness webhook settings"
+        case let .setCommitmentNote(note):
+            return note.isEmpty ? "Clear commitment note" : "Update commitment note"
+        case let .setCooldownReflectionSeconds(seconds):
+            return seconds == 0 ? "Disable reflection pause before unlock" : "Set reflection pause to \(seconds)s"
         }
     }
 
@@ -953,7 +991,8 @@ public extension PolicyAction {
              .setProtectSensitiveSettingsPanes, .addBlockedSettingsItems,
              .setSettingsRuleCustomDelay, .setDemoteAdminWhileLocked,
              .setAdminPrivilegeCustomDelay, .requestTemporaryAdminWindow, .endTemporaryAdminWindow,
-             .protectApp, .endProtectedAppUpdateWindow, .protectFolder:
+             .protectApp, .endProtectedAppUpdateWindow, .protectFolder,
+             .setCustodianPublicKey, .setWitnessWebhook:
             return .critical
         default:
             return .standard
