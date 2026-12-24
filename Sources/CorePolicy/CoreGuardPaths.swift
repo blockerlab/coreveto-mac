@@ -2,7 +2,7 @@ import Foundation
 
 /// Canonical filesystem and IPC paths defined by the CoreGuard architecture.
 public enum CoreGuardPaths {
-    public static let daemonVersion = "1.8.1"
+    public static let daemonVersion = "1.9.0"
     public static let socketPath = "/var/run/coreguard.sock"
     public static let launchDaemonLabel = "com.blockerlab.coreguard"
     public static let launchAgentLabel = "com.blockerlab.coreguard.agent"
