@@ -73,7 +73,7 @@ for f in "${FILES[@]}"; do
   fi
 done
 
-SIG_VERSION="$("$PYTHON_BIN" -c 'import json; print(json.load(open("dist/ReleaseSignature.json", encoding="utf-8")).get("version", ""))')"
+SIG_VERSION="$("$PYTHON_BIN" -c 'import base64, json; d = json.load(open("dist/ReleaseSignature.json", encoding="utf-8")); m = json.loads(base64.b64decode(d["manifestJSONBase64"]).decode("utf-8")) if "manifestJSONBase64" in d else d; print(m.get("version", ""))')"
 if [[ "$SIG_VERSION" != "$VERSION" ]]; then
   echo "ERROR: dist/ReleaseSignature.json version (${SIG_VERSION}) does not match target version (${VERSION})." >&2
   exit 1
