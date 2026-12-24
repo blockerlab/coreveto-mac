@@ -382,6 +382,41 @@ struct BatchM1SecurityHardeningTests {
         #expect(parsed?.env["KEY"] == "VAL")
     }
 
+    @Test("SSHTunnelFlagGuard blocks proxy, port-forward, TUN, and sshuttle invocations while sparing normal SSH")
+    func sshTunnelFlagGuard() {
+        var config = PolicyConfiguration.default
+        config.shields.blockSSHTunnelsWhenLocked = true
+
+        // Blocked tunnel invocations
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-D", "1080", "user@vps"], config: config) != nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-fND", "1080", "user@vps"], config: config) != nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-L", "8080:example.com:443", "user@vps"], config: config) != nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-R", "9090:localhost:22", "user@vps"], config: config) != nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-w", "0:0", "user@vps"], config: config) != nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-o", "DynamicForward=1080", "user@vps"], config: config) != nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-oLocalForward 8080:example.com:443", "user@vps"], config: config) != nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-o", "RemoteForward=9090:127.0.0.1:80", "user@vps"], config: config) != nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-o", "Tunnel=yes", "user@vps"], config: config) != nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/opt/homebrew/bin/autossh", args: ["autossh", "-M", "0", "-ND", "1080", "user@vps"], config: config) != nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/opt/homebrew/bin/sshuttle", args: ["sshuttle", "-r", "user@vps", "0/0"], config: config) != nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/opt/homebrew/bin/sshuttle", args: [], config: config) != nil)
+
+        // Spared normal SSH invocations
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "user@vps"], config: config) == nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-p", "2222", "-i", "/Users/me/L_key", "user@vps"], config: config) == nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-p2222", "-i/Users/me/L_key", "user@vps"], config: config) == nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-J", "bastion", "host"], config: config) == nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-o", "ForwardAgent=yes", "user@vps", "ls", "-R"], config: config) == nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "user@vps", "--", "-D", "1080"], config: config) == nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-o", "Tunnel=no", "user@vps"], config: config) == nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-o", "DynamicForward=none", "user@vps"], config: config) == nil)
+
+        // Spared when disabled
+        config.shields.blockSSHTunnelsWhenLocked = false
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/usr/bin/ssh", args: ["ssh", "-D", "1080", "user@vps"], config: config) == nil)
+        #expect(SSHTunnelFlagGuard.evaluate(executablePath: "/opt/homebrew/bin/sshuttle", args: [], config: config) == nil)
+    }
+
     @Test("OnlineClockVerifier consensus & SNTP parser and PFAnchorManager <coreguard_sntp> rules")
     func onlineClockAndSntpPfRules() throws {
         let realNow = Date(timeIntervalSince1970: 1_750_000_000)

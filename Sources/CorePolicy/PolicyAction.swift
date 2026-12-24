@@ -137,6 +137,9 @@ public enum PolicyAction: Equatable, Sendable {
     case setBlockTerminalAndActivityMonitor(Bool)
     case setLockEnforcementFilesImmutable(Bool)
     case setBlockVPNAndProxyApps(Bool)
+    case setBlockIPhoneMirroring(Bool)
+    case setBlockVMsAndRemoteDesktop(Bool)
+    case setBlockSSHTunnels(Bool)
     case setProtectSensitiveSettingsPanes(Bool)
     case addBlockedSettingsItems([String])
     case removeBlockedSettingsItems([String])
@@ -251,6 +254,9 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setBlockTerminalAndActivityMonitor(Bool)
     case setLockEnforcementFilesImmutable(Bool)
     case setBlockVPNAndProxyApps(Bool)
+    case setBlockIPhoneMirroring(Bool)
+    case setBlockVMsAndRemoteDesktop(Bool)
+    case setBlockSSHTunnels(Bool)
     case setProtectSensitiveSettingsPanes(Bool)
     case removeBlockedSettingsItems([String])
     case setSettingsRuleCustomDelay(rule: String, delaySeconds: TimeInterval?)
@@ -449,6 +455,12 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "shields.lockEnforcementFilesImmutable"
         case .setBlockVPNAndProxyApps:
             return "shields.blockVPNAndProxyApps"
+        case .setBlockIPhoneMirroring:
+            return "shields.blockIPhoneMirroring"
+        case .setBlockVMsAndRemoteDesktop:
+            return "shields.blockVMsAndRemoteDesktop"
+        case .setBlockSSHTunnels:
+            return "shields.blockSSHTunnels"
         case .setProtectSensitiveSettingsPanes:
             return "shields.protectSensitiveSettingsPanes"
         case let .removeBlockedSettingsItems(items):
@@ -687,6 +699,12 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return enabled ? "Lock enforcement files immutable (chflags schg)" : "Unlock enforcement file immutability"
         case let .setBlockVPNAndProxyApps(enabled):
             return enabled ? "Block VPN & proxy bypass apps" : "Allow VPN & proxy apps"
+        case let .setBlockIPhoneMirroring(enabled):
+            return enabled ? "Block iPhone Mirroring" : "Allow iPhone Mirroring"
+        case let .setBlockVMsAndRemoteDesktop(enabled):
+            return enabled ? "Block VMs & remote desktop clients" : "Allow VMs & remote desktop clients"
+        case let .setBlockSSHTunnels(enabled):
+            return enabled ? "Block SSH proxy & port-forward tunnels" : "Allow SSH proxy & port-forward tunnels"
         case let .setProtectSensitiveSettingsPanes(enabled):
             return enabled ? "Protect sensitive System Settings panes" : "Allow unrestricted System Settings panes"
         case let .removeBlockedSettingsItems(items):
@@ -931,7 +949,8 @@ public extension PolicyAction {
              .setDaemonProtectionEnabled, .setSystemTimeAndAuthProtectionEnabled,
              .setCLISelfProtectionLevel,
              .setBlockTerminalAndActivityMonitor, .setLockEnforcementFilesImmutable,
-             .setBlockVPNAndProxyApps, .setProtectSensitiveSettingsPanes, .addBlockedSettingsItems,
+             .setBlockVPNAndProxyApps, .setBlockIPhoneMirroring, .setBlockVMsAndRemoteDesktop, .setBlockSSHTunnels,
+             .setProtectSensitiveSettingsPanes, .addBlockedSettingsItems,
              .setSettingsRuleCustomDelay, .setDemoteAdminWhileLocked,
              .setAdminPrivilegeCustomDelay, .requestTemporaryAdminWindow, .endTemporaryAdminWindow,
              .protectApp, .endProtectedAppUpdateWindow, .protectFolder:

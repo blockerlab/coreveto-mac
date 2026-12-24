@@ -400,6 +400,98 @@ struct ProcessEnforcerTests {
         #expect(withVPNShield.terminatedDescriptions.contains { $0.contains("VPN & Proxy Bypass Shield") })
     }
 
+    @Test("Escape-Hatch shields terminate iPhone Mirroring, VMs/Remote Desktop, and SSH tunnels while sparing normal SSH and Finder")
+    func escapeHatchShieldsEnforcement() {
+        let controller = MockProcessController()
+        controller.processes = [
+            RunningProcessInfo(
+                pid: 950,
+                executablePath: "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+                bundleName: "Finder",
+                bundleIdentifier: "com.apple.finder",
+                signingIdentifier: "com.apple.finder",
+                hasValidCodeSignature: true,
+                codeSignatureStatus: .validTrusted,
+                trustOrigin: .applePlatform
+            ),
+            RunningProcessInfo(
+                pid: 951,
+                executablePath: "/System/Applications/iPhone Mirroring.app/Contents/MacOS/iPhone Mirroring",
+                bundleName: "iPhone Mirroring",
+                bundleIdentifier: "com.apple.ScreenContinuity",
+                signingIdentifier: "com.apple.ScreenContinuity",
+                hasValidCodeSignature: true,
+                codeSignatureStatus: .validTrusted,
+                trustOrigin: .applePlatform
+            ),
+            RunningProcessInfo(
+                pid: 952,
+                executablePath: "/Applications/UTM.app/Contents/MacOS/UTM",
+                bundleName: "UTM",
+                bundleIdentifier: "com.utmapp.UTM",
+                signingIdentifier: "com.utmapp.UTM",
+                hasValidCodeSignature: true
+            ),
+            RunningProcessInfo(
+                pid: 953,
+                executablePath: "/Applications/AnyDesk.app/Contents/MacOS/AnyDesk",
+                bundleName: "AnyDesk",
+                bundleIdentifier: "com.philandro.anydesk",
+                signingIdentifier: "com.philandro.anydesk",
+                hasValidCodeSignature: true
+            ),
+            RunningProcessInfo(
+                pid: 954,
+                executablePath: "/System/Library/CoreServices/Applications/Screen Sharing.app/Contents/MacOS/Screen Sharing",
+                bundleName: "Screen Sharing",
+                bundleIdentifier: "com.apple.ScreenSharing",
+                signingIdentifier: "com.apple.ScreenSharing",
+                hasValidCodeSignature: true,
+                codeSignatureStatus: .validTrusted,
+                trustOrigin: .applePlatform
+            ),
+            RunningProcessInfo(
+                pid: 955,
+                executablePath: "/usr/bin/ssh",
+                processName: "ssh",
+                signingIdentifier: "com.apple.ssh",
+                hasValidCodeSignature: true,
+                codeSignatureStatus: .validTrusted,
+                trustOrigin: .applePlatform,
+                commandLineArgs: ["ssh", "-D", "1080", "user@vps"]
+            ),
+            RunningProcessInfo(
+                pid: 956,
+                executablePath: "/usr/bin/ssh",
+                processName: "ssh",
+                signingIdentifier: "com.apple.ssh",
+                hasValidCodeSignature: true,
+                codeSignatureStatus: .validTrusted,
+                trustOrigin: .applePlatform,
+                commandLineArgs: ["ssh", "user@vps"]
+            ),
+        ]
+
+        let enforcer = ProcessEnforcer(controller: controller, selfPID: 999, gracePeriod: 2.0, tamperGracePeriod: 0.0)
+        let now = Date()
+
+        // All escape-hatch shields off -> nothing terminated
+        let offOutcome = enforcer.enforce(with: PolicyConfiguration.default, at: now)
+        #expect(offOutcome.sentSIGTERM.isEmpty)
+
+        // All escape-hatch shields on -> blocks 951..955; spares Finder (950) and normal ssh (956)
+        var config = PolicyConfiguration.default
+        config.shields.blockIPhoneMirroringWhenLocked = true
+        config.shields.blockVMsAndRemoteDesktopWhenLocked = true
+        config.shields.blockSSHTunnelsWhenLocked = true
+
+        let onOutcome = enforcer.enforce(with: config, at: now.addingTimeInterval(0.5))
+        #expect(Set(onOutcome.sentSIGTERM) == Set([951, 952, 953, 954, 955]))
+        #expect(Set(onOutcome.sentSIGKILL) == Set([951, 952, 953, 954, 955]))
+        #expect(!onOutcome.sentSIGTERM.contains(950))
+        #expect(!onOutcome.sentSIGTERM.contains(956))
+    }
+
     @Test("24/7 always-blocked apps match space-tolerant names like 'hand brake' without Focus Mode while protected filter/system apps remain immune")
     func alwaysBlockedAppsAndProtectedFilterImmunity() {
         let controller = MockProcessController()

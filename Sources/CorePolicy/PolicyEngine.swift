@@ -817,6 +817,9 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .setBlockTerminalAndActivityMonitor(target.shields.blockTerminalAndActivityMonitorWhenLocked),
             .setLockEnforcementFilesImmutable(target.shields.lockEnforcementFilesImmutable),
             .setBlockVPNAndProxyApps(target.shields.blockVPNAndProxyAppsWhenLocked),
+            .setBlockIPhoneMirroring(target.shields.blockIPhoneMirroringWhenLocked),
+            .setBlockVMsAndRemoteDesktop(target.shields.blockVMsAndRemoteDesktopWhenLocked),
+            .setBlockSSHTunnels(target.shields.blockSSHTunnelsWhenLocked),
             .setProtectSensitiveSettingsPanes(target.shields.protectSensitiveSettingsPanesWhenLocked),
             .addBlockedSettingsItems(Array(target.shields.blockedSettingsItems.subtracting(configuration.shields.blockedSettingsItems))),
             .removeBlockedSettingsItems(Array(configuration.shields.blockedSettingsItems.subtracting(target.shields.blockedSettingsItems))),
@@ -2881,6 +2884,36 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 mutation: .setBlockVPNAndProxyApps(enabled)
             ) { $0.configuration.shields.blockVPNAndProxyAppsWhenLocked = enabled }
 
+        case let .setBlockIPhoneMirroring(enabled):
+            return evaluateBooleanShield(
+                current: configuration.shields.blockIPhoneMirroringWhenLocked,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled iPhone Mirroring block",
+                mutation: .setBlockIPhoneMirroring(enabled)
+            ) { $0.configuration.shields.blockIPhoneMirroringWhenLocked = enabled }
+
+        case let .setBlockVMsAndRemoteDesktop(enabled):
+            return evaluateBooleanShield(
+                current: configuration.shields.blockVMsAndRemoteDesktopWhenLocked,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled VM & remote desktop client block",
+                mutation: .setBlockVMsAndRemoteDesktop(enabled)
+            ) { $0.configuration.shields.blockVMsAndRemoteDesktopWhenLocked = enabled }
+
+        case let .setBlockSSHTunnels(enabled):
+            return evaluateBooleanShield(
+                current: configuration.shields.blockSSHTunnelsWhenLocked,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled SSH proxy & port-forward tunnel guard",
+                mutation: .setBlockSSHTunnels(enabled)
+            ) { $0.configuration.shields.blockSSHTunnelsWhenLocked = enabled }
+
         case let .setProtectSensitiveSettingsPanes(enabled):
             if !enabled,
                configuration.shields.protectSensitiveSettingsPanesWhenLocked,
@@ -3415,6 +3448,12 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.shields.lockEnforcementFilesImmutable = enabled
         case let .setBlockVPNAndProxyApps(enabled):
             configuration.shields.blockVPNAndProxyAppsWhenLocked = enabled
+        case let .setBlockIPhoneMirroring(enabled):
+            configuration.shields.blockIPhoneMirroringWhenLocked = enabled
+        case let .setBlockVMsAndRemoteDesktop(enabled):
+            configuration.shields.blockVMsAndRemoteDesktopWhenLocked = enabled
+        case let .setBlockSSHTunnels(enabled):
+            configuration.shields.blockSSHTunnelsWhenLocked = enabled
         case let .setProtectSensitiveSettingsPanes(enabled):
             configuration.shields.protectSensitiveSettingsPanesWhenLocked = enabled
         case let .removeBlockedSettingsItems(items):

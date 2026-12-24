@@ -667,6 +667,51 @@ struct CooldownShieldView: View {
                     cooldownNote: "Critical cooldown to disable."
                 )
             )
+
+            PolicyToggleRow(
+                title: "Block iPhone Mirroring",
+                subtitle: "Closes Apple's iPhone Mirroring app so traffic cannot bypass macOS DNS and firewall locks via your phone.",
+                isOn: Binding(
+                    get: { shields.blockIPhoneMirroringWhenLocked },
+                    set: { value in Task { await viewModel.submit(.setBlockIPhoneMirroring(value)) } }
+                ),
+                help: PolicyHelpContent(
+                    title: "Block iPhone Mirroring",
+                    summary: "Terminates com.apple.ScreenContinuity (iPhone Mirroring) while enabled. Leaves AirDrop, Universal Control, and Continuity Camera untouched.",
+                    howToUse: "Enable if you want to close the Apple Continuity bypass without restricting your iPhone separately.",
+                    cooldownNote: "Critical cooldown to disable."
+                )
+            )
+
+            PolicyToggleRow(
+                title: "Block VMs & Remote Desktop Clients",
+                subtitle: "Closes desktop VMs (UTM, Parallels, VMware, VirtualBox) and remote desktop apps (AnyDesk, TeamViewer, RustDesk, Parsec, RDP, Screen Sharing).",
+                isOn: Binding(
+                    get: { shields.blockVMsAndRemoteDesktopWhenLocked },
+                    set: { value in Task { await viewModel.submit(.setBlockVMsAndRemoteDesktop(value)) } }
+                ),
+                help: PolicyHelpContent(
+                    title: "Block VMs & Remote Desktop Clients",
+                    summary: "Closes desktop virtual machines and remote-access clients that can present an unfiltered browser. Leaves Docker/OrbStack untouched.",
+                    howToUse: "Enable when you do not need desktop VMs or remote control sessions while locked.",
+                    cooldownNote: "Critical cooldown to disable."
+                )
+            )
+
+            PolicyToggleRow(
+                title: "Block SSH Proxy & Port-Forward Tunnels",
+                subtitle: "Closes ssh/autossh only when used with tunnel flags (-D, -L, -R, -w, or matching -o options) and sshuttle. Normal SSH stays allowed.",
+                isOn: Binding(
+                    get: { shields.blockSSHTunnelsWhenLocked },
+                    set: { value in Task { await viewModel.submit(.setBlockSSHTunnels(value)) } }
+                ),
+                help: PolicyHelpContent(
+                    title: "Block SSH Proxy & Port-Forward Tunnels",
+                    summary: "Inspects SSH launch arguments via KERN_PROCARGS2 to block SOCKS proxies, port forwards, and TUN tunnels without blocking regular SSH, ProxyJump (-J/-W), or remote commands.",
+                    howToUse: "Recommended for developers using Balanced CLI mode who want to keep Terminal and SSH working.",
+                    cooldownNote: "Critical cooldown to disable."
+                )
+            )
         }
     }
 

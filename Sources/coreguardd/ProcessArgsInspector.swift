@@ -345,3 +345,129 @@ public enum BrowserLaunchFlagGuard {
         }
     }
 }
+
+/// Surgical SSH tunnel-flag guard inspecting `KERN_PROCARGS2` argv to block
+/// dynamic SOCKS proxies (`-D`), local/remote port-forwards (`-L`/`-R`),
+/// TUN/TAP VPN tunnels (`-w`), matching `-o` config directives, and `sshuttle`
+/// without blocking normal `ssh` sessions, `ProxyJump` (`-J`/`-W`), or remote commands.
+public enum SSHTunnelFlagGuard {
+    private static let sshFlagsWithArgument: Set<Character> = [
+        "B", "b", "c", "D", "E", "e", "F", "I", "i", "J",
+        "L", "l", "M", "m", "O", "o", "P", "p", "Q", "R",
+        "S", "W", "w",
+    ]
+
+    public static func isGuardActive(_ config: PolicyConfiguration) -> Bool {
+        config.shields.blockSSHTunnelsWhenLocked
+    }
+
+    public static func isSSHExecutable(_ executablePath: String) -> Bool {
+        let base = URL(fileURLWithPath: executablePath).lastPathComponent.lowercased()
+        return base == "ssh" || base == "autossh" || base == "sshuttle"
+    }
+
+    public static func evaluate(
+        executablePath: String,
+        args: [String],
+        config: PolicyConfiguration
+    ) -> String? {
+        guard isGuardActive(config), isSSHExecutable(executablePath) else {
+            return nil
+        }
+
+        let base = URL(fileURLWithPath: executablePath).lastPathComponent.lowercased()
+        if base == "sshuttle" {
+            return "SSH VPN tunnel (sshuttle)"
+        }
+
+        guard args.count > 1 else {
+            return nil
+        }
+
+        var i = 1
+        while i < args.count {
+            let arg = args[i]
+            if arg == "--" || arg == "-" || !arg.hasPrefix("-") {
+                // Destination host or end-of-options reached; remaining tokens are remote command args.
+                break
+            }
+
+            let chars = Array(arg.dropFirst())
+            var charIdx = 0
+            while charIdx < chars.count {
+                let ch = chars[charIdx]
+                switch ch {
+                case "D":
+                    return "SSH dynamic SOCKS proxy (-D)"
+                case "L":
+                    return "SSH local port-forward tunnel (-L)"
+                case "R":
+                    return "SSH remote port-forward tunnel (-R)"
+                case "w":
+                    return "SSH TUN/TAP VPN tunnel (-w)"
+                case "o":
+                    let optionValue: String
+                    if charIdx + 1 < chars.count {
+                        optionValue = String(chars[(charIdx + 1)...])
+                    } else if i + 1 < args.count {
+                        i += 1
+                        optionValue = args[i]
+                    } else {
+                        optionValue = ""
+                    }
+                    if let violation = evaluateSSHOption(optionValue) {
+                        return violation
+                    }
+                    charIdx = chars.count
+                default:
+                    if sshFlagsWithArgument.contains(ch) {
+                        if charIdx + 1 < chars.count {
+                            // Attached argument value (e.g. -p2222, -i/Users/me/L_key); ignore remaining chars.
+                            charIdx = chars.count
+                        } else {
+                            // Consume separate argument token.
+                            i += 1
+                            charIdx = chars.count
+                        }
+                    } else {
+                        charIdx += 1
+                    }
+                }
+            }
+
+            i += 1
+        }
+
+        return nil
+    }
+
+    private static func evaluateSSHOption(_ rawOption: String) -> String? {
+        let trimmed = rawOption.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let key: String
+        let value: String
+        if let eqIndex = trimmed.firstIndex(of: "=") {
+            key = trimmed[..<eqIndex].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            value = trimmed[trimmed.index(after: eqIndex)...].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else if let wsIndex = trimmed.firstIndex(where: { $0.isWhitespace }) {
+            key = trimmed[..<wsIndex].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            value = trimmed[wsIndex...].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else {
+            return nil
+        }
+
+        switch key {
+        case "dynamicforward":
+            return (value != "none" && !value.isEmpty) ? "SSH dynamic SOCKS proxy (-o DynamicForward)" : nil
+        case "localforward":
+            return (value != "none" && !value.isEmpty) ? "SSH local port-forward tunnel (-o LocalForward)" : nil
+        case "remoteforward":
+            return (value != "none" && !value.isEmpty) ? "SSH remote port-forward tunnel (-o RemoteForward)" : nil
+        case "tunnel":
+            return (value != "no" && !value.isEmpty) ? "SSH TUN/TAP VPN tunnel (-o Tunnel)" : nil
+        default:
+            return nil
+        }
+    }
+}

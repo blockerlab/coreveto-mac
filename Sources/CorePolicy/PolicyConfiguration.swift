@@ -2413,6 +2413,9 @@ public struct ShieldProtectionPolicy: Codable, Equatable, Sendable {
     public var blockTerminalAndActivityMonitorWhenLocked: Bool
     public var lockEnforcementFilesImmutable: Bool
     public var blockVPNAndProxyAppsWhenLocked: Bool
+    public var blockIPhoneMirroringWhenLocked: Bool
+    public var blockVMsAndRemoteDesktopWhenLocked: Bool
+    public var blockSSHTunnelsWhenLocked: Bool
     public var protectSensitiveSettingsPanesWhenLocked: Bool
     public var demoteAdminWhileLocked: Bool
     public var adminPrivilegeCustomDelay: TimeInterval?
@@ -2451,6 +2454,9 @@ public struct ShieldProtectionPolicy: Codable, Equatable, Sendable {
             || systemTimeAndAuthProtectionEnabled
             || lockEnforcementFilesImmutable
             || blockTerminalAndActivityMonitorWhenLocked
+            || blockIPhoneMirroringWhenLocked
+            || blockVMsAndRemoteDesktopWhenLocked
+            || blockSSHTunnelsWhenLocked
             || cliSelfProtectionLevel == .strict
             || demoteAdminWhileLocked
     }
@@ -2478,6 +2484,9 @@ public struct ShieldProtectionPolicy: Codable, Equatable, Sendable {
         blockTerminalAndActivityMonitorWhenLocked: Bool = false,
         lockEnforcementFilesImmutable: Bool = false,
         blockVPNAndProxyAppsWhenLocked: Bool = false,
+        blockIPhoneMirroringWhenLocked: Bool = false,
+        blockVMsAndRemoteDesktopWhenLocked: Bool = false,
+        blockSSHTunnelsWhenLocked: Bool = false,
         protectSensitiveSettingsPanesWhenLocked: Bool = false,
         demoteAdminWhileLocked: Bool = false,
         adminPrivilegeCustomDelay: TimeInterval? = nil,
@@ -2491,6 +2500,9 @@ public struct ShieldProtectionPolicy: Codable, Equatable, Sendable {
         self.blockTerminalAndActivityMonitorWhenLocked = blockTerminalAndActivityMonitorWhenLocked
         self.lockEnforcementFilesImmutable = lockEnforcementFilesImmutable
         self.blockVPNAndProxyAppsWhenLocked = blockVPNAndProxyAppsWhenLocked
+        self.blockIPhoneMirroringWhenLocked = blockIPhoneMirroringWhenLocked
+        self.blockVMsAndRemoteDesktopWhenLocked = blockVMsAndRemoteDesktopWhenLocked
+        self.blockSSHTunnelsWhenLocked = blockSSHTunnelsWhenLocked
         self.protectSensitiveSettingsPanesWhenLocked = protectSensitiveSettingsPanesWhenLocked
         self.demoteAdminWhileLocked = demoteAdminWhileLocked
         if let rawCustomDelay = adminPrivilegeCustomDelay, rawCustomDelay.isFinite, rawCustomDelay > 0 {
@@ -2511,6 +2523,9 @@ public struct ShieldProtectionPolicy: Codable, Equatable, Sendable {
         self.blockTerminalAndActivityMonitorWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .blockTerminalAndActivityMonitorWhenLocked) ?? false
         self.lockEnforcementFilesImmutable = try c.decodeIfPresent(Bool.self, forKey: .lockEnforcementFilesImmutable) ?? false
         self.blockVPNAndProxyAppsWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .blockVPNAndProxyAppsWhenLocked) ?? false
+        self.blockIPhoneMirroringWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .blockIPhoneMirroringWhenLocked) ?? false
+        self.blockVMsAndRemoteDesktopWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .blockVMsAndRemoteDesktopWhenLocked) ?? false
+        self.blockSSHTunnelsWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .blockSSHTunnelsWhenLocked) ?? false
         self.protectSensitiveSettingsPanesWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .protectSensitiveSettingsPanesWhenLocked) ?? false
         self.demoteAdminWhileLocked = try c.decodeIfPresent(Bool.self, forKey: .demoteAdminWhileLocked) ?? false
         if let rawCustomDelay = try c.decodeIfPresent(TimeInterval.self, forKey: .adminPrivilegeCustomDelay),
@@ -2533,6 +2548,9 @@ public struct ShieldProtectionPolicy: Codable, Equatable, Sendable {
             || blockTerminalAndActivityMonitorWhenLocked
             || lockEnforcementFilesImmutable
             || blockVPNAndProxyAppsWhenLocked
+            || blockIPhoneMirroringWhenLocked
+            || blockVMsAndRemoteDesktopWhenLocked
+            || blockSSHTunnelsWhenLocked
             || protectSensitiveSettingsPanesWhenLocked
             || demoteAdminWhileLocked
     }

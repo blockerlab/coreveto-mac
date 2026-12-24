@@ -438,7 +438,10 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         var suspiciousDyld: String? = nil
         var csFlags: UInt32? = nil
 
-        if !isAppleSystemDaemon && !isAppleDeveloperCLI {
+        let isSSHBinary = SSHTunnelFlagGuard.isSSHExecutable(path)
+        if isSSHBinary, let parsed = ProcessArgsInspector.readProcessArgsAndEnv(pid: pid) {
+            args = parsed.args
+        } else if !isAppleSystemDaemon && !isAppleDeveloperCLI {
             let sidLower = (inspection?.signingIdentifier ?? inspection?.bundleIdentifier)?.lowercased() ?? ""
             let isManagedBrowser = AppBundleInspector.expectedManagedBrowserTeamID(forSigningIdentifier: sidLower) != nil
                 || sidLower == "com.apple.safari"
@@ -1022,6 +1025,58 @@ public final class ProcessEnforcer: @unchecked Sendable {
         "lantern",
     ]
 
+    private static let iPhoneMirroringAppTargets: Set<String> = [
+        "com.apple.screencontinuity",
+        "com.apple.screencontinuityshell",
+        "iphone mirroring",
+        "screencontinuity",
+    ]
+
+    private static let vmAndRemoteDesktopAppTargets: Set<String> = [
+        // Desktop VMs
+        "utm",
+        "com.utmapp.utm",
+        "com.utmapp.qemuhelper",
+        "qemu-system-aarch64",
+        "qemu-system-x86_64",
+        "parallels desktop",
+        "com.parallels.desktop.console",
+        "prl_client_app",
+        "vmware fusion",
+        "com.vmware.fusion",
+        "vmware-vmx",
+        "virtualbox",
+        "virtualboxvm",
+        "org.virtualbox.app.virtualbox",
+        "org.virtualbox.app.virtualboxvm",
+        // Remote Desktop clients
+        "anydesk",
+        "com.philandro.anydesk",
+        "teamviewer",
+        "com.teamviewer.teamviewer",
+        "rustdesk",
+        "com.carriez.rustdesk",
+        "parsec",
+        "tv.parsec.www",
+        "jump desktop",
+        "com.p5sys.jump.mac.viewer",
+        "com.p5sys.jump.mac.viewer.web",
+        "microsoft remote desktop",
+        "windows app",
+        "com.microsoft.rdc.macos",
+        "chrome remote desktop",
+        "com.google.chromeremotedesktop",
+        "vnc viewer",
+        "com.realvnc.vncviewer",
+        "tigervnc",
+        "splashtop",
+        "nomachine",
+        "moonlight",
+        "com.moonlight-stream.moonlight",
+        "screen sharing",
+        "com.apple.screensharing",
+    ]
+
     private static let safariBundleID = "com.apple.Safari"
 
     private struct CompiledTargetSet: Sendable {
@@ -1082,6 +1137,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
 
     private static let compiledAntiTamperTargets = CompiledTargetSet(targets: antiTamperAppTargets)
     private static let compiledVPNAndProxyTargets = CompiledTargetSet(targets: vpnAndProxyAppTargets)
+    private static let compiledIPhoneMirroringTargets = CompiledTargetSet(targets: iPhoneMirroringAppTargets)
+    private static let compiledVMAndRemoteDesktopTargets = CompiledTargetSet(targets: vmAndRemoteDesktopAppTargets)
 
     private struct CompiledTrustRule: Sendable {
         let scope: AppTrustScope
@@ -1111,6 +1168,9 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let enabledCategoryPacks: Set<BlocklistCategoryPack>
         let blockTerminalAndActivityMonitorWhenLocked: Bool
         let blockVPNAndProxyAppsWhenLocked: Bool
+        let blockIPhoneMirroringWhenLocked: Bool
+        let blockVMsAndRemoteDesktopWhenLocked: Bool
+        let blockSSHTunnelsWhenLocked: Bool
         let protectSensitiveSettingsPanesWhenLocked: Bool
         let hasActiveRestrictions: Bool
         let blockedSettingsItems: Set<String>
@@ -1328,6 +1388,9 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let blockFocusApps = focusActive && !effectiveApps.isEmpty
         let blockAntiTamperTools = config.shields.blockTerminalAndActivityMonitorWhenLocked && config.hasActiveRestrictions
         let blockVPNAndProxyApps = config.shields.blockVPNAndProxyAppsWhenLocked && config.hasActiveRestrictions
+        let blockIPhoneMirroring = config.shields.blockIPhoneMirroringWhenLocked
+        let blockVMsAndRemoteDesktop = config.shields.blockVMsAndRemoteDesktopWhenLocked
+        let sshTunnelGuardActive = SSHTunnelFlagGuard.isGuardActive(config)
         let blockSettingsExtensions = config.shields.protectSensitiveSettingsPanesWhenLocked && config.hasActiveRestrictions
         let hasAnyKeywords = !config.webFilter.blockedKeywords.isEmpty || !remoteBundle.keywords.isEmpty
         let blockKeywordsAcrossApps = config.webFilter.keywordScope.strictnessRank >= KeywordBlockingScope.browsersAndApps.strictnessRank
@@ -1344,6 +1407,9 @@ public final class ProcessEnforcer: @unchecked Sendable {
             || blockFocusApps
             || blockAntiTamperTools
             || blockVPNAndProxyApps
+            || blockIPhoneMirroring
+            || blockVMsAndRemoteDesktop
+            || sshTunnelGuardActive
             || blockSettingsExtensions
             || blockKeywordsAcrossApps
             || launchFlagGuardActive
@@ -1378,6 +1444,9 @@ public final class ProcessEnforcer: @unchecked Sendable {
             enabledCategoryPacks: config.webFilter.enabledCategoryPacks,
             blockTerminalAndActivityMonitorWhenLocked: config.shields.blockTerminalAndActivityMonitorWhenLocked,
             blockVPNAndProxyAppsWhenLocked: config.shields.blockVPNAndProxyAppsWhenLocked,
+            blockIPhoneMirroringWhenLocked: config.shields.blockIPhoneMirroringWhenLocked,
+            blockVMsAndRemoteDesktopWhenLocked: config.shields.blockVMsAndRemoteDesktopWhenLocked,
+            blockSSHTunnelsWhenLocked: config.shields.blockSSHTunnelsWhenLocked,
             protectSensitiveSettingsPanesWhenLocked: config.shields.protectSensitiveSettingsPanesWhenLocked,
             hasActiveRestrictions: config.hasActiveRestrictions,
             blockedSettingsItems: config.shields.blockedSettingsItems,
@@ -1751,6 +1820,16 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 || launchFlagViolation != nil
                 || (blockAntiTamperTools && Self.matches(process: proc, compiled: Self.compiledAntiTamperTargets))
             let hitVPNOrProxy = blockVPNAndProxyApps && Self.matches(process: proc, compiled: Self.compiledVPNAndProxyTargets)
+            let hitIPhoneMirroring = blockIPhoneMirroring && Self.matches(process: proc, compiled: Self.compiledIPhoneMirroringTargets)
+            let hitVMOrRemoteDesktop = blockVMsAndRemoteDesktop && Self.matches(process: proc, compiled: Self.compiledVMAndRemoteDesktopTargets)
+            let sshTunnelViolation: String? = sshTunnelGuardActive
+                ? SSHTunnelFlagGuard.evaluate(
+                    executablePath: proc.executablePath,
+                    args: proc.commandLineArgs,
+                    config: config
+                )
+                : nil
+            let hitSSHTunnel = sshTunnelViolation != nil
             let hitSettingsExtensionPane = blockSettingsExtensions
                 ? Self.matchingProtectedSettingsExtension(
                     for: proc,
@@ -1772,6 +1851,9 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 || hitFocusApp
                 || hitTamperTool
                 || hitVPNOrProxy
+                || hitIPhoneMirroring
+                || hitVMOrRemoteDesktop
+                || hitSSHTunnel
                 || hitSettingsExtensionPane != nil
                 || hitKeyword
             let anyNonTier6Block = hitUnmanagedList
@@ -1781,6 +1863,9 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 || hitFocusApp
                 || hitTamperTool
                 || hitVPNOrProxy
+                || hitIPhoneMirroring
+                || hitVMOrRemoteDesktop
+                || hitSSHTunnel
                 || hitSettingsExtensionPane != nil
                 || hitKeyword
             let isCircuitBreakerTier6Audit = demoteTier6ToAudit
@@ -1825,6 +1910,15 @@ public final class ProcessEnforcer: @unchecked Sendable {
             } else if hitVPNOrProxy {
                 reasonTag = "VPN & Proxy Bypass Shield"
                 deepLinkTab = "cooldownShield"
+            } else if hitIPhoneMirroring {
+                reasonTag = "Escape-Hatch Shield (iPhone Mirroring)"
+                deepLinkTab = "cooldownShield"
+            } else if hitVMOrRemoteDesktop {
+                reasonTag = "Escape-Hatch Shield (VM / Remote Desktop)"
+                deepLinkTab = "cooldownShield"
+            } else if let sshTunnelViolation {
+                reasonTag = "Escape-Hatch Shield (\(sshTunnelViolation))"
+                deepLinkTab = "cooldownShield"
             } else if hitAlwaysApp {
                 let candidateKeys = [
                     proc.bundleIdentifier,
@@ -1863,7 +1957,12 @@ public final class ProcessEnforcer: @unchecked Sendable {
             let verifiedIdentifier = proc.hasValidCodeSignature
                 ? (proc.signingIdentifier ?? proc.bundleIdentifier)
                 : proc.bundleIdentifier
-            let isTamperEvent = hitSettingsExtensionPane != nil || hitTamperTool || hitVPNOrProxy
+            let isTamperEvent = hitSettingsExtensionPane != nil
+                || hitTamperTool
+                || hitVPNOrProxy
+                || hitIPhoneMirroring
+                || hitVMOrRemoteDesktop
+                || hitSSHTunnel
             let isBrowserOrWebEngine = proc.declaresHTTPHandler || proc.hasEmbeddedWebEngine
             let canApproveFromQuarantine = (hitNewAppGuard || hitEmbeddedWeb)
                 && !isTamperEvent

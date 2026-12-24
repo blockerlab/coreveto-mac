@@ -555,6 +555,45 @@ struct PolicyPersistenceTests {
         )
         #expect(decodedShield.settingsRuleCustomDelays.isEmpty)
         #expect(decodedShield.hasActiveScreenTimeLocks)
+        #expect(decodedShield.blockIPhoneMirroringWhenLocked == false)
+        #expect(decodedShield.blockVMsAndRemoteDesktopWhenLocked == false)
+        #expect(decodedShield.blockSSHTunnelsWhenLocked == false)
+
+        // 3b. Escape-hatch shields tighten immediately and require critical cooldown on loosening
+        let escapeTime = Date(timeIntervalSince1970: 1_760_150_000)
+        var escapeEngine = PolicyEngine()
+        _ = try escapeEngine.submit(.setCriticalMinimumDelay(4 * 3600), at: escapeTime)
+        let enableMirror = try escapeEngine.submit(.setBlockIPhoneMirroring(true), at: escapeTime)
+        let enableVM = try escapeEngine.submit(.setBlockVMsAndRemoteDesktop(true), at: escapeTime)
+        let enableSSH = try escapeEngine.submit(.setBlockSSHTunnels(true), at: escapeTime)
+        guard case .appliedImmediately = enableMirror,
+              case .appliedImmediately = enableVM,
+              case .appliedImmediately = enableSSH
+        else {
+            Issue.record("Expected escape-hatch shields to tighten immediately")
+            return
+        }
+        #expect(escapeEngine.configuration.shields.blockIPhoneMirroringWhenLocked)
+        #expect(escapeEngine.configuration.shields.blockVMsAndRemoteDesktopWhenLocked)
+        #expect(escapeEngine.configuration.shields.blockSSHTunnelsWhenLocked)
+        #expect(escapeEngine.configuration.shields.hasActiveRestrictions)
+
+        let disableMirror = try escapeEngine.submit(.setBlockIPhoneMirroring(false), at: escapeTime)
+        let disableVM = try escapeEngine.submit(.setBlockVMsAndRemoteDesktop(false), at: escapeTime)
+        let disableSSH = try escapeEngine.submit(.setBlockSSHTunnels(false), at: escapeTime)
+        guard case let .queuedPending(mirrorPending) = disableMirror,
+              case let .queuedPending(vmPending) = disableVM,
+              case let .queuedPending(sshPending) = disableSSH
+        else {
+            Issue.record("Expected escape-hatch shield disabling to queue critical cooldown")
+            return
+        }
+        #expect(mirrorPending.tier == .critical)
+        #expect(vmPending.tier == .critical)
+        #expect(sshPending.tier == .critical)
+        #expect(mirrorPending.readyAt.timeIntervalSince(mirrorPending.requestedAt) == 4 * 3600)
+        #expect(vmPending.readyAt.timeIntervalSince(vmPending.requestedAt) == 4 * 3600)
+        #expect(sshPending.readyAt.timeIntervalSince(sshPending.requestedAt) == 4 * 3600)
 
         // 4. Per-rule custom delay validation (>48h rejected), asymmetric tightening/loosening & master inheritance
         let baseTime = Date(timeIntervalSince1970: 1_760_200_000)

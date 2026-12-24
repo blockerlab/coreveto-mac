@@ -819,6 +819,12 @@ struct ViewModelAndIPCTests {
         let actions: [PolicyAction] = [
             .setCLISelfProtectionLevel(.balanced),
             .setCLISelfProtectionLevel(.strict),
+            .setBlockIPhoneMirroring(true),
+            .setBlockIPhoneMirroring(false),
+            .setBlockVMsAndRemoteDesktop(true),
+            .setBlockVMsAndRemoteDesktop(false),
+            .setBlockSSHTunnels(true),
+            .setBlockSSHTunnels(false),
             .requestProtectedAppUpdateWindow(id: "com.example.App", durationMinutes: 15),
             .endProtectedAppUpdateWindow(id: "com.example.App"),
         ]

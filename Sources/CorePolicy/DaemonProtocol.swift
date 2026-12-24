@@ -405,6 +405,9 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case setBlockTerminalAndActivityMonitor(Bool)
     case setLockEnforcementFilesImmutable(Bool)
     case setBlockVPNAndProxyApps(Bool)
+    case setBlockIPhoneMirroring(Bool)
+    case setBlockVMsAndRemoteDesktop(Bool)
+    case setBlockSSHTunnels(Bool)
     case setProtectSensitiveSettingsPanes(Bool)
     case addBlockedSettingsItems([String])
     case removeBlockedSettingsItems([String])
@@ -556,6 +559,12 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
             self = .setLockEnforcementFilesImmutable(value)
         case let .setBlockVPNAndProxyApps(value):
             self = .setBlockVPNAndProxyApps(value)
+        case let .setBlockIPhoneMirroring(value):
+            self = .setBlockIPhoneMirroring(value)
+        case let .setBlockVMsAndRemoteDesktop(value):
+            self = .setBlockVMsAndRemoteDesktop(value)
+        case let .setBlockSSHTunnels(value):
+            self = .setBlockSSHTunnels(value)
         case let .setProtectSensitiveSettingsPanes(value):
             self = .setProtectSensitiveSettingsPanes(value)
         case let .addBlockedSettingsItems(items):
@@ -717,6 +726,12 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
             return .setLockEnforcementFilesImmutable(value)
         case let .setBlockVPNAndProxyApps(value):
             return .setBlockVPNAndProxyApps(value)
+        case let .setBlockIPhoneMirroring(value):
+            return .setBlockIPhoneMirroring(value)
+        case let .setBlockVMsAndRemoteDesktop(value):
+            return .setBlockVMsAndRemoteDesktop(value)
+        case let .setBlockSSHTunnels(value):
+            return .setBlockSSHTunnels(value)
         case let .setProtectSensitiveSettingsPanes(value):
             return .setProtectSensitiveSettingsPanes(value)
         case let .addBlockedSettingsItems(items):
