@@ -3,7 +3,9 @@ import CorePolicy
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct SystemProfilesView: View {
+/// Embeddable Profile Hardening section folded inside `Protection & Cooldown`
+/// (replaces the standalone `System Profiles` sidebar destination).
+struct ProfileHardeningSection: View {
     @Bindable var viewModel: CoreGuardViewModel
 
     @State private var selectedRecoveryCardData: Data?
@@ -14,82 +16,33 @@ struct SystemProfilesView: View {
     @State private var showDecryptSheet: Bool = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("System Profiles")
-                        .font(.title2.bold())
-                    Text("Optional extra macOS-level configuration profiles that lock your DNS and browser policies inside System Settings.")
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Optional macOS configuration profiles adding native Safari DoH and password-locked browser policies inside System Settings.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            MobileConfigProtectionSection(viewModel: viewModel, kinds: [.dns, .browsers])
+
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.title3)
+                    .foregroundStyle(.indigo)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Offline Encrypted Recovery Card")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Decrypt a saved passphrase-locked card to recover profile removal passwords even if CoreVeto is removed.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-
-                GroupBox {
-                    HStack(alignment: .top, spacing: 12) {
-                        Image(systemName: "checkmark.shield.fill")
-                            .font(.title3)
-                            .foregroundStyle(.green)
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("What Is Already Live vs What Profiles Add")
-                                .font(.subheadline.weight(.semibold))
-                            HStack(spacing: 8) {
-                                SettingsBadgePill(text: "Already Live-Enforced", color: .green)
-                                Text("Chrome, Edge, Brave, Firefox policies, website/keyword blocklists, network firewall, and macOS DNS resolver.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            HStack(spacing: 8) {
-                                SettingsBadgePill(text: "Extra OS-Level Profile", color: .blue)
-                                Text("Adds native Safari encrypted DNS-over-HTTPS (DNS profile) and OS-level System Settings password locks on Chrome/Edge/Brave core policies (Browser profile).")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
+                Spacer()
+                Button("Decrypt Saved Card…") {
+                    openRecoveryCardPicker()
                 }
-
-                MobileConfigProtectionSection(viewModel: viewModel, kinds: [.dns, .browsers])
-
-                GroupBox {
-                    HStack(alignment: .top, spacing: 12) {
-                        Image(systemName: "key.shield.fill")
-                            .font(.title3)
-                            .foregroundStyle(.blue)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Zero-Lockout Profile Protection")
-                                .font(.subheadline.weight(.semibold))
-                            Text("Installed profiles are sealed with randomly generated removal passwords. CoreVeto never deletes those removal passwords during uninstall if any CoreVeto profile still remains installed in System Settings, and unlocking removal requires either your Emergency Override Passcode or waiting out the Critical-Tier Cooldown.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-
-                GroupBox {
-                    HStack(alignment: .center, spacing: 12) {
-                        Image(systemName: "doc.text.magnifyingglass")
-                            .font(.title3)
-                            .foregroundStyle(.indigo)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Offline Encrypted Recovery Card")
-                                .font(.subheadline.weight(.semibold))
-                            Text("A portable passphrase-locked backup file holding your macOS profile removal passwords. Save one (to iCloud Drive or USB) after revealing passwords so even if your Mac is reset or CoreVeto is uninstalled while a profile stays in System Settings, you can unlock and remove that profile here.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Decrypt Saved Recovery Card...") {
-                            openRecoveryCardPicker()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    .padding(.vertical, 4)
-                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            .padding()
+            .padding(10)
+            .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
         }
         .sheet(isPresented: $showDecryptSheet) {
             recoveryDecryptSheet

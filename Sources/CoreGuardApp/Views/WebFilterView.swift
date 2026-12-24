@@ -21,11 +21,18 @@ struct WebFilterView: View {
     @State private var pendingEmbeddedWebEngineExemption: (bundleID: String, appName: String)? = nil
     @State private var ruleTestQuery: String = ""
     @State private var ruleTestResult: RuleEvaluationResult?
+    @State private var mediaRuleHostInput: String = ""
+    @State private var mediaRuleAction: BrowserMediaAction = .blockMedia
+    @State private var mediaRuleSelectorsInput: String = ""
+    @State private var mediaRuleExpiryMinutes: Int = 0
+    @State private var companionIDInput: String = ""
+    @State private var showCompanionOverride: Bool = false
 
     private enum WebFilterSubTab: String, CaseIterable, Identifiable {
-        case blocklists = "Blocklists & SafeSearch"
+        case blocklists = "Filters & Services"
+        case distractionsAndMedia = "Distractions & Media"
         case keywords = "Keywords"
-        case sites = "Allowed & Blocked Sites"
+        case sites = "Sites"
         case advanced = "Advanced"
 
         var id: String { rawValue }
@@ -56,6 +63,8 @@ struct WebFilterView: View {
                 switch selectedSubTab {
                 case .blocklists:
                     blocklistsAndSafeSearchTab
+                case .distractionsAndMedia:
+                    distractionsAndMediaTab
                 case .keywords:
                     keywordsTab
                 case .sites:
@@ -68,12 +77,18 @@ struct WebFilterView: View {
         }
         .onAppear {
             remoteBaseURLInput = viewModel.configuration.remoteLists.baseURL
+            if companionIDInput.isEmpty {
+                companionIDInput = viewModel.configuration.browserHardening.companionExtensionID
+            }
             if installedAppsForScanner.isEmpty {
                 loadInstalledAppsForScanner()
             }
         }
         .onChange(of: viewModel.configuration.remoteLists.baseURL) { _, newValue in
             remoteBaseURLInput = newValue
+        }
+        .onChange(of: viewModel.configuration.browserHardening.companionExtensionID) { _, newValue in
+            companionIDInput = newValue
         }
         .alert(
             "Exempt App with Embedded Web Engine?",
@@ -296,6 +311,8 @@ struct WebFilterView: View {
                 .padding(.vertical, 4)
             }
 
+            unifiedYouTubeFilteringCard
+
             GroupBox {
                 VStack(alignment: .leading, spacing: 10) {
                     PolicySectionHeader(
@@ -340,6 +357,355 @@ struct WebFilterView: View {
                     }
                 }
                 .padding(.vertical, 4)
+            }
+
+            MixedServicesSection(viewModel: viewModel)
+        }
+    }
+
+    // MARK: - Unified YouTube Filtering Card (Single Home)
+
+    private var unifiedYouTubeFilteringCard: some View {
+        let bh = viewModel.configuration.browserHardening
+        let dns = viewModel.configuration.dns
+        let splitDNSActive = dns.enforcementEnabled
+            && bh.youtubeMode == .unrestricted
+            && SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(dns.provider)
+            && !bh.forceBrowserDoH
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    PolicySectionHeader(
+                        "YouTube Filtering",
+                        systemImage: "play.rectangle.on.rectangle",
+                        help: PolicyHelpContent(
+                            title: "Unified YouTube Filtering",
+                            summary: "Single control coordinating Split-DNS and browser Restricted Mode. Normal preserves comments and everyday videos even under family DNS providers.",
+                            howToUse: "Choose Normal, Moderate, or Strict (Kids Only).",
+                            cooldownNote: "Loosening from Moderate or Strict requires a cooldown."
+                        )
+                    )
+                    Spacer()
+                    if splitDNSActive {
+                        Text("Split-DNS Active")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.green)
+                    }
+                }
+
+                Picker("YouTube Filtering", selection: Binding(
+                    get: { bh.youtubeMode },
+                    set: { mode in
+                        Task { await viewModel.submit(.setYouTubeMode(mode)) }
+                    }
+                )) {
+                    Text("Normal").tag(YouTubeRestrictionMode.unrestricted)
+                    Text("Moderate").tag(YouTubeRestrictionMode.moderate)
+                    Text("Strict (Kids)").tag(YouTubeRestrictionMode.strict)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                if bh.youtubeMode == .strict {
+                    Text("Strict mode hides comments and blocks many normal educational, news, and commentary videos.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if bh.forceBrowserDoH && bh.youtubeMode == .unrestricted && SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(dns.provider) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Direct Browser DoH is ON in DNS & Firewall → Advanced; turn it off so YouTube Split-DNS can apply.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Open DNS") {
+                            viewModel.selectedTab = .dnsPresets
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    // MARK: - Sub-Tab: Distractions & Media (Consolidated from Browsers)
+
+    private var distractionsAndMediaTab: some View {
+        let activePresets = viewModel.configuration.browserHardening.distractionRemovalPresets
+        let groups: [String] = ["YouTube", "Social Feeds"]
+        let bh = viewModel.configuration.browserHardening
+        let companionIDTrimmed = companionIDInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedIDTrimmed = bh.companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let idRecognized = BrowserExtensionParser.isValidChromiumExtensionID(savedIDTrimmed.lowercased())
+            || BrowserExtensionParser.knownFirefoxExtensionID(for: savedIDTrimmed) != nil
+
+        return VStack(alignment: .leading, spacing: 16) {
+            GroupBox {
+                VStack(alignment: .leading, spacing: 12) {
+                    PolicySectionHeader(
+                        "1-Click Distraction-Removal Presets",
+                        systemImage: "sparkles.rectangle.stack",
+                        help: PolicyHelpContent(
+                            title: "1-Click Distraction-Removal Presets",
+                            summary: "Hide algorithmic feeds, Shorts, Reels, and sidebars while keeping Search and DMs usable.",
+                            howToUse: "URL-path presets block immediately with zero extensions. DOM hiding uses the CoreVeto companion extension.",
+                            cooldownNote: "Standard cooldown to disable."
+                        )
+                    )
+
+                    ForEach(groups, id: \.self) { group in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(group)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+
+                            ForEach(DistractionRemovalPreset.allCases.filter { $0.groupLabel == group }) { preset in
+                                HStack(alignment: .top, spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Toggle(
+                                                preset.displayName,
+                                                isOn: Binding(
+                                                    get: { activePresets.contains(preset) },
+                                                    set: { enabled in
+                                                        Task { await viewModel.submit(.setDistractionRemovalPreset(preset, enabled: enabled)) }
+                                                    }
+                                                )
+                                            )
+                                            Text(preset.supportsZeroExtensionURLBlock ? "URL Block + Companion" : "Companion Element Hiding")
+                                                .font(.caption2.weight(.medium))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(
+                                                    (preset.supportsZeroExtensionURLBlock ? Color.green : Color.blue).opacity(0.14),
+                                                    in: Capsule()
+                                                )
+                                                .foregroundStyle(preset.supportsZeroExtensionURLBlock ? .green : .blue)
+                                        }
+                                        Text(preset.subtitle)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .padding(.leading, 20)
+                                    }
+                                    Spacer(minLength: 4)
+                                }
+                            }
+                        }
+                        if group != groups.last {
+                            Divider()
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            GroupBox {
+                VStack(alignment: .leading, spacing: 12) {
+                    PolicySectionHeader(
+                        "Per-Site Media & Element Rules",
+                        systemImage: "photo.on.rectangle.angled",
+                        help: PolicyHelpContent(
+                            title: "Per-Site Media & Element Rules",
+                            summary: "Block images, video, or audio globally or per site, hide CSS elements, and choose how blocked pages appear.",
+                            howToUse: "Pushed via 3rdparty managed policy to the Apache-2.0 CoreVeto MV3 extension.",
+                            cooldownNote: "Loosening or removing blocking rules follows cooldown."
+                        )
+                    )
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Block Page Style")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Picker(
+                            "Block Page Style",
+                            selection: Binding(
+                                get: { bh.blockPageStyle },
+                                set: { style in Task { await viewModel.submit(.setBrowserBlockPageStyle(style)) } }
+                            )
+                        ) {
+                            ForEach(BrowserBlockPageStyle.allCases) { style in
+                                Text(style.displayName).tag(style)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        Text(bh.blockPageStyle.subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Divider()
+
+                    HStack(spacing: 8) {
+                        Button("Global Text-Only") {
+                            Task { await viewModel.submit(.upsertBrowserMediaRule(BrowserMediaRule(hostPattern: "*", action: .blockMedia))) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("Block Media on Reddit") {
+                            Task { await viewModel.submit(.upsertBrowserMediaRule(BrowserMediaRule(hostPattern: "reddit.com", action: .blockMedia))) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("Block Video on X") {
+                            Task { await viewModel.submit(.upsertBrowserMediaRule(BrowserMediaRule(hostPattern: "x.com", action: .blockVideoAndAudio))) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("Host or * (e.g. reddit.com)", text: $mediaRuleHostInput)
+                            .textFieldStyle(.roundedBorder)
+                        Picker("Action", selection: $mediaRuleAction) {
+                            ForEach(BrowserMediaAction.allCases) { action in
+                                Text(action.displayName).tag(action)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 210)
+                        Picker("Expiry", selection: $mediaRuleExpiryMinutes) {
+                            Text("Permanent").tag(0)
+                            Text("30m").tag(30)
+                            Text("2h").tag(120)
+                            Text("24h").tag(1440)
+                        }
+                        .labelsHidden()
+                        .frame(width: 100)
+                        Button("Add Rule") {
+                            let host = mediaRuleHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !host.isEmpty else { return }
+                            let selectors = mediaRuleSelectorsInput
+                                .split(separator: ",")
+                                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                .filter { !$0.isEmpty }
+                            let expiresAt: Date? = mediaRuleExpiryMinutes > 0
+                                ? Date().addingTimeInterval(TimeInterval(mediaRuleExpiryMinutes * 60))
+                                : nil
+                            let rule = BrowserMediaRule(
+                                hostPattern: host,
+                                action: mediaRuleAction,
+                                cssSelectors: mediaRuleAction == .blotSelectors ? selectors : [],
+                                expiresAt: expiresAt
+                            ).normalized()
+                            Task { await viewModel.submit(.upsertBrowserMediaRule(rule)) }
+                            mediaRuleHostInput = ""
+                            mediaRuleSelectorsInput = ""
+                            mediaRuleExpiryMinutes = 0
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(mediaRuleHostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if mediaRuleAction == .blotSelectors {
+                        TextField("CSS selectors (comma-separated, e.g. .feed-promo, #sidebar)", text: $mediaRuleSelectorsInput)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                    }
+
+                    if !bh.mediaRules.isEmpty {
+                        ForEach(bh.mediaRules.sorted { $0.hostPattern < $1.hostPattern }) { rule in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(rule.hostPattern).font(.caption.weight(.semibold))
+                                        Text(rule.action.displayName).font(.caption2).foregroundStyle(.secondary)
+                                        if let expiresAt = rule.expiresAt {
+                                            let mins = max(0, Int(ceil(expiresAt.timeIntervalSince(viewModel.now) / 60)))
+                                            Text(mins > 0 ? "Expires in \(mins)m" : "Expired")
+                                                .font(.caption2.weight(.medium))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background((mins > 0 ? Color.orange : Color.gray).opacity(0.16), in: Capsule())
+                                                .foregroundStyle(mins > 0 ? .orange : .secondary)
+                                        }
+                                    }
+                                    if !rule.cssSelectors.isEmpty {
+                                        Text(rule.cssSelectors.joined(separator: ", "))
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Button {
+                                    Task { await viewModel.submit(.removeBrowserMediaRule(id: rule.id)) }
+                                } label: {
+                                    Image(systemName: "trash").foregroundStyle(.red)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove rule")
+                            }
+                            .padding(8)
+                            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+
+                    Divider()
+
+                    ClickableDisclosureGroup(isExpanded: $showCompanionOverride) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                TextField("Override ID (default: \(BrowserExtensionParser.coreVetoEdgeExtensionID))", text: $companionIDInput)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption.monospaced())
+                                Button("Save ID") {
+                                    Task { await viewModel.submit(.setCompanionExtensionID(companionIDTrimmed)) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(companionIDTrimmed == savedIDTrimmed)
+                                if !savedIDTrimmed.isEmpty {
+                                    Button("Clear") {
+                                        companionIDInput = ""
+                                        Task { await viewModel.submit(.setCompanionExtensionID("")) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                                Button("Open Extension Folder") {
+                                    let bundledURL = Bundle.main.resourceURL?.appendingPathComponent("coreguard-companion", isDirectory: true)
+                                    let devURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                                        .appendingPathComponent("Extensions/coreguard-companion", isDirectory: true)
+                                    let fm = FileManager.default
+                                    if let bundledURL, fm.fileExists(atPath: bundledURL.path) {
+                                        NSWorkspace.shared.open(bundledURL)
+                                    } else if fm.fileExists(atPath: devURL.path) {
+                                        NSWorkspace.shared.open(devURL)
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            if savedIDTrimmed.isEmpty {
+                                Text("Built-in CoreVeto IDs for Chrome/Brave, Edge, and Firefox receive managed policy automatically.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            } else if idRecognized {
+                                Text("Managed 3rdparty policy active for \(savedIDTrimmed).")
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                            } else {
+                                Text("Unrecognized extension ID format.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .padding(.top, 6)
+                    } label: {
+                        Text("Companion Extension ID Override (Advanced)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 2)
             }
         }
     }

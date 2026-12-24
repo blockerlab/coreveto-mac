@@ -461,7 +461,7 @@ struct SystemProfileStatusCard: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Manage in System Profiles →") {
+                Button("Manage Profile Hardening →") {
                     viewModel.selectedTab = .systemProfiles
                 }
                 .buttonStyle(.bordered)

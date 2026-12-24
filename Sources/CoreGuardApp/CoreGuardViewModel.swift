@@ -53,7 +53,6 @@ public enum SidebarTab: String, CaseIterable, Identifiable, Sendable {
     ]
 
     public static let advancedTabs: [SidebarTab] = [
-        .systemProfiles,
         .protector,
     ]
 
@@ -476,11 +475,10 @@ public final class CoreGuardViewModel {
         pendingChanges.filter { $0.mutation.isWebFilterRelated }
     }
 
+    public var shouldExpandProfilesDisclosure: Bool = false
+
     public var activeAdvancedToolsCount: Int {
         var count = 0
-        if hasInstalledCoreGuardProfiles {
-            count += 1
-        }
         if !configuration.resourceProtection.protectedApps.isEmpty
             || !configuration.resourceProtection.protectedFolders.isEmpty
         {

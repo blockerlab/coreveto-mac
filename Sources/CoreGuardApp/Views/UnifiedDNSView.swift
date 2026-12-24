@@ -104,7 +104,6 @@ struct UnifiedDNSView: View {
                     }
 
                     providerSelectionCard(proxy: proxy)
-                    youtubeSplitDNSCard
                     vpnProtectionCard
                     advancedAndCompatibilityCard
                 }
@@ -584,94 +583,7 @@ struct UnifiedDNSView: View {
         .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    // MARK: - Card 2: YouTube Filtering (Split-DNS)
-
-    private var youtubeSplitDNSCard: some View {
-        let bh = viewModel.configuration.browserHardening
-        let dns = viewModel.configuration.dns
-        let splitDNSActive = dns.enforcementEnabled
-            && bh.youtubeMode == .unrestricted
-            && SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(dns.provider)
-            && !bh.forceBrowserDoH
-
-        return GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    PolicySectionHeader(
-                        "YouTube Filtering (Split-DNS)",
-                        systemImage: "play.rectangle.on.rectangle",
-                        help: PolicyHelpContent(
-                            title: "YouTube Filtering & Split-DNS",
-                            summary: "Family DNS providers like CleanBrowsing Family, AdGuard Family, and Control D Family force YouTube Restricted Mode (which hides comments and many normal videos). Keeping this on Normal / Unrestricted routes YouTube domains through a safe family-filtered resolver that preserves normal YouTube.",
-                            howToUse: "Choose Normal / Unrestricted for everyday YouTube with comments enabled, or Moderate to filter mature videos.",
-                            cooldownNote: "Loosening from Moderate or Strict back to Normal requires a cooldown."
-                        )
-                    )
-                    Spacer()
-                    if splitDNSActive {
-                        Text("Split-DNS Active")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.15), in: Capsule())
-                            .foregroundStyle(.green)
-                    }
-                }
-
-                Text("Keep normal YouTube videos and comments working even while using a family-filtering DNS provider.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                if bh.youtubeMode == .strict {
-                    HStack(spacing: 8) {
-                        Image(systemName: "info.circle.fill")
-                            .foregroundStyle(.orange)
-                        Text("Legacy Strict Mode (Kids Only) is currently active.")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.orange)
-                        Spacer()
-                        Button("Switch to Normal") {
-                            Task { await viewModel.submit(.setYouTubeMode(.unrestricted)) }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        Button("Switch to Moderate") {
-                            Task { await viewModel.submit(.setYouTubeMode(.moderate)) }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    .padding(8)
-                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                } else {
-                    Picker("YouTube Filtering", selection: Binding(
-                        get: { bh.youtubeMode },
-                        set: { mode in
-                            Task { await viewModel.submit(.setYouTubeMode(mode)) }
-                        }
-                    )) {
-                        Text("Normal / Unrestricted").tag(YouTubeRestrictionMode.unrestricted)
-                        Text("Moderate (Filter Mature Videos)").tag(YouTubeRestrictionMode.moderate)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                }
-
-                if bh.forceBrowserDoH && bh.youtubeMode == .unrestricted && SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(dns.provider) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text("Direct Browser DoH is ON in Advanced — turn it off so YouTube Split-DNS can apply.")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                }
-            }
-            .padding(.vertical, 4)
-        }
-    }
-
-    // MARK: - Card 3: VPN & Proxy Blocking
+    // MARK: - Card 2: VPN & Proxy Blocking
 
     private var vpnProtectionCard: some View {
         GroupBox {

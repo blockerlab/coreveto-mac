@@ -916,7 +916,13 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
              .setRemoteListsBaseURL,
              .setRemoteAutoSync,
              .setRemoteFeedGroup,
-             .setRemoteSearchEngineFeedMode:
+             .setRemoteSearchEngineFeedMode,
+             .setYouTubeMode,
+             .setDistractionRemovalPreset,
+             .upsertBrowserMediaRule,
+             .removeBrowserMediaRule,
+             .setBrowserBlockPageStyle,
+             .setCompanionExtensionID:
             return true
         case let .deferredTighten(actionDTO, _, _):
             switch actionDTO.policyAction {
@@ -945,7 +951,13 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
                  .setRemoteListsBaseURL,
                  .setRemoteAutoSync,
                  .setRemoteFeedGroup,
-                 .setRemoteSearchEngineFeedMode:
+                 .setRemoteSearchEngineFeedMode,
+                 .setYouTubeMode,
+                 .setDistractionRemovalPreset,
+                 .upsertBrowserMediaRule,
+                 .removeBrowserMediaRule,
+                 .setBrowserBlockPageStyle,
+                 .setCompanionExtensionID:
                 return true
             default:
                 return false

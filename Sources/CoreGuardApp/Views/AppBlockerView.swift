@@ -579,8 +579,6 @@ struct AppBlockerView: View {
                     .padding(.vertical, 4)
                 }
 
-                MixedServicesSection(viewModel: viewModel)
-
                 GroupBox {
                     HStack {
                         Image(systemName: "timer")

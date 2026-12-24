@@ -12,11 +12,6 @@ struct BrowserHardeningView: View {
     @State private var showProtectionDetails: Bool = false
     @State private var showAdvancedSection: Bool = false
     @State private var showEmbeddedAppsPreview: Bool = false
-    @State private var mediaRuleHostInput: String = ""
-    @State private var mediaRuleAction: BrowserMediaAction = .blockMedia
-    @State private var mediaRuleSelectorsInput: String = ""
-    @State private var mediaRuleExpiryMinutes: Int = 0
-    @State private var companionIDInput: String = ""
 
     private static let recommendedExtensions = [
         "CoreVeto",
@@ -50,8 +45,6 @@ struct BrowserHardeningView: View {
 
                     allowedBrowsersCard
                     browserProtectionLevelCard(proxy: proxy)
-                    distractionPresetsCard
-                    mediaAndBlotRulesCard
                     advancedAndGranularCard
                 }
                 .padding()
@@ -61,12 +54,6 @@ struct BrowserHardeningView: View {
             if installedEmbeddedApps.isEmpty {
                 loadInstalledEmbeddedApps()
             }
-            if companionIDInput.isEmpty {
-                companionIDInput = viewModel.configuration.browserHardening.companionExtensionID
-            }
-        }
-        .onChange(of: viewModel.configuration.browserHardening.companionExtensionID) { _, newValue in
-            companionIDInput = newValue
         }
     }
 
@@ -78,7 +65,6 @@ struct BrowserHardeningView: View {
         let showChips = bh.textOnlyNoImagesMode
             || bh.blockEmbeddedWebViewApps
             || !bh.forceExtensions.isEmpty
-            || bh.forceBrowserDoH
 
         if showChips {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -116,15 +102,6 @@ struct BrowserHardeningView: View {
                             tint: .blue
                         ) {
                             jumpToAdvanced(anchor: "browser-advanced-extensions", proxy: proxy)
-                        }
-                    }
-                    if bh.forceBrowserDoH {
-                        advancedJumpChip(
-                            title: "Direct Browser DoH Active",
-                            systemImage: "network",
-                            tint: .blue
-                        ) {
-                            jumpToAdvanced(anchor: "browser-advanced-granular", proxy: proxy)
                         }
                     }
                 }
@@ -593,379 +570,12 @@ struct BrowserHardeningView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Divider()
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .center, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("YouTube Filtering")
-                                .font(.subheadline.weight(.semibold))
-                            Text(bh.youtubeMode == .unrestricted
-                                ? "Normal YouTube with comments enabled (uses Split-DNS when needed)."
-                                : bh.youtubeMode.displayName)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if bh.youtubeMode != .strict {
-                            Picker(
-                                "YouTube Filtering",
-                                selection: Binding(
-                                    get: { viewModel.configuration.browserHardening.youtubeMode },
-                                    set: { mode in
-                                        Task { await viewModel.submit(.setYouTubeMode(mode)) }
-                                    }
-                                )
-                            ) {
-                                Text("Normal").tag(YouTubeRestrictionMode.unrestricted)
-                                Text("Moderate").tag(YouTubeRestrictionMode.moderate)
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .frame(maxWidth: 220)
-                        }
-                    }
-
-                    if bh.youtubeMode == .strict {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text("Strict mode (Kids Only) hides comments and blocks many normal videos.")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                            Spacer()
-                            Button("Switch to Normal") {
-                                Task { await viewModel.submit(.setYouTubeMode(.unrestricted)) }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            Button("Switch to Moderate") {
-                                Task { await viewModel.submit(.setYouTubeMode(.moderate)) }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                }
             }
             .padding(.vertical, 4)
         }
     }
 
     // MARK: - Block 3: More Browser Locks & Extensions
-
-    private var distractionPresetsCard: some View {
-        let activePresets = viewModel.configuration.browserHardening.distractionRemovalPresets
-        let groups: [String] = ["YouTube", "Social Feeds"]
-
-        return GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
-                PolicySectionHeader(
-                    "1-Click Distraction-Removal Presets",
-                    systemImage: "sparkles.rectangle.stack",
-                    help: PolicyHelpContent(
-                        title: "1-Click Distraction-Removal Presets",
-                        summary: "Hide algorithmic feeds, Shorts, Reels, and sidebars while keeping Search and DMs usable.",
-                        howToUse: "URL-path presets (/shorts, /reels, /explore, /watch) block immediately with zero extensions. DOM hiding requires the CoreVeto extension.",
-                        cooldownNote: "Standard cooldown to disable."
-                    )
-                )
-
-                ForEach(groups, id: \.self) { group in
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(group)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-
-                        ForEach(DistractionRemovalPreset.allCases.filter { $0.groupLabel == group }) { preset in
-                            HStack(alignment: .top, spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Toggle(
-                                            preset.displayName,
-                                            isOn: Binding(
-                                                get: { activePresets.contains(preset) },
-                                                set: { enabled in
-                                                    Task { await viewModel.submit(.setDistractionRemovalPreset(preset, enabled: enabled)) }
-                                                }
-                                            )
-                                        )
-                                        Text(preset.supportsZeroExtensionURLBlock ? "URL Block + Companion" : "Companion Element Hiding")
-                                            .font(.caption2.weight(.medium))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(
-                                                (preset.supportsZeroExtensionURLBlock ? Color.green : Color.blue).opacity(0.14),
-                                                in: Capsule()
-                                            )
-                                            .foregroundStyle(preset.supportsZeroExtensionURLBlock ? .green : .blue)
-                                    }
-                                    Text(preset.subtitle)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .padding(.leading, 20)
-                                }
-                                Spacer(minLength: 4)
-                            }
-                        }
-                    }
-                    if group != groups.last {
-                        Divider()
-                    }
-                }
-            }
-            .padding(.vertical, 2)
-        }
-    }
-
-    private var mediaAndBlotRulesCard: some View {
-        let bh = viewModel.configuration.browserHardening
-        let companionIDTrimmed = companionIDInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let savedIDTrimmed = bh.companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let idRecognized = BrowserExtensionParser.isValidChromiumExtensionID(savedIDTrimmed.lowercased())
-            || BrowserExtensionParser.knownFirefoxExtensionID(for: savedIDTrimmed) != nil
-
-        return GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
-                PolicySectionHeader(
-                    "Per-Site Media & Element Rules",
-                    systemImage: "photo.on.rectangle.angled",
-                    help: PolicyHelpContent(
-                        title: "Per-Site Media & Element Rules",
-                        summary: "Block images, video, or audio globally or per site, carve out allow exceptions, hide CSS elements, and choose how blocked pages appear.",
-                        howToUse: "Pushed via 3rdparty managed policy to the Apache-2.0 CoreVeto MV3 extension. Allowed domains in DNS & Firewall automatically act as media exceptions.",
-                        cooldownNote: "Loosening or removing blocking rules follows cooldown."
-                    )
-                )
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Block Page Style")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker(
-                        "Block Page Style",
-                        selection: Binding(
-                            get: { bh.blockPageStyle },
-                            set: { style in Task { await viewModel.submit(.setBrowserBlockPageStyle(style)) } }
-                        )
-                    ) {
-                        ForEach(BrowserBlockPageStyle.allCases) { style in
-                            Text(style.displayName).tag(style)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    Text(bh.blockPageStyle.subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Quick Starters")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
-                        Button("Global Text-Only (Keep Allowed Domains)") {
-                            Task {
-                                await viewModel.submit(.upsertBrowserMediaRule(
-                                    BrowserMediaRule(hostPattern: "*", action: .blockMedia)
-                                ))
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Button("Block Images & Video on Reddit") {
-                            Task {
-                                await viewModel.submit(.upsertBrowserMediaRule(
-                                    BrowserMediaRule(hostPattern: "reddit.com", action: .blockMedia)
-                                ))
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Button("Block Video on X") {
-                            Task {
-                                await viewModel.submit(.upsertBrowserMediaRule(
-                                    BrowserMediaRule(hostPattern: "x.com", action: .blockVideoAndAudio)
-                                ))
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Add Rule")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
-                        TextField("Host or * (e.g. reddit.com)", text: $mediaRuleHostInput)
-                            .textFieldStyle(.roundedBorder)
-                        Picker("Action", selection: $mediaRuleAction) {
-                            ForEach(BrowserMediaAction.allCases) { action in
-                                Text(action.displayName).tag(action)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 210)
-                        Picker("Expiry", selection: $mediaRuleExpiryMinutes) {
-                            Text("Permanent").tag(0)
-                            Text("30m").tag(30)
-                            Text("2h").tag(120)
-                            Text("24h").tag(1440)
-                        }
-                        .labelsHidden()
-                        .frame(width: 100)
-                        Button("Add Rule") {
-                            let host = mediaRuleHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !host.isEmpty else { return }
-                            let selectors = mediaRuleSelectorsInput
-                                .split(separator: ",")
-                                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                                .filter { !$0.isEmpty }
-                            let expiresAt: Date? = mediaRuleExpiryMinutes > 0
-                                ? Date().addingTimeInterval(TimeInterval(mediaRuleExpiryMinutes * 60))
-                                : nil
-                            let rule = BrowserMediaRule(
-                                hostPattern: host,
-                                action: mediaRuleAction,
-                                cssSelectors: mediaRuleAction == .blotSelectors ? selectors : [],
-                                expiresAt: expiresAt
-                            ).normalized()
-                            Task {
-                                await viewModel.submit(.upsertBrowserMediaRule(rule))
-                            }
-                            mediaRuleHostInput = ""
-                            mediaRuleSelectorsInput = ""
-                            mediaRuleExpiryMinutes = 0
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(mediaRuleHostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    if mediaRuleAction == .blotSelectors {
-                        TextField("CSS selectors (comma-separated, e.g. .feed-promo, #sidebar)", text: $mediaRuleSelectorsInput)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption)
-                    }
-                }
-
-                if !bh.mediaRules.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(bh.mediaRules.sorted { $0.hostPattern < $1.hostPattern }) { rule in
-                            HStack(spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(rule.hostPattern)
-                                            .font(.caption.weight(.semibold))
-                                        Text(rule.action.displayName)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                        if let expiresAt = rule.expiresAt {
-                                            let mins = max(0, Int(ceil(expiresAt.timeIntervalSince(viewModel.now) / 60)))
-                                            Text(mins > 0 ? "Expires in \(mins)m" : "Expired")
-                                                .font(.caption2.weight(.medium))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1)
-                                                .background((mins > 0 ? Color.orange : Color.gray).opacity(0.16), in: Capsule())
-                                                .foregroundStyle(mins > 0 ? .orange : .secondary)
-                                        } else {
-                                            Text("Permanent")
-                                                .font(.caption2)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1)
-                                                .background(Color.secondary.opacity(0.12), in: Capsule())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    if !rule.cssSelectors.isEmpty {
-                                        Text(rule.cssSelectors.joined(separator: ", "))
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer()
-                                Button {
-                                    Task { await viewModel.submit(.removeBrowserMediaRule(id: rule.id)) }
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .foregroundStyle(.red)
-                                }
-                                .buttonStyle(.plain)
-                                .help("Remove rule")
-                            }
-                            .padding(8)
-                            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-                        }
-                    }
-                } else {
-                    Text("No custom media or element rules yet. Use a Quick Starter or add a host above.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("CoreVeto Extension ID Override (Optional)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
-                        TextField("Override ID (default: \(BrowserExtensionParser.coreVetoEdgeExtensionID))", text: $companionIDInput)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospaced())
-                        Button("Save ID") {
-                            Task { await viewModel.submit(.setCompanionExtensionID(companionIDTrimmed)) }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(companionIDTrimmed == savedIDTrimmed)
-                        if !savedIDTrimmed.isEmpty {
-                            Button("Clear") {
-                                companionIDInput = ""
-                                Task { await viewModel.submit(.setCompanionExtensionID("")) }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                        Button("Open Extension Folder") {
-                            let bundledURL = Bundle.main.resourceURL?.appendingPathComponent("coreguard-companion", isDirectory: true)
-                            let devURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                                .appendingPathComponent("Extensions/coreguard-companion", isDirectory: true)
-                            let fm = FileManager.default
-                            if let bundledURL, fm.fileExists(atPath: bundledURL.path) {
-                                NSWorkspace.shared.open(bundledURL)
-                            } else if fm.fileExists(atPath: devURL.path) {
-                                NSWorkspace.shared.open(devURL)
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    if savedIDTrimmed.isEmpty {
-                        Text("Built-in CoreVeto IDs for Chrome/Brave, Edge, and Firefox receive managed policy automatically. Paste a custom ID here only for local dev overrides.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    } else if idRecognized {
-                        Text("Managed 3rdparty policy active for \(savedIDTrimmed).")
-                            .font(.caption2)
-                            .foregroundStyle(.green)
-                    } else {
-                        Text("Unrecognized extension ID format. Enter a 32-character a-p Chromium ID or Gecko ID.")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    }
-                }
-            }
-            .padding(.vertical, 2)
-        }
-    }
 
     private var advancedAndGranularCard: some View {
         GroupBox {
@@ -1137,23 +747,6 @@ struct BrowserHardeningView: View {
             }
 
             PolicyToggleRow(
-                title: "Strict YouTube Restricted Mode (Kids Only)",
-                subtitle: "Hides comments and blocks many normal educational, news, or commentary videos. Not recommended for most adults.",
-                isOn: Binding(
-                    get: { bh.youtubeMode == .strict },
-                    set: { strict in
-                        Task { await viewModel.submit(.setYouTubeMode(strict ? .strict : .unrestricted)) }
-                    }
-                ),
-                help: PolicyHelpContent(
-                    title: "Strict YouTube Mode (Kids Only)",
-                    summary: "Rewrites YouTube to restrict.youtube.com, the strictest filter designed for young children.",
-                    howToUse: "Only enable for young kids. Use Normal or Moderate above for everyday viewing.",
-                    cooldownNote: "Disabling requires a cooldown."
-                )
-            )
-
-            PolicyToggleRow(
                 title: "Disable Browser History Deletion",
                 isOn: Binding(
                     get: { bh.disableHistoryDeletion },
@@ -1191,21 +784,6 @@ struct BrowserHardeningView: View {
                     title: "Block Installer Downloads",
                     summary: "Blocks downloading macOS .dmg and .pkg files inside managed browsers.",
                     howToUse: "Optional strict lock to prevent downloading new apps/browsers.",
-                    cooldownNote: "Critical cooldown to disable."
-                )
-            )
-
-            PolicyToggleRow(
-                title: "Force Direct Browser DoH",
-                subtitle: "Off by default so browsers use CoreVeto's local DNS proxy (required for YouTube Split-DNS).",
-                isOn: Binding(
-                    get: { bh.forceBrowserDoH },
-                    set: { value in Task { await viewModel.submit(.setForceBrowserDoH(value)) } }
-                ),
-                help: PolicyHelpContent(
-                    title: "Force Direct Browser DoH",
-                    summary: "Configures DnsOverHttpsMode=secure directly inside browsers instead of routing through CoreVeto's local 127.0.0.1:53 proxy.",
-                    howToUse: "Keep OFF unless diagnosing browser-level DoH.",
                     cooldownNote: "Critical cooldown to disable."
                 )
             )

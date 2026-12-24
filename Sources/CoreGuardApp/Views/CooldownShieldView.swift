@@ -35,6 +35,7 @@ struct CooldownShieldView: View {
     @State private var apnsPassphraseDraft: String = ""
     @State private var recoveryCardPassphraseDraft: String = ""
     @State private var verifyCardPassphraseDraft: String = ""
+    @State private var showProfilesSection: Bool = false
 
     private static let adminDelayPresets: [(label: String, seconds: TimeInterval?)] = [
         ("Critical Default", nil),
@@ -71,6 +72,7 @@ struct CooldownShieldView: View {
                     commitmentAndPasscodeCard
                     accountabilityAndFrictionCard
                     hardwareBootLockCard
+                    profileHardeningCard
                     tamperProtectionTierCard(proxy: proxy)
                     advancedTamperCard
                     backupsCard
@@ -84,6 +86,16 @@ struct CooldownShieldView: View {
             syncAccountabilityDrafts()
             if !viewModel.hasPasscodeConfigured {
                 showPasscodeEditor = true
+            }
+            if viewModel.shouldExpandProfilesDisclosure {
+                showProfilesSection = true
+                viewModel.shouldExpandProfilesDisclosure = false
+            }
+        }
+        .onChange(of: viewModel.shouldExpandProfilesDisclosure) { _, shouldExpand in
+            if shouldExpand {
+                showProfilesSection = true
+                viewModel.shouldExpandProfilesDisclosure = false
             }
         }
         .onChange(of: viewModel.cooldown) { _, _ in
@@ -928,6 +940,33 @@ struct CooldownShieldView: View {
             Task { await viewModel.verifyRecoveryLockCard(cardJSON: json, passphrase: pass) }
         } catch {
             viewModel.errorBannerMessage = "Could not read Recovery Lock Card: \(error.localizedDescription)"
+        }
+    }
+
+    private var profileHardeningCard: some View {
+        GroupBox {
+            ClickableDisclosureGroup(isExpanded: $showProfilesSection) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Divider()
+                    ProfileHardeningSection(viewModel: viewModel)
+                }
+                .padding(.top, 6)
+            } label: {
+                HStack(spacing: 8) {
+                    Label("Profile Hardening (.mobileconfig)", systemImage: "doc.badge.gearshape")
+                        .font(.headline)
+                    if viewModel.hasInstalledCoreGuardProfiles {
+                        Text("Installed")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.green)
+                    }
+                    Spacer()
+                }
+            }
+            .padding(.vertical, 4)
         }
     }
 

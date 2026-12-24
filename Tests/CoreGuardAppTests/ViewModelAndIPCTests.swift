@@ -1636,18 +1636,20 @@ struct ViewModelAndIPCTests {
     @Test("SidebarTab grouping, display titles, PolicyActionDTO Phase 1 bundle/QUIC round-trip, and ViewModel DNS cooldown filtering")
     @MainActor
     func phase1SidebarGroupingAndViewModelDNSCooldowns() async throws {
-        // 1. Primary (8) + Advanced (2) partition active sidebar cleanly; .auditLog stays routable as drill-down
+        // 1. Primary (8) + Advanced (1) partition active sidebar cleanly; .auditLog & .systemProfiles stay routable
         #expect(SidebarTab.primaryTabs.count == 8)
         #expect(SidebarTab.primaryTabs.contains(.elementPicker))
         #expect(!SidebarTab.primaryTabs.contains(.auditLog))
         #expect(SidebarTab.allCases.contains(.auditLog))
-        #expect(SidebarTab.advancedTabs == [.systemProfiles, .protector])
+        #expect(SidebarTab.advancedTabs == [.protector])
+        #expect(!SidebarTab.advancedTabs.contains(.systemProfiles))
+        #expect(SidebarTab.allCases.contains(.systemProfiles))
         #expect(Set(SidebarTab.primaryTabs).isDisjoint(with: Set(SidebarTab.advancedTabs)))
         #expect(SidebarTab.cooldownShield.displayTitle == "Protection & Cooldown")
         #expect(SidebarTab.webFilter.displayTitle == "Web & Keywords")
         #expect(SidebarTab.elementPicker.displayTitle == "Settings & Element Picker")
         #expect(SidebarTab.elementPicker.isAdvancedTool == false)
-        #expect(SidebarTab.systemProfiles.isAdvancedTool == true)
+        #expect(SidebarTab.systemProfiles.isAdvancedTool == false)
         #expect(SidebarTab.protector.isAdvancedTool == true)
         #expect(SidebarTab.dnsPresets.isAdvancedTool == false)
 

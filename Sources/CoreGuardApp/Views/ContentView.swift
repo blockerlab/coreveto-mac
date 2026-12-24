@@ -69,6 +69,9 @@ struct ContentView: View {
             if viewModel.selectedTab == .screenTimeLocks {
                 viewModel.settingsLockerSubTab = .presets
                 viewModel.selectedTab = .elementPicker
+            } else if viewModel.selectedTab == .systemProfiles {
+                viewModel.shouldExpandProfilesDisclosure = true
+                viewModel.selectedTab = .cooldownShield
             } else if viewModel.selectedTab.isAdvancedTool {
                 showAdvancedTools = true
             }
@@ -77,6 +80,9 @@ struct ContentView: View {
             if newTab == .screenTimeLocks {
                 viewModel.settingsLockerSubTab = .presets
                 viewModel.selectedTab = .elementPicker
+            } else if newTab == .systemProfiles {
+                viewModel.shouldExpandProfilesDisclosure = true
+                viewModel.selectedTab = .cooldownShield
             } else if newTab.isAdvancedTool {
                 showAdvancedTools = true
             }
@@ -229,7 +235,7 @@ struct ContentView: View {
         case .screenTimeLocks, .elementPicker:
             SettingsAndElementPickerView(viewModel: viewModel)
         case .systemProfiles:
-            SystemProfilesView(viewModel: viewModel)
+            CooldownShieldView(viewModel: viewModel)
         case .dnsPresets:
             UnifiedDNSView(viewModel: viewModel)
         case .webFilter:
