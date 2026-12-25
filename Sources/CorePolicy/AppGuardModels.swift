@@ -277,6 +277,7 @@ public enum AppGroupKeyBuilder {
         ".deno",
         ".nix-profile",
         ".bazelisk",
+        "android-tools",
         "go",
     ]
 
@@ -448,6 +449,13 @@ public enum AppGroupKeyBuilder {
                 // /Users/<u>/Library/Developer/<tool>
                 if lowerParts.count >= 5 && lowerParts[3] == "developer" {
                     return "/" + rawParts[0 ... 4].joined(separator: "/")
+                }
+                // /Users/<u>/Library/Android/<subdir> (e.g. ~/Library/Android/sdk)
+                if lowerParts.count >= 5 && lowerParts[3] == "android" {
+                    let subdir = lowerParts[4]
+                    if !subdir.isEmpty {
+                        return "/" + rawParts[0 ... 4].joined(separator: "/")
+                    }
                 }
                 return nil
             }

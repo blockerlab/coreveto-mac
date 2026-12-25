@@ -9,6 +9,9 @@ struct Phase2UnifiedAppInboxTests {
         #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/opt/homebrew/Cellar/bazel/7.4.1/bin/bazel") == "/opt/homebrew/Cellar/bazel")
         #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/opt/homebrew/Caskroom/iterm2/3.5.0/iTerm.app/Contents/MacOS/iTerm2") == "/opt/homebrew/Caskroom/iterm2")
         #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/Users/alice/Library/Caches/bazelisk/downloads/bazel") == "/Users/alice/Library/Caches/bazelisk")
+        #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/Users/alice/Library/Caches/bazel-out/abc123/install/def/process-wrapper") == "/Users/alice/Library/Caches/bazel-out")
+        #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/Users/alice/Library/Android/sdk/build-tools/35.0.0/aapt2") == "/Users/alice/Library/Android/sdk")
+        #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/Users/alice/android-tools/jdk/bin/java") == "/Users/alice/android-tools")
         #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/Users/alice/.cargo/bin/rustc") == "/Users/alice/.cargo")
         #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/Applications/MyTool.app/Contents/MacOS/helper") == "/Applications/MyTool.app")
         #expect(AppGroupKeyBuilder.tryGetDedicatedInstallFolderRoot(for: "/Users/alice/Library/Application Support/JetBrains/Toolbox/apps/GoLand/GoLand.app/Contents/MacOS/goland") == "/Users/alice/Library/Application Support/JetBrains")
@@ -18,6 +21,8 @@ struct Phase2UnifiedAppInboxTests {
 
         #expect(AppGroupKeyBuilder.isSafeInstallFolderRuleValue("/opt/homebrew/Cellar/bazel") == true)
         #expect(AppGroupKeyBuilder.isSafeInstallFolderRuleValue("/Users/alice/Library/Caches/bazelisk") == true)
+        #expect(AppGroupKeyBuilder.isSafeInstallFolderRuleValue("/Users/alice/Library/Android/sdk") == true)
+        #expect(AppGroupKeyBuilder.isSafeInstallFolderRuleValue("/Users/alice/android-tools") == true)
         #expect(AppGroupKeyBuilder.isSafeInstallFolderRuleValue("/Applications/MyTool.app") == true)
         #expect(AppGroupKeyBuilder.isSafeInstallFolderRuleValue("/Library/Application Support/Microsoft") == true)
         #expect(AppGroupKeyBuilder.isSafeInstallFolderRuleValue("/Library/Google/GoogleSoftwareUpdate") == true)
@@ -34,6 +39,8 @@ struct Phase2UnifiedAppInboxTests {
             "/Users/alice/Desktop/foo",
             "/tmp/foo",
             "/private/var/tmp/foo",
+            "/private/var/tmp/_bazel_alice/abc/install/def/bazel",
+            "/Users/alice/Library/Android",
             "/Volumes/Installer/App.app/Contents/MacOS/App",
             "/opt/homebrew/bin/bazel",
             "/usr/local/bin/bazel",
