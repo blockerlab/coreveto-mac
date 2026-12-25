@@ -97,6 +97,7 @@ struct RemoteBlocklistSyncTests {
         )
 
         var config = PolicyConfiguration.recommendedHardened
+        config.browserHardening.browserDoHMode = .directProvider
         config.browserHardening.blockInternalBrowserEscapeRoutes = true
         config.browserHardening.blockInstallerDownloads = true
         config.webFilter.blockedDomains = ["custom-site.org"]

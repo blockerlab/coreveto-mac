@@ -501,21 +501,6 @@ struct BrowserHardeningView: View {
                 }
 
                 PolicyToggleRow(
-                    title: "Protect Forced Extension Settings on Disk",
-                    subtitle: "Tamper-locks extension preference folders against manual edits.",
-                    isOn: Binding(
-                        get: { bh.protectForcedExtensionSettingsOnDisk },
-                        set: { value in Task { await viewModel.submit(.setProtectForcedExtensionSettingsOnDisk(value)) } }
-                    ),
-                    help: PolicyHelpContent(
-                        title: "Protect Forced Extension Settings on Disk",
-                        summary: "Applies system tamper locks to browser extension storage folders.",
-                        howToUse: "Recommended ON when using forced extensions.",
-                        cooldownNote: "Critical cooldown to disable."
-                    )
-                )
-
-                PolicyToggleRow(
                     title: "Extension Tamper Watchdog",
                     subtitle: "Monitors Chrome, Edge, Brave, and Firefox profiles for disabled or removed forced extensions (60s launch grace, 10s warning before closing).",
                     isOn: Binding(
@@ -723,6 +708,71 @@ struct BrowserHardeningView: View {
                         .buttonStyle(.borderless)
                         .controlSize(.small)
                     }
+                }
+
+                let statuses = viewModel.forcedExtensionStatuses
+                if !statuses.isEmpty {
+                    let needsReload = statuses.contains { $0.state != .installed }
+                    let restartKinds = Array(Set(statuses.filter { $0.state == .restartRequired }.map(\.browser)))
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Per-Browser Install Status")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 6)], alignment: .leading, spacing: 6) {
+                            ForEach(statuses) { status in
+                                let pillColor: Color = {
+                                    switch status.state {
+                                    case .installed: return .green
+                                    case .restartRequired: return .orange
+                                    case .installing: return .blue
+                                    case .notInstalled: return .secondary
+                                    }
+                                }()
+                                HStack(spacing: 6) {
+                                    Image(systemName: status.state == .installed ? "checkmark.circle.fill" : (status.state == .restartRequired ? "arrow.clockwise.circle.fill" : (status.state == .installing ? "arrow.down.circle.fill" : "circle.dashed")))
+                                        .font(.caption)
+                                        .foregroundStyle(pillColor)
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        Text("\(status.browser.displayName) · \(status.extensionName)")
+                                            .font(.caption2.weight(.semibold))
+                                            .lineLimit(1)
+                                        Text(status.state.displayLabel)
+                                            .font(.caption2)
+                                            .foregroundStyle(pillColor)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(pillColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                                .help(status.detail)
+                            }
+                        }
+
+                        if needsReload {
+                            HStack(spacing: 10) {
+                                Image(systemName: "info.circle.fill")
+                                    .foregroundStyle(.orange)
+                                Text("Forced extensions apply after you fully quit (⌘Q) and reopen your browser, then allow 15–60 seconds to download. A Mac restart is rarely needed.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 8)
+                                if !restartKinds.isEmpty {
+                                    Button("Restart Affected Browsers") {
+                                        Task { await viewModel.restartBrowsersForPolicyReload(restartKinds) }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.orange)
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(8)
+                            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                    .padding(.top, 4)
                 }
             }
         }

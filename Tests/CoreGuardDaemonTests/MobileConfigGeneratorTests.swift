@@ -29,7 +29,7 @@ struct MobileConfigGeneratorTests {
         #expect(plist["HasRemovalPasscode"] == nil)
 
         let content = try #require(plist["PayloadContent"] as? [[String: Any]])
-        #expect(content.count == 1)
+        #expect(content.count == 2)
 
         let dnsPayload = content[0]
         #expect(dnsPayload["PayloadType"] as? String == "com.apple.dnsSettings.managed")
@@ -40,6 +40,58 @@ struct MobileConfigGeneratorTests {
         #expect(dnsSettings["DNSProtocol"] as? String == "HTTPS")
         #expect(dnsSettings["ServerURL"] as? String == DNSProvider.cleanBrowsingFamily.serverURL)
         #expect(dnsSettings["ServerAddresses"] as? [String] == DNSProvider.cleanBrowsingFamily.serverAddresses)
+
+        let ytPayload = content[1]
+        #expect(ytPayload["PayloadIdentifier"] as? String == MobileConfigGenerator.youtubeSettingsIdentifier)
+        let ytSettings = try #require(ytPayload["DNSSettings"] as? [String: Any])
+        #expect(ytSettings["ServerURL"] as? String == DNSProvider.cleanBrowsingAdult.serverURL)
+        #expect(ytSettings["SupplementalMatchDomains"] as? [String] == MobileConfigGenerator.youTubeSupplementalMatchDomains)
+    }
+
+    @Test("Dual-payload DNS .mobileconfig adapts SupplementalMatchDomains for YouTube Normal, Moderate, and Strict modes")
+    func dualPayloadYouTubeModesAndUUIDStability() throws {
+        let generator = MobileConfigGenerator()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-mc-yt-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Cloudflare Family + Normal -> 1 payload (no redundant override)
+        let cfNormalData = try generator.generateProfileData(for: .cloudflareFamily, youtubeMode: .unrestricted)
+        let cfNormalPlist = try #require(PropertyListSerialization.propertyList(from: cfNormalData, format: nil) as? [String: Any])
+        let cfNormalPayloads = try #require(cfNormalPlist["PayloadContent"] as? [[String: Any]])
+        #expect(cfNormalPayloads.count == 1)
+
+        // Cloudflare Family + Strict -> 2 payloads (CleanBrowsing Family for YouTube)
+        let cfStrictData = try generator.generateProfileData(for: .cloudflareFamily, youtubeMode: .strict)
+        let cfStrictPlist = try #require(PropertyListSerialization.propertyList(from: cfStrictData, format: nil) as? [String: Any])
+        let cfStrictPayloads = try #require(cfStrictPlist["PayloadContent"] as? [[String: Any]])
+        #expect(cfStrictPayloads.count == 2)
+        let cfStrictYT = try #require(cfStrictPayloads[1]["DNSSettings"] as? [String: Any])
+        #expect(cfStrictYT["ServerURL"] as? String == DNSProvider.cleanBrowsingFamily.serverURL)
+        #expect(cfStrictYT["SupplementalMatchDomains"] as? [String] == MobileConfigGenerator.youTubeSupplementalMatchDomains)
+
+        // CleanBrowsing Family + Moderate -> 2 payloads (Adult override prevents Strict lock)
+        let cbModData = try generator.generateProfileData(for: .cleanBrowsingFamily, youtubeMode: .moderate)
+        let cbModPlist = try #require(PropertyListSerialization.propertyList(from: cbModData, format: nil) as? [String: Any])
+        let cbModPayloads = try #require(cbModPlist["PayloadContent"] as? [[String: Any]])
+        #expect(cbModPayloads.count == 2)
+
+        // CleanBrowsing Family + Strict -> 1 payload (already Strict upstream)
+        let cbStrictData = try generator.generateProfileData(for: .cleanBrowsingFamily, youtubeMode: .strict)
+        let cbStrictPlist = try #require(PropertyListSerialization.propertyList(from: cbStrictData, format: nil) as? [String: Any])
+        let cbStrictPayloads = try #require(cbStrictPlist["PayloadContent"] as? [[String: Any]])
+        #expect(cbStrictPayloads.count == 1)
+
+        // syncProfile preserves UUIDs for identical provider + youtubeMode, and regenerates when youtubeMode changes
+        let u1 = try #require(try generator.syncProfile(enabled: true, provider: .cleanBrowsingFamily, youtubeMode: .unrestricted, in: tempDir))
+        let d1 = try Data(contentsOf: u1)
+        let u2 = try #require(try generator.syncProfile(enabled: true, provider: .cleanBrowsingFamily, youtubeMode: .unrestricted, in: tempDir))
+        let d2 = try Data(contentsOf: u2)
+        #expect(d1 == d2)
+
+        let u3 = try #require(try generator.syncProfile(enabled: true, provider: .cleanBrowsingFamily, youtubeMode: .strict, in: tempDir))
+        let d3 = try Data(contentsOf: u3)
+        #expect(d3 != d1)
     }
 
     @Test("syncProfile preserves UUIDs for identical provider and removes file when disabled")
@@ -83,7 +135,7 @@ struct MobileConfigGeneratorTests {
         #expect(dnsPlist["HasRemovalPasscode"] as? Bool == true)
         #expect(dnsPlist["PayloadRemovalDisallowed"] as? Bool == true)
         let dnsPayloads = try #require(dnsPlist["PayloadContent"] as? [[String: Any]])
-        #expect(dnsPayloads.count == 2)
+        #expect(dnsPayloads.count == 3)
         let removalPayload = try #require(dnsPayloads.first { ($0["PayloadType"] as? String) == "com.apple.profileRemovalPassword" })
         #expect(removalPayload["RemovalPassword"] as? String == removalCode)
 
@@ -165,6 +217,7 @@ struct MobileConfigGeneratorTests {
         )
 
         var config = PolicyConfiguration.recommendedHardened
+        config.webFilter.hostsProtectionEnabled = false
         config.webFilter.blockedDomains = ["live-blocked.example"]
         config.webFilter.allowedWebPatterns = ["docs.swift.org"]
         _ = await coordinator.reconcile(with: config, uninstallAuthorized: false)

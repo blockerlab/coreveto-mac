@@ -201,16 +201,33 @@ struct MobileConfigProtectionSection: View {
     private func profilePayloadSummary(for kind: MobileConfigProfileKind) -> some View {
         switch kind {
         case .dns:
-            HStack(spacing: 8) {
-                Text("Resolver: \(viewModel.configuration.dns.provider.displayName) (HTTPS DoH + Automatic Network Evaluation)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Edit DNS Preset →") {
-                    viewModel.selectedTab = .dnsPresets
+            let dns = viewModel.configuration.dns
+            let ytMode = viewModel.configuration.browserHardening.youtubeMode
+            let upstreamForcesYT = SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(dns.provider)
+            let summaryText: String = {
+                if (ytMode == .unrestricted || ytMode == .moderate) && upstreamForcesYT {
+                    return "Payloads: \(dns.provider.displayName) (Global) + YouTube Split-DNS (prevents Strict YouTube override)"
+                } else if ytMode == .strict && !upstreamForcesYT {
+                    return "Payloads: \(dns.provider.displayName) (Global) + YouTube Strict DNS"
+                } else {
+                    return "Resolver: \(dns.provider.displayName) (Global HTTPS DoH)"
                 }
-                .buttonStyle(.link)
-                .font(.caption)
+            }()
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(summaryText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Edit DNS Preset →") {
+                        viewModel.selectedTab = .dnsPresets
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                }
+                Text("Optional fallback: CoreVeto's built-in Local DNS Proxy (127.0.0.1:53) already enforces encrypted DoH, custom DNS blocks, and exact Normal/Moderate/Strict YouTube without this profile. Installing this profile routes macOS & Safari system DNS directly through the profile (bypassing local proxy custom blocks; Moderate YouTube still applies in Chromium browsers via policy).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
         case .browsers:
@@ -222,7 +239,7 @@ struct MobileConfigProtectionSection: View {
                 bh.disableDeveloperTools ? "No DevTools" : nil,
                 viewModel.configuration.webFilter.safeSearchEnforced ? "SafeSearch" : nil,
                 bh.youtubeMode != .unrestricted ? "YouTube (\(bh.youtubeMode == .strict ? "Strict" : "Moderate"))" : nil,
-                bh.forceBrowserDoH ? "Browser DoH" : nil,
+                viewModel.configuration.dns.enforcementEnabled ? (bh.browserDoHMode == .localProxy ? "Browser DoH (Local Proxy)" : (bh.browserDoHMode == .directProvider ? "Browser DoH (Direct)" : nil)) : nil,
             ].compactMap { $0 }
 
             HStack(alignment: .top, spacing: 8) {

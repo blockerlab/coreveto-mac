@@ -340,6 +340,25 @@ struct CoreGuardApp: App {
                     }
                 }
         }
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button(viewModel.isCheckingForUpdates ? "Checking for Updates..." : "Check for Updates…") {
+                    Task { await viewModel.checkForUpdates() }
+                }
+                .disabled(viewModel.isCheckingForUpdates || viewModel.isInstallingAppUpdate || !viewModel.isConnectedToDaemon)
+
+                Button("Quick Setup…") {
+                    viewModel.showQuickSetupSheet = true
+                }
+                .disabled(viewModel.isBusy)
+            }
+            CommandGroup(after: .toolbar) {
+                Button("Refresh Status") {
+                    Task { await viewModel.refresh() }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+            }
+        }
 
         MenuBarExtra {
             MenuBarPopoverView(viewModel: viewModel) {

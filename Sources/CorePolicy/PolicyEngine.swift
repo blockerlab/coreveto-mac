@@ -58,6 +58,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
     public private(set) var protectedResourceOwnerships: [String: ProtectedResourceOwnership]
     public private(set) var auditLog: [AuditEntry]
     public private(set) var appInbox: [BlockedOrQuarantinedAppEntry]
+    public private(set) var recentlyDismissedInboxApps: [BlockedOrQuarantinedAppEntry]
     public private(set) var bootCircuitBreaker: BootHealthCircuitBreakerState
     public var lastBootedDaemonVersion: String?
     public private(set) var blockSetUsageLedger: [UUID: BlockSetRollingUsageState]
@@ -106,6 +107,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         protectedResourceOwnerships: [String: ProtectedResourceOwnership] = [:],
         auditLog: [AuditEntry] = [],
         appInbox: [BlockedOrQuarantinedAppEntry] = [],
+        recentlyDismissedInboxApps: [BlockedOrQuarantinedAppEntry] = [],
         bootCircuitBreaker: BootHealthCircuitBreakerState = BootHealthCircuitBreakerState(),
         lastBootedDaemonVersion: String? = nil,
         blockSetUsageLedger: [UUID: BlockSetRollingUsageState] = [:],
@@ -125,6 +127,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         self.protectedResourceOwnerships = protectedResourceOwnerships
         self.auditLog = auditLog
         self.appInbox = appInbox
+        self.recentlyDismissedInboxApps = recentlyDismissedInboxApps
         self.bootCircuitBreaker = bootCircuitBreaker
         self.lastBootedDaemonVersion = lastBootedDaemonVersion
         self.blockSetUsageLedger = blockSetUsageLedger
@@ -149,6 +152,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         self.protectedResourceOwnerships = try c.decodeIfPresent([String: ProtectedResourceOwnership].self, forKey: .protectedResourceOwnerships) ?? [:]
         self.auditLog = try c.decode([AuditEntry].self, forKey: .auditLog)
         self.appInbox = try c.decodeIfPresent([BlockedOrQuarantinedAppEntry].self, forKey: .appInbox) ?? []
+        self.recentlyDismissedInboxApps = try c.decodeIfPresent([BlockedOrQuarantinedAppEntry].self, forKey: .recentlyDismissedInboxApps) ?? []
         self.bootCircuitBreaker = try c.decodeIfPresent(BootHealthCircuitBreakerState.self, forKey: .bootCircuitBreaker)
             ?? BootHealthCircuitBreakerState()
         self.lastBootedDaemonVersion = try c.decodeIfPresent(String.self, forKey: .lastBootedDaemonVersion)
@@ -334,6 +338,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
 
         let normalizedKey = incoming.groupKey.lowercased()
         let normalizedSample = AppGroupKeyBuilder.normalizeLexicalPath(incoming.sampleExecutablePath)
+        recentlyDismissedInboxApps.removeAll { $0.groupKey.lowercased() == normalizedKey }
 
         if let idx = appInbox.firstIndex(where: { $0.groupKey.lowercased() == normalizedKey }) {
             var existing = appInbox[idx]
@@ -758,7 +763,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .setTextOnlyNoImagesMode(target.browserHardening.textOnlyNoImagesMode),
             .addForcedExtensions(Array(target.browserHardening.forceExtensions.subtracting(configuration.browserHardening.forceExtensions))),
             .removeForcedExtensions(Array(configuration.browserHardening.forceExtensions.subtracting(target.browserHardening.forceExtensions))),
-            .setForceBrowserDoH(target.browserHardening.forceBrowserDoH),
+            .setBrowserDoHMode(target.browserHardening.browserDoHMode),
             .setBlockUnmanagedBrowsers(target.browserHardening.blockUnmanagedBrowsers),
             .setAutoDetectHeuristicBrowsers(target.browserHardening.autoDetectHeuristicBrowsers),
             .setAllowSafari(target.browserHardening.allowSafari),
@@ -870,6 +875,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             ),
             .setCommitmentNote(target.accountability.commitmentNote),
             .setCooldownReflectionSeconds(target.accountability.cooldownReflectionSeconds),
+            .setCooldownReflectionCriticalOnly(target.accountability.cooldownReflectionCriticalOnly),
         ])
 
         var applied = 0
@@ -1846,6 +1852,9 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             guard !additions.isEmpty else { return .noOp }
             return .immediate(summary: "Forced browser extensions: \(additions.sorted().joined(separator: ", "))") {
                 $0.configuration.browserHardening.forceExtensions.formUnion(additions)
+                for token in additions {
+                    $0.configuration.browserHardening.forcedExtensionAddedAt[token] = now
+                }
                 $0.configuration.browserHardening.managedBrowsersEnabled = true
             }
 
@@ -1856,16 +1865,34 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             return .loosening(tier: .standard, mutation: .removeForcedExtensions(removals))
 
         case let .setForceBrowserDoH(forced):
-            return evaluateBooleanShield(
-                current: configuration.browserHardening.forceBrowserDoH,
-                target: forced,
-                tightenIsTrue: true,
-                tier: .critical,
-                immediateSummary: "Enabled forced browser DoH",
-                mutation: .setForceBrowserDoH(forced)
-            ) {
-                $0.configuration.browserHardening.forceBrowserDoH = forced
-                if forced { $0.configuration.browserHardening.managedBrowsersEnabled = true }
+            return try evaluateAction(.setBrowserDoHMode(forced ? .directProvider : .localProxy), at: now)
+
+        case let .setBrowserDoHMode(targetMode):
+            let currentMode = configuration.browserHardening.browserDoHMode
+            if currentMode == targetMode {
+                return .noOp
+            }
+            switch (currentMode, targetMode) {
+            case (.unlocked, .localProxy), (.directProvider, .localProxy):
+                return .immediate(summary: "Routed browser DNS through CoreVeto local proxy") {
+                    $0.configuration.browserHardening.browserDoHMode = .localProxy
+                    $0.configuration.browserHardening.forceBrowserDoH = false
+                    $0.configuration.browserHardening.managedBrowsersEnabled = true
+                    $0.cancelPendingChanges(matchingKey: "browser.doh", at: now)
+                }
+            case (.unlocked, .directProvider):
+                return .immediate(summary: "Locked browser DoH directly to DNS provider") {
+                    $0.configuration.browserHardening.browserDoHMode = .directProvider
+                    $0.configuration.browserHardening.forceBrowserDoH = true
+                    $0.configuration.browserHardening.managedBrowsersEnabled = true
+                    $0.cancelPendingChanges(matchingKey: "browser.doh", at: now)
+                }
+            case (.localProxy, .directProvider):
+                return .loosening(tier: .standard, mutation: .setBrowserDoHMode(.directProvider))
+            case (.localProxy, .unlocked), (.directProvider, .unlocked):
+                return .loosening(tier: .critical, mutation: .setBrowserDoHMode(.unlocked))
+            case (.localProxy, .localProxy), (.directProvider, .directProvider), (.unlocked, .unlocked):
+                return .noOp
             }
 
         case let .setBlockUnmanagedBrowsers(blocked):
@@ -2535,7 +2562,9 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
 
         case let .approveInboxApp(groupKey, scope, confirmedMegaPublisher):
             let normalizedGroupKey = groupKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard let entry = appInbox.first(where: { $0.groupKey.lowercased() == normalizedGroupKey }) else {
+            let foundEntry = appInbox.first(where: { $0.groupKey.lowercased() == normalizedGroupKey })
+                ?? recentlyDismissedInboxApps.first(where: { $0.groupKey.lowercased() == normalizedGroupKey })
+            guard let entry = foundEntry else {
                 throw PolicyError.inboxEntryNotFound(groupKey)
             }
             guard entry.isReversibleViaAllow else {
@@ -2631,6 +2660,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 return .immediate(summary: "Approved '\(entry.displayName)' (\(scope.displayName)) from App Inbox") {
                     $0.upsertAppTrustRule(rule)
                     $0.appInbox.removeAll { $0.groupKey.lowercased() == normalizedGroupKey }
+                    $0.recentlyDismissedInboxApps.removeAll { $0.groupKey.lowercased() == normalizedGroupKey }
                     $0.cancelPendingChanges(matchingKey: "app.trustRule:\(rule.canonicalKey)", at: now)
                 }
             }
@@ -2644,6 +2674,11 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             }
             return .immediate(summary: "Dismissed '\(entry.displayName)' from App Inbox") {
                 $0.appInbox.removeAll { $0.groupKey.lowercased() == normalizedGroupKey }
+                $0.recentlyDismissedInboxApps.removeAll { $0.groupKey.lowercased() == normalizedGroupKey }
+                $0.recentlyDismissedInboxApps.insert(entry, at: 0)
+                if $0.recentlyDismissedInboxApps.count > 50 {
+                    $0.recentlyDismissedInboxApps.removeLast($0.recentlyDismissedInboxApps.count - 50)
+                }
             }
 
         case let .applyLearningInboxBatch(groupKeys, promoteToMode):
@@ -2939,6 +2974,18 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 immediateSummary: "Enabled daemon tamper protection",
                 mutation: .setDaemonProtectionEnabled(enabled)
             ) { $0.configuration.shields.daemonProtectionEnabled = enabled }
+
+        case let .setAutoInstallVerifiedUpdates(enabled):
+            if configuration.shields.autoInstallVerifiedUpdates == enabled {
+                return .noOp
+            }
+            return .immediate(
+                summary: enabled
+                    ? "Enabled automatic installation of verified CoreVeto updates"
+                    : "Disabled automatic installation of CoreVeto updates"
+            ) {
+                $0.configuration.shields.autoInstallVerifiedUpdates = enabled
+            }
 
         case let .setSystemTimeAndAuthProtectionEnabled(enabled):
             return evaluateBooleanShield(
@@ -3328,6 +3375,22 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 engine.configuration.accountability.cooldownReflectionSeconds = normalized
             }
 
+        case let .setCooldownReflectionCriticalOnly(criticalOnly):
+            let current = configuration.accountability.cooldownReflectionCriticalOnly
+            if criticalOnly == current {
+                return .noOp
+            }
+            if criticalOnly && configuration.accountability.cooldownReflectionSeconds > 0 && configuration.hasActiveRestrictions {
+                return .loosening(tier: .standard, mutation: .setCooldownReflectionCriticalOnly(true))
+            }
+            return .immediate(
+                summary: criticalOnly
+                    ? "Apply unlock pause to Critical shields & uninstall only"
+                    : "Apply unlock pause to all pending unlocks"
+            ) { engine in
+                engine.configuration.accountability.cooldownReflectionCriticalOnly = criticalOnly
+            }
+
         case let .setHardwareBootLockMode(mode):
             let current = configuration.accountability.hardwareBootLockMode
             if mode == current {
@@ -3495,8 +3558,20 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.browserHardening.textOnlyNoImagesMode = enabled
         case let .removeForcedExtensions(extensions):
             configuration.browserHardening.forceExtensions.subtract(extensions)
+            for ext in extensions {
+                configuration.browserHardening.forcedExtensionAddedAt.removeValue(forKey: ext)
+            }
         case let .setForceBrowserDoH(forced):
+            let mode: BrowserDoHPolicyMode = forced ? .directProvider : .localProxy
+            configuration.browserHardening.browserDoHMode = mode
             configuration.browserHardening.forceBrowserDoH = forced
+            if forced { configuration.browserHardening.managedBrowsersEnabled = true }
+        case let .setBrowserDoHMode(mode):
+            configuration.browserHardening.browserDoHMode = mode
+            configuration.browserHardening.forceBrowserDoH = (mode == .directProvider)
+            if mode != .unlocked {
+                configuration.browserHardening.managedBrowsersEnabled = true
+            }
         case let .setBlockUnmanagedBrowsers(blocked):
             configuration.browserHardening.blockUnmanagedBrowsers = blocked
         case let .setAutoDetectHeuristicBrowsers(enabled):
@@ -3612,10 +3687,15 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                     || entry.signingIdentifier?.lowercased() == lower
                     || AppGroupKeyBuilder.normalizeLexicalPath(entry.sampleExecutablePath).lowercased() == lower
             }
+            recentlyDismissedInboxApps.removeAll { entry in
+                entry.bundleIdentifier?.lowercased() == lower
+                    || entry.signingIdentifier?.lowercased() == lower
+                    || AppGroupKeyBuilder.normalizeLexicalPath(entry.sampleExecutablePath).lowercased() == lower
+            }
         case let .addAppTrustRule(rule):
             upsertAppTrustRule(rule)
             let ruleCanonical = rule.canonicalKey
-            appInbox.removeAll { entry in
+            let matchesRule: (BlockedOrQuarantinedAppEntry) -> Bool = { entry in
                 let candidateKey = AppGroupKeyBuilder.computeGroupKey(
                     executablePath: entry.sampleExecutablePath,
                     signingIdentifier: entry.signingIdentifier,
@@ -3634,6 +3714,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 }
                 return false
             }
+            appInbox.removeAll(where: matchesRule)
+            recentlyDismissedInboxApps.removeAll(where: matchesRule)
         case let .setProtectedAppImmutable(id, immutable):
             if let idx = configuration.resourceProtection.protectedApps.firstIndex(where: { $0.id == id }) {
                 configuration.resourceProtection.protectedApps[idx].protectBundleImmutable = immutable
@@ -3731,6 +3813,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.accountability.commitmentNote = note
         case let .setCooldownReflectionSeconds(seconds):
             configuration.accountability.cooldownReflectionSeconds = AccountabilitySettings.normalizeReflectionSeconds(seconds)
+        case let .setCooldownReflectionCriticalOnly(criticalOnly):
+            configuration.accountability.cooldownReflectionCriticalOnly = criticalOnly
         case let .setHardwareBootLockMode(mode):
             configuration.accountability.hardwareBootLockMode = mode
         case .disarmHardwareRecoveryLock:
@@ -3786,6 +3870,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             || configuration.webFilter.searchEngineMode != .unrestricted
             || configuration.browserHardening.youtubeMode != .unrestricted
             || !configuration.browserHardening.forceExtensions.isEmpty
+            || configuration.browserHardening.browserDoHMode == .directProvider
             || configuration.browserHardening.forceBrowserDoH
             || configuration.dns.enforcementEnabled
     }

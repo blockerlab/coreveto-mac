@@ -14,6 +14,7 @@ struct BrowserPolicyWriterTests {
 
         let env = EnforcementEnvironment.testing(rootURL: root)
         var config = PolicyConfiguration.recommendedHardened
+        config.webFilter.hostsProtectionEnabled = false
         config.webFilter.blockedDomains = ["distraction.example"]
         config.webFilter.blockedKeywords = ["nsfwterm"]
         config.browserHardening.textOnlyNoImagesMode = true
@@ -34,8 +35,8 @@ struct BrowserPolicyWriterTests {
         #expect(chromePlist["ImagesAllowedForUrls"] as? [String] == ["https://docs.swift.org"])
         #expect(chromePlist["ForceGoogleSafeSearch"] as? Bool == true)
         #expect(chromePlist["ForceBingSafeSearch"] == nil)
-        #expect(chromePlist["DnsOverHttpsMode"] as? String == "secure")
-        #expect(chromePlist["DnsOverHttpsTemplates"] as? String == DNSProvider.cleanBrowsingFamily.serverURL)
+        #expect(chromePlist["DnsOverHttpsMode"] as? String == "off")
+        #expect(chromePlist["DnsOverHttpsTemplates"] == nil)
         let chromeBlocks = try #require(chromePlist["URLBlocklist"] as? [String])
         #expect(chromeBlocks.contains("distraction.example"))
         #expect(chromeBlocks.contains("*://*/*nsfwterm*"))
@@ -64,9 +65,9 @@ struct BrowserPolicyWriterTests {
         #expect(policies["DisablePrivateBrowsing"] as? Bool == true)
         #expect(policies["DisableForgetButton"] as? Bool == true)
         let doh = try #require(policies["DNSOverHTTPS"] as? [String: Any])
-        #expect(doh["Enabled"] as? Bool == true)
+        #expect(doh["Enabled"] as? Bool == false)
         #expect(doh["Locked"] as? Bool == true)
-        #expect(doh["ProviderURL"] as? String == DNSProvider.cleanBrowsingFamily.serverURL)
+        #expect(doh["ProviderURL"] == nil)
         let websiteFilter = try #require(policies["WebsiteFilter"] as? [String: Any])
         let ffBlocks = try #require(websiteFilter["Block"] as? [String])
         #expect(ffBlocks.contains("*://distraction.example/*"))
@@ -143,6 +144,7 @@ struct BrowserPolicyWriterTests {
 
         let env = EnforcementEnvironment.testing(rootURL: root)
         var config = PolicyConfiguration.recommendedHardened
+        config.webFilter.hostsProtectionEnabled = false
         config.webFilter.blockedDomains = ["*"]
         config.webFilter.allowedWebPatterns = ["reddit.com/r/swift", "wikipedia.org"]
         config.webFilter.searchEngineMode = .strictAllowlist
@@ -590,6 +592,22 @@ struct BrowserPolicyWriterTests {
         #expect(customChromeBlocks.contains("doh.cleanbrowsing.org"))
         #expect(customChromeBlocks.contains("dns.nextdns.io"))
         #expect(customChromeBlocks.contains("freedns.controld.com"))
+
+        // Unlocked mode omits browser DoH lock keys in both Chromium and Firefox and prevents pure-hosts reclamation.
+        config.browserHardening.browserDoHMode = .unlocked
+        #expect(BrowserPolicyWriter.canReclaimPureHostsDomains(for: config) == false)
+        try BrowserPolicyWriter().sync(config: config, in: env, writeFirefoxIfMissingBundle: true)
+
+        let unlockedChromeData = try Data(contentsOf: env.managedPreferencesDirectory.appendingPathComponent("com.google.Chrome.plist"))
+        let unlockedChromePlist = try #require(PropertyListSerialization.propertyList(from: unlockedChromeData, format: nil) as? [String: Any])
+        #expect(unlockedChromePlist["DnsOverHttpsMode"] == nil)
+        #expect(unlockedChromePlist["DnsOverHttpsTemplates"] == nil)
+        #expect(unlockedChromePlist["BuiltInDnsClientEnabled"] == nil)
+
+        let unlockedFFData = try Data(contentsOf: env.firefoxPoliciesURL)
+        let unlockedFFJSON = try #require(JSONSerialization.jsonObject(with: unlockedFFData) as? [String: Any])
+        let unlockedPolicies = try #require(unlockedFFJSON["policies"] as? [String: Any])
+        #expect(unlockedPolicies["DNSOverHTTPS"] == nil)
     }
 
     @Test("QUIC compatibility opt-out unlocks browser HTTP/3 and CLI QUIC flag only outside Emergency Lockdown while keeping ECH locked")

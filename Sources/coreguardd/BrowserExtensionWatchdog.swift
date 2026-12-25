@@ -21,20 +21,24 @@ public struct BrowserExtensionWatchdogOutcome: Equatable, Sendable {
 /// downloading forced extensions, plus a 10s HUD warning countdown before closing.
 public final class BrowserExtensionWatchdog: @unchecked Sendable {
     private struct ExpectedExtension: Equatable {
+        let rawToken: String
         let displayName: String
         let candidateIDs: Set<String>
     }
 
     private let launchGraceSeconds: TimeInterval
+    private let extensionInstallGraceSeconds: TimeInterval
     private let terminationGraceSeconds: TimeInterval
     private let lock = NSLock()
     private var firstDetectedAtByAlertID: [String: Date] = [:]
 
     public init(
         launchGraceSeconds: TimeInterval = 60,
+        extensionInstallGraceSeconds: TimeInterval = 300,
         terminationGraceSeconds: TimeInterval = 10
     ) {
         self.launchGraceSeconds = max(0, launchGraceSeconds)
+        self.extensionInstallGraceSeconds = max(0, extensionInstallGraceSeconds)
         self.terminationGraceSeconds = max(0, terminationGraceSeconds)
     }
 
@@ -83,10 +87,18 @@ public final class BrowserExtensionWatchdog: @unchecked Sendable {
                 continue
             }
 
-            let expected = Self.resolveExpectedExtensions(
+            let allExpected = Self.resolveExpectedExtensions(
                 from: config.browserHardening.forceExtensions,
                 for: kind
             )
+            // Respect per-extension install grace window so adding a new forced extension
+            // to an already-running browser never triggers a false tamper kill.
+            let expected = allExpected.filter { ext in
+                guard let addedAt = config.browserHardening.forcedExtensionAddedAt[ext.rawToken] else {
+                    return true
+                }
+                return now.timeIntervalSince(addedAt) >= extensionInstallGraceSeconds
+            }
             guard !expected.isEmpty else { continue }
 
             let findings: [(profile: String, ext: ExpectedExtension, detail: String)]
@@ -139,6 +151,162 @@ public final class BrowserExtensionWatchdog: @unchecked Sendable {
             firstDetectedAtByAlertID = firstDetectedAtByAlertID.filter { activeIDs.contains($0.key) }
         }
         return BrowserExtensionWatchdogOutcome(activeAlerts: foundAlerts, browsersToTerminate: terminateList)
+    }
+
+    /// Inspects installed browser profiles for forced extension readiness without triggering tamper kills.
+    public func inspectStatuses(
+        config: PolicyConfiguration,
+        runningProcesses: [RunningProcessInfo],
+        consoleUserHomeURL: URL,
+        now: Date = Date()
+    ) -> [ForcedExtensionBrowserStatus] {
+        guard !config.browserHardening.forceExtensions.isEmpty else {
+            return []
+        }
+
+        var earliestStartByKind: [ManagedBrowserKind: Date] = [:]
+        for proc in runningProcesses {
+            let idCandidate = (proc.signingIdentifier ?? proc.bundleIdentifier)?.lowercased() ?? ""
+            guard let kind = ManagedBrowserKind.matchingKind(forBundleOrSigningID: idCandidate),
+                  config.browserHardening.allowedManagedBrowsers.contains(kind)
+            else {
+                continue
+            }
+            if proc.startSec > 0 {
+                let startDate = Date(timeIntervalSince1970: TimeInterval(proc.startSec) + TimeInterval(proc.startUsec) / 1_000_000.0)
+                if let existing = earliestStartByKind[kind] {
+                    earliestStartByKind[kind] = min(existing, startDate)
+                } else {
+                    earliestStartByKind[kind] = startDate
+                }
+            } else if earliestStartByKind[kind] == nil {
+                earliestStartByKind[kind] = .distantPast
+            }
+        }
+
+        let fm = FileManager.default
+        var results: [ForcedExtensionBrowserStatus] = []
+
+        for kind in ManagedBrowserKind.allCases where config.browserHardening.allowedManagedBrowsers.contains(kind) {
+            let expected = Self.resolveExpectedExtensions(
+                from: config.browserHardening.forceExtensions,
+                for: kind
+            )
+            guard !expected.isEmpty else { continue }
+
+            let appExists: Bool
+            let profileURLs: [URL]
+            switch kind {
+            case .chrome:
+                appExists = fm.fileExists(atPath: "/Applications/Google Chrome.app")
+                let baseDir = Self.chromiumBaseDirectory(for: .chrome, homeURL: consoleUserHomeURL)
+                profileURLs = Self.discoverChromiumProfileDirectories(in: baseDir)
+            case .edge:
+                appExists = fm.fileExists(atPath: "/Applications/Microsoft Edge.app")
+                let baseDir = Self.chromiumBaseDirectory(for: .edge, homeURL: consoleUserHomeURL)
+                profileURLs = Self.discoverChromiumProfileDirectories(in: baseDir)
+            case .brave:
+                appExists = fm.fileExists(atPath: "/Applications/Brave Browser.app")
+                let baseDir = Self.chromiumBaseDirectory(for: .brave, homeURL: consoleUserHomeURL)
+                profileURLs = Self.discoverChromiumProfileDirectories(in: baseDir)
+            case .firefox:
+                appExists = fm.fileExists(atPath: "/Applications/Firefox.app")
+                profileURLs = Self.discoverFirefoxProfileDirectories(homeURL: consoleUserHomeURL)
+            }
+
+            let runningStartedAt = earliestStartByKind[kind]
+            guard appExists || !profileURLs.isEmpty || runningStartedAt != nil else {
+                continue
+            }
+
+            for ext in expected {
+                let idKey = "\(kind.rawValue):\(ext.rawToken.lowercased())"
+                let addedAt = config.browserHardening.forcedExtensionAddedAt[ext.rawToken]
+                let withinInstallGrace = addedAt.map { now.timeIntervalSince($0) < extensionInstallGraceSeconds } ?? false
+                let browserJustStarted = runningStartedAt.map { now.timeIntervalSince($0) < launchGraceSeconds } ?? false
+
+                if profileURLs.isEmpty {
+                    let state: ForcedExtensionInstallState = (runningStartedAt != nil) ? .restartRequired : .notInstalled
+                    let detail = (runningStartedAt != nil)
+                        ? "Open or restart \(kind.displayName) to apply forced extension policy."
+                        : "Launch \(kind.displayName) once to install this forced extension."
+                    results.append(ForcedExtensionBrowserStatus(
+                        id: idKey,
+                        browser: kind,
+                        extensionName: ext.displayName,
+                        state: state,
+                        detail: detail
+                    ))
+                    continue
+                }
+
+                let missingIssues: [String] = profileURLs.compactMap { profileURL in
+                    let issues: [(ext: ExpectedExtension, detail: String)]
+                    switch kind {
+                    case .chrome, .edge, .brave:
+                        issues = Self.inspectChromiumProfile(at: profileURL, expected: [ext])
+                    case .firefox:
+                        issues = Self.inspectFirefoxProfile(at: profileURL, expected: [ext])
+                    }
+                    return issues.first?.detail
+                }
+
+                if missingIssues.isEmpty {
+                    results.append(ForcedExtensionBrowserStatus(
+                        id: idKey,
+                        browser: kind,
+                        extensionName: ext.displayName,
+                        state: .installed,
+                        detail: "Active across \(profileURLs.count) \(kind.displayName) profile(s)."
+                    ))
+                } else if let startedAt = runningStartedAt {
+                    let startedBeforeAdded = addedAt.map { startedAt < $0 } ?? false
+                    if kind == .firefox && startedBeforeAdded {
+                        results.append(ForcedExtensionBrowserStatus(
+                            id: idKey,
+                            browser: kind,
+                            extensionName: ext.displayName,
+                            state: .restartRequired,
+                            detail: "Firefox reads policies.json only on full restart (⌘Q and reopen)."
+                        ))
+                    } else if startedBeforeAdded {
+                        results.append(ForcedExtensionBrowserStatus(
+                            id: idKey,
+                            browser: kind,
+                            extensionName: ext.displayName,
+                            state: .restartRequired,
+                            detail: "Quit (⌘Q) and reopen \(kind.displayName) to pick up the new policy."
+                        ))
+                    } else if withinInstallGrace || browserJustStarted {
+                        results.append(ForcedExtensionBrowserStatus(
+                            id: idKey,
+                            browser: kind,
+                            extensionName: ext.displayName,
+                            state: .installing,
+                            detail: "Waiting for \(kind.displayName) to download and activate extension (typically 15–60s)."
+                        ))
+                    } else {
+                        results.append(ForcedExtensionBrowserStatus(
+                            id: idKey,
+                            browser: kind,
+                            extensionName: ext.displayName,
+                            state: .notInstalled,
+                            detail: missingIssues.first ?? "Missing in \(kind.displayName)."
+                        ))
+                    }
+                } else {
+                    results.append(ForcedExtensionBrowserStatus(
+                        id: idKey,
+                        browser: kind,
+                        extensionName: ext.displayName,
+                        state: .notInstalled,
+                        detail: "Launch \(kind.displayName) to download and activate this forced extension."
+                    ))
+                }
+            }
+        }
+
+        return results
     }
 
     public static func chromiumBaseDirectory(for kind: ManagedBrowserKind, homeURL: URL) -> URL {
@@ -206,7 +374,7 @@ public final class BrowserExtensionWatchdog: @unchecked Sendable {
             let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if kind == .firefox {
                 if let geckoID = BrowserExtensionParser.knownFirefoxExtensionID(for: raw) {
-                    result.append(ExpectedExtension(displayName: raw, candidateIDs: [geckoID]))
+                    result.append(ExpectedExtension(rawToken: raw, displayName: raw, candidateIDs: [geckoID]))
                 }
             } else {
                 // Plucky Lite is Edge-only on Chromium browsers.
@@ -215,7 +383,7 @@ public final class BrowserExtensionWatchdog: @unchecked Sendable {
                 }
                 let ids = BrowserExtensionParser.knownExtensionIDs(for: raw)
                 if !ids.isEmpty {
-                    result.append(ExpectedExtension(displayName: raw, candidateIDs: ids))
+                    result.append(ExpectedExtension(rawToken: raw, displayName: raw, candidateIDs: ids))
                 }
             }
         }

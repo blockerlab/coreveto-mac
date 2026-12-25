@@ -3,6 +3,17 @@ import Darwin
 import Foundation
 import OSLog
 
+public enum DaemonLifecycleError: Error, LocalizedError, Equatable, Sendable {
+    case tccResetRequiredForAutoUpdate
+
+    public var errorDescription: String? {
+        switch self {
+        case .tccResetRequiredForAutoUpdate:
+            return "Update requires manual approval because macOS Accessibility permission will need to be re-confirmed after replacing the app bundle."
+        }
+    }
+}
+
 public protocol FileFlagControlling: Sendable {
     func setSystemImmutable(_ immutable: Bool, at url: URL) throws
     func isSystemImmutable(at url: URL) -> Bool
@@ -646,7 +657,8 @@ public struct DaemonLifecycleManager: Sendable {
         targetAppBundleURL: URL = URL(fileURLWithPath: "/Applications/CoreGuardApp.app"),
         currentVersion: String = CoreGuardPaths.daemonVersion,
         publicKeyBase64: String = ReleaseSignatureVerifier.officialPublicKeyBase64,
-        skipSelfBootout: Bool = false
+        skipSelfBootout: Bool = false,
+        abortIfTCCResetRequired: Bool = false
     ) throws -> ReleaseManifest {
         let fm = FileManager.default
         try fm.createDirectory(
@@ -679,6 +691,26 @@ public struct DaemonLifecycleManager: Sendable {
             publicKeyBase64: publicKeyBase64
         )
 
+        let hadExistingTarget = fm.fileExists(atPath: targetAppBundleURL.path)
+        let previousAppSignature: AppBundleInspector.CodeSignatureDetails? = hadExistingTarget
+            ? AppBundleInspector.inspectCodeSignatureDetails(at: targetAppBundleURL)
+            : nil
+
+        if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
+            // Sign inside private 0o700 root staging where non-root processes cannot race bundle contents.
+            _ = try? makeLocalMachineSigner().signAppBundleIfAdHoc(at: privateStagedApp)
+        }
+        let newAppSignature = AppBundleInspector.inspectCodeSignatureDetails(at: privateStagedApp)
+        let stagedDaemonURL = privateStagedApp.appendingPathComponent("Contents/Helpers/coreguardd", isDirectory: false)
+        let postSignDaemonSHA256 = try ReleaseSignatureVerifier.sha256Hex(ofFileAt: stagedDaemonURL)
+
+        if abortIfTCCResetRequired,
+           let previousAppSignature,
+           previousAppSignature.requiresTCCResetOnUpgrade(to: newAppSignature)
+        {
+            throw DaemonLifecycleError.tccResetRequiredForAutoUpdate
+        }
+
         if !skipSelfBootout && environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
             // Stop the active LaunchDaemon before unprotecting files so FileTamperWatcher doesn't re-lock schg mid-swap.
             _ = try? runner.run(
@@ -703,19 +735,6 @@ public struct DaemonLifecycleManager: Sendable {
         let targetParent = targetAppBundleURL.deletingLastPathComponent()
         try fm.createDirectory(at: targetParent, withIntermediateDirectories: true)
         let previousURL = targetParent.appendingPathComponent(".\(targetAppBundleURL.lastPathComponent).previous.\(UUID().uuidString)", isDirectory: true)
-
-        let hadExistingTarget = fm.fileExists(atPath: targetAppBundleURL.path)
-        let previousAppSignature: AppBundleInspector.CodeSignatureDetails? = hadExistingTarget
-            ? AppBundleInspector.inspectCodeSignatureDetails(at: targetAppBundleURL)
-            : nil
-
-        if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
-            // Sign inside private 0o700 root staging where non-root processes cannot race bundle contents.
-            _ = try? makeLocalMachineSigner().signAppBundleIfAdHoc(at: privateStagedApp)
-        }
-        let newAppSignature = AppBundleInspector.inspectCodeSignatureDetails(at: privateStagedApp)
-        let stagedDaemonURL = privateStagedApp.appendingPathComponent("Contents/Helpers/coreguardd", isDirectory: false)
-        let postSignDaemonSHA256 = try ReleaseSignatureVerifier.sha256Hex(ofFileAt: stagedDaemonURL)
 
         if hadExistingTarget {
             try fm.moveItem(at: targetAppBundleURL, to: previousURL)

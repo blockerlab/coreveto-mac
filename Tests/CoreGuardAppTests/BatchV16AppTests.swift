@@ -62,4 +62,15 @@ struct BatchV16AppTests {
         #expect(okErr == nil)
         #expect(vm.frozenScreen.isActive == false)
     }
+
+    @Test("ContentKeywordScanner.didNavigateAway accurately verifies real navigation vs silent omnibox no-op")
+    func didNavigateAwayVerification() {
+        #expect(ContentKeywordScanner.didNavigateAway(beforeURL: "https://example.com/bad", afterURL: "about:blank") == true)
+        #expect(ContentKeywordScanner.didNavigateAway(beforeURL: "https://example.com/bad", afterURL: "https://example.com/bad") == false)
+        #expect(ContentKeywordScanner.didNavigateAway(beforeURL: "https://example.com/bad", afterURL: "https://example.com/safe") == true)
+        #expect(ContentKeywordScanner.didNavigateAway(beforeURL: "https://example.com/bad", afterURL: nil) == false)
+        #expect(ContentKeywordScanner.didNavigateAway(beforeURL: nil, afterURL: "about:blank") == true)
+        #expect(ContentKeywordScanner.didNavigateAway(beforeURL: nil, afterURL: "chrome://newtab") == true)
+        #expect(ContentKeywordScanner.didNavigateAway(beforeURL: nil, afterURL: nil) == false)
+    }
 }

@@ -773,10 +773,13 @@ struct PFAndNetworkEnforcementTests {
         )
         let ytTableIdx = try #require(inlineRules.range(of: "table <coreguard_yt_override_dns> persist")?.lowerBound)
         let ytPassRule = "pass out quick proto tcp from any to <coreguard_yt_override_dns> port 443 user root"
+        let ytMDNSRule = "pass out quick proto tcp from any to <coreguard_yt_override_dns> port 443 user _mdnsresponder"
         let ytPassIdx = try #require(inlineRules.range(of: ytPassRule)?.lowerBound)
+        let ytMDNSIdx = try #require(inlineRules.range(of: ytMDNSRule)?.lowerBound)
         let dohBlockIdx = try #require(inlineRules.range(of: "table <coreguard_doh_bypass> persist")?.lowerBound)
         #expect(ytTableIdx < ytPassIdx)
-        #expect(ytPassIdx < dohBlockIdx)
+        #expect(ytPassIdx < ytMDNSIdx)
+        #expect(ytMDNSIdx < dohBlockIdx)
         #expect(inlineRules.contains("185.228.168.10"))
 
         // 2. Dynamic file-table mode (AdGuard Family -> Cloudflare Family override): also precedes <coreguard_doh_bypass_ips>

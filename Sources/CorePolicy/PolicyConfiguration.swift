@@ -1179,7 +1179,24 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
     public var disableDeveloperTools: Bool
     public var textOnlyNoImagesMode: Bool
     public var forceExtensions: Set<String>
-    public var forceBrowserDoH: Bool
+    public var forcedExtensionAddedAt: [String: Date]
+    public var forceBrowserDoH: Bool {
+        didSet {
+            if forceBrowserDoH && browserDoHMode != .directProvider {
+                browserDoHMode = .directProvider
+            } else if !forceBrowserDoH && browserDoHMode == .directProvider {
+                browserDoHMode = .localProxy
+            }
+        }
+    }
+    public var browserDoHMode: BrowserDoHPolicyMode {
+        didSet {
+            let shouldForce = (browserDoHMode == .directProvider)
+            if forceBrowserDoH != shouldForce {
+                forceBrowserDoH = shouldForce
+            }
+        }
+    }
     public var blockUnmanagedBrowsers: Bool
     public var autoDetectHeuristicBrowsers: Bool
     public var allowSafari: Bool
@@ -1286,7 +1303,9 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
         disableDeveloperTools: Bool = false,
         textOnlyNoImagesMode: Bool = false,
         forceExtensions: Set<String> = [],
+        forcedExtensionAddedAt: [String: Date] = [:],
         forceBrowserDoH: Bool = false,
+        browserDoHMode: BrowserDoHPolicyMode? = nil,
         blockUnmanagedBrowsers: Bool = false,
         autoDetectHeuristicBrowsers: Bool = false,
         allowSafari: Bool = true,
@@ -1315,7 +1334,10 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
         self.disableDeveloperTools = disableDeveloperTools
         self.textOnlyNoImagesMode = textOnlyNoImagesMode
         self.forceExtensions = forceExtensions
-        self.forceBrowserDoH = forceBrowserDoH
+        self.forcedExtensionAddedAt = forcedExtensionAddedAt
+        let resolvedBrowserDoHMode = browserDoHMode ?? (forceBrowserDoH ? .directProvider : .localProxy)
+        self.browserDoHMode = resolvedBrowserDoHMode
+        self.forceBrowserDoH = (resolvedBrowserDoHMode == .directProvider)
         self.blockUnmanagedBrowsers = blockUnmanagedBrowsers
         self.autoDetectHeuristicBrowsers = autoDetectHeuristicBrowsers
         self.allowSafari = allowSafari
@@ -1348,7 +1370,12 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
         self.disableDeveloperTools = try c.decode(Bool.self, forKey: .disableDeveloperTools)
         self.textOnlyNoImagesMode = try c.decode(Bool.self, forKey: .textOnlyNoImagesMode)
         self.forceExtensions = try c.decode(Set<String>.self, forKey: .forceExtensions)
-        self.forceBrowserDoH = try c.decode(Bool.self, forKey: .forceBrowserDoH)
+        self.forcedExtensionAddedAt = try c.decodeIfPresent([String: Date].self, forKey: .forcedExtensionAddedAt) ?? [:]
+        let legacyForceBrowserDoH = try c.decode(Bool.self, forKey: .forceBrowserDoH)
+        let decodedBrowserDoHMode = try c.decodeIfPresent(BrowserDoHPolicyMode.self, forKey: .browserDoHMode)
+        let resolvedBrowserDoHMode = decodedBrowserDoHMode ?? (legacyForceBrowserDoH ? .directProvider : .localProxy)
+        self.browserDoHMode = resolvedBrowserDoHMode
+        self.forceBrowserDoH = (resolvedBrowserDoHMode == .directProvider)
         self.blockUnmanagedBrowsers = try c.decode(Bool.self, forKey: .blockUnmanagedBrowsers)
         self.autoDetectHeuristicBrowsers = try c.decode(Bool.self, forKey: .autoDetectHeuristicBrowsers)
         self.allowSafari = try c.decode(Bool.self, forKey: .allowSafari)
@@ -1383,6 +1410,7 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
             || textOnlyNoImagesMode
             || !forceExtensions.isEmpty
             || blockUnapprovedExtensions
+            || browserDoHMode == .directProvider
             || forceBrowserDoH
             || blockInternalBrowserEscapeRoutes
             || blockInstallerDownloads
@@ -1401,6 +1429,7 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
             || disableDeveloperTools
             || textOnlyNoImagesMode
             || !forceExtensions.isEmpty
+            || browserDoHMode == .directProvider
             || forceBrowserDoH
             || blockUnmanagedBrowsers
             || autoDetectHeuristicBrowsers
@@ -1740,6 +1769,34 @@ public struct ResourceProtectionPolicy: Codable, Equatable, Sendable {
 
     public var hasActiveRestrictions: Bool {
         !protectedApps.isEmpty || !protectedFolders.isEmpty
+    }
+}
+
+/// Browser Secure DNS (DoH) enforcement strategy when DNS protection is active.
+public enum BrowserDoHPolicyMode: String, Codable, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
+    case localProxy
+    case directProvider
+    case unlocked
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .localProxy: return "Local Proxy (Recommended)"
+        case .directProvider: return "Direct Provider"
+        case .unlocked: return "Unlocked"
+        }
+    }
+
+    public var shortSummary: String {
+        switch self {
+        case .localProxy:
+            return "Locks browser DoH OFF and routes all queries through CoreVeto's encrypted local proxy (127.0.0.1:53) so custom blocks, SafeSearch, and YouTube Split-DNS all apply."
+        case .directProvider:
+            return "Locks browser DoH ON directly to your selected DNS provider. Bypasses CoreVeto's local proxy, so custom domain blocks and YouTube Split-DNS may not apply inside browsers."
+        case .unlocked:
+            return "Leaves browser Secure DNS editable inside Chrome, Edge, Brave, and Firefox. Not recommended for anti-bypass: switching DoH inside the browser can bypass DNS filtering."
+        }
     }
 }
 
@@ -2422,6 +2479,7 @@ public struct ShieldProtectionPolicy: Codable, Equatable, Sendable {
     public var temporaryAdminWindowUntil: Date?
     public var blockedSettingsItems: Set<String>
     public var settingsRuleCustomDelays: [String: TimeInterval]
+    public var autoInstallVerifiedUpdates: Bool
 
     public func isTemporaryAdminWindowActive(at now: Date = Date()) -> Bool {
         guard demoteAdminWhileLocked, let until = temporaryAdminWindowUntil else { return false }
@@ -2492,7 +2550,8 @@ public struct ShieldProtectionPolicy: Codable, Equatable, Sendable {
         adminPrivilegeCustomDelay: TimeInterval? = nil,
         temporaryAdminWindowUntil: Date? = nil,
         blockedSettingsItems: Set<String> = ShieldProtectionPolicy.defaultBlockedSettingsItems,
-        settingsRuleCustomDelays: [String: TimeInterval] = [:]
+        settingsRuleCustomDelays: [String: TimeInterval] = [:],
+        autoInstallVerifiedUpdates: Bool = false
     ) {
         self.daemonProtectionEnabled = daemonProtectionEnabled
         self.systemTimeAndAuthProtectionEnabled = systemTimeAndAuthProtectionEnabled
@@ -2513,6 +2572,7 @@ public struct ShieldProtectionPolicy: Codable, Equatable, Sendable {
         self.temporaryAdminWindowUntil = temporaryAdminWindowUntil
         self.blockedSettingsItems = Set(blockedSettingsItems.map(Self.normalizeSettingsItem).filter { !$0.isEmpty })
         self.settingsRuleCustomDelays = Self.normalizeSettingsRuleDelays(settingsRuleCustomDelays)
+        self.autoInstallVerifiedUpdates = autoInstallVerifiedUpdates
     }
 
     public init(from decoder: Decoder) throws {
@@ -2540,6 +2600,7 @@ public struct ShieldProtectionPolicy: Codable, Equatable, Sendable {
         self.blockedSettingsItems = Set(rawItems.map(Self.normalizeSettingsItem).filter { !$0.isEmpty })
         let rawDelays = try c.decodeIfPresent([String: TimeInterval].self, forKey: .settingsRuleCustomDelays) ?? [:]
         self.settingsRuleCustomDelays = Self.normalizeSettingsRuleDelays(rawDelays)
+        self.autoInstallVerifiedUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoInstallVerifiedUpdates) ?? false
     }
 
     public var hasActiveRestrictions: Bool {
@@ -2624,7 +2685,8 @@ public struct PolicyConfiguration: Codable, Equatable, Sendable {
             disableDeveloperTools: true,
             textOnlyNoImagesMode: false,
             forceExtensions: ["uBlock Origin", "uBlock Origin Lite"],
-            forceBrowserDoH: true,
+            forceBrowserDoH: false,
+            browserDoHMode: .localProxy,
             blockUnmanagedBrowsers: true,
             autoDetectHeuristicBrowsers: true,
             allowSafari: true,

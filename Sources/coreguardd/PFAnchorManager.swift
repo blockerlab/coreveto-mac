@@ -153,6 +153,7 @@ public struct PFAnchorManager: Sendable {
                 if !validOverrideIPs.isEmpty {
                     lines.append("table <coreguard_yt_override_dns> persist { \(validOverrideIPs.joined(separator: ", ")) }")
                     lines.append("pass out quick proto tcp from any to <coreguard_yt_override_dns> port 443 user root")
+                    lines.append("pass out quick proto tcp from any to <coreguard_yt_override_dns> port 443 user _mdnsresponder")
                 }
             }
             let allowedCanonical = Set(

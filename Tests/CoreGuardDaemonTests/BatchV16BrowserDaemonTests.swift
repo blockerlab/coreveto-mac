@@ -289,4 +289,54 @@ struct BatchV16BrowserDaemonTests {
         let alertedKinds = Set(outcome.activeAlerts.map(\.browserKind))
         #expect(alertedKinds == [.edge, .chrome, .firefox])
     }
+
+    @Test("BrowserExtensionWatchdog honors per-extension install grace window and inspectStatuses distinguishes restartRequired vs installing vs installed")
+    func extensionInstallGraceAndLiveStatusInspector() throws {
+        let home = try makeTempDir("cg-v16-grace-home")
+        defer { try? FileManager.default.removeItem(at: home) }
+        try writeJSON(["extensions": ["settings": [:]]], to: home.appendingPathComponent("Library/Application Support/Google/Chrome/Default/Preferences"))
+        try writeJSON(["addons": []], to: home.appendingPathComponent("Library/Application Support/Firefox/Profiles/test.default/extensions.json"))
+
+        let browserStartedAt = Date(timeIntervalSince1970: 1_760_100_000)
+        let extAddedAt = browserStartedAt.addingTimeInterval(120) // Chrome already running > 60s
+        let checkNow = extAddedAt.addingTimeInterval(20) // Within 300s install grace
+
+        var config = PolicyConfiguration.default
+        config.browserHardening.managedBrowsersEnabled = true
+        config.browserHardening.extensionTamperWatchdogEnabled = true
+        config.browserHardening.forceExtensions = ["uBlock Origin Lite"]
+        config.browserHardening.forcedExtensionAddedAt = ["uBlock Origin Lite": extAddedAt]
+
+        let chromeProc = RunningProcessInfo(
+            pid: 7101, ppid: 1, startSec: UInt64(browserStartedAt.timeIntervalSince1970), startUsec: 0,
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            processName: "Google Chrome", bundleIdentifier: "com.google.Chrome",
+            hasValidCodeSignature: true, hasTrustedSigningAuthority: true, codeSignatureStatus: .validTrusted
+        )
+
+        let watchdog = BrowserExtensionWatchdog(launchGraceSeconds: 60, extensionInstallGraceSeconds: 300, terminationGraceSeconds: 10)
+        let duringGrace = watchdog.evaluate(runningProcesses: [chromeProc], config: config, consoleHomeURL: home, at: checkNow)
+        #expect(duringGrace.activeAlerts.isEmpty)
+        #expect(duringGrace.browsersToTerminate.isEmpty)
+
+        // Status inspector reports restartRequired when browser started before extension was added
+        let statuses = watchdog.inspectStatuses(config: config, runningProcesses: [chromeProc], consoleUserHomeURL: home, now: checkNow)
+        let chromeStatus = try #require(statuses.first { $0.browser == .chrome })
+        #expect(chromeStatus.state == .restartRequired)
+
+        // Browser launched after extension was added reports installing during grace window
+        let freshChromeProc = RunningProcessInfo(
+            pid: 7102, ppid: 1, startSec: UInt64(extAddedAt.addingTimeInterval(5).timeIntervalSince1970), startUsec: 0,
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            processName: "Google Chrome", bundleIdentifier: "com.google.Chrome",
+            hasValidCodeSignature: true, hasTrustedSigningAuthority: true, codeSignatureStatus: .validTrusted
+        )
+        let installingStatuses = watchdog.inspectStatuses(config: config, runningProcesses: [freshChromeProc], consoleUserHomeURL: home, now: checkNow)
+        let installingChrome = try #require(installingStatuses.first { $0.browser == .chrome })
+        #expect(installingChrome.state == .installing)
+
+        // After install grace expires, watchdog resumes alerting missing extensions
+        let afterGrace = watchdog.evaluate(runningProcesses: [chromeProc], config: config, consoleHomeURL: home, at: extAddedAt.addingTimeInterval(310))
+        #expect(afterGrace.activeAlerts.count == 1)
+    }
 }

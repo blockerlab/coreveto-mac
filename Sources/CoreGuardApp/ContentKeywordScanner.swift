@@ -5612,7 +5612,7 @@ public enum ContentKeywordScanner {
     public static func enforceSafariActiveURLs(
         configuration: PolicyConfiguration,
         remoteBundle: RemoteBlocklistBundle = .empty
-    ) -> [SafariURLViolationMatch] {
+    ) async -> [SafariURLViolationMatch] {
         guard isAccessibilityGranted(),
               configuration.hasActiveRestrictions,
               configuration.browserHardening.allowSafari
@@ -5655,7 +5655,8 @@ public enum ContentKeywordScanner {
             {
                 let eval = RuleEvaluator.evaluateSafariURL(urlStr, configuration: configuration, remoteBundle: remoteBundle)
                 if eval.isBlocked {
-                    let redirected = redirectSafariWindow(windows.first)
+                    let isFrontmost = NSRunningApplication(processIdentifier: pid)?.isActive == true
+                    let redirected = await redirectSafariWindow(windows.first, pid: pid, isFrontmost: isFrontmost)
                     violations.append(
                         SafariURLViolationMatch(
                             pid: pid,
@@ -5673,7 +5674,8 @@ public enum ContentKeywordScanner {
                 for urlStr in candidateURLs where checkedURLs.insert(urlStr).inserted {
                     let eval = RuleEvaluator.evaluateSafariURL(urlStr, configuration: configuration, remoteBundle: remoteBundle)
                     if eval.isBlocked {
-                        let redirected = redirectSafariWindow(window)
+                        let isFrontmost = NSRunningApplication(processIdentifier: pid)?.isActive == true
+                        let redirected = await redirectSafariWindow(window, pid: pid, isFrontmost: isFrontmost)
                         violations.append(
                             SafariURLViolationMatch(
                                 pid: pid,
@@ -5749,17 +5751,99 @@ public enum ContentKeywordScanner {
         return urls
     }
 
+    /// Reads ONLY the currently loaded document URL (`AXWebArea` `kAXURLAttribute`,
+    /// falling back to window `kAXURLAttribute` / `kAXDocumentAttribute`) — never the editable address bar text.
+    private static func readBrowserDocumentURL(in window: AXUIElement) -> String? {
+        var queue: [(element: AXUIElement, depth: Int)] = [(window, 0)]
+        var visited = 0
+        while !queue.isEmpty && visited < 120 {
+            let (elem, depth) = queue.removeFirst()
+            visited += 1
+
+            var roleRef: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleRef)
+            let role = roleRef as? String
+            if role == "AXWebArea" {
+                var urlRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(elem, kAXURLAttribute as CFString, &urlRef) == .success {
+                    if let url = urlRef as? URL {
+                        let str = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !str.isEmpty { return str }
+                    } else if let str = (urlRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
+                        return str
+                    }
+                }
+            }
+
+            guard depth < 8 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement]
+            {
+                for child in children.prefix(20) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return readAXURL(from: window)
+    }
+
+    internal static func didNavigateAway(beforeURL: String?, afterURL: String?) -> Bool {
+        func normalize(_ raw: String?) -> String? {
+            guard let raw else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let before = normalize(beforeURL)
+        guard let after = normalize(afterURL) else {
+            return false
+        }
+        let blankPrefixes = [
+            "about:blank",
+            "about:newtab",
+            "chrome://newtab",
+            "edge://newtab",
+            "brave://newtab",
+        ]
+        if blankPrefixes.contains(where: { after.hasPrefix($0) }) {
+            return true
+        }
+        if let before, before != after {
+            return true
+        }
+        return false
+    }
+
+    @MainActor
     @discardableResult
-    private static func redirectSafariWindow(_ window: AXUIElement?) -> Bool {
+    private static func redirectSafariWindow(_ window: AXUIElement?, pid: pid_t = 0, isFrontmost: Bool = false) async -> Bool {
         guard let window else { return false }
+        let beforeURL = readBrowserDocumentURL(in: window)
 
         if let addressField = findSafariAddressField(in: window) {
-            _ = AXUIElementSetAttributeValue(addressField, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            let setRes = AXUIElementSetAttributeValue(addressField, kAXValueAttribute as CFString, "about:blank" as CFString)
-            let confirmRes = AXUIElementPerformAction(addressField, kAXConfirmAction as CFString)
-            if setRes == .success && confirmRes == .success {
+            if await submitURL("about:blank", in: addressField, pid: pid, window: window, isFrontmost: isFrontmost) {
                 return true
             }
+        }
+
+        if pid > 1 {
+            let axApp = AXUIElementCreateApplication(pid)
+            raiseBrowserWindow(window)
+            if let openLocationItem = findMenuItem(in: axApp, cmdChar: "L", cmdModifiers: 0),
+               AXUIElementPerformAction(openLocationItem, kAXPressAction as CFString) == .success
+            {
+                try? await Task.sleep(for: .milliseconds(70))
+                if let focusedElem = copyFocusedTextInputElement(in: axApp),
+                   await submitURL("about:blank", in: focusedElem, pid: pid, window: window, isFrontmost: isFrontmost)
+                {
+                    return true
+                }
+            }
+        }
+
+        let afterAttemptsURL = readBrowserDocumentURL(in: window)
+        if didNavigateAway(beforeURL: beforeURL, afterURL: afterAttemptsURL) {
+            return true
         }
 
         var closeRef: CFTypeRef?
@@ -5826,7 +5910,7 @@ public enum ContentKeywordScanner {
 
         if let targetWindow,
            let addressField = findBrowserAddressField(in: targetWindow),
-           await submitURL("about:blank", in: addressField, pid: pid, isFrontmost: isFrontmost)
+           await submitURL("about:blank", in: addressField, pid: pid, window: targetWindow, isFrontmost: isFrontmost)
         {
             return true
         }
@@ -5837,7 +5921,7 @@ public enum ContentKeywordScanner {
         {
             try? await Task.sleep(for: .milliseconds(70))
             if let focusedElem = copyFocusedTextInputElement(in: axApp),
-               await submitURL("about:blank", in: focusedElem, pid: pid, isFrontmost: isFrontmost)
+               await submitURL("about:blank", in: focusedElem, pid: pid, window: targetWindow, isFrontmost: isFrontmost)
             {
                 return true
             }
@@ -5847,7 +5931,7 @@ public enum ContentKeywordScanner {
             postKeyCombo(virtualKey: 37, flags: .maskCommand)
             try? await Task.sleep(for: .milliseconds(70))
             if let focusedElem = copyFocusedTextInputElement(in: axApp),
-               await submitURL("about:blank", in: focusedElem, pid: pid, isFrontmost: true)
+               await submitURL("about:blank", in: focusedElem, pid: pid, window: targetWindow, isFrontmost: true)
             {
                 return true
             }
@@ -5935,7 +6019,7 @@ public enum ContentKeywordScanner {
         return nil
     }
 
-    private static func postKeyCombo(virtualKey: CGKeyCode, flags: CGEventFlags) {
+    private static func postKeyCombo(virtualKey: CGKeyCode, flags: CGEventFlags, targetPID: pid_t? = nil) {
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: false)
         else {
@@ -5945,8 +6029,13 @@ public enum ContentKeywordScanner {
             down.flags = flags
             up.flags = flags
         }
-        down.post(tap: .cgSessionEventTap)
-        up.post(tap: .cgSessionEventTap)
+        if let targetPID, targetPID > 1 {
+            down.postToPid(targetPID)
+            up.postToPid(targetPID)
+        } else {
+            down.post(tap: .cgSessionEventTap)
+            up.post(tap: .cgSessionEventTap)
+        }
     }
 
     private static func collectManagedBrowserWindowTexts(
@@ -6071,12 +6160,15 @@ public enum ContentKeywordScanner {
         _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
     }
 
+    @MainActor
     private static func submitURL(
         _ urlString: String,
         in field: AXUIElement,
         pid: pid_t,
+        window: AXUIElement?,
         isFrontmost: Bool
     ) async -> Bool {
+        let beforeURL = window.flatMap { readBrowserDocumentURL(in: $0) }
         _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         let setRes = AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, urlString as CFString)
         guard setRes == .success else {
@@ -6084,12 +6176,24 @@ public enum ContentKeywordScanner {
         }
         try? await Task.sleep(for: .milliseconds(35))
         let confirmRes = AXUIElementPerformAction(field, kAXConfirmAction as CFString)
-        if confirmRes == .success {
+        try? await Task.sleep(for: .milliseconds(120))
+
+        let afterConfirmURL = window.flatMap { readBrowserDocumentURL(in: $0) }
+        if didNavigateAway(beforeURL: beforeURL, afterURL: afterConfirmURL) {
             return true
         }
-        if isFrontmost {
-            postKeyCombo(virtualKey: 36, flags: [])
+
+        // Chromium/Firefox omniboxes often return `.success` from `kAXConfirmAction` as a silent no-op
+        // without committing navigation; always follow up with Return when the document URL has not changed.
+        postKeyCombo(virtualKey: 36, flags: [], targetPID: isFrontmost ? nil : pid)
+        try? await Task.sleep(for: .milliseconds(150))
+
+        let afterReturnURL = window.flatMap { readBrowserDocumentURL(in: $0) }
+        if didNavigateAway(beforeURL: beforeURL, afterURL: afterReturnURL) {
             return true
+        }
+        if beforeURL == nil && afterReturnURL == nil {
+            return confirmRes == .success || isFrontmost
         }
         return false
     }

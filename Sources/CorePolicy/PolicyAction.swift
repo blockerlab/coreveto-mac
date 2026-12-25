@@ -69,6 +69,7 @@ public enum PolicyAction: Equatable, Sendable {
     case addForcedExtensions([String])
     case removeForcedExtensions([String])
     case setForceBrowserDoH(Bool)
+    case setBrowserDoHMode(BrowserDoHPolicyMode)
     case setBlockUnmanagedBrowsers(Bool)
     case setAutoDetectHeuristicBrowsers(Bool)
     case setAllowSafari(Bool)
@@ -141,6 +142,7 @@ public enum PolicyAction: Equatable, Sendable {
     case setBlockVMsAndRemoteDesktop(Bool)
     case setBlockSSHTunnels(Bool)
     case setProtectSensitiveSettingsPanes(Bool)
+    case setAutoInstallVerifiedUpdates(Bool)
     case addBlockedSettingsItems([String])
     case removeBlockedSettingsItems([String])
     case setSettingsRuleCustomDelay(rule: String, delaySeconds: TimeInterval?)
@@ -151,7 +153,7 @@ public enum PolicyAction: Equatable, Sendable {
     case requestProfileRemovalPasscode
     case requestUninstall
 
-    // Accountability & relapse-moment friction
+    // Accountability & unlock safeguards
     case setCustodianPublicKey(publicKeyBase64: String?, label: String?)
     case setWitnessWebhook(
         url: String?,
@@ -162,6 +164,7 @@ public enum PolicyAction: Equatable, Sendable {
     )
     case setCommitmentNote(String)
     case setCooldownReflectionSeconds(Int)
+    case setCooldownReflectionCriticalOnly(Bool)
     case setHardwareBootLockMode(HardwareBootLockMode)
     case requestDisarmHardwareRecoveryLock
 }
@@ -219,6 +222,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setTextOnlyNoImagesMode(Bool)
     case removeForcedExtensions([String])
     case setForceBrowserDoH(Bool)
+    case setBrowserDoHMode(BrowserDoHPolicyMode)
     case setBlockUnmanagedBrowsers(Bool)
     case setAutoDetectHeuristicBrowsers(Bool)
     case setAllowSafari(Bool)
@@ -289,6 +293,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     )
     case setCommitmentNote(String)
     case setCooldownReflectionSeconds(Int)
+    case setCooldownReflectionCriticalOnly(Bool)
     case setHardwareBootLockMode(HardwareBootLockMode)
     case disarmHardwareRecoveryLock
 
@@ -385,7 +390,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "browser.noImages"
         case let .removeForcedExtensions(extensions):
             return "browser.removeExtensions:\(extensions.sorted().joined(separator: ","))"
-        case .setForceBrowserDoH:
+        case .setForceBrowserDoH, .setBrowserDoHMode:
             return "browser.doh"
         case .setBlockUnmanagedBrowsers:
             return "browser.blockUnmanaged"
@@ -511,6 +516,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "accountability.commitmentNote"
         case .setCooldownReflectionSeconds:
             return "accountability.reflectionSeconds"
+        case .setCooldownReflectionCriticalOnly:
+            return "accountability.reflectionCriticalOnly"
         case .setHardwareBootLockMode:
             return "hardwareBootLock.mode"
         case .disarmHardwareRecoveryLock:
@@ -630,6 +637,12 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Remove forced extensions: \(extensions.joined(separator: ", "))"
         case let .setForceBrowserDoH(forced):
             return forced ? "Force browser DoH" : "Disable forced browser DoH"
+        case let .setBrowserDoHMode(mode):
+            switch mode {
+            case .localProxy: return "Route browser DNS via CoreVeto local proxy"
+            case .directProvider: return "Lock browser DoH directly to DNS provider"
+            case .unlocked: return "Unlock browser Secure DNS (DoH) settings"
+            }
         case let .setBlockUnmanagedBrowsers(blocked):
             return blocked ? "Block unmanaged browsers" : "Allow unmanaged browsers"
         case let .setAutoDetectHeuristicBrowsers(enabled):
@@ -775,6 +788,10 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return note.isEmpty ? "Clear commitment note" : "Update commitment note"
         case let .setCooldownReflectionSeconds(seconds):
             return seconds == 0 ? "Disable reflection pause before unlock" : "Set reflection pause to \(seconds)s"
+        case let .setCooldownReflectionCriticalOnly(criticalOnly):
+            return criticalOnly
+                ? "Apply unlock pause to Critical shields & uninstall only"
+                : "Apply unlock pause to all pending unlocks"
         case let .setHardwareBootLockMode(mode):
             return "Set hardware boot lock mode to \(mode.displayTitle)"
         case .disarmHardwareRecoveryLock:
@@ -795,7 +812,10 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
              .setAllowQUICCompatibilityOptOut,
              .addAllowedDomains,
              .setBlockVPNAndProxyApps,
-             .setForceBrowserDoH:
+             .setForceBrowserDoH,
+             .setBrowserDoHMode,
+             .setYouTubeMode,
+             .setStrictYouTubeRestrict:
             return true
         case let .deferredTighten(actionDTO, _, _):
             switch actionDTO.policyAction {
@@ -810,7 +830,10 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
                  .addAllowedDomains,
                  .removeAllowedDomains,
                  .setBlockVPNAndProxyApps,
-                 .setForceBrowserDoH:
+                 .setForceBrowserDoH,
+                 .setBrowserDoHMode,
+                 .setYouTubeMode,
+                 .setStrictYouTubeRestrict:
                 return true
             default:
                 return false
@@ -833,6 +856,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
              .setTextOnlyNoImagesMode,
              .removeForcedExtensions,
              .setForceBrowserDoH,
+             .setBrowserDoHMode,
              .setBlockUnmanagedBrowsers,
              .setAutoDetectHeuristicBrowsers,
              .setAllowSafari,
@@ -868,6 +892,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
                  .addForcedExtensions,
                  .removeForcedExtensions,
                  .setForceBrowserDoH,
+                 .setBrowserDoHMode,
                  .setBlockUnmanagedBrowsers,
                  .setAutoDetectHeuristicBrowsers,
                  .setAllowSafari,
@@ -986,7 +1011,8 @@ public extension PolicyAction {
              .startAllowanceBreak, .endAllowanceBreakEarly,
              .requestProfileRemovalPasscode, .requestUninstall,
              .approveInboxApp, .dismissInboxApp, .applyLearningInboxBatch,
-             .setAuditLearningWindowPreset, .addAppTrustRule:
+             .setAuditLearningWindowPreset, .addAppTrustRule,
+             .setAutoInstallVerifiedUpdates:
             return false
         default:
             return true
@@ -1002,7 +1028,7 @@ public extension PolicyAction {
              .setRemoteFeedGroup, .setRemoteSearchEngineFeedMode,
              .setBrowserProtectionLevel, .setBlockUnmanagedBrowsersBundle,
              .setManagedBrowsersEnabled, .setDisableIncognito, .setDisableGuestAndProfileCreation,
-             .setForceBrowserDoH, .setBlockUnmanagedBrowsers, .setAutoDetectHeuristicBrowsers,
+             .setForceBrowserDoH, .setBrowserDoHMode, .setBlockUnmanagedBrowsers, .setAutoDetectHeuristicBrowsers,
              .setAllowSafari, .setBlockEmbeddedWebViewApps, .setBlockICloudPrivateRelay,
              .setAllowedManagedBrowsers, .setBlockUnapprovedExtensions,
              .setProtectForcedExtensionSettingsOnDisk,

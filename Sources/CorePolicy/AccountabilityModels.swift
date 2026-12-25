@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-/// Privacy-safe accountability and relapse-moment friction settings.
+/// Privacy-safe accountability and unlock safeguard settings.
 /// Only public keys and optional user-supplied webhook URLs are stored locally.
 public struct AccountabilitySettings: Codable, Equatable, Sendable {
     public static let maxLabelLength = 40
@@ -17,6 +17,7 @@ public struct AccountabilitySettings: Codable, Equatable, Sendable {
     public var witnessNotifyOnUninstall: Bool
     public var commitmentNote: String
     public var cooldownReflectionSeconds: Int
+    public var cooldownReflectionCriticalOnly: Bool
     public var hardwareBootLockMode: HardwareBootLockMode
 
     public init(
@@ -29,6 +30,7 @@ public struct AccountabilitySettings: Codable, Equatable, Sendable {
         witnessNotifyOnUninstall: Bool = true,
         commitmentNote: String = "",
         cooldownReflectionSeconds: Int = 0,
+        cooldownReflectionCriticalOnly: Bool = true,
         hardwareBootLockMode: HardwareBootLockMode = .off
     ) {
         self.custodianPublicKeyBase64 = Self.normalizeOptional(custodianPublicKeyBase64, maxLength: 256)
@@ -40,6 +42,7 @@ public struct AccountabilitySettings: Codable, Equatable, Sendable {
         self.witnessNotifyOnUninstall = witnessNotifyOnUninstall
         self.commitmentNote = Self.normalizeCommitmentNote(commitmentNote)
         self.cooldownReflectionSeconds = Self.normalizeReflectionSeconds(cooldownReflectionSeconds)
+        self.cooldownReflectionCriticalOnly = cooldownReflectionCriticalOnly
         self.hardwareBootLockMode = hardwareBootLockMode
     }
 
@@ -67,6 +70,7 @@ public struct AccountabilitySettings: Codable, Equatable, Sendable {
         self.cooldownReflectionSeconds = Self.normalizeReflectionSeconds(
             try c.decodeIfPresent(Int.self, forKey: .cooldownReflectionSeconds) ?? 0
         )
+        self.cooldownReflectionCriticalOnly = try c.decodeIfPresent(Bool.self, forKey: .cooldownReflectionCriticalOnly) ?? true
         self.hardwareBootLockMode = try c.decodeIfPresent(HardwareBootLockMode.self, forKey: .hardwareBootLockMode) ?? .off
     }
 
@@ -106,9 +110,8 @@ public struct AccountabilitySettings: Codable, Equatable, Sendable {
     }
 
     public static func normalizeReflectionSeconds(_ raw: Int) -> Int {
-        if raw >= 60 { return 60 }
-        if raw >= 30 { return 30 }
-        return 0
+        let clamped = min(60, max(0, raw))
+        return ((clamped + 2) / 5) * 5
     }
 }
 

@@ -290,18 +290,23 @@ public struct BrowserPolicyWriter: Sendable {
                 }
                 policy["EncryptedClientHelloEnabled"] = false
             }
-            if config.dns.enforcementEnabled {
+            if config.dns.enforcementEnabled && config.browserHardening.browserDoHMode != .unlocked {
                 policy["BuiltInDnsClientEnabled"] = false
             }
             let lockProxyDirect = config.shields.blockVPNAndProxyAppsWhenLocked || config.browserHardening.lockBrowserProxyDirect
             if managed || config.dns.enforcementEnabled || lockProxyDirect {
                 policy["ProxyMode"] = lockProxyDirect ? "direct" : "system"
             }
-            if config.browserHardening.forceBrowserDoH && config.dns.enforcementEnabled {
-                policy["DnsOverHttpsMode"] = "secure"
-                policy["DnsOverHttpsTemplates"] = config.dns.provider.serverURL
-            } else if config.dns.enforcementEnabled {
-                policy["DnsOverHttpsMode"] = "off"
+            if config.dns.enforcementEnabled {
+                switch config.browserHardening.browserDoHMode {
+                case .localProxy:
+                    policy["DnsOverHttpsMode"] = "off"
+                case .directProvider:
+                    policy["DnsOverHttpsMode"] = "secure"
+                    policy["DnsOverHttpsTemplates"] = config.dns.provider.serverURL
+                case .unlocked:
+                    break
+                }
             }
             if target.isBrave && (managed || config.shields.blockVPNAndProxyAppsWhenLocked) {
                 policy["TorDisabled"] = true
@@ -447,7 +452,7 @@ public struct BrowserPolicyWriter: Sendable {
     }
 
     static func canReclaimPureHostsDomains(for config: PolicyConfiguration) -> Bool {
-        let browserInternalDoHBypassesHosts = config.browserHardening.forceBrowserDoH && config.dns.enforcementEnabled
+        let browserInternalDoHBypassesHosts = config.dns.enforcementEnabled && config.browserHardening.browserDoHMode != .localProxy
         return config.webFilter.hostsProtectionEnabled && !browserInternalDoHBypassesHosts
     }
 
@@ -635,19 +640,24 @@ public struct BrowserPolicyWriter: Sendable {
                 "Status": "locked",
             ]
         }
-        if config.browserHardening.forceBrowserDoH && config.dns.enforcementEnabled {
-            policies["DNSOverHTTPS"] = [
-                "Enabled": true,
-                "ProviderURL": config.dns.provider.serverURL,
-                "Fallback": false,
-                "Locked": true,
-            ]
-        } else if config.dns.enforcementEnabled {
-            policies["DNSOverHTTPS"] = [
-                "Enabled": false,
-                "Fallback": false,
-                "Locked": true,
-            ]
+        if config.dns.enforcementEnabled {
+            switch config.browserHardening.browserDoHMode {
+            case .localProxy:
+                policies["DNSOverHTTPS"] = [
+                    "Enabled": false,
+                    "Fallback": false,
+                    "Locked": true,
+                ]
+            case .directProvider:
+                policies["DNSOverHTTPS"] = [
+                    "Enabled": true,
+                    "ProviderURL": config.dns.provider.serverURL,
+                    "Fallback": false,
+                    "Locked": true,
+                ]
+            case .unlocked:
+                break
+            }
         }
 
         if managed {

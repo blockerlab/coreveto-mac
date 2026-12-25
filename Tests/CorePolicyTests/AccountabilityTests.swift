@@ -174,4 +174,45 @@ struct AccountabilityTests {
         let noteEntry = engine.recordLocalReflectionNote(changeSummary: "Clear commitment note", note: "Testing reflection audit", at: baseTime.addingTimeInterval(40))
         #expect(noteEntry?.summary.contains("Testing reflection audit") == true)
     }
+
+    @Test("Unlock pause supports 5-second slider stepping, defaults to Critical-only, and obeys asymmetric cooldown")
+    func unlockPauseSliderAndCriticalOnlyDefaults() throws {
+        #expect(AccountabilitySettings.normalizeReflectionSeconds(-10) == 0)
+        #expect(AccountabilitySettings.normalizeReflectionSeconds(0) == 0)
+        #expect(AccountabilitySettings.normalizeReflectionSeconds(4) == 5)
+        #expect(AccountabilitySettings.normalizeReflectionSeconds(10) == 10)
+        #expect(AccountabilitySettings.normalizeReflectionSeconds(15) == 15)
+        #expect(AccountabilitySettings.normalizeReflectionSeconds(30) == 30)
+        #expect(AccountabilitySettings.normalizeReflectionSeconds(60) == 60)
+        #expect(AccountabilitySettings.normalizeReflectionSeconds(120) == 60)
+
+        // Legacy JSON missing cooldownReflectionCriticalOnly defaults to true
+        let legacyJSON = Data(#"{"commitmentNote":"","cooldownReflectionSeconds":15}"#.utf8)
+        let decoded = try CoreGuardCodec.makeDecoder().decode(AccountabilitySettings.self, from: legacyJSON)
+        #expect(decoded.cooldownReflectionSeconds == 15)
+        #expect(decoded.cooldownReflectionCriticalOnly == true)
+
+        var engine = PolicyEngine(configuration: .recommendedHardened)
+        let t0 = Date(timeIntervalSince1970: 1_760_700_000)
+        _ = try engine.submit(.setCooldownReflectionSeconds(15), at: t0)
+        #expect(engine.configuration.accountability.cooldownReflectionSeconds == 15)
+
+        // Widening scope to all pending unlocks applies immediately
+        let widen = try engine.submit(.setCooldownReflectionCriticalOnly(false), at: t0.addingTimeInterval(1))
+        guard case .appliedImmediately = widen else {
+            Issue.record("Expected immediate apply when widening unlock pause to all unlocks")
+            return
+        }
+        #expect(engine.configuration.accountability.cooldownReflectionCriticalOnly == false)
+
+        // Narrowing back to Critical-only while pause > 0 and restricted requires Standard cooldown
+        let narrow = try engine.submit(.setCooldownReflectionCriticalOnly(true), at: t0.addingTimeInterval(2))
+        guard case let .queuedPending(narrowChange) = narrow else {
+            Issue.record("Expected Standard cooldown when narrowing unlock pause to Critical-only")
+            return
+        }
+        #expect(narrowChange.tier == .standard)
+        try engine.confirmPendingChange(id: narrowChange.id, at: narrowChange.readyAt)
+        #expect(engine.configuration.accountability.cooldownReflectionCriticalOnly == true)
+    }
 }

@@ -93,6 +93,7 @@ public actor EnforcementCoordinator {
     private struct DNSProfileCacheKey: Equatable {
         let enabled: Bool
         let provider: DNSProvider
+        let youtubeMode: YouTubeRestrictionMode
         let removalPasscode: String?
         let directoryPath: String
         let fileStamp: FileStatStamp?
@@ -291,6 +292,7 @@ public actor EnforcementCoordinator {
         let dnsProfileKey = DNSProfileCacheKey(
             enabled: config.dns.enforcementEnabled,
             provider: config.dns.provider,
+            youtubeMode: config.browserHardening.youtubeMode,
             removalPasscode: dnsRemovalPasscode,
             directoryPath: environment.mobileConfigDirectory.path,
             fileStamp: Self.fileStatStamp(at: dnsProfileURL)
@@ -303,6 +305,7 @@ public actor EnforcementCoordinator {
                 let syncedURL = try mobileConfig.syncProfile(
                     enabled: config.dns.enforcementEnabled,
                     provider: config.dns.provider,
+                    youtubeMode: config.browserHardening.youtubeMode,
                     removalPasscode: dnsRemovalPasscode,
                     in: environment.mobileConfigDirectory
                 )
@@ -311,6 +314,7 @@ public actor EnforcementCoordinator {
                 lastDNSProfileCacheKey = DNSProfileCacheKey(
                     enabled: config.dns.enforcementEnabled,
                     provider: config.dns.provider,
+                    youtubeMode: config.browserHardening.youtubeMode,
                     removalPasscode: dnsRemovalPasscode,
                     directoryPath: environment.mobileConfigDirectory.path,
                     fileStamp: Self.fileStatStamp(at: dnsProfileURL)
@@ -395,14 +399,16 @@ public actor EnforcementCoordinator {
             && config.appBlocker.dailySchedule.enforcesInternetBlackout
         let pfShouldEnforce = (config.dns.pfPortBlockEnabled || config.dns.firewallMode != .standard || scheduleBlackout)
             && !inCaptiveGrace
-        let scopeActiveDoH = config.dns.enforcementEnabled && !config.browserHardening.forceBrowserDoH
+        let scopeActiveDoH = config.dns.enforcementEnabled && config.browserHardening.browserDoHMode == .localProxy
         let blockVPNPorts = config.shields.blockVPNAndProxyAppsWhenLocked && config.hasActiveRestrictions
         let youtubeOverrideDNSIPs: [String]
         if config.dns.enforcementEnabled,
-           config.browserHardening.youtubeMode == .unrestricted,
-           let override = SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: config.dns.provider)
+           let ytResolver = MobileConfigGenerator.youTubeSupplementalResolver(
+               for: config.dns.provider,
+               youtubeMode: config.browserHardening.youtubeMode
+           )
         {
-            youtubeOverrideDNSIPs = override.addresses
+            youtubeOverrideDNSIPs = ytResolver.serverAddresses
         } else {
             youtubeOverrideDNSIPs = []
         }

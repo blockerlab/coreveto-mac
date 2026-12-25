@@ -327,4 +327,102 @@ struct BatchM2PolicyAndDNSTests {
         #expect(engine.cooldown.standardDelay == 1_800)
         #expect(engine.cooldown.criticalMinimumDelay == 1_800)
     }
+
+    @Test("BrowserDoHPolicyMode decodes legacy forceBrowserDoH JSON, enforces asymmetric cooldowns, and autoInstallVerifiedUpdates applies immediately")
+    func browserDoHModeLegacyDecodeAndCooldowns() throws {
+        // Legacy JSON with forceBrowserDoH: true -> .directProvider
+        var encoded = try JSONSerialization.jsonObject(
+            with: CoreGuardCodec.makeEncoder().encode(BrowserHardeningPolicy(forceBrowserDoH: true))
+        ) as! [String: Any]
+        encoded.removeValue(forKey: "browserDoHMode")
+        encoded.removeValue(forKey: "forcedExtensionAddedAt")
+        encoded["forceBrowserDoH"] = true
+        let decodedDirect = try CoreGuardCodec.makeDecoder().decode(
+            BrowserHardeningPolicy.self,
+            from: JSONSerialization.data(withJSONObject: encoded)
+        )
+        #expect(decodedDirect.browserDoHMode == .directProvider)
+        #expect(decodedDirect.forceBrowserDoH == true)
+
+        // Legacy JSON with forceBrowserDoH: false -> .localProxy
+        encoded["forceBrowserDoH"] = false
+        let decodedProxy = try CoreGuardCodec.makeDecoder().decode(
+            BrowserHardeningPolicy.self,
+            from: JSONSerialization.data(withJSONObject: encoded)
+        )
+        #expect(decodedProxy.browserDoHMode == .localProxy)
+        #expect(decodedProxy.forceBrowserDoH == false)
+
+        // recommendedHardened defaults to .localProxy so YouTube Split-DNS works out of the box
+        #expect(PolicyConfiguration.recommendedHardened.browserHardening.browserDoHMode == .localProxy)
+        #expect(PolicyConfiguration.recommendedHardened.browserHardening.forceBrowserDoH == false)
+
+        // Asymmetric cooldowns
+        let t0 = Date(timeIntervalSince1970: 1_760_500_000)
+        var engine = PolicyEngine(configuration: .recommendedHardened)
+
+        // .localProxy -> .directProvider requires Standard cooldown
+        let toDirect = try engine.submit(.setBrowserDoHMode(.directProvider), at: t0)
+        guard case let .queuedPending(directChange) = toDirect else {
+            Issue.record("Expected Standard cooldown for localProxy -> directProvider")
+            return
+        }
+        #expect(directChange.tier == .standard)
+        try engine.confirmPendingChange(id: directChange.id, at: directChange.readyAt)
+        #expect(engine.configuration.browserHardening.browserDoHMode == .directProvider)
+
+        // .directProvider -> .localProxy applies immediately (tightening)
+        let backToProxy = try engine.submit(.setBrowserDoHMode(.localProxy), at: directChange.readyAt.addingTimeInterval(5))
+        guard case .appliedImmediately = backToProxy else {
+            Issue.record("Expected immediate apply for directProvider -> localProxy")
+            return
+        }
+        #expect(engine.configuration.browserHardening.browserDoHMode == .localProxy)
+
+        // .localProxy -> .unlocked requires Critical cooldown
+        let toUnlocked = try engine.submit(.setBrowserDoHMode(.unlocked), at: directChange.readyAt.addingTimeInterval(10))
+        guard case let .queuedPending(unlockChange) = toUnlocked else {
+            Issue.record("Expected Critical cooldown for localProxy -> unlocked")
+            return
+        }
+        #expect(unlockChange.tier == .critical)
+        #expect(unlockChange.mutation.isDNSOrFirewallRelated == true)
+        try engine.confirmPendingChange(id: unlockChange.id, at: unlockChange.readyAt)
+        #expect(engine.configuration.browserHardening.browserDoHMode == .unlocked)
+        #expect(engine.configuration.browserHardening.forceBrowserDoH == false)
+
+        // autoInstallVerifiedUpdates toggles immediately both ways
+        let onAuto = try engine.submit(.setAutoInstallVerifiedUpdates(true), at: unlockChange.readyAt.addingTimeInterval(5))
+        guard case .appliedImmediately = onAuto else {
+            Issue.record("Expected immediate apply for autoInstallVerifiedUpdates(true)")
+            return
+        }
+        #expect(engine.configuration.shields.autoInstallVerifiedUpdates == true)
+        let offAuto = try engine.submit(.setAutoInstallVerifiedUpdates(false), at: unlockChange.readyAt.addingTimeInterval(10))
+        guard case .appliedImmediately = offAuto else {
+            Issue.record("Expected immediate apply for autoInstallVerifiedUpdates(false)")
+            return
+        }
+        #expect(engine.configuration.shields.autoInstallVerifiedUpdates == false)
+    }
+
+    @Test("DNSFilterEngine exempts YouTube Split-DNS override host in both unrestricted and moderate modes")
+    func dnsFilterExemptsYouTubeOverrideInModerateMode() {
+        var config = PolicyConfiguration.default
+        config.dns.enforcementEnabled = true
+        config.dns.provider = .adGuardFamily
+        config.dns.blockQUICAndDoHBypassIPs = true
+        config.browserHardening.youtubeMode = .moderate
+
+        let engine = DNSFilterEngine(
+            configuration: config,
+            dynamicDoHBypassDomains: ["family.cloudflare-dns.com", "dns.google"]
+        )
+        #expect(!engine.blockedDomains.contains("family.cloudflare-dns.com"))
+        #expect(engine.blockedDomains.contains("dns.google"))
+        #expect(engine.evaluate(qname: "dns.google", qtype: DNSRecordType.a).kind == .blockSinkhole)
+        #expect(engine.evaluate(qname: "www.youtube.com", qtype: DNSRecordType.a).kind == .rewriteSafeSearchCname)
+        // Parent canary domain stays sinkholed for browsers while coreguardd connects by IP.
+        #expect(engine.evaluate(qname: "family.cloudflare-dns.com", qtype: DNSRecordType.a).kind == .blockSinkhole)
+    }
 }

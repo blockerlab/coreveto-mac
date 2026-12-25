@@ -7,8 +7,6 @@ struct CooldownShieldView: View {
     @Bindable var viewModel: CoreGuardViewModel
 
     @State private var unifiedMinutes: Int = 15
-    @State private var standardMinutes: Int = 15
-    @State private var criticalMinutes: Int = 240
     @State private var newPasscode: String = ""
     @State private var confirmNewPasscode: String = ""
     @State private var currentPasscode: String = ""
@@ -18,6 +16,7 @@ struct CooldownShieldView: View {
     @State private var showUninstallConfirmation: Bool = false
     @State private var showAdminDemotionConfirmation: Bool = false
     @State private var showBackupsSection: Bool = false
+    @State private var showUpdatesAndServiceSection: Bool = false
     @State private var encryptedBackupPassphrase: String = ""
     @State private var showAccountabilitySection: Bool = false
     @State private var custodianLabelDraft: String = ""
@@ -29,7 +28,10 @@ struct CooldownShieldView: View {
     @State private var witnessOverrideDraft: Bool = true
     @State private var witnessUninstallDraft: Bool = true
     @State private var commitmentNoteDraft: String = ""
-    @State private var reflectionSecondsDraft: Int = 0
+    @State private var reflectionSecondsDraft: Double = 0
+    @State private var showWebhookGuide: Bool = false
+    @State private var webhookGuideTab: WebhookGuidePlatform = .ntfy
+    @State private var showAPNSGuide: Bool = false
     @State private var isTestingWitness: Bool = false
     @State private var showHardwareBootSection: Bool = false
     @State private var apnsPassphraseDraft: String = ""
@@ -76,6 +78,7 @@ struct CooldownShieldView: View {
                     tamperProtectionTierCard(proxy: proxy)
                     advancedTamperCard
                     backupsCard
+                    updatesAndServiceCard
                     uninstallCard
                 }
                 .padding()
@@ -266,12 +269,12 @@ struct CooldownShieldView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle.fill")
                             .foregroundStyle(.orange)
-                        Text("Separate critical floor active: \(CoreGuardFormatters.formatDelay(viewModel.cooldown.standardDelay)) standard / \(CoreGuardFormatters.formatDelay(viewModel.cooldown.criticalMinimumDelay)) critical.")
+                        Text("Legacy split delay active (\(CoreGuardFormatters.formatDelay(viewModel.cooldown.standardDelay)) standard / \(CoreGuardFormatters.formatDelay(viewModel.cooldown.criticalMinimumDelay)) critical) — pick any delay above to unify.")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.orange)
                         Spacer()
-                        Button("Manage in Advanced") {
-                            jumpToAdvanced(anchor: "cooldown-split-floor", proxy: proxy)
+                        Button("Unify Now") {
+                            Task { await viewModel.submit(.setUnifiedCooldownDelay(viewModel.cooldown.standardDelay)) }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -417,7 +420,7 @@ struct CooldownShieldView: View {
         }
     }
 
-    // MARK: - Block 2b: Accountability & Relapse Friction (Collapsed Disclosure)
+    // MARK: - Block 2b: Accountability & Unlock Safeguards (Collapsed Disclosure)
 
     private var accountabilityAndFrictionCard: some View {
         let acc = viewModel.configuration.accountability
@@ -482,16 +485,59 @@ struct CooldownShieldView: View {
 
                     Divider()
 
-                    // 2. Opt-In Witness Webhook
+                    // 2. Alert Notifications (Webhook)
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Opt-In Witness Webhook")
+                        Text("Alert Notifications (Webhook)")
                             .font(.subheadline.weight(.semibold))
-                        Text("Pings your own HTTPS webhook only on tamper, cooldown, override, or uninstall events. Zero URLs or browsing history are ever sent.")
+                        Text("Sends instant push alerts to your phone or a trusted partner via ntfy, Discord, or Slack on tamper, cooldown, override, or uninstall events. Zero websites or browsing history are ever sent.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
-                        TextField("ntfy.sh/your-private-topic (HTTPS URL)", text: $witnessURLDraft)
-                            .textFieldStyle(.roundedBorder)
+                        HStack(spacing: 8) {
+                            TextField("ntfy.sh/your-private-topic (HTTPS URL)", text: $witnessURLDraft)
+                                .textFieldStyle(.roundedBorder)
+
+                            Button("Generate Private ntfy Topic") {
+                                let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+                                let schemePrefix = "https://"
+                                witnessURLDraft = "\(schemePrefix)ntfy.sh/coreveto-\(token)"
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            if let topic = extractNtfyTopic(from: witnessURLDraft) {
+                                Button("Copy Topic") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(topic, forType: .string)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("Copy '\(topic)' to paste into the ntfy mobile app")
+                            }
+                        }
+
+                        ClickableDisclosureGroup("How to set up alerts (30 seconds)", isExpanded: $showWebhookGuide) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Picker("Alert Service", selection: $webhookGuideTab) {
+                                    ForEach(WebhookGuidePlatform.allCases) { tab in
+                                        Text(tab.rawValue).tag(tab)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(maxWidth: 340)
+
+                                Text(webhookGuideTab.instructions)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                            .padding(.top, 4)
+                        }
+                        .font(.caption.weight(.medium))
 
                         HStack(spacing: 16) {
                             Toggle("Tamper", isOn: $witnessTamperDraft).toggleStyle(.checkbox)
@@ -548,11 +594,11 @@ struct CooldownShieldView: View {
 
                     Divider()
 
-                    // 3. Relapse-Moment Friction
+                    // 3. Block-Page Note & Unlock Pause
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Relapse-Moment Friction")
+                        Text("Block-Page Note & Unlock Pause")
                             .font(.subheadline.weight(.semibold))
-                        Text("Shows your sober-self reminder on CoreVeto block pages and adds an optional calm reflection pause before confirming cooldown unlocks.")
+                        Text("Shows a personal reminder on CoreVeto block pages and adds an optional short pause before confirming unlocks.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
@@ -566,29 +612,56 @@ struct CooldownShieldView: View {
                             .controlSize(.small)
                         }
 
-                        HStack(spacing: 12) {
-                            Text("Reflection Pause Before Unlock")
-                                .font(.caption.weight(.medium))
-                            Picker("Reflection Pause", selection: $reflectionSecondsDraft) {
-                                Text("Off").tag(0)
-                                Text("30s").tag(30)
-                                Text("60s").tag(60)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 10) {
+                                Text("Unlock Pause Duration")
+                                    .font(.caption.weight(.medium))
+                                Slider(
+                                    value: $reflectionSecondsDraft,
+                                    in: 0...60,
+                                    step: 5
+                                ) { editing in
+                                    if !editing {
+                                        let target = Int(reflectionSecondsDraft.rounded())
+                                        if target != viewModel.configuration.accountability.cooldownReflectionSeconds {
+                                            Task { await viewModel.submit(.setCooldownReflectionSeconds(target)) }
+                                        }
+                                    }
+                                }
+                                .frame(maxWidth: 220)
+                                Text(Int(reflectionSecondsDraft.rounded()) == 0 ? "Off" : "\(Int(reflectionSecondsDraft.rounded()))s")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .frame(width: 34, alignment: .trailing)
+                                    .foregroundStyle(Int(reflectionSecondsDraft.rounded()) == 0 ? .secondary : .primary)
+                                Spacer()
                             }
-                            .labelsHidden()
+
+                            Picker(
+                                "Unlock Pause Scope",
+                                selection: Binding(
+                                    get: { acc.cooldownReflectionCriticalOnly },
+                                    set: { criticalOnly in
+                                        Task { await viewModel.submit(.setCooldownReflectionCriticalOnly(criticalOnly)) }
+                                    }
+                                )
+                            ) {
+                                Text("Critical & Uninstall Only (Recommended)").tag(true)
+                                Text("All Pending Unlocks").tag(false)
+                            }
                             .pickerStyle(.segmented)
-                            .frame(maxWidth: 180)
-                            .onChange(of: reflectionSecondsDraft) { _, newValue in
-                                guard newValue != viewModel.configuration.accountability.cooldownReflectionSeconds else { return }
-                                Task { await viewModel.submit(.setCooldownReflectionSeconds(newValue)) }
-                            }
-                            Spacer()
+                            .labelsHidden()
+                            .frame(maxWidth: 420)
+
+                            Text("Recommended: skips the pause on accidental website, keyword, or app false positives while still pausing before disabling core shields or uninstalling. Typing a note is optional.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
                 .padding(.top, 6)
             } label: {
                 HStack(spacing: 8) {
-                    Label("Accountability & Relapse Friction", systemImage: "person.2.badge.key.fill")
+                    Label("Accountability & Unlock Safeguards", systemImage: "person.2.badge.key.fill")
                         .font(.headline)
                     if acc.hasAnyAccountabilityFeatureActive {
                         Text("Active")
@@ -614,7 +687,36 @@ struct CooldownShieldView: View {
         witnessOverrideDraft = acc.witnessNotifyOnOverride
         witnessUninstallDraft = acc.witnessNotifyOnUninstall
         commitmentNoteDraft = acc.commitmentNote
-        reflectionSecondsDraft = acc.cooldownReflectionSeconds
+        reflectionSecondsDraft = Double(acc.cooldownReflectionSeconds)
+    }
+
+    private enum WebhookGuidePlatform: String, CaseIterable, Identifiable {
+        case ntfy = "ntfy.sh (Easiest)"
+        case discord = "Discord"
+        case slack = "Slack"
+        var id: String { rawValue }
+
+        var instructions: String {
+            switch self {
+            case .ntfy:
+                return "1. Click 'Generate Private ntfy Topic' above and click 'Save Webhook'.\n2. Install the free ntfy app on your phone (iOS/Android) — no account needed.\n3. Tap '+' → paste the copied topic name (or subscribe to the same topic) → click 'Send Test Ping' to verify."
+            case .discord:
+                return "1. In a private Discord server, open Channel Settings → Integrations → Webhooks → New Webhook.\n2. Copy the Webhook URL and paste it above, then click 'Save Webhook'.\n3. Click 'Send Test Ping' — CoreVeto formats alerts automatically for Discord."
+            case .slack:
+                return "1. In Slack, open Your Apps → Incoming Webhooks → Activate → Add New Webhook to Workspace.\n2. Pick a private channel, copy the Webhook URL, paste it above, and click 'Save Webhook'.\n3. Click 'Send Test Ping' — CoreVeto formats alerts automatically for Slack."
+            }
+        }
+    }
+
+    private func extractNtfyTopic(from rawURL: String) -> String? {
+        guard let url = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let host = url.host?.lowercased(),
+              host.contains("ntfy")
+        else {
+            return nil
+        }
+        let topic = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return topic.isEmpty ? nil : topic
     }
 
     private func generateAndSaveCustodianSigner() {
@@ -665,6 +767,10 @@ struct CooldownShieldView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     Divider()
 
+                    Text("Apple restricts Apple Silicon Recovery Mode locks (SetRecoveryLock) strictly to enrolled MDM servers — normal apps and even root daemons cannot set it directly. Most users do not need this extra hardware layer.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
                     HStack(spacing: 12) {
                         Picker("Hardware Lock Mode", selection: Binding(
                             get: { mode },
@@ -711,11 +817,27 @@ struct CooldownShieldView: View {
                     if mode == .partnerMDM {
                         Divider()
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Way 1 — Partner MDM (Recommended for Hardware Lock)")
+                            Text("Partner MDM (Easiest — ~5 min, no certs to manage)")
                                 .font(.subheadline.weight(.semibold))
-                            Text("1. A trusted partner creates a free MDM account (Jamf Now Free or ManageEngine MDM Plus Free — no ABM needed).\n2. Enroll manually in System Settings → Device Management (marks Mac Supervised on macOS 11+).\n3. Partner pushes SetRecoveryLock and holds the password, plus disables Erase All Content and Settings.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 5) {
+                                hardwareBadge(
+                                    label: "1. Partner creates a free Jamf Now (3 devices) or ManageEngine MDM Plus (25 devices) account and completes its built-in Apple Push wizard.",
+                                    ok: false
+                                )
+                                hardwareBadge(
+                                    label: "2. Install & approve the enrollment profile in System Settings → Device Management.",
+                                    ok: status.isSupervised
+                                )
+                                hardwareBadge(
+                                    label: "3. Partner enables Recovery Lock and holds the password (Bootstrap Token escrowed).",
+                                    ok: status.bootstrapTokenEscrowed
+                                )
+                                hardwareBadge(
+                                    label: "4. Optionally export the Erase-Lock profile below and lock the Device Management pane.",
+                                    ok: viewModel.configuration.shields.blockedSettingsItems.contains("device management / profiles")
+                                        || viewModel.configuration.shields.blockedSettingsItems.contains("profiles")
+                                )
+                            }
                             HStack(spacing: 8) {
                                 Button("Export Erase-Lock MDM Profile…") {
                                     Task {
@@ -741,13 +863,27 @@ struct CooldownShieldView: View {
                     } else if mode == .localSelfMDM {
                         Divider()
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("Way 2 — Local Loopback Self-MDM (7 Safety Interlocks)")
+                            Text("Local Loopback Self-MDM (Expert — requires APNs .p12 certificate)")
                                 .font(.subheadline.weight(.semibold))
-                            Text("Runs strictly on 127.0.0.1:\(mdm.port). APNs cert is used solely to wake macOS mdmclient via Apple's push gateway. Auto-disarms at ≤7 days before cert expiry.")
+                            Text("Runs strictly on 127.0.0.1:\(mdm.port). Your APNs cert is used solely to wake macOS mdmclient via Apple's push gateway. Auto-disarms at ≤7 days before cert expiry.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
 
-                            // Step 1: APNs Cert Import
+                            // Step 1: APNs Cert Import + Setup Guide
+                            Text("Step 1 — Import APNs Push Certificate (.p12)")
+                                .font(.caption.weight(.semibold))
+                            ClickableDisclosureGroup("Step 1 Guide: How to get an APNs .p12 certificate", isExpanded: $showAPNSGuide) {
+                                Text("1. Obtain an Apple MDM vendor-signed CSR (via Apple Developer Enterprise, or a free CSR signer such as mdmcert.download).\n2. Upload that signed CSR to Apple's Push Certificates Portal (identity.apple.com) and download the resulting .pem certificate.\n3. Combine the .pem certificate with its private key into a password-protected .p12 file (via Keychain Access → Export, or openssl pkcs12 -export).\n4. Enter the .p12 passphrase below and click 'Import APNs .p12…'.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                                    .padding(.top, 4)
+                            }
+                            .font(.caption.weight(.medium))
+
                             HStack(spacing: 8) {
                                 SecureField("APNs .p12 passphrase", text: $apnsPassphraseDraft)
                                     .textFieldStyle(.roundedBorder)
@@ -853,7 +989,7 @@ struct CooldownShieldView: View {
                 .padding(.top, 6)
             } label: {
                 HStack(spacing: 8) {
-                    Label("Hardware Boot & Recovery Lock (Advanced)", systemImage: "cpu.fill")
+                    Label("Hardware Recovery Lock (Expert · MDM Required)", systemImage: "cpu.fill")
                         .font(.headline)
                     if mode != .off {
                         Text(mode == .partnerMDM ? "Partner MDM" : "Local Self-MDM")
@@ -1396,33 +1532,6 @@ struct CooldownShieldView: View {
                 )
             )
 
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Separate Minimum Delay for Critical Shields & Uninstall (Optional)")
-                    .font(.subheadline.weight(.semibold))
-                    .id("cooldown-split-floor")
-                Text("By default, both everyday filters and critical shields share the single Cooldown Delay above. Use these only if you want a longer wait specifically for critical shields and uninstall.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                delaySelectorRow(
-                    title: "Standard Tier Delay:",
-                    minutes: $standardMinutes,
-                    actionTitle: standardButtonTitle,
-                    currentConfiguredSeconds: viewModel.cooldown.standardDelay
-                ) { newDelay in
-                    Task { await viewModel.submit(.setStandardDelay(newDelay)) }
-                }
-
-                delaySelectorRow(
-                    title: "Critical Shield Floor:",
-                    minutes: $criticalMinutes,
-                    actionTitle: criticalButtonTitle,
-                    currentConfiguredSeconds: viewModel.cooldown.criticalMinimumDelay
-                ) { newFloor in
-                    Task { await viewModel.submit(.setCriticalMinimumDelay(newFloor)) }
-                }
-            }
-
             Divider()
 
             HStack(spacing: 10) {
@@ -1439,6 +1548,103 @@ struct CooldownShieldView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
+        }
+    }
+
+    // MARK: - Block 4.5: Updates & Background Service
+
+    private var updatesAndServiceCard: some View {
+        GroupBox {
+            ClickableDisclosureGroup(
+                isExpanded: $showUpdatesAndServiceSection,
+                content: {
+                    VStack(alignment: .leading, spacing: 12) {
+                        PolicyToggleRow(
+                            title: "Auto-Install Verified Updates",
+                            subtitle: "Silently installs Ed25519-verified official releases when your Mac is idle. Defers to manual install if Accessibility permission would reset.",
+                            isOn: Binding(
+                                get: { viewModel.configuration.shields.autoInstallVerifiedUpdates },
+                                set: { enabled in Task { await viewModel.submit(.setAutoInstallVerifiedUpdates(enabled)) } }
+                            ),
+                            help: PolicyHelpContent(
+                                title: "Auto-Install Verified Updates",
+                                summary: "When enabled, CoreVeto installs official Ed25519-verified releases automatically after 10 minutes of inactivity.",
+                                howToUse: "If an update would change the signing identity and reset macOS Accessibility permissions, auto-install aborts safely and prompts you on the Dashboard.",
+                                cooldownNote: "Optional preference — changes apply immediately."
+                            )
+                        )
+
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Installed Version: v\(CoreGuardPaths.daemonVersion)")
+                                    .font(.caption.weight(.semibold))
+                                    .monospaced()
+                                if let checkedAt = viewModel.appUpdateStatus?.checkedAt {
+                                    Text("Last checked \(checkedAt.formatted(date: .abbreviated, time: .shortened)) · Checks automatically every 24h")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text("Checks automatically every 24 hours.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Button(viewModel.isCheckingForUpdates ? "Checking…" : "Check Now") {
+                                Task { await viewModel.checkForUpdates() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(viewModel.isCheckingForUpdates || viewModel.isInstallingAppUpdate || !viewModel.isConnectedToDaemon)
+                        }
+
+                        if case let .connected(_, _, isRoot) = viewModel.connectionMode, isRoot {
+                            Divider()
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Background Service Repair")
+                                        .font(.subheadline.weight(.medium))
+                                    Text("Reinstalls the root LaunchDaemon and locks without erasing your policies or cooldowns. Only needed if macOS updates interrupt the service.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button(viewModel.isInstallingOSProtection ? "Reinstalling…" : "Reinstall Background Service…") {
+                                    Task { await viewModel.updateHelperDaemon() }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(viewModel.isInstallingOSProtection)
+                            }
+                        }
+                    }
+                    .padding(.top, 8)
+                },
+                label: {
+                    HStack(spacing: 8) {
+                        PolicySectionHeader(
+                            "Updates & Background Service",
+                            systemImage: "arrow.triangle.2.circlepath",
+                            help: PolicyHelpContent(
+                                title: "Updates & Background Service",
+                                summary: "Controls automatic updates and provides one-click service repair without erasing policies or cooldowns.",
+                                howToUse: "CoreVeto automatically checks for signed updates every 24 hours. Opt in to Auto-Install only if you want idle, TCC-safe background upgrades.",
+                                cooldownNote: "Auto-install toggle applies immediately."
+                            )
+                        )
+                        Spacer()
+                        if viewModel.configuration.shields.autoInstallVerifiedUpdates {
+                            Text("Auto-Install ON")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.14), in: Capsule())
+                        }
+                    }
+                }
+            )
+            .padding(.vertical, 2)
         }
     }
 
@@ -1649,28 +1855,6 @@ struct CooldownShieldView: View {
         return "Queue Lowering"
     }
 
-    private var standardButtonTitle: String {
-        let proposed = TimeInterval(standardMinutes * 60)
-        if proposed > viewModel.cooldown.standardDelay {
-            return "Tighten Standard Delay"
-        }
-        if proposed < viewModel.cooldown.standardDelay {
-            return "Queue Lowering"
-        }
-        return "Unchanged"
-    }
-
-    private var criticalButtonTitle: String {
-        let proposed = TimeInterval(criticalMinutes * 60)
-        if proposed > viewModel.cooldown.criticalMinimumDelay {
-            return "Tighten Critical Floor"
-        }
-        if proposed < viewModel.cooldown.criticalMinimumDelay {
-            return "Queue Lowering"
-        }
-        return "Unchanged"
-    }
-
     private var backupsCard: some View {
         GroupBox {
             ClickableDisclosureGroup(isExpanded: $showBackupsSection) {
@@ -1772,8 +1956,6 @@ struct CooldownShieldView: View {
     private func syncDelayDrafts() {
         let stdMins = max(0, min(2880, Int(round(viewModel.cooldown.standardDelay / 60))))
         let critMins = max(0, min(2880, Int(round(viewModel.cooldown.criticalMinimumDelay / 60))))
-        standardMinutes = stdMins
-        criticalMinutes = critMins
         unifiedMinutes = max(stdMins, critMins)
     }
 }

@@ -268,54 +268,28 @@ struct ContentView: View {
 
         VStack(spacing: 0) {
             Divider()
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 7, height: 7)
-                Text("v\(CoreGuardPaths.daemonVersion)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
+            Button {
+                if !viewModel.isConnectedToDaemon {
                     Task { await viewModel.refresh() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption)
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .help("Refresh protection status")
-
-                Menu {
-                    Button(viewModel.isCheckingForUpdates ? "Checking for Updates..." : "Check for Updates...") {
-                        Task { await viewModel.checkForUpdates() }
-                    }
-                    .disabled(viewModel.isCheckingForUpdates || viewModel.isInstallingAppUpdate)
-
-                    if case let .connected(_, _, isRoot) = viewModel.connectionMode, isRoot {
-                        Button(viewModel.isInstallingOSProtection ? "Updating Service..." : "Reinstall Background Service...") {
-                            Task { await viewModel.updateHelperDaemon() }
-                        }
-                        .disabled(viewModel.isInstallingOSProtection)
-                    }
-
-                    Divider()
-
-                    Button("Quick Setup...") {
-                        viewModel.showQuickSetupSheet = true
-                    }
-                    .disabled(viewModel.isBusy)
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.caption)
+            } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
+                    Text("v\(CoreGuardPaths.daemonVersion)")
+                        .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
+                    Spacer()
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("Service & Updates")
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .buttonStyle(.plain)
+            .help(viewModel.isConnectedToDaemon
+                  ? "Connected to CoreVeto background service (v\(CoreGuardPaths.daemonVersion)). Press ⌘R to refresh."
+                  : "Disconnected — click to retry connecting to CoreVeto.")
         }
         .background(.bar)
     }

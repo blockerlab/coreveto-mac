@@ -74,6 +74,11 @@ public actor DaemonStateActor {
     private let enableDoHBypassAutoSync: Bool
     private nonisolated let fileTamperWatcher: FileTamperWatcher?
     private var lastAXHeartbeatAt: Date?
+    private var lastConsoleUserIdleSeconds: Double?
+    private var lastPeriodicUpdateCheckAt: Date?
+    private var lastAutoInstallAttemptVersion: String?
+    private var lastAutoInstallAttemptAt: Date?
+    private var latestAppUpdateStatus: AppUpdateStatus?
     private var lastAgentKickstartAt: Date?
     private var lastServiceEnableAt: Date?
     private var lastScreenTimeAgentCheckAt: Date?
@@ -126,6 +131,8 @@ public actor DaemonStateActor {
     private var lastKnownFrozenScreenActive: Bool = false
     private let extensionWatchdog = BrowserExtensionWatchdog()
     private var latestExtensionTamperAlerts: [BrowserExtensionTamperAlert] = []
+    private var latestForcedExtensionStatuses: [ForcedExtensionBrowserStatus] = []
+    private var lastForcedExtensionStatusCheckAt: Date?
     private var lastExtensionWatchdogAt: Date?
 
     public init(
@@ -939,8 +946,92 @@ public actor DaemonStateActor {
         }
         recordProcessEnforcementOutcome(outcome, at: now)
         await evaluateExtensionTamperWatchdogIfNeeded(runningSnapshot: runningSnapshot, at: now)
+        refreshForcedExtensionStatusesIfNeeded(runningSnapshot: runningSnapshot, at: now)
         checkLaunchAgentWatchdogIfNeeded(at: now)
         ensureBackgroundServicesEnabledIfNeeded(at: now)
+    }
+
+    private func refreshForcedExtensionStatusesIfNeeded(
+        runningSnapshot: [RunningProcessInfo],
+        at now: Date,
+        force: Bool = false
+    ) {
+        guard !engine.configuration.browserHardening.forceExtensions.isEmpty else {
+            latestForcedExtensionStatuses = []
+            lastForcedExtensionStatusCheckAt = nil
+            return
+        }
+        if !force, let last = lastForcedExtensionStatusCheckAt, now.timeIntervalSince(last) < 5.0 {
+            return
+        }
+        guard let consoleUser = consoleUserProvider() else {
+            return
+        }
+        lastForcedExtensionStatusCheckAt = now
+        let consoleHomeURL = URL(fileURLWithPath: "/Users/\(consoleUser.username)", isDirectory: true)
+        latestForcedExtensionStatuses = extensionWatchdog.inspectStatuses(
+            config: engine.configuration,
+            runningProcesses: runningSnapshot,
+            consoleUserHomeURL: consoleHomeURL,
+            now: now
+        )
+    }
+
+    /// Periodically checks for signed CoreVeto updates (at most every 24h) and optionally starts
+    /// an idle-only, TCC-safe verified auto-install when opted in.
+    public func runPeriodicAppUpdateCheckIfDue(now: Date = Date()) async {
+        if let last = lastPeriodicUpdateCheckAt, now.timeIntervalSince(last) < 86_400 {
+            return
+        }
+        lastPeriodicUpdateCheckAt = now
+        let status = await updateManager.checkForUpdates(currentVersion: Self.version, at: now)
+        latestAppUpdateStatus = status
+
+        guard engine.configuration.shields.autoInstallVerifiedUpdates,
+              status.updateAvailable,
+              !status.isBusy,
+              !engine.isUninstallAuthorized
+        else {
+            return
+        }
+        let targetVersion = status.latestVersion ?? ""
+        if lastAutoInstallAttemptVersion == targetVersion,
+           let lastAttempt = lastAutoInstallAttemptAt,
+           now.timeIntervalSince(lastAttempt) < 86_400
+        {
+            return
+        }
+        let heartbeatIsStaleOrMissing = lastAXHeartbeatAt.map { now.timeIntervalSince($0) >= 600 } ?? true
+        let userIsIdle = (lastConsoleUserIdleSeconds ?? 0) >= 600 || heartbeatIsStaleOrMissing
+        guard userIsIdle else {
+            engine.recordEnforcementEvent(
+                summary: "Verified CoreVeto update v\(targetVersion) is ready; deferring auto-install until Mac is idle.",
+                at: now
+            )
+            try? persistCurrentState()
+            return
+        }
+
+        lastAutoInstallAttemptVersion = targetVersion
+        lastAutoInstallAttemptAt = now
+        engine.recordEnforcementEvent(
+            summary: "Starting idle auto-install of verified CoreVeto update v\(targetVersion).",
+            at: now
+        )
+        try? persistCurrentState()
+
+        let manager = DaemonLifecycleManager(environment: .production)
+        let overrideHandler = updateInstallHandler
+        let started = updateManager.startAsyncVerifiedUpdateInstall(
+            lifecycle: manager,
+            currentVersion: Self.version,
+            abortIfTCCResetRequired: true,
+            overrideHandler: overrideHandler,
+            onInstalled: { manifest in
+                await self.recordVerifiedUpdateInstalled(version: manifest.version)
+            }
+        )
+        latestAppUpdateStatus = started
     }
 
     private func evaluateExtensionTamperWatchdogIfNeeded(
@@ -1171,6 +1262,7 @@ public actor DaemonStateActor {
 
                 let outcome = try engine.submit(action, at: now)
                 lastInstalledProfilesCheckUptime = nil
+                lastForcedExtensionStatusCheckAt = nil
                 try persistCurrentState()
                 let isRemoteURLChange: Bool
                 if case .setRemoteListsBaseURL = action {
@@ -1607,8 +1699,11 @@ public actor DaemonStateActor {
             try? persistCurrentState()
             return .actionApplied(message: summary, snapshot: makeSnapshot(at: now))
 
-        case let .reportAXHeartbeat(accessibilityGranted):
+        case let .reportAXHeartbeat(accessibilityGranted, userIdleSeconds):
             lastAXHeartbeatAt = now
+            if let userIdleSeconds, userIdleSeconds.isFinite, userIdleSeconds >= 0 {
+                lastConsoleUserIdleSeconds = userIdleSeconds
+            }
             let previousAX = previousAccessibilityGranted
             previousAccessibilityGranted = accessibilityGranted
             latestAccessibilityGranted = accessibilityGranted
@@ -1660,6 +1755,7 @@ public actor DaemonStateActor {
                 case .dns:
                     data = try mobileConfigGenerator.generateProfileData(
                         for: engine.configuration.dns.provider,
+                        youtubeMode: engine.configuration.browserHardening.youtubeMode,
                         removalPasscode: removalPasscode
                     )
                     note = "macOS will prompt for your Mac login/Touch ID to install, and will lock removal behind CoreVeto's random removal password."
@@ -1723,10 +1819,13 @@ public actor DaemonStateActor {
 
         case .checkForAppUpdates:
             let status = await updateManager.checkForUpdates(currentVersion: Self.version, at: now)
+            latestAppUpdateStatus = status
             return .appUpdateStatus(status)
 
         case .getAppUpdateStatus:
-            return .appUpdateStatus(updateManager.currentStatus(currentVersion: Self.version))
+            let status = updateManager.currentStatus(currentVersion: Self.version)
+            latestAppUpdateStatus = status
+            return .appUpdateStatus(status)
 
         case .installVerifiedAppUpdate:
             let manager = DaemonLifecycleManager(environment: .production)
@@ -1739,6 +1838,7 @@ public actor DaemonStateActor {
                     await self.recordVerifiedUpdateInstalled(version: manifest.version)
                 }
             )
+            latestAppUpdateStatus = status
             return .appUpdateStatus(status)
 
         case .rearmBootCircuitBreaker:
@@ -2255,6 +2355,7 @@ public actor DaemonStateActor {
         let installed = installedProfiles ?? currentInstalledProfilesFailClosed()
         let resolvedRemoteStatus = remoteStatus ?? remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists).status
         let hasFDA = refreshFullDiskAccessStatus(at: now)
+        let liveAppUpdate = latestAppUpdateStatus != nil ? updateManager.currentStatus(currentVersion: Self.version) : nil
         return DaemonSnapshot(
             daemonVersion: Self.version,
             pid: getpid(),
@@ -2272,7 +2373,10 @@ public actor DaemonStateActor {
             nativeSystemSettingsStatus: latestNativeSystemSettingsStatus,
             frozenScreen: frozenSnap,
             extensionTamperAlerts: latestExtensionTamperAlerts,
-            hardwareBootStatus: latestHardwareBootStatus
+            hardwareBootStatus: latestHardwareBootStatus,
+            availableAppUpdate: liveAppUpdate,
+            forcedExtensionStatuses: latestForcedExtensionStatuses,
+            recentlyDismissedInboxApps: engine.recentlyDismissedInboxApps
         )
     }
 
@@ -2292,6 +2396,7 @@ public actor DaemonStateActor {
             canEmergencyUnlockWithPasscode: engine.passcodeDigest != nil,
             bootGraceRemainingSeconds: nil
         )
+        let liveAppUpdate = latestAppUpdateStatus != nil ? updateManager.currentStatus(currentVersion: Self.version) : nil
         return DaemonSnapshot(
             daemonVersion: Self.version,
             pid: getpid(),
@@ -2309,7 +2414,10 @@ public actor DaemonStateActor {
             nativeSystemSettingsStatus: latestNativeSystemSettingsStatus,
             frozenScreen: syncFrozen,
             extensionTamperAlerts: latestExtensionTamperAlerts,
-            hardwareBootStatus: latestHardwareBootStatus
+            hardwareBootStatus: latestHardwareBootStatus,
+            availableAppUpdate: liveAppUpdate,
+            forcedExtensionStatuses: latestForcedExtensionStatuses,
+            recentlyDismissedInboxApps: engine.recentlyDismissedInboxApps
         )
     }
 

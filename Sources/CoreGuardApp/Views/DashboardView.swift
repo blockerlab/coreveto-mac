@@ -230,6 +230,39 @@ struct DashboardView: View {
                         .tint(.green)
                         .controlSize(.small)
                     }
+
+                    if viewModel.isCheckingForUpdates {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Checking…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if viewModel.appUpdateStatus?.updateAvailable == true,
+                              let latest = viewModel.appUpdateStatus?.latestVersion
+                    {
+                        Button {
+                            Task { await viewModel.installVerifiedUpdate() }
+                        } label: {
+                            Label("Update v\(latest)", systemImage: "arrow.down.circle.fill")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(viewModel.isInstallingAppUpdate)
+                    } else {
+                        Button {
+                            Task { await viewModel.checkForUpdates() }
+                        } label: {
+                            Label("Check for Updates", systemImage: "arrow.down.circle")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(viewModel.isInstallingAppUpdate)
+                        .help("Checks for newer Ed25519-signed CoreVeto releases")
+                    }
                 }
             } else {
                 Text("Dashboard")
@@ -498,6 +531,14 @@ struct DashboardView: View {
                     Text("CoreVeto v\(newVer) Installed")
                         .font(.subheadline.weight(.semibold))
                     Text("Relaunch CoreVeto to load the updated app. Active shields stay enforced continuously.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if viewModel.appUpdateStatus?.state == "ManualApprovalRequired",
+                          let latest = viewModel.appUpdateStatus?.latestVersion
+                {
+                    Text("Manual Approval Needed: CoreVeto v\(latest)")
+                        .font(.subheadline.weight(.semibold))
+                    Text(viewModel.appUpdateStatus?.statusMessage ?? "Auto-install paused because macOS Accessibility permission will need to be re-confirmed after updating.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else if viewModel.appUpdateStatus?.updateAvailable == true,

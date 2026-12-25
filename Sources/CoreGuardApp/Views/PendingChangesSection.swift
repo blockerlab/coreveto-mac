@@ -2,6 +2,14 @@ import AppKit
 import CorePolicy
 import SwiftUI
 
+private func shouldRequireUnlockPause(for change: PendingChange, accountability: AccountabilitySettings) -> Bool {
+    guard accountability.cooldownReflectionSeconds > 0 else { return false }
+    if accountability.cooldownReflectionCriticalOnly {
+        return change.tier == .critical
+    }
+    return true
+}
+
 struct PendingChangesSection: View {
     @Bindable var viewModel: CoreGuardViewModel
     @State private var activeOverrideTarget: PendingChange?
@@ -42,7 +50,7 @@ struct PendingChangesSection: View {
                             now: viewModel.now,
                             canOverride: viewModel.hasPasscodeConfigured || viewModel.hasCustodianConfigured,
                             onConfirm: {
-                                if viewModel.configuration.accountability.cooldownReflectionSeconds > 0 {
+                                if shouldRequireUnlockPause(for: change, accountability: viewModel.configuration.accountability) {
                                     activeReflectionTarget = change
                                 } else {
                                     Task { await viewModel.confirmPendingChange(change.id) }
@@ -77,8 +85,11 @@ struct PendingChangesSection: View {
                 commitmentNote: viewModel.configuration.accountability.commitmentNote,
                 onConfirm: { note in
                     activeReflectionTarget = nil
+                    let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
-                        await viewModel.recordLocalReflectionNote(changeSummary: change.mutation.summary, note: note)
+                        if !trimmed.isEmpty {
+                            await viewModel.recordLocalReflectionNote(changeSummary: change.mutation.summary, note: trimmed)
+                        }
                         await viewModel.confirmPendingChange(change.id)
                     }
                 },
@@ -161,7 +172,7 @@ struct InlinePendingCooldownsCard: View {
                             Spacer()
                             if case .readyToConfirm = status {
                                 Button("Confirm Change") {
-                                    if viewModel.configuration.accountability.cooldownReflectionSeconds > 0 {
+                                    if shouldRequireUnlockPause(for: change, accountability: viewModel.configuration.accountability) {
                                         reflectionTarget = change
                                     } else {
                                         Task { await viewModel.confirmPendingChange(change.id) }
@@ -328,7 +339,7 @@ private struct ReflectionPauseSheet: View {
     }
 
     private var canConfirm: Bool {
-        remainingSeconds <= 0 && reflectionNote.trimmingCharacters(in: .whitespacesAndNewlines).count >= 12
+        remainingSeconds <= 0
     }
 
     var body: some View {
@@ -362,9 +373,9 @@ private struct ReflectionPauseSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Why do I want to loosen this right now? (min 12 chars, kept local only)")
+                Text("Optional note (saved locally to Audit Log)")
                     .font(.caption.weight(.medium))
-                TextField("Write a brief honest note…", text: $reflectionNote)
+                TextField("Optional note (saved locally to Audit Log)...", text: $reflectionNote)
                     .textFieldStyle(.roundedBorder)
             }
 

@@ -24,6 +24,44 @@ public struct NativeSystemSettingStatus: Codable, Equatable, Sendable {
     }
 }
 
+public enum ForcedExtensionInstallState: String, Codable, Equatable, Sendable {
+    case installed
+    case restartRequired
+    case installing
+    case notInstalled
+
+    public var displayLabel: String {
+        switch self {
+        case .installed: return "Installed"
+        case .restartRequired: return "Restart Browser"
+        case .installing: return "Installing…"
+        case .notInstalled: return "Not Installed"
+        }
+    }
+}
+
+public struct ForcedExtensionBrowserStatus: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let browser: ManagedBrowserKind
+    public let extensionName: String
+    public let state: ForcedExtensionInstallState
+    public let detail: String
+
+    public init(
+        id: String,
+        browser: ManagedBrowserKind,
+        extensionName: String,
+        state: ForcedExtensionInstallState,
+        detail: String
+    ) {
+        self.id = id
+        self.browser = browser
+        self.extensionName = extensionName
+        self.state = state
+        self.detail = detail
+    }
+}
+
 public struct DaemonSnapshot: Codable, Equatable, Sendable {
     public let daemonVersion: String
     public let pid: Int32
@@ -57,6 +95,9 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
     public let hardwareBootStatus: HardwareBootStatus
     public let localSelfMDM: LocalSelfMDMState
     public let recoveryLockDisarmAuthorizedAt: Date?
+    public let availableAppUpdate: AppUpdateStatus?
+    public let forcedExtensionStatuses: [ForcedExtensionBrowserStatus]
+    public let recentlyDismissedInboxApps: [BlockedOrQuarantinedAppEntry]
 
     public init(
         daemonVersion: String,
@@ -82,7 +123,10 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         extensionTamperAlerts: [BrowserExtensionTamperAlert] = [],
         hardwareBootStatus: HardwareBootStatus = .unknown,
         localSelfMDM: LocalSelfMDMState? = nil,
-        recoveryLockDisarmAuthorizedAt: Date? = nil
+        recoveryLockDisarmAuthorizedAt: Date? = nil,
+        availableAppUpdate: AppUpdateStatus? = nil,
+        forcedExtensionStatuses: [ForcedExtensionBrowserStatus] = [],
+        recentlyDismissedInboxApps: [BlockedOrQuarantinedAppEntry]? = nil
     ) {
         self.daemonVersion = daemonVersion
         self.pid = pid
@@ -116,6 +160,9 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.hardwareBootStatus = hardwareBootStatus
         self.localSelfMDM = localSelfMDM ?? engine.localSelfMDM
         self.recoveryLockDisarmAuthorizedAt = recoveryLockDisarmAuthorizedAt ?? engine.recoveryLockDisarmAuthorizedAt
+        self.availableAppUpdate = availableAppUpdate
+        self.forcedExtensionStatuses = forcedExtensionStatuses
+        self.recentlyDismissedInboxApps = recentlyDismissedInboxApps ?? engine.recentlyDismissedInboxApps
     }
 
     public init(from decoder: Decoder) throws {
@@ -152,6 +199,9 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.hardwareBootStatus = try container.decodeIfPresent(HardwareBootStatus.self, forKey: .hardwareBootStatus) ?? .unknown
         self.localSelfMDM = try container.decodeIfPresent(LocalSelfMDMState.self, forKey: .localSelfMDM) ?? LocalSelfMDMState()
         self.recoveryLockDisarmAuthorizedAt = try container.decodeIfPresent(Date.self, forKey: .recoveryLockDisarmAuthorizedAt)
+        self.availableAppUpdate = try container.decodeIfPresent(AppUpdateStatus.self, forKey: .availableAppUpdate)
+        self.forcedExtensionStatuses = try container.decodeIfPresent([ForcedExtensionBrowserStatus].self, forKey: .forcedExtensionStatuses) ?? []
+        self.recentlyDismissedInboxApps = try container.decodeIfPresent([BlockedOrQuarantinedAppEntry].self, forKey: .recentlyDismissedInboxApps) ?? []
     }
 }
 
@@ -227,7 +277,7 @@ public enum DaemonRequest: Codable, Equatable, Sendable {
     )
     case reportSettingsTamperViolation(pid: Int32, paneName: String)
     case reportSafariURLViolation(pid: Int32, urlString: String, reason: String)
-    case reportAXHeartbeat(accessibilityGranted: Bool)
+    case reportAXHeartbeat(accessibilityGranted: Bool, userIdleSeconds: Double? = nil)
     case reportProcessLaunchCheck(pid: Int32)
     case syncRemoteBlocklistsNow
     case getRemoteBlocklistBundle
@@ -367,6 +417,7 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case addForcedExtensions([String])
     case removeForcedExtensions([String])
     case setForceBrowserDoH(Bool)
+    case setBrowserDoHMode(BrowserDoHPolicyMode)
     case setBlockUnmanagedBrowsers(Bool)
     case setAutoDetectHeuristicBrowsers(Bool)
     case setAllowSafari(Bool)
@@ -433,6 +484,7 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case setBlockVMsAndRemoteDesktop(Bool)
     case setBlockSSHTunnels(Bool)
     case setProtectSensitiveSettingsPanes(Bool)
+    case setAutoInstallVerifiedUpdates(Bool)
     case addBlockedSettingsItems([String])
     case removeBlockedSettingsItems([String])
     case setSettingsRuleCustomDelay(rule: String, delaySeconds: TimeInterval?)
@@ -452,6 +504,7 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     )
     case setCommitmentNote(String)
     case setCooldownReflectionSeconds(Int)
+    case setCooldownReflectionCriticalOnly(Bool)
     case setHardwareBootLockMode(HardwareBootLockMode)
     case requestDisarmHardwareRecoveryLock
 
@@ -512,6 +565,7 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .addForcedExtensions(value): self = .addForcedExtensions(value)
         case let .removeForcedExtensions(value): self = .removeForcedExtensions(value)
         case let .setForceBrowserDoH(value): self = .setForceBrowserDoH(value)
+        case let .setBrowserDoHMode(value): self = .setBrowserDoHMode(value)
         case let .setBlockUnmanagedBrowsers(value): self = .setBlockUnmanagedBrowsers(value)
         case let .setAutoDetectHeuristicBrowsers(value): self = .setAutoDetectHeuristicBrowsers(value)
         case let .setAllowSafari(value): self = .setAllowSafari(value)
@@ -603,6 +657,8 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
             self = .setBlockSSHTunnels(value)
         case let .setProtectSensitiveSettingsPanes(value):
             self = .setProtectSensitiveSettingsPanes(value)
+        case let .setAutoInstallVerifiedUpdates(value):
+            self = .setAutoInstallVerifiedUpdates(value)
         case let .addBlockedSettingsItems(items):
             self = .addBlockedSettingsItems(items)
         case let .removeBlockedSettingsItems(items):
@@ -633,6 +689,8 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
             self = .setCommitmentNote(note)
         case let .setCooldownReflectionSeconds(seconds):
             self = .setCooldownReflectionSeconds(seconds)
+        case let .setCooldownReflectionCriticalOnly(criticalOnly):
+            self = .setCooldownReflectionCriticalOnly(criticalOnly)
         case let .setHardwareBootLockMode(mode):
             self = .setHardwareBootLockMode(mode)
         case .requestDisarmHardwareRecoveryLock:
@@ -697,6 +755,7 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .addForcedExtensions(value): return .addForcedExtensions(value)
         case let .removeForcedExtensions(value): return .removeForcedExtensions(value)
         case let .setForceBrowserDoH(value): return .setForceBrowserDoH(value)
+        case let .setBrowserDoHMode(value): return .setBrowserDoHMode(value)
         case let .setBlockUnmanagedBrowsers(value): return .setBlockUnmanagedBrowsers(value)
         case let .setAutoDetectHeuristicBrowsers(value): return .setAutoDetectHeuristicBrowsers(value)
         case let .setAllowSafari(value): return .setAllowSafari(value)
@@ -788,6 +847,8 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
             return .setBlockSSHTunnels(value)
         case let .setProtectSensitiveSettingsPanes(value):
             return .setProtectSensitiveSettingsPanes(value)
+        case let .setAutoInstallVerifiedUpdates(value):
+            return .setAutoInstallVerifiedUpdates(value)
         case let .addBlockedSettingsItems(items):
             return .addBlockedSettingsItems(items)
         case let .removeBlockedSettingsItems(items):
@@ -818,6 +879,8 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
             return .setCommitmentNote(note)
         case let .setCooldownReflectionSeconds(seconds):
             return .setCooldownReflectionSeconds(seconds)
+        case let .setCooldownReflectionCriticalOnly(criticalOnly):
+            return .setCooldownReflectionCriticalOnly(criticalOnly)
         case let .setHardwareBootLockMode(mode):
             return .setHardwareBootLockMode(mode)
         case .requestDisarmHardwareRecoveryLock:

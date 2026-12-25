@@ -249,7 +249,8 @@ public struct DNSFilterEngine: Sendable {
         if configuration.dns.enforcementEnabled {
             let antiBypassActive = configuration.dns.blockQUICAndDoHBypassIPs || configuration.dns.firewallMode != .standard
             let youtubeOverrideHost: String? = {
-                guard configuration.browserHardening.youtubeMode == .unrestricted,
+                guard configuration.browserHardening.youtubeMode == .unrestricted
+                        || configuration.browserHardening.youtubeMode == .moderate,
                       let override = SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: configuration.dns.provider),
                       let host = URL(string: override.url)?.host.map(Self.normalizeHost),
                       !host.isEmpty

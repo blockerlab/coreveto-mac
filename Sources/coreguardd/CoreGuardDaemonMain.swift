@@ -211,10 +211,19 @@ struct CoreGuardDaemonMain {
                 }
             }
 
+            let periodicUpdateTask = Task {
+                try? await Task.sleep(for: .seconds(45))
+                while !Task.isCancelled {
+                    await stateActor.runPeriodicAppUpdateCheckIfDue()
+                    try? await Task.sleep(for: .seconds(30 * 60))
+                }
+            }
+
             await waitForShutdownSignal(registeringIn: shutdownBox)
             initialReconcileTask.cancel()
             reconciliationTask.cancel()
             processWatchdogTask.cancel()
+            periodicUpdateTask.cancel()
             await stateActor.stopWatchers()
             server.stop()
             logger.notice("coreguardd shut down cleanly.")

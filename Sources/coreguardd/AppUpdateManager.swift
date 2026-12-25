@@ -183,6 +183,21 @@ public struct AppUpdateManager: Sendable {
             }
         }
 
+        func completeManualApprovalRequired(version: String?) {
+            lock.withLock {
+                isBusy = false
+                state = "ManualApprovalRequired"
+                if let version {
+                    latestVersion = version
+                }
+                updateAvailable = true
+                errorMessage = nil
+                let label = version.map { "CoreVeto v\($0)" } ?? "This update"
+                statusMessage = "\(label) is ready, but needs manual install because macOS Accessibility permission will need to be re-confirmed."
+                checkedAt = Date()
+            }
+        }
+
         func completeFailure(error: String) {
             lock.withLock {
                 isBusy = false
@@ -336,6 +351,7 @@ public struct AppUpdateManager: Sendable {
         targetAppBundleURL: URL = URL(fileURLWithPath: "/Applications/CoreGuardApp.app"),
         publicKeyBase64: String = ReleaseSignatureVerifier.officialPublicKeyBase64,
         inactivityTimeoutSeconds: TimeInterval = 30,
+        abortIfTCCResetRequired: Bool = false,
         overrideHandler: (@Sendable () async throws -> ReleaseManifest)? = nil,
         onInstalled: (@Sendable (ReleaseManifest) async -> Void)? = nil
     ) -> AppUpdateStatus {
@@ -354,12 +370,17 @@ public struct AppUpdateManager: Sendable {
                         currentVersion: currentVersion,
                         targetAppBundleURL: targetAppBundleURL,
                         publicKeyBase64: publicKeyBase64,
-                        inactivityTimeoutSeconds: inactivityTimeoutSeconds
+                        inactivityTimeoutSeconds: inactivityTimeoutSeconds,
+                        abortIfTCCResetRequired: abortIfTCCResetRequired
                     )
                 }
                 if let onInstalled {
                     await onInstalled(manifest)
                 }
+            } catch DaemonLifecycleError.tccResetRequiredForAutoUpdate {
+                // downloadAndInstallVerifiedUpdate already sets ManualApprovalRequired when caught there,
+                // keep this fallback for override handlers or unexpected propagation.
+                self.installProgress.completeManualApprovalRequired(version: self.installProgress.snapshot(currentVersion: currentVersion).latestVersion)
             } catch {
                 self.installProgress.completeFailure(error: error.localizedDescription)
             }
@@ -376,7 +397,8 @@ public struct AppUpdateManager: Sendable {
         currentVersion: String = CoreGuardPaths.daemonVersion,
         targetAppBundleURL: URL = URL(fileURLWithPath: "/Applications/CoreGuardApp.app"),
         publicKeyBase64: String = ReleaseSignatureVerifier.officialPublicKeyBase64,
-        inactivityTimeoutSeconds: TimeInterval = 30
+        inactivityTimeoutSeconds: TimeInterval = 30,
+        abortIfTCCResetRequired: Bool = false
     ) async throws -> ReleaseManifest {
         installProgress.markActiveIfIdle()
         do {
@@ -527,11 +549,15 @@ public struct AppUpdateManager: Sendable {
                 targetAppBundleURL: targetAppBundleURL,
                 currentVersion: currentVersion,
                 publicKeyBase64: publicKeyBase64,
-                skipSelfBootout: true
+                skipSelfBootout: true,
+                abortIfTCCResetRequired: abortIfTCCResetRequired
             )
             installProgress.completeSuccess(manifest: manifest)
             Self.logger.notice("Installed verified CoreGuard update v\(manifest.version, privacy: .public)")
             return manifest
+        } catch DaemonLifecycleError.tccResetRequiredForAutoUpdate {
+            installProgress.completeManualApprovalRequired(version: installProgress.snapshot(currentVersion: currentVersion).latestVersion)
+            throw DaemonLifecycleError.tccResetRequiredForAutoUpdate
         } catch {
             installProgress.completeFailure(error: error.localizedDescription)
             throw error

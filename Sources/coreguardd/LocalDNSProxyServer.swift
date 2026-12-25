@@ -501,11 +501,14 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
 
         case .rewriteSafeSearchCname:
             let target = decision.cnameTarget ?? SafeSearchDNSCatalog.googleTarget
+            let useModerateOverride = target == SafeSearchDNSCatalog.youtubeModerateTarget
+                ? SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: snapshot.provider)
+                : nil
             response = await resolveAndSynthesizeSafeSearch(
                 query: query,
                 cnameTarget: target,
-                providerURL: snapshot.providerURL,
-                providerAddresses: snapshot.providerAddresses
+                providerURL: useModerateOverride?.url ?? snapshot.providerURL,
+                providerAddresses: useModerateOverride?.addresses ?? snapshot.providerAddresses
             )
 
         case .forwardUpstream:

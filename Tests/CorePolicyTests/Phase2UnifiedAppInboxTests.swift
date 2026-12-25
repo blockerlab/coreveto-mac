@@ -302,9 +302,38 @@ struct Phase2UnifiedAppInboxTests {
             _ = try engine.submit(.approveInboxApp(groupKey: nonReversible.groupKey, scope: .exactBinary, confirmedMegaPublisher: false), at: t0)
         }
 
-        // Dismiss removes cleanly
+        // Dismiss removes cleanly from active inbox and retains in recentlyDismissedInboxApps
         _ = try engine.submit(.dismissInboxApp(groupKey: nonReversible.groupKey), at: t0)
         #expect(!engine.appInbox.contains { $0.groupKey == nonReversible.groupKey })
+        #expect(engine.recentlyDismissedInboxApps.contains { $0.groupKey == nonReversible.groupKey })
+
+        // Reversible app can be approved straight from recentlyDismissedInboxApps
+        var dismissEngine = PolicyEngine()
+        _ = try dismissEngine.submit(.setNewAppGuardMode(.auditLearning, baselineApprovedApps: []), at: t0)
+        let reversible = BlockedOrQuarantinedAppEntry(
+            groupKey: "bundle:com.example.dismissed",
+            displayName: "DismissedApp",
+            reasonTag: "New-App Guard (Learning)",
+            ruleBadge: "Would Block · Learning",
+            ruleExplanation: "Learning",
+            wasDryRunAudit: true,
+            isReversibleViaAllow: true,
+            sampleExecutablePath: "/Applications/DismissedApp.app/Contents/MacOS/DismissedApp",
+            bundleIdentifier: "com.example.dismissed",
+            signingIdentifier: "com.example.dismissed",
+            isValidCodeSignature: true,
+            isTrustedSigningAuthority: true,
+            firstSeenAt: t0,
+            lastSeenAt: t0,
+            readyToAllowAt: t0
+        )
+        dismissEngine.recordInboxEntry(reversible, at: t0)
+        _ = try dismissEngine.submit(.dismissInboxApp(groupKey: reversible.groupKey), at: t0)
+        #expect(dismissEngine.recentlyDismissedInboxApps.contains { $0.groupKey == reversible.groupKey })
+
+        _ = try dismissEngine.submit(.approveInboxApp(groupKey: reversible.groupKey, scope: .bundleOrSigningID, confirmedMegaPublisher: false), at: t0)
+        #expect(!dismissEngine.recentlyDismissedInboxApps.contains { $0.groupKey == reversible.groupKey })
+        #expect(dismissEngine.configuration.appBlocker.appTrustRules.contains { $0.canonicalKey == "bundle:com.example.dismissed" })
     }
 
     @Test("applyLearningInboxBatch approves learning items and promotes to Smart Quarantine, and legacy v1.1.1 JSON decodes cleanly")

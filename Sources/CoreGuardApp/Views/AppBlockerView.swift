@@ -11,13 +11,22 @@ struct AppBlockerView: View {
         var id: Self { self }
     }
 
+    private enum InstalledAppFilter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case blockedOrUnapproved = "Blocked & Unapproved"
+        case allowed = "Allowed"
+        var id: Self { self }
+    }
+
     @Bindable var viewModel: CoreGuardViewModel
     @State private var newAlwaysAppIdentifier: String = ""
     @State private var discoveredApps: [InstalledApplicationInfo] = []
     @State private var appSearchText: String = ""
+    @State private var installedAppFilter: InstalledAppFilter = .all
     @State private var newApprovedIdentifier: String = ""
     @State private var approveIsBrowserOrEngine: Bool = false
     @State private var inboxFilter: InboxFilter = .all
+    @State private var showRecentlyDismissed: Bool = false
     @State private var megaPublisherConfirmationEntry: BlockedOrQuarantinedAppEntry? = nil
     @State private var showAdvancedGuardOptions: Bool = false
 
@@ -25,12 +34,34 @@ struct AppBlockerView: View {
         viewModel.quarantinedApps(from: discoveredApps)
     }
 
-    private var filteredDiscoveredApps: [InstalledApplicationInfo] {
+    private func filteredDiscoveredApps(quarantinedByLowerID: [String: QuarantinedAppItem]) -> [InstalledApplicationInfo] {
         let query = appSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return discoveredApps }
-        return discoveredApps.filter {
-            $0.name.localizedCaseInsensitiveContains(query)
-                || $0.bundleIdentifier.localizedCaseInsensitiveContains(query)
+        return discoveredApps.filter { app in
+            if !query.isEmpty {
+                let matches = app.name.localizedCaseInsensitiveContains(query)
+                    || app.bundleIdentifier.localizedCaseInsensitiveContains(query)
+                if !matches { return false }
+            }
+            guard installedAppFilter != .all else { return true }
+            let status = viewModel.installedAppStatus(for: app, quarantinedByLowerID: quarantinedByLowerID)
+            switch installedAppFilter {
+            case .all:
+                return true
+            case .blockedOrUnapproved:
+                switch status {
+                case .alwaysBlocked, .browserBlocked, .quarantinedPendingApproval, .quarantined, .focusOrScheduleBlocked:
+                    return true
+                case .protected, .allowedBrowser, .systemApp, .approved, .allowed:
+                    return false
+                }
+            case .allowed:
+                switch status {
+                case .protected, .allowedBrowser, .systemApp, .approved, .allowed:
+                    return true
+                case .alwaysBlocked, .browserBlocked, .quarantinedPendingApproval, .quarantined, .focusOrScheduleBlocked:
+                    return false
+                }
+            }
         }
     }
 
@@ -39,7 +70,8 @@ struct AppBlockerView: View {
         let quarantinedByLowerID = Dictionary(
             uniqueKeysWithValues: currentQuarantined.map { ($0.bundleIdentifier.lowercased(), $0) }
         )
-        let visibleDiscoveredApps = Array(filteredDiscoveredApps.prefix(appSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 15 : 30))
+        let matchingDiscoveredApps = filteredDiscoveredApps(quarantinedByLowerID: quarantinedByLowerID)
+        let visibleDiscoveredApps = Array(matchingDiscoveredApps.prefix(appSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && installedAppFilter == .all ? 15 : 40))
 
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -236,6 +268,12 @@ struct AppBlockerView: View {
                                 .controlSize(.small)
                             }
 
+                            if !filteredInbox.isEmpty || !viewModel.appInbox.isEmpty {
+                                Text("Allow trusted apps, or click **Keep Blocked** to clear the inbox. Cleared apps stay blocked and can be allowed anytime from **Installed Apps** below, **Recently Dismissed**, or **Activity & Insights**.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+
                             if viewModel.configuration.appBlocker.newAppGuardMode == .auditLearning && !learningEntries.isEmpty {
                                 HStack(spacing: 8) {
                                     Text("\(learningEntries.count) learning app(s)/tool(s) ready for zero-delay approval:")
@@ -307,6 +345,51 @@ struct AppBlockerView: View {
                                         onDiskQuarantineRow(item)
                                     }
                                 }
+                            }
+
+                            if !viewModel.recentlyDismissedInboxApps.isEmpty {
+                                ClickableDisclosureGroup(
+                                    isExpanded: $showRecentlyDismissed,
+                                    content: {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            ForEach(viewModel.recentlyDismissedInboxApps) { dismissed in
+                                                HStack(spacing: 8) {
+                                                    VStack(alignment: .leading, spacing: 1) {
+                                                        Text(dismissed.displayName)
+                                                            .font(.caption.weight(.semibold))
+                                                        Text(dismissed.ruleExplanation)
+                                                            .font(.caption2)
+                                                            .foregroundStyle(.secondary)
+                                                            .lineLimit(1)
+                                                    }
+                                                    Spacer()
+                                                    if dismissed.isReversibleViaAllow && viewModel.configuration.appBlocker.newAppGuardMode != .lockCompletely {
+                                                        Button("Allow") {
+                                                            Task {
+                                                                await viewModel.approveInboxApp(dismissed, scope: dismissed.recommendedAllowScope)
+                                                            }
+                                                        }
+                                                        .buttonStyle(.bordered)
+                                                        .controlSize(.mini)
+                                                    } else if let tabKey = dismissed.deepLinkTab {
+                                                        Button("Rules") {
+                                                            viewModel.openDeepLinkTab(tabKey)
+                                                        }
+                                                        .buttonStyle(.bordered)
+                                                        .controlSize(.mini)
+                                                    }
+                                                }
+                                                .padding(.vertical, 2)
+                                            }
+                                        }
+                                        .padding(.top, 4)
+                                    },
+                                    label: {
+                                        Text("Recently Dismissed (\(viewModel.recentlyDismissedInboxApps.count))")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                )
                             }
 
                             Divider()
@@ -511,9 +594,17 @@ struct AppBlockerView: View {
 
                         Text("Installed Applications (Live Status, Allow & Block 24/7)")
                             .font(.subheadline.weight(.semibold))
-                        HStack {
+                        HStack(spacing: 8) {
                             TextField("Search installed Applications by name or bundle ID...", text: $appSearchText)
                                 .textFieldStyle(.roundedBorder)
+                            Picker("Filter", selection: $installedAppFilter) {
+                                ForEach(InstalledAppFilter.allCases) { filter in
+                                    Text(filter.rawValue).tag(filter)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(maxWidth: 320)
                             Button("Rescan") {
                                 loadInstalledApps()
                             }
@@ -569,8 +660,8 @@ struct AppBlockerView: View {
                                 .padding(.vertical, 2)
                             }
 
-                            if filteredDiscoveredApps.count > visibleDiscoveredApps.count {
-                                Text("Showing \(visibleDiscoveredApps.count) of \(filteredDiscoveredApps.count) applications — type in search above to narrow results.")
+                            if matchingDiscoveredApps.count > visibleDiscoveredApps.count {
+                                Text("Showing \(visibleDiscoveredApps.count) of \(matchingDiscoveredApps.count) applications — type in search above to narrow results.")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -992,7 +1083,7 @@ struct AppBlockerView: View {
                     }
                 }
 
-                Button("Dismiss") {
+                Button(entry.isReversibleViaAllow ? "Keep Blocked" : "Clear Notice") {
                     Task { await viewModel.dismissInboxApp(entry) }
                 }
                 .buttonStyle(.borderless)

@@ -12,39 +12,118 @@ struct UnifiedDNSView: View {
     @State private var customURL: String = "https://"
     @State private var customAddresses: String = ""
 
-    @State private var showMorePresets: Bool = false
+    @State private var showDNSPopover: Bool = false
+    @State private var hoveredPreset: DNSPreset? = nil
     @State private var showWhatItEnforces: Bool = false
     @State private var showAdvancedSection: Bool = false
     @State private var overrideTarget: PendingChange?
     @State private var overridePasscode: String = ""
 
+    private enum DNSGroup: String, CaseIterable, Identifiable {
+        case off = "Unfiltered"
+        case family = "Family & Adult Filters"
+        case security = "Security Only"
+        case custom = "Custom"
+        var id: String { rawValue }
+    }
+
     private enum DNSPreset: String, CaseIterable, Identifiable {
         case off = "Off (System Default)"
         case cleanBrowsingFamily = "CleanBrowsing Family"
-        case cloudflareFamily = "Cloudflare Family"
-        case nextDNS = "NextDNS"
-        case custom = "Custom"
         case cleanBrowsingAdult = "CleanBrowsing Adult"
+        case cloudflareFamily = "Cloudflare Family"
         case adGuardFamily = "AdGuard Family"
         case controlDFamily = "Control D Family"
         case quad9 = "Quad9 Security"
+        case nextDNS = "NextDNS"
+        case custom = "Custom"
 
         var id: String { rawValue }
 
-        static let primaryPresets: [DNSPreset] = [
-            .off,
-            .cleanBrowsingFamily,
-            .cloudflareFamily,
-            .nextDNS,
-            .custom,
-        ]
+        var group: DNSGroup {
+            switch self {
+            case .off: return .off
+            case .cleanBrowsingFamily, .cleanBrowsingAdult, .cloudflareFamily, .adGuardFamily, .controlDFamily:
+                return .family
+            case .quad9: return .security
+            case .nextDNS, .custom: return .custom
+            }
+        }
 
-        static let secondaryPresets: [DNSPreset] = [
-            .cleanBrowsingAdult,
-            .adGuardFamily,
-            .controlDFamily,
-            .quad9,
-        ]
+        static func presets(in group: DNSGroup) -> [DNSPreset] {
+            allCases.filter { $0.group == group }
+        }
+
+        var blocksAdult: Bool {
+            switch self {
+            case .cleanBrowsingFamily, .cleanBrowsingAdult, .cloudflareFamily, .adGuardFamily, .controlDFamily:
+                return true
+            case .off, .quad9, .nextDNS, .custom:
+                return false
+            }
+        }
+
+        var blocksMalware: Bool {
+            switch self {
+            case .cleanBrowsingFamily, .cloudflareFamily, .adGuardFamily, .controlDFamily, .quad9:
+                return true
+            case .off, .cleanBrowsingAdult, .nextDNS, .custom:
+                return false
+            }
+        }
+
+        var blocksAds: Bool {
+            switch self {
+            case .adGuardFamily, .controlDFamily:
+                return true
+            default:
+                return false
+            }
+        }
+
+        var enforcesSafeSearch: Bool {
+            switch self {
+            case .cleanBrowsingFamily, .cleanBrowsingAdult, .adGuardFamily, .controlDFamily:
+                return true
+            case .off, .cloudflareFamily, .quad9, .nextDNS, .custom:
+                return false
+            }
+        }
+
+        var upstreamYouTubeNote: String {
+            switch self {
+            case .cleanBrowsingFamily:
+                return "Upstream enforces Strict YouTube. With Local Proxy, CoreVeto uses Split-DNS so Normal and Moderate modes still work."
+            case .adGuardFamily, .controlDFamily:
+                return "Upstream enforces YouTube Restricted Mode. With Local Proxy, CoreVeto uses Split-DNS so Normal and Moderate modes still work."
+            case .cleanBrowsingAdult:
+                return "No upstream YouTube lock — controlled entirely by CoreVeto's YouTube Filtering setting below."
+            case .cloudflareFamily:
+                return "No upstream YouTube lock — controlled entirely by CoreVeto's YouTube Filtering setting below."
+            case .quad9:
+                return "No upstream YouTube lock (malware/phishing filter only)."
+            case .nextDNS:
+                return "Depends on your NextDNS dashboard's SafeSearch / YouTube Restricted Mode setting."
+            case .custom:
+                return "Depends on your custom DNS provider's upstream YouTube policy."
+            case .off:
+                return "No DNS filtering active."
+            }
+        }
+
+        var endpointSummary: String {
+            switch self {
+            case .off: return "System DHCP / router DNS"
+            case .cleanBrowsingFamily: return "185.228.168.168 · doh.cleanbrowsing.org"
+            case .cleanBrowsingAdult: return "185.228.168.10 · doh.cleanbrowsing.org"
+            case .cloudflareFamily: return "1.1.1.3 · family.cloudflare-dns.com"
+            case .adGuardFamily: return "94.140.14.15 · family.adguard-dns.com"
+            case .controlDFamily: return "76.76.2.4 · freedns.controld.com"
+            case .quad9: return "9.9.9.9 · dns.quad9.net"
+            case .nextDNS: return "45.90.28.0 · dns.nextdns.io/<id>"
+            case .custom: return "Custom HTTPS DoH endpoint"
+            }
+        }
 
         var summary: String {
             switch self {
@@ -104,6 +183,8 @@ struct UnifiedDNSView: View {
                     }
 
                     providerSelectionCard(proxy: proxy)
+                    youtubeFilteringCard
+                    browserDoHModeCard
                     vpnProtectionCard
                     advancedAndCompatibilityCard
                 }
@@ -207,7 +288,6 @@ struct UnifiedDNSView: View {
     private func activeAdvancedChipsBar(proxy: ScrollViewProxy) -> some View {
         let dns = viewModel.configuration.dns
         let showChips = dns.allowQUICCompatibilityOptOut
-            || viewModel.configuration.browserHardening.forceBrowserDoH
             || !dns.captivePortalBypassAllowed
 
         if showChips {
@@ -218,15 +298,6 @@ struct UnifiedDNSView: View {
                             title: "QUIC / HTTP3 Allowed",
                             systemImage: "exclamationmark.triangle.fill",
                             tint: .orange
-                        ) {
-                            jumpToAdvanced(anchor: "advanced-compat-anchor", proxy: proxy)
-                        }
-                    }
-                    if viewModel.configuration.browserHardening.forceBrowserDoH {
-                        advancedJumpChip(
-                            title: "Direct Browser DoH Active",
-                            systemImage: "network",
-                            tint: .blue
                         ) {
                             jumpToAdvanced(anchor: "advanced-compat-anchor", proxy: proxy)
                         }
@@ -382,17 +453,53 @@ struct UnifiedDNSView: View {
                         .foregroundStyle(activeBadgeColor)
                 }
 
-                VStack(spacing: 10) {
-                    LazyVGrid(
-                        columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                        spacing: 10
-                    ) {
-                        ForEach(DNSPreset.primaryPresets.filter { $0 != .off }) { preset in
-                            presetCard(preset)
+                Button {
+                    hoveredPreset = selectedPreset
+                    showDNSPopover.toggle()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: dns.enforcementEnabled ? "checkmark.shield.fill" : "circle.dashed")
+                            .foregroundStyle(activeBadgeColor)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(selectedPreset.rawValue)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(selectedPreset.endpointSummary)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
                         }
+                        Spacer()
+                        Text(dns.enforcementEnabled ? "Active" : "Off")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(activeBadgeColor.opacity(0.14), in: Capsule())
+                            .foregroundStyle(activeBadgeColor)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
                     }
-                    presetCard(.off)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(activeBadgeColor.opacity(dns.enforcementEnabled ? 0.40 : 0.20), lineWidth: 1)
+                    )
                 }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showDNSPopover, arrowEdge: .bottom) {
+                    dnsProviderPopover
+                }
+
+                // Compact 2-line active summary strip
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(selectedPreset.summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    capabilityPillsRow(for: selectedPreset)
+                }
+                .padding(.horizontal, 2)
 
                 if pendingTurnOff && dns.hasActiveRestrictions {
                     HStack(spacing: 10) {
@@ -454,15 +561,6 @@ struct UnifiedDNSView: View {
 
                 if dns.hasActiveRestrictions && !dns.isFullAntiBypassActive {
                     partialProtectionBanner(dns: dns, proxy: proxy)
-                }
-
-                ClickableDisclosureGroup("More Filtering Presets", isExpanded: $showMorePresets) {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], spacing: 10) {
-                        ForEach(DNSPreset.secondaryPresets) { preset in
-                            presetCard(preset)
-                        }
-                    }
-                    .padding(.top, 2)
                 }
 
                 ClickableDisclosureGroup(isExpanded: $showWhatItEnforces) {
@@ -753,23 +851,6 @@ struct UnifiedDNSView: View {
                                 cooldownNote: "Disabling requires a Critical cooldown."
                             )
                         )
-
-                        PolicyToggleRow(
-                            title: "Force Direct Browser DoH",
-                            subtitle: "Off by default so browsers use CoreVeto's local 127.0.0.1:53 proxy (needed for custom blocks & YouTube Split-DNS).",
-                            isOn: Binding(
-                                get: { viewModel.configuration.browserHardening.forceBrowserDoH },
-                                set: { value in
-                                    Task { await viewModel.submit(.setForceBrowserDoH(value)) }
-                                }
-                            ),
-                            help: PolicyHelpContent(
-                                title: "Force Direct Browser DoH",
-                                summary: "When OFF (default), managed browsers set DnsOverHttpsMode=off and send DNS through CoreVeto's local DoH proxy so custom blocked domains, SafeSearch rewrites, and YouTube Split-DNS work.",
-                                howToUse: "Only turn ON if you intentionally want browsers to speak DoH directly to your DNS provider instead of CoreVeto's local proxy.",
-                                cooldownNote: "Disabling after enabling requires a Critical cooldown."
-                            )
-                        )
                     }
                 }
                 .padding(.top, 4)
@@ -781,58 +862,289 @@ struct UnifiedDNSView: View {
         }
     }
 
+    // MARK: - Card 2: Universal YouTube Filtering
+
+    private var youtubeFilteringCard: some View {
+        let dns = viewModel.configuration.dns
+        let bh = viewModel.configuration.browserHardening
+        let upstreamForcesYT = SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(dns.provider)
+        let splitDNSActive = dns.enforcementEnabled
+            && (bh.youtubeMode == .unrestricted || bh.youtubeMode == .moderate)
+            && upstreamForcesYT
+            && bh.browserDoHMode == .localProxy
+        let dohConflict = dns.enforcementEnabled && bh.browserDoHMode != .localProxy
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    PolicySectionHeader(
+                        "YouTube Filtering",
+                        systemImage: "play.rectangle.on.rectangle",
+                        help: PolicyHelpContent(
+                            title: "Universal YouTube Filtering",
+                            summary: "Sets YouTube Restricted Mode across Safari, Chrome, Edge, Brave, Firefox, and system apps via CoreVeto's local DNS proxy and managed browser policy.",
+                            howToUse: "Choose Normal (comments & all videos), Moderate (hides comments & mature videos), or Strict (Kids).",
+                            cooldownNote: "Lowering YouTube filtering strictness requires a Standard cooldown."
+                        )
+                    )
+                    Spacer()
+                    if splitDNSActive {
+                        Label("Split-DNS Active", systemImage: "arrow.triangle.branch")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                    }
+                }
+
+                Picker(
+                    "YouTube Mode",
+                    selection: Binding(
+                        get: { bh.youtubeMode },
+                        set: { mode in Task { await viewModel.submit(.setYouTubeMode(mode)) } }
+                    )
+                ) {
+                    Text("Normal").tag(YouTubeRestrictionMode.unrestricted)
+                    Text("Moderate").tag(YouTubeRestrictionMode.moderate)
+                    Text("Strict (Kids)").tag(YouTubeRestrictionMode.strict)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                Text("Enforced via CoreVeto's local DNS proxy + browser policy. Note: YouTube filtering can be overridden if an upstream Family DNS enforces Moderate/Strict YouTube while Direct Browser DoH is used, or if Browser Secure DNS is Unlocked and changed inside the browser.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if dohConflict {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(bh.browserDoHMode == .directProvider
+                             ? "Direct Provider DoH bypasses CoreVeto's local YouTube DNS & Split-DNS inside browsers. Upstream DNS may override this setting."
+                             : "Browser Secure DNS is Unlocked, so changing DoH inside a browser can override YouTube filtering.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Use Local Proxy") {
+                            Task { await viewModel.submit(.setBrowserDoHMode(.localProxy)) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    // MARK: - Card 3: Browser Secure DNS (DoH)
+
+    private var browserDoHModeCard: some View {
+        let dns = viewModel.configuration.dns
+        let mode = viewModel.configuration.browserHardening.browserDoHMode
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    PolicySectionHeader(
+                        "Browser Secure DNS (DoH)",
+                        systemImage: "network.badge.shield.half.filled",
+                        help: PolicyHelpContent(
+                            title: "Browser Secure DNS (DoH)",
+                            summary: "Controls how managed browsers (Chrome, Edge, Brave, Firefox) handle DNS-over-HTTPS when DNS Filtering is enabled.",
+                            howToUse: "Local Proxy (Recommended) locks browser DoH off so CoreVeto's encrypted local DoH proxy handles all filtering, custom blocks, and YouTube Split-DNS. Direct Provider locks browser DoH directly to your DNS provider. Unlocked leaves Secure DNS editable inside the browser.",
+                            cooldownNote: "Switching to Unlocked requires a Critical cooldown. Switching from Local Proxy to Direct Provider requires a Standard cooldown."
+                        )
+                    )
+                    Spacer()
+                    if dns.enforcementEnabled {
+                        Text(mode == .unlocked ? "Anti-Bypass Weakened" : "Locked")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(mode == .unlocked ? .orange : .green)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background((mode == .unlocked ? Color.orange : Color.green).opacity(0.14), in: Capsule())
+                    }
+                }
+
+                Picker(
+                    "Browser Secure DNS Mode",
+                    selection: Binding(
+                        get: { mode },
+                        set: { newMode in Task { await viewModel.submit(.setBrowserDoHMode(newMode)) } }
+                    )
+                ) {
+                    ForEach(BrowserDoHPolicyMode.allCases) { option in
+                        Text(option.displayName).tag(option)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .disabled(!dns.enforcementEnabled)
+
+                if !dns.enforcementEnabled {
+                    Text("Turn on a Filtering DNS Provider above to enforce Browser Secure DNS policy.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if mode == .unlocked {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Not recommended for anti-bypass: browser Secure DNS can be changed inside the browser to bypass filtering. Known public DoH bypass IPs remain blocked by the firewall when Strict Anti-Bypass is on. Downgrading from a locked mode to Unlocked requires a Critical cooldown.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                } else {
+                    Text(mode.shortSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
     // MARK: - Subviews & Helpers
 
-    private func presetCard(_ preset: DNSPreset) -> some View {
-        let isActive = isPresetCurrentlySaved(preset)
-        let isPendingSelection = (preset == .off && pendingTurnOff) || pendingProviderSwitch == preset
-        let isSelectedEditor = selectedPreset == preset && (preset == .nextDNS || preset == .custom)
-        let highlighted = isActive || isPendingSelection || isSelectedEditor
-        let activeColor: Color = preset == .off ? .secondary : .green
+    private var dnsProviderPopover: some View {
+        let inspected = hoveredPreset ?? selectedPreset
+        return HStack(alignment: .top, spacing: 0) {
+            // Left: compact grouped list
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(DNSGroup.allCases) { group in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(group.rawValue.uppercased())
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 8)
+                                .padding(.bottom, 2)
 
-        return Button {
-            handlePresetTap(preset)
-        } label: {
-            VStack(alignment: .leading, spacing: 5) {
+                            ForEach(DNSPreset.presets(in: group)) { preset in
+                                let isActive = isPresetCurrentlySaved(preset)
+                                let isHovered = hoveredPreset == preset
+                                Button {
+                                    handlePresetTap(preset)
+                                    showDNSPopover = false
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
+                                            .font(.caption)
+                                            .foregroundStyle(isActive ? (preset == .off ? Color.secondary : Color.green) : Color.secondary.opacity(0.5))
+                                        Text(preset.rawValue)
+                                            .font(.subheadline.weight(isActive ? .semibold : .regular))
+                                            .foregroundStyle(.primary)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        (isHovered ? Color.accentColor.opacity(0.14) : (isActive ? Color.green.opacity(0.08) : Color.clear)),
+                                        in: RoundedRectangle(cornerRadius: 6)
+                                    )
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .onHover { hovering in
+                                    if hovering {
+                                        hoveredPreset = preset
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+            }
+            .frame(width: 235)
+
+            Divider()
+
+            // Right: live hover inspector
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
-                    Image(systemName: isActive ? "checkmark.circle.fill" : (isSelectedEditor || isPendingSelection ? "largecircle.fill.circle" : "circle"))
-                        .foregroundStyle(isActive ? activeColor : (highlighted ? Color.accentColor : .secondary))
-                        .accessibilityHidden(true)
-                    Text(preset.rawValue)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if isActive {
+                    Text(inspected.rawValue)
+                        .font(.headline)
+                    if isPresetCurrentlySaved(inspected) {
                         Text("Active")
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(activeColor.opacity(0.16), in: Capsule())
-                            .foregroundStyle(activeColor)
+                            .background(Color.green.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.green)
                     }
                 }
-                Text(preset.summary)
+
+                Text(inspected.summary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                capabilityPillsRow(for: inspected)
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Label("YouTube Upstream", systemImage: "play.rectangle")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(inspected.upstreamYouTubeNote)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Endpoint")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(inspected.endpointSummary)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(10)
-            .background(
-                isActive
-                    ? activeColor.opacity(0.08)
-                    : (highlighted ? Color.accentColor.opacity(0.09) : Color.secondary.opacity(0.05)),
-                in: RoundedRectangle(cornerRadius: 8)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(
-                        isActive ? activeColor.opacity(0.45) : (highlighted ? Color.accentColor.opacity(0.55) : Color.clear),
-                        lineWidth: 1.5
-                    )
-            )
+            .padding(14)
+            .frame(width: 280, alignment: .topLeading)
         }
-        .buttonStyle(.plain)
+        .frame(width: 516, height: 340)
+    }
+
+    @ViewBuilder
+    private func capabilityPillsRow(for preset: DNSPreset) -> some View {
+        if preset == .off {
+            Text("No DNS blocking applied")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        } else if preset == .nextDNS || preset == .custom {
+            HStack(spacing: 5) {
+                capabilityPill("Custom Rules", color: .blue)
+                capabilityPill("Encrypted DoH", color: .green)
+            }
+        } else {
+            HStack(spacing: 5) {
+                if preset.blocksAdult { capabilityPill("Adult", color: .green) }
+                if preset.blocksMalware { capabilityPill("Malware", color: .blue) }
+                if preset.blocksAds { capabilityPill("Ads & Trackers", color: .purple) }
+                if preset.enforcesSafeSearch { capabilityPill("SafeSearch", color: .teal) }
+            }
+        }
+    }
+
+    private func capabilityPill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
     }
 
     private func handlePresetTap(_ preset: DNSPreset) {
@@ -917,16 +1229,12 @@ struct UnifiedDNSView: View {
             selectedPreset = .cloudflareFamily
         case .cleanBrowsingAdult:
             selectedPreset = .cleanBrowsingAdult
-            showMorePresets = true
         case .adGuardFamily:
             selectedPreset = .adGuardFamily
-            showMorePresets = true
         case .controlDFamily:
             selectedPreset = .controlDFamily
-            showMorePresets = true
         case .quad9:
             selectedPreset = .quad9
-            showMorePresets = true
         case let .customDoH(displayName, serverURL, serverAddresses):
             if let nextDNSID = provider.extractedNextDNSProfileID {
                 selectedPreset = .nextDNS

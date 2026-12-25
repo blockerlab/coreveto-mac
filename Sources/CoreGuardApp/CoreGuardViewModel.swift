@@ -265,6 +265,8 @@ public final class CoreGuardViewModel {
     public private(set) var isApplyingScreenTimeSettings: Bool = false
     public private(set) var stats: EnforcementStats = EnforcementStats()
     public private(set) var appInbox: [BlockedOrQuarantinedAppEntry] = []
+    public private(set) var recentlyDismissedInboxApps: [BlockedOrQuarantinedAppEntry] = []
+    public private(set) var forcedExtensionStatuses: [ForcedExtensionBrowserStatus] = []
     public var highlightedInboxGroupKey: String? = nil
     public var revealedProfilePasscodes: RevealedProfilePasscodes?
     public var showUninstallProfileHandoff: Bool = false
@@ -450,7 +452,7 @@ public final class CoreGuardViewModel {
             configuration.webFilter.hostsProtectionEnabled,
             configuration.browserHardening.managedBrowsersEnabled,
             configuration.browserHardening.disableIncognito,
-            configuration.browserHardening.forceBrowserDoH,
+            configuration.dns.enforcementEnabled && configuration.browserHardening.browserDoHMode != .unlocked,
             configuration.browserHardening.blockUnmanagedBrowsers || configuration.browserHardening.autoDetectHeuristicBrowsers,
             configuration.shields.daemonProtectionEnabled,
             configuration.shields.systemTimeAndAuthProtectionEnabled,
@@ -522,7 +524,8 @@ public final class CoreGuardViewModel {
             let axNow = ContentKeywordScanner.isAccessibilityGranted()
             if isConnectedToDaemon, lastReportedAXGranted != axNow {
                 lastReportedAXGranted = axNow
-                _ = try? await client.send(.reportAXHeartbeat(accessibilityGranted: axNow))
+                let idleNow = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+                _ = try? await client.send(.reportAXHeartbeat(accessibilityGranted: axNow, userIdleSeconds: idleNow))
             }
             if isConnectedToDaemon,
                isDaemonUpdateAvailable,
@@ -703,7 +706,7 @@ public final class CoreGuardViewModel {
             .setDisableGuestAndProfileCreation(true),
             .setDisableDeveloperTools(true),
             .addForcedExtensions(["uBlock Origin", "uBlock Origin Lite"]),
-            .setForceBrowserDoH(true),
+            .setBrowserDoHMode(.localProxy),
             .setBlockUnmanagedBrowsers(true),
             .setAutoDetectHeuristicBrowsers(true),
             .setDaemonProtectionEnabled(true),
@@ -769,7 +772,7 @@ public final class CoreGuardViewModel {
             .setDisableHistoryDeletion(true),
             .setDisableGuestAndProfileCreation(true),
             .setDisableDeveloperTools(true),
-            .setForceBrowserDoH(true),
+            .setBrowserDoHMode(.localProxy),
             .setSafeSearchEnforced(true),
             .setHostsProtectionEnabled(true),
             .setYouTubeMode(youtubeMode),
@@ -1960,6 +1963,42 @@ public final class CoreGuardViewModel {
         }
     }
 
+    public func restartBrowsersForPolicyReload(_ kinds: [ManagedBrowserKind]) async {
+        let uniqueKinds = Array(Set(kinds)).sorted { $0.rawValue < $1.rawValue }
+        guard !uniqueKinds.isEmpty else { return }
+        var appURLsToRelaunch: [URL] = []
+        var terminatingApps: [NSRunningApplication] = []
+
+        for kind in uniqueKinds {
+            let ids = Set(kind.bundleIdentifiers.map { $0.lowercased() })
+            let matching = NSWorkspace.shared.runningApplications.filter { app in
+                guard let bid = app.bundleIdentifier?.lowercased() else { return false }
+                return ids.contains(bid)
+            }
+            for app in matching {
+                if let url = app.bundleURL, !appURLsToRelaunch.contains(url) {
+                    appURLsToRelaunch.append(url)
+                }
+                _ = app.terminate()
+                terminatingApps.append(app)
+            }
+        }
+
+        let deadline = Date().addingTimeInterval(2.5)
+        while Date() < deadline && terminatingApps.contains(where: { !$0.isTerminated }) {
+            try? await Task.sleep(for: .milliseconds(120))
+        }
+
+        let openConfig = NSWorkspace.OpenConfiguration()
+        openConfig.activates = false
+        for url in appURLsToRelaunch {
+            _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: openConfig)
+        }
+        statusBannerMessage = appURLsToRelaunch.isEmpty
+            ? "No running browsers needed restarting."
+            : "Restarted browser(s) to load forced extension policy. Allow 15–60s for installation."
+    }
+
     public func checkForUpdates() async {
         guard isConnectedToDaemon else {
             errorBannerMessage = "Enable or start CoreVeto OS Protection first so coreguardd can verify releases securely."
@@ -2637,7 +2676,26 @@ public final class CoreGuardViewModel {
         }
         stats = snapshot.stats
         appInbox = snapshot.appInbox
+        recentlyDismissedInboxApps = snapshot.recentlyDismissedInboxApps
+        forcedExtensionStatuses = snapshot.forcedExtensionStatuses
         auditLog = snapshot.auditLog
+        if !isInstallingAppUpdate, let snapshotUpdate = snapshot.availableAppUpdate {
+            if let existing = appUpdateStatus {
+                if snapshotUpdate.checkedAt >= existing.checkedAt || (snapshotUpdate.updateAvailable && !existing.updateAvailable) {
+                    appUpdateStatus = snapshotUpdate
+                    if snapshotUpdate.state == "ManualApprovalRequired" {
+                        appUpdateMessage = snapshotUpdate.statusMessage
+                    }
+                }
+            } else {
+                appUpdateStatus = snapshotUpdate
+                if snapshotUpdate.state == "ManualApprovalRequired" {
+                    appUpdateMessage = snapshotUpdate.statusMessage
+                } else if snapshotUpdate.updateAvailable, let latest = snapshotUpdate.latestVersion {
+                    appUpdateMessage = "Verified CoreVeto v\(latest) is available (Ed25519 signed; keeps permissions & locks)."
+                }
+            }
+        }
         bootCircuitBreakerTripped = snapshot.bootCircuitBreakerTripped
         bootCircuitBreakerReason = snapshot.bootCircuitBreakerReason
         blockSetStatuses = snapshot.blockSetStatuses
@@ -2706,6 +2764,8 @@ public final class CoreGuardViewModel {
         accessibilityGranted = ContentKeywordScanner.isAccessibilityGranted()
         stats = sandboxEngine.stats
         appInbox = sandboxEngine.appInbox
+        recentlyDismissedInboxApps = sandboxEngine.recentlyDismissedInboxApps
+        forcedExtensionStatuses = []
         auditLog = sandboxEngine.auditLog
         blockSetStatuses = sandboxEngine.computeBlockSetStatuses(at: now)
         exhaustedRollingBlockedDomains = sandboxEngine.exhaustedRollingBlockSetDomains(at: now)
@@ -2874,8 +2934,9 @@ public final class CoreGuardViewModel {
                 if self.tickCounter % 2 == 0 && self.isConnectedToDaemon {
                     let axGrantedNow = ContentKeywordScanner.isAccessibilityGranted()
                     self.lastReportedAXGranted = axGrantedNow
+                    let idleNow = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
                     _ = try? await self.client.send(
-                        .reportAXHeartbeat(accessibilityGranted: axGrantedNow)
+                        .reportAXHeartbeat(accessibilityGranted: axGrantedNow, userIdleSeconds: idleNow)
                     )
                 }
             }
@@ -3410,7 +3471,7 @@ public final class CoreGuardViewModel {
                 else {
                     continue
                 }
-                let hits = ContentKeywordScanner.enforceSafariActiveURLs(
+                let hits = await ContentKeywordScanner.enforceSafariActiveURLs(
                     configuration: self.configuration,
                     remoteBundle: self.cachedRemoteBundle
                 )

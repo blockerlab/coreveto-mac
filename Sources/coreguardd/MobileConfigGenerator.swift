@@ -8,6 +8,41 @@ public struct MobileConfigGenerator: Sendable {
     public static let fileName = MobileConfigProfileKind.dns.fileName
     public static let rootIdentifier = MobileConfigProfileKind.dns.profileIdentifier
     public static let settingsIdentifier = "com.blockerlab.coreguard.dns.settings"
+    public static let youtubeSettingsIdentifier = "\(MobileConfigProfileKind.dns.profileIdentifier).youtube"
+    public static let youTubeSupplementalMatchDomains: [String] = [
+        "youtube.com",
+        "*.youtube.com",
+        "youtubei.googleapis.com",
+        "youtube.googleapis.com",
+        "youtube-nocookie.com",
+        "*.youtube-nocookie.com",
+    ]
+
+    public static func youTubeSupplementalResolver(
+        for provider: DNSProvider,
+        youtubeMode: YouTubeRestrictionMode
+    ) -> (displayName: String, serverURL: String, serverAddresses: [String])? {
+        switch youtubeMode {
+        case .unrestricted, .moderate:
+            guard let override = SafeSearchDNSCatalog.unrestrictedYouTubeUpstreamOverride(for: provider) else {
+                return nil
+            }
+            return (
+                displayName: "\(provider.displayName) YouTube Split-DNS",
+                serverURL: override.url,
+                serverAddresses: override.addresses
+            )
+        case .strict:
+            guard !SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(provider) else {
+                return nil
+            }
+            return (
+                displayName: "YouTube Strict Restricted DNS",
+                serverURL: DNSProvider.cleanBrowsingFamily.serverURL,
+                serverAddresses: DNSProvider.cleanBrowsingFamily.serverAddresses
+            )
+        }
+    }
 
     public static let browserFileName = MobileConfigProfileKind.browsers.fileName
     public static let browserRootIdentifier = MobileConfigProfileKind.browsers.profileIdentifier
@@ -22,8 +57,10 @@ public struct MobileConfigGenerator: Sendable {
     /// Builds an XML `.mobileconfig` configuration profile enforcing `provider` over HTTPS (DoH).
     public func generateProfileData(
         for provider: DNSProvider,
+        youtubeMode: YouTubeRestrictionMode = .unrestricted,
         profileUUID: UUID = UUID(),
         settingsUUID: UUID = UUID(),
+        youtubeSettingsUUID: UUID = UUID(),
         removalPasswordUUID: UUID = UUID(),
         prohibitDisablement: Bool = true,
         disallowRemoval: Bool = true,
@@ -51,6 +88,27 @@ public struct MobileConfigGenerator: Sendable {
         ]
 
         var payloads: [[String: Any]] = [dnsSettingsPayload]
+        if let ytResolver = Self.youTubeSupplementalResolver(for: provider, youtubeMode: youtubeMode) {
+            payloads.append([
+                "PayloadType": "com.apple.dnsSettings.managed",
+                "PayloadVersion": 1,
+                "PayloadIdentifier": Self.youtubeSettingsIdentifier,
+                "PayloadUUID": youtubeSettingsUUID.uuidString,
+                "PayloadDisplayName": ytResolver.displayName,
+                "ProhibitDisablement": prohibitDisablement,
+                "DNSSettings": [
+                    "DNSProtocol": "HTTPS",
+                    "ServerURL": ytResolver.serverURL,
+                    "ServerAddresses": ytResolver.serverAddresses,
+                    "SupplementalMatchDomains": Self.youTubeSupplementalMatchDomains,
+                ],
+                "OnDemandRules": [
+                    [
+                        "Action": "Connect",
+                    ] as [String: Any],
+                ],
+            ])
+        }
         let hasPasscode = Self.appendRemovalPasswordIfPresent(
             removalPasscode,
             rootIdentifier: Self.rootIdentifier,
@@ -341,6 +399,7 @@ public struct MobileConfigGenerator: Sendable {
     public func syncProfile(
         enabled: Bool,
         provider: DNSProvider,
+        youtubeMode: YouTubeRestrictionMode = .unrestricted,
         removalPasscode: String? = nil,
         in directory: URL
     ) throws -> URL? {
@@ -352,16 +411,19 @@ public struct MobileConfigGenerator: Sendable {
             return nil
         }
 
-        let (profileUUID, settingsUUID, removalUUID) = existingDNSUUIDs(
+        let (profileUUID, settingsUUID, youtubeUUID, removalUUID) = existingDNSUUIDs(
             at: profileURL,
             matching: provider,
+            youtubeMode: youtubeMode,
             removalPasscode: removalPasscode
-        ) ?? (UUID(), UUID(), UUID())
+        ) ?? (UUID(), UUID(), UUID(), UUID())
 
         let data = try generateProfileData(
             for: provider,
+            youtubeMode: youtubeMode,
             profileUUID: profileUUID,
             settingsUUID: settingsUUID,
+            youtubeSettingsUUID: youtubeUUID,
             removalPasswordUUID: removalUUID,
             removalPasscode: removalPasscode
         )
@@ -477,14 +539,15 @@ public struct MobileConfigGenerator: Sendable {
     private func existingDNSUUIDs(
         at url: URL,
         matching provider: DNSProvider,
+        youtubeMode: YouTubeRestrictionMode,
         removalPasscode: String?
-    ) -> (UUID, UUID, UUID)? {
+    ) -> (UUID, UUID, UUID, UUID)? {
         guard let data = try? Data(contentsOf: url),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               let rootUUIDStr = plist["PayloadUUID"] as? String,
               let rootUUID = UUID(uuidString: rootUUIDStr),
               let content = plist["PayloadContent"] as? [[String: Any]],
-              let dnsPayload = content.first(where: { ($0["PayloadType"] as? String) == "com.apple.dnsSettings.managed" }),
+              let dnsPayload = content.first(where: { ($0["PayloadIdentifier"] as? String) == Self.settingsIdentifier }),
               let settingsUUIDStr = dnsPayload["PayloadUUID"] as? String,
               let settingsUUID = UUID(uuidString: settingsUUIDStr),
               let dnsSettings = dnsPayload["DNSSettings"] as? [String: Any],
@@ -496,6 +559,28 @@ public struct MobileConfigGenerator: Sendable {
             return nil
         }
 
+        let expectedYT = Self.youTubeSupplementalResolver(for: provider, youtubeMode: youtubeMode)
+        let existingYTPayload = content.first(where: { ($0["PayloadIdentifier"] as? String) == Self.youtubeSettingsIdentifier })
+        let youtubeUUID: UUID
+        if let expectedYT {
+            guard let existingYTPayload,
+                  let ytUUIDStr = existingYTPayload["PayloadUUID"] as? String,
+                  let parsedYTUUID = UUID(uuidString: ytUUIDStr),
+                  let ytSettings = existingYTPayload["DNSSettings"] as? [String: Any],
+                  (ytSettings["ServerURL"] as? String) == expectedYT.serverURL,
+                  (ytSettings["ServerAddresses"] as? [String]) == expectedYT.serverAddresses,
+                  (ytSettings["SupplementalMatchDomains"] as? [String]) == Self.youTubeSupplementalMatchDomains
+            else {
+                return nil
+            }
+            youtubeUUID = parsedYTUUID
+        } else {
+            guard existingYTPayload == nil else {
+                return nil
+            }
+            youtubeUUID = UUID()
+        }
+
         let removalPayload = content.first(where: { ($0["PayloadType"] as? String) == "com.apple.profileRemovalPassword" })
         let existingRemovalPassword = removalPayload?["RemovalPassword"] as? String
         let expectedRemoval = removalPasscode?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -505,6 +590,6 @@ public struct MobileConfigGenerator: Sendable {
         }
 
         let removalUUID = (removalPayload?["PayloadUUID"] as? String).flatMap(UUID.init(uuidString:)) ?? UUID()
-        return (rootUUID, settingsUUID, removalUUID)
+        return (rootUUID, settingsUUID, youtubeUUID, removalUUID)
     }
 }
