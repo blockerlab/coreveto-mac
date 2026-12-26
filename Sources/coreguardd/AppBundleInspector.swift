@@ -120,6 +120,9 @@ public enum AppBundleInspector {
         public let declaresHTTPHandler: Bool
         public let hasEmbeddedWebEngine: Bool
         public let isIOSAppWrapper: Bool
+        public let linksWebKitFramework: Bool
+        public let hasMediaDownloaderOrP2P: Bool
+        public let mediaDownloaderSignal: String?
 
         public init(
             bundleName: String?,
@@ -135,7 +138,10 @@ public enum AppBundleInspector {
             cdHashHex: String?,
             declaresHTTPHandler: Bool,
             hasEmbeddedWebEngine: Bool,
-            isIOSAppWrapper: Bool = false
+            isIOSAppWrapper: Bool = false,
+            linksWebKitFramework: Bool = false,
+            hasMediaDownloaderOrP2P: Bool = false,
+            mediaDownloaderSignal: String? = nil
         ) {
             self.bundleName = bundleName
             self.bundleDisplayName = bundleDisplayName
@@ -163,7 +169,304 @@ public enum AppBundleInspector {
             self.declaresHTTPHandler = declaresHTTPHandler
             self.hasEmbeddedWebEngine = hasEmbeddedWebEngine
             self.isIOSAppWrapper = isIOSAppWrapper
+            self.linksWebKitFramework = linksWebKitFramework
+            self.hasMediaDownloaderOrP2P = hasMediaDownloaderOrP2P
+            self.mediaDownloaderSignal = mediaDownloaderSignal
         }
+    }
+
+    public struct MachOLinkedSignals: Equatable, Sendable {
+        public let linksWebKitFramework: Bool
+        public let linksLibTorrent: Bool
+
+        public init(linksWebKitFramework: Bool = false, linksLibTorrent: Bool = false) {
+            self.linksWebKitFramework = linksWebKitFramework
+            self.linksLibTorrent = linksLibTorrent
+        }
+    }
+
+    public static let mediaDownloaderURLSchemes: Set<String> = [
+        "magnet", "bittorrent", "ed2k", "thunder", "rtmp", "rtmps",
+    ]
+    public static let mediaDownloaderDocumentExtensions: Set<String> = ["torrent"]
+    public static let bundledMediaDownloaderExecutables: Set<String> = [
+        "yt-dlp", "yt-dlp_macos", "youtube-dl", "gallery-dl", "aria2c",
+        "streamlink", "lux", "annie", "you-get",
+    ]
+    public static let bundledP2POrProxyCores: Set<String> = [
+        "libtorrent", "transmission-daemon", "tor", "tor.real",
+        "sing-box", "xray", "v2ray", "clash", "mihomo",
+    ]
+    public static let knownMediaDownloaderBundleIDPrefixes: [String] = [
+        "com.charliemonroe.downie",
+        "com.openmedia.4kvideodownloader",
+        "com.openmedia.4kstogram",
+        "com.openmedia.4ktokkit",
+        "com.mymixapps.pulltube",
+        "com.stacher.stacher",
+        "org.qbittorrent.qbittorrent",
+        "org.m0k.transmission",
+        "com.bittorrent.utorrent",
+        "com.utorrent.utorrentweb",
+        "com.eltima.folx",
+        "com.folx.folx",
+        "org.jdownloader",
+        "com.clipgrab.clipgrab",
+        "com.allavsoft",
+        "io.github.aandrew-me.ytdn",
+        "org.nickvision.tubeconverter",
+    ]
+    public static let standaloneMediaDownloaderCLINames: Set<String> = [
+        "yt-dlp", "yt-dlp_macos", "youtube-dl", "gallery-dl",
+        "aria2c", "streamlink", "lux", "you-get",
+    ]
+    public static let pythonMediaDownloaderModules: Set<String> = [
+        "yt_dlp", "yt-dlp", "youtube_dl", "youtube-dl",
+        "gallery_dl", "gallery-dl", "streamlink", "you_get", "you-get",
+    ]
+
+    public static func isPythonExecutable(_ executablePath: String) -> Bool {
+        let base = URL(fileURLWithPath: executablePath).lastPathComponent.lowercased()
+        return base == "python" || base == "python3" || base.hasPrefix("python3.") || base == "pypy3"
+    }
+
+    public static func detectStandaloneMediaDownloaderSignal(
+        executablePath: String,
+        processName: String,
+        commandLineArgs: [String]
+    ) -> String? {
+        let base = URL(fileURLWithPath: executablePath).lastPathComponent.lowercased()
+        let procLower = processName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if standaloneMediaDownloaderCLINames.contains(base)
+            || standaloneMediaDownloaderCLINames.contains(procLower)
+        {
+            return "Media Downloader"
+        }
+
+        if isPythonExecutable(executablePath), commandLineArgs.count > 1 {
+            let args = Array(commandLineArgs.dropFirst())
+            var i = 0
+            while i < args.count {
+                let arg = args[i]
+                if arg == "-m", i + 1 < args.count {
+                    let mod = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if pythonMediaDownloaderModules.contains(mod) {
+                        return "Media Downloader"
+                    }
+                    return nil
+                }
+                if arg.hasPrefix("-m"), arg.count > 2 {
+                    let mod = String(arg.dropFirst(2)).lowercased()
+                    if pythonMediaDownloaderModules.contains(mod) {
+                        return "Media Downloader"
+                    }
+                    return nil
+                }
+                if arg.hasPrefix("-") {
+                    i += 1
+                    continue
+                }
+                var scriptName = URL(fileURLWithPath: arg).lastPathComponent.lowercased()
+                if scriptName.hasSuffix(".py") {
+                    scriptName.removeLast(3)
+                }
+                if standaloneMediaDownloaderCLINames.contains(scriptName)
+                    || pythonMediaDownloaderModules.contains(scriptName)
+                {
+                    return "Media Downloader"
+                }
+                return nil
+            }
+        }
+        return nil
+    }
+
+    public static func inspectMachOLinkedSignals(at executableURL: URL) -> MachOLinkedSignals {
+        guard let handle = try? FileHandle(forReadingFrom: executableURL) else {
+            return MachOLinkedSignals()
+        }
+        defer { try? handle.close() }
+
+        guard let headerPrefix = try? handle.read(upToCount: 4096), headerPrefix.count >= 8 else {
+            return MachOLinkedSignals()
+        }
+
+        let bytes = [UInt8](headerPrefix)
+        let magicBE = readUInt32BE(bytes, at: 0)
+        if magicBE == 0xcafe_babe || magicBE == 0xcafe_babf {
+            let isFat64 = magicBE == 0xcafe_babf
+            let nfat = min(Int(readUInt32BE(bytes, at: 4)), 8)
+            let entrySize = isFat64 ? 32 : 20
+            var slicesParsed = 0
+            var foundWebKit = false
+            var foundLibTorrent = false
+
+            for idx in 0..<nfat where slicesParsed < 4 {
+                let base = 8 + idx * entrySize
+                guard base + entrySize <= bytes.count else { break }
+                let sliceOffset: UInt64
+                let sliceSize: UInt64
+                if isFat64 {
+                    sliceOffset = readUInt64BE(bytes, at: base + 8)
+                    sliceSize = readUInt64BE(bytes, at: base + 16)
+                } else {
+                    sliceOffset = UInt64(readUInt32BE(bytes, at: base + 8))
+                    sliceSize = UInt64(readUInt32BE(bytes, at: base + 12))
+                }
+                guard sliceSize >= 28 else { continue }
+                let readCap = Int(min(sliceSize, 65_536))
+                do {
+                    try handle.seek(toOffset: sliceOffset)
+                    if let sliceData = try handle.read(upToCount: readCap) {
+                        let sig = inspectThinMachOLinkedSignals(from: [UInt8](sliceData))
+                        foundWebKit = foundWebKit || sig.linksWebKitFramework
+                        foundLibTorrent = foundLibTorrent || sig.linksLibTorrent
+                        slicesParsed += 1
+                        if foundWebKit && foundLibTorrent {
+                            return MachOLinkedSignals(linksWebKitFramework: true, linksLibTorrent: true)
+                        }
+                    }
+                } catch {
+                    continue
+                }
+            }
+            return MachOLinkedSignals(linksWebKitFramework: foundWebKit, linksLibTorrent: foundLibTorrent)
+        }
+
+        let magicLE = readUInt32LE(bytes, at: 0)
+        if magicLE == 0xfeed_facf || magicLE == 0xfeed_face {
+            let headerSize = magicLE == 0xfeed_facf ? 32 : 28
+            guard bytes.count >= headerSize else { return MachOLinkedSignals() }
+            let sizeOfCmds = Int(readUInt32LE(bytes, at: 20))
+            let targetBytes = min(headerSize + max(0, sizeOfCmds), 262_144)
+            if targetBytes <= bytes.count {
+                return inspectThinMachOLinkedSignals(from: bytes)
+            }
+            let remaining = targetBytes - bytes.count
+            if let extra = try? handle.read(upToCount: remaining) {
+                var full = bytes
+                full.append(contentsOf: extra)
+                return inspectThinMachOLinkedSignals(from: full)
+            }
+            return inspectThinMachOLinkedSignals(from: bytes)
+        }
+
+        return MachOLinkedSignals()
+    }
+
+    public static func inspectMachOLinkedSignals(from data: Data) -> MachOLinkedSignals {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 8 else { return MachOLinkedSignals() }
+        let magicBE = readUInt32BE(bytes, at: 0)
+        if magicBE == 0xcafe_babe || magicBE == 0xcafe_babf {
+            let isFat64 = magicBE == 0xcafe_babf
+            let nfat = min(Int(readUInt32BE(bytes, at: 4)), 8)
+            let entrySize = isFat64 ? 32 : 20
+            var slicesParsed = 0
+            var foundWebKit = false
+            var foundLibTorrent = false
+            for idx in 0..<nfat where slicesParsed < 4 {
+                let base = 8 + idx * entrySize
+                guard base + entrySize <= bytes.count else { break }
+                let offsetU64 = isFat64 ? readUInt64BE(bytes, at: base + 8) : UInt64(readUInt32BE(bytes, at: base + 8))
+                let sizeU64 = isFat64 ? readUInt64BE(bytes, at: base + 16) : UInt64(readUInt32BE(bytes, at: base + 12))
+                guard offsetU64 < UInt64(bytes.count), sizeU64 >= 28 else { continue }
+                let start = Int(offsetU64)
+                let end = min(bytes.count, start + Int(min(sizeU64, 262_144)))
+                guard end > start else { continue }
+                let sig = inspectThinMachOLinkedSignals(from: Array(bytes[start..<end]))
+                foundWebKit = foundWebKit || sig.linksWebKitFramework
+                foundLibTorrent = foundLibTorrent || sig.linksLibTorrent
+                slicesParsed += 1
+                if foundWebKit && foundLibTorrent {
+                    return MachOLinkedSignals(linksWebKitFramework: true, linksLibTorrent: true)
+                }
+            }
+            return MachOLinkedSignals(linksWebKitFramework: foundWebKit, linksLibTorrent: foundLibTorrent)
+        }
+        return inspectThinMachOLinkedSignals(from: bytes)
+    }
+
+    private static func inspectThinMachOLinkedSignals(from bytes: [UInt8]) -> MachOLinkedSignals {
+        guard bytes.count >= 28 else { return MachOLinkedSignals() }
+        let magicLE = readUInt32LE(bytes, at: 0)
+        let headerSize: Int
+        if magicLE == 0xfeed_facf {
+            headerSize = 32
+        } else if magicLE == 0xfeed_face {
+            headerSize = 28
+        } else {
+            return MachOLinkedSignals()
+        }
+        guard bytes.count >= headerSize else { return MachOLinkedSignals() }
+        let ncmds = min(Int(readUInt32LE(bytes, at: 16)), 4096)
+        let sizeofcmds = Int(readUInt32LE(bytes, at: 20))
+        let cmdsEnd = min(bytes.count, headerSize + max(0, sizeofcmds))
+
+        var offset = headerSize
+        var foundWebKit = false
+        var foundLibTorrent = false
+
+        for _ in 0..<ncmds {
+            guard offset + 8 <= cmdsEnd else { break }
+            let cmd = readUInt32LE(bytes, at: offset)
+            let cmdsize = Int(readUInt32LE(bytes, at: offset + 4))
+            guard cmdsize >= 8, offset + cmdsize <= cmdsEnd else { break }
+
+            // LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB
+            if cmd == 0x0c || cmd == 0x8000_0018 || cmd == 0x8000_001f || cmd == 0x20 {
+                if cmdsize >= 24 {
+                    let strOffset = Int(readUInt32LE(bytes, at: offset + 8))
+                    if strOffset >= 24 && strOffset < cmdsize {
+                        let strStart = offset + strOffset
+                        let strLimit = offset + cmdsize
+                        var strEnd = strStart
+                        while strEnd < strLimit && bytes[strEnd] != 0 {
+                            strEnd += 1
+                        }
+                        if strEnd > strStart,
+                           let path = String(bytes: bytes[strStart..<strEnd], encoding: .utf8)
+                        {
+                            let lower = path.lowercased()
+                            if lower.contains("/webkit.framework/")
+                                || lower.contains("/webkitlegacy.framework/")
+                                || lower.contains("/safariservices.framework/")
+                            {
+                                foundWebKit = true
+                            }
+                            if lower.contains("libtorrent") {
+                                foundLibTorrent = true
+                            }
+                            if foundWebKit && foundLibTorrent {
+                                return MachOLinkedSignals(linksWebKitFramework: true, linksLibTorrent: true)
+                            }
+                        }
+                    }
+                }
+            }
+            offset += cmdsize
+        }
+
+        return MachOLinkedSignals(linksWebKitFramework: foundWebKit, linksLibTorrent: foundLibTorrent)
+    }
+
+    private static func readUInt32LE(_ bytes: [UInt8], at offset: Int) -> UInt32 {
+        UInt32(bytes[offset])
+            | (UInt32(bytes[offset + 1]) << 8)
+            | (UInt32(bytes[offset + 2]) << 16)
+            | (UInt32(bytes[offset + 3]) << 24)
+    }
+
+    private static func readUInt32BE(_ bytes: [UInt8], at offset: Int) -> UInt32 {
+        (UInt32(bytes[offset]) << 24)
+            | (UInt32(bytes[offset + 1]) << 16)
+            | (UInt32(bytes[offset + 2]) << 8)
+            | UInt32(bytes[offset + 3])
+    }
+
+    private static func readUInt64BE(_ bytes: [UInt8], at offset: Int) -> UInt64 {
+        (UInt64(readUInt32BE(bytes, at: offset)) << 32)
+            | UInt64(readUInt32BE(bytes, at: offset + 4))
     }
 
     private static let managedBrowserBundleIDsLower: Set<String> = Set(
@@ -235,6 +538,7 @@ public enum AppBundleInspector {
             ?? (wrappedInfo?["CFBundleIdentifier"] as? String)
 
         var schemes = Set<String>()
+        var docExtensions = Set<String>()
         for dict in loadedInfoDictionaries {
             let urlTypes = dict["CFBundleURLTypes"] as? [[String: Any]] ?? []
             for entry in urlTypes {
@@ -244,21 +548,57 @@ public enum AppBundleInspector {
                     }
                 }
             }
+            let docTypes = dict["CFBundleDocumentTypes"] as? [[String: Any]] ?? []
+            for entry in docTypes {
+                if let exts = entry["CFBundleTypeExtensions"] as? [String] {
+                    for ext in exts {
+                        docExtensions.insert(ext.lowercased())
+                    }
+                }
+            }
         }
         var declaresHTTP = schemes.contains("http") && schemes.contains("https")
+        var mediaDownloaderSignal: String? = nil
+        if schemes.contains("magnet")
+            || schemes.contains("bittorrent")
+            || schemes.contains("ed2k")
+            || schemes.contains("thunder")
+            || docExtensions.contains("torrent")
+        {
+            mediaDownloaderSignal = "Torrent / P2P"
+        } else if schemes.contains("rtmp") || schemes.contains("rtmps") {
+            mediaDownloaderSignal = "Streaming Protocol"
+        }
 
         let frameworksDir = appURL.appendingPathComponent("Contents/Frameworks", isDirectory: true)
         let macOSDir = appURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let helpersDir = appURL.appendingPathComponent("Contents/Helpers", isDirectory: true)
+        let resourcesDir = appURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let resourcesBinDir = resourcesDir.appendingPathComponent("bin", isDirectory: true)
         let wrappedFrameworksDir = wrappedBundleURL?.appendingPathComponent("Frameworks", isDirectory: true)
         var hasEmbeddedEngine = false
+        var linksWebKit = false
 
-        for dir in [frameworksDir, macOSDir, wrappedFrameworksDir].compactMap({ $0 }) {
+        for dir in [frameworksDir, macOSDir, helpersDir, resourcesDir, resourcesBinDir, wrappedFrameworksDir].compactMap({ $0 }) {
             if let items = try? fm.contentsOfDirectory(atPath: dir.path) {
-                if items.contains(where: { BrowserHardeningPolicy.embeddedWebEngineFrameworkNames.contains($0) }) {
-                    hasEmbeddedEngine = true
-                }
-                if items.contains(where: { browserInternalSignatures.contains($0) }) {
-                    declaresHTTP = true
+                for item in items {
+                    if BrowserHardeningPolicy.embeddedWebEngineFrameworkNames.contains(item) {
+                        hasEmbeddedEngine = true
+                    }
+                    if browserInternalSignatures.contains(item) {
+                        declaresHTTP = true
+                    }
+                    let lower = item.lowercased()
+                    if lower == "webkit.framework" {
+                        linksWebKit = true
+                    }
+                    if mediaDownloaderSignal == nil {
+                        if bundledMediaDownloaderExecutables.contains(lower) {
+                            mediaDownloaderSignal = "Media Downloader"
+                        } else if bundledP2POrProxyCores.contains(lower) || lower.hasPrefix("libtorrent") {
+                            mediaDownloaderSignal = "Torrent / Proxy Core"
+                        }
+                    }
                 }
             }
         }
@@ -268,6 +608,42 @@ public enum AppBundleInspector {
             allowManagedBrowserResourceFallback: true,
             pinnedLocalCertSHA256: pinnedLocalCertSHA256
         )
+
+        if mediaDownloaderSignal == nil {
+            let idsToCheck = [bundleID, signatureInfo.signingIdentifier]
+                .compactMap { $0?.lowercased() }
+            for candidateID in idsToCheck {
+                if let matched = knownMediaDownloaderBundleIDPrefixes.first(where: { candidateID.hasPrefix($0) }) {
+                    if matched.contains("torrent") || matched.contains("transmission") {
+                        mediaDownloaderSignal = "Torrent / P2P"
+                    } else {
+                        mediaDownloaderSignal = "Media Downloader"
+                    }
+                    break
+                }
+            }
+        }
+
+        // Inspect main executable(s) for Mach-O linked WebKit/SafariServices or libtorrent dylibs.
+        var candidateExecutables: [URL] = []
+        if let outerExec = bundle.executableURL {
+            candidateExecutables.append(outerExec)
+        }
+        if let wrappedBundleURL,
+           let innerExecName = wrappedInfo?["CFBundleExecutable"] as? String,
+           !innerExecName.isEmpty
+        {
+            candidateExecutables.append(wrappedBundleURL.appendingPathComponent(innerExecName))
+        }
+        for execURL in candidateExecutables where fm.fileExists(atPath: execURL.path) {
+            let signals = inspectMachOLinkedSignals(at: execURL)
+            if signals.linksWebKitFramework {
+                linksWebKit = true
+            }
+            if signals.linksLibTorrent && mediaDownloaderSignal == nil {
+                mediaDownloaderSignal = "Torrent / P2P"
+            }
+        }
 
         return BundleInspection(
             bundleName: name,
@@ -283,7 +659,10 @@ public enum AppBundleInspector {
             cdHashHex: signatureInfo.cdHashHex,
             declaresHTTPHandler: declaresHTTP,
             hasEmbeddedWebEngine: hasEmbeddedEngine,
-            isIOSAppWrapper: isIOSAppWrapper
+            isIOSAppWrapper: isIOSAppWrapper,
+            linksWebKitFramework: linksWebKit,
+            hasMediaDownloaderOrP2P: mediaDownloaderSignal != nil,
+            mediaDownloaderSignal: mediaDownloaderSignal
         )
     }
 

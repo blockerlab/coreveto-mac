@@ -817,6 +817,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         for ws in target.appBlocker.developerWorkspaces {
             allActions.append(.addDeveloperWorkspace(folderPath: ws.folderPath, displayName: ws.displayName))
         }
+        allActions.append(.setSmartQuarantineScope(target.appBlocker.smartQuarantineScope))
         if let targetProtectionMode = target.appBlocker.protectionMode {
             allActions.append(.setAppProtectionMode(targetProtectionMode, baselineApprovedApps: baselineApps))
         } else {
@@ -2468,6 +2469,17 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             }
             return .loosening(tier: .critical, mutation: .setAppProtectionMode(mode))
 
+        case let .setSmartQuarantineScope(scope):
+            let current = configuration.appBlocker.smartQuarantineScope
+            if current == scope { return .noOp }
+            if configuration.appBlocker.newAppGuardMode == .off || scope.strictnessRank > current.strictnessRank {
+                return .immediate(summary: "Set Smart Protection scope to \(scope.displayTitle)") {
+                    $0.configuration.appBlocker.smartQuarantineScope = scope
+                    $0.cancelPendingChanges(matchingKey: "app.smartQuarantineScope", at: now)
+                }
+            }
+            return .loosening(tier: .standard, mutation: .setSmartQuarantineScope(scope))
+
         case let .requestInstallWindow(durationMinutes, baselineBundleIDs):
             if configuration.appBlocker.isLocked(at: now), let lockedUntil = configuration.appBlocker.lockedUntil {
                 throw PolicyError.installWindowBlockedByCommitmentLock(until: lockedUntil)
@@ -3666,6 +3678,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             }
         case let .setAppProtectionMode(mode):
             applyProtectionModeImmediate(mode, at: now)
+        case let .setSmartQuarantineScope(scope):
+            configuration.appBlocker.smartQuarantineScope = scope
         case let .requestInstallWindow(durationMinutes, baselineBundleIDs):
             configuration.appBlocker.activeInstallWindow = InstallWindowState(
                 startedAt: now,

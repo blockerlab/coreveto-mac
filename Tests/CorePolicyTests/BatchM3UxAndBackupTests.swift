@@ -189,4 +189,61 @@ struct BatchM3UxAndBackupTests {
             _ = try CloudBackupCrypto.decrypt(tamperedVersion, passphrase: "correct horse battery")
         }
     }
+
+    @Test("SmartQuarantineScope decodes legacy JSON, enforces cooldown asymmetry, and round-trips DTO/backup")
+    func smartQuarantineScopeLifecycle() throws {
+        // Legacy JSON missing smartQuarantineScope decodes to .allNewApps
+        let baseline = AppBlockerPolicy()
+        var obj = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(baseline)) as? [String: Any])
+        obj.removeValue(forKey: "smartQuarantineScope")
+        let decoded = try JSONDecoder().decode(AppBlockerPolicy.self, from: JSONSerialization.data(withJSONObject: obj))
+        #expect(decoded.smartQuarantineScope == .allNewApps)
+
+        let t0 = Date(timeIntervalSince1970: 1_750_100_000)
+        var engine = PolicyEngine(
+            configuration: .default,
+            cooldown: try CooldownSettings(standardDelay: 900, criticalMinimumDelay: 3600, permitDirectTightening: true)
+        )
+
+        // While New-App Guard is OFF, choosing .webAndDownloaderApps applies immediately
+        let pickOff = try engine.submit(.setSmartQuarantineScope(.webAndDownloaderApps), at: t0)
+        guard case .appliedImmediately = pickOff else {
+            Issue.record("Expected immediate scope selection while guard is off")
+            return
+        }
+        #expect(engine.configuration.appBlocker.smartQuarantineScope == .webAndDownloaderApps)
+
+        // Enable Smart Protection
+        _ = try engine.submit(.setAppProtectionMode(.smartProtection, baselineApprovedApps: []), at: t0.addingTimeInterval(5))
+
+        // Tightening .webAndDownloaderApps -> .allNewApps applies immediately
+        let tighten = try engine.submit(.setSmartQuarantineScope(.allNewApps), at: t0.addingTimeInterval(10))
+        guard case .appliedImmediately = tighten else {
+            Issue.record("Expected immediate tightening to All New Apps")
+            return
+        }
+        #expect(engine.configuration.appBlocker.smartQuarantineScope == .allNewApps)
+
+        // Loosening .allNewApps -> .webAndDownloaderApps while active queues .standard cooldown
+        let loosen = try engine.submit(.setSmartQuarantineScope(.webAndDownloaderApps), at: t0.addingTimeInterval(20))
+        guard case let .queuedPending(change) = loosen else {
+            Issue.record("Expected standard cooldown when loosening Smart Quarantine Scope")
+            return
+        }
+        #expect(change.tier == .standard)
+        try engine.confirmPendingChange(id: change.id, at: change.readyAt)
+        #expect(engine.configuration.appBlocker.smartQuarantineScope == .webAndDownloaderApps)
+
+        // DTO round-trip
+        let dto = PolicyActionDTO(.setSmartQuarantineScope(.webAndDownloaderApps))
+        #expect(dto.policyAction == .setSmartQuarantineScope(.webAndDownloaderApps))
+
+        // Backup round-trip onto fresh .off engine applies .webAndDownloaderApps + .smartProtection with zero queued changes
+        let payload = engine.exportBackup(at: change.readyAt.addingTimeInterval(10))
+        var fresh = PolicyEngine(configuration: .default, cooldown: try CooldownSettings(standardDelay: 900, criticalMinimumDelay: 3600))
+        let summary = fresh.importBackup(payload, baselineApps: [], at: change.readyAt.addingTimeInterval(10))
+        #expect(summary.queuedCount == 0)
+        #expect(fresh.configuration.appBlocker.effectiveProtectionMode == .smartProtection)
+        #expect(fresh.configuration.appBlocker.smartQuarantineScope == .webAndDownloaderApps)
+    }
 }

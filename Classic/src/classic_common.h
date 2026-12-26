@@ -7,8 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define COREVETO_CLASSIC_VERSION "1.10.1"
-#define COREVETO_CLASSIC_BUILD_NUM 49
+#define COREVETO_CLASSIC_VERSION "1.10.2"
+#define COREVETO_CLASSIC_BUILD_NUM 50
 #define COREVETO_DAEMON_LABEL "com.blockerlab.coreveto.classic"
 #define COREVETO_DAEMON_PATH "/Library/PrivilegedHelperTools/coreveto-classicd"
 #define COREVETO_DAEMON_PLIST "/Library/LaunchDaemons/com.blockerlab.coreveto.classic.plist"

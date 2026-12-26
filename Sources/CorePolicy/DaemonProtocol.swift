@@ -455,6 +455,7 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case removeBlockSet(id: UUID)
     case setNewAppGuardMode(NewAppGuardMode, baselineApprovedApps: Set<String>)
     case setAppProtectionMode(AppProtectionMode, baselineApprovedApps: Set<String>)
+    case setSmartQuarantineScope(SmartQuarantineScope)
     case requestInstallWindow(durationMinutes: Int, baselineBundleIDs: Set<String>)
     case endInstallWindowEarly
     case addDeveloperWorkspace(folderPath: String, displayName: String?)
@@ -605,6 +606,8 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
             self = .setNewAppGuardMode(mode, baselineApprovedApps: baseline)
         case let .setAppProtectionMode(mode, baseline):
             self = .setAppProtectionMode(mode, baselineApprovedApps: baseline)
+        case let .setSmartQuarantineScope(scope):
+            self = .setSmartQuarantineScope(scope)
         case let .requestInstallWindow(minutes, baseline):
             self = .requestInstallWindow(durationMinutes: minutes, baselineBundleIDs: baseline)
         case .endInstallWindowEarly:
@@ -795,6 +798,8 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
             return .setNewAppGuardMode(mode, baselineApprovedApps: baseline)
         case let .setAppProtectionMode(mode, baseline):
             return .setAppProtectionMode(mode, baselineApprovedApps: baseline)
+        case let .setSmartQuarantineScope(scope):
+            return .setSmartQuarantineScope(scope)
         case let .requestInstallWindow(minutes, baseline):
             return .requestInstallWindow(durationMinutes: minutes, baselineBundleIDs: baseline)
         case .endInstallWindowEarly:

@@ -633,6 +633,37 @@ public enum AppProtectionMode: String, Codable, Equatable, Hashable, Sendable, C
     }
 }
 
+/// Risk-targeted quarantine scope used when Smart Protection (`newAppGuardMode != .off`) is active.
+public enum SmartQuarantineScope: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case webAndDownloaderApps
+    case allNewApps
+
+    public var strictnessRank: Int {
+        switch self {
+        case .webAndDownloaderApps: return 0
+        case .allNewApps: return 1
+        }
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .webAndDownloaderApps:
+            return "Web, In-App Browser & Downloaders"
+        case .allNewApps:
+            return "All New Apps"
+        }
+    }
+
+    public var shortDescription: String {
+        switch self {
+        case .webAndDownloaderApps:
+            return "Lets harmless new utilities run freely; quarantines newly installed browsers, WebKit/Electron/CEF/Qt in-app browsers, iOS apps, and video/torrent downloaders."
+        case .allNewApps:
+            return "Quarantines every newly downloaded or installed app until approved in the App Inbox."
+        }
+    }
+}
+
 /// Timed window for installing new signed applications cleanly without disabling core shields.
 public struct InstallWindowState: Codable, Equatable, Hashable, Sendable {
     public var startedAt: Date?

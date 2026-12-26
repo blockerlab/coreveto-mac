@@ -165,27 +165,61 @@ struct AppBlockerView: View {
 
                         ForEach(AppProtectionMode.allCases, id: \.self) { mode in
                             let isSelected = viewModel.effectiveAppProtectionMode == mode
-                            Button {
-                                let baseline = Set(discoveredApps.map(\.bundleIdentifier))
-                                Task { await viewModel.setAppProtectionMode(mode, baselineApprovedApps: baseline) }
-                            } label: {
-                                HStack(alignment: .top, spacing: 10) {
-                                    Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
-                                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                                        .padding(.top, 2)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(mode.displayTitle)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                        Text(mode.shortDescription)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .fixedSize(horizontal: false, vertical: true)
+                            let showScopePicker = mode == .smartProtection
+                                && (viewModel.effectiveAppProtectionMode == .smartProtection || viewModel.effectiveAppProtectionMode == .off)
+                            VStack(alignment: .leading, spacing: 8) {
+                                Button {
+                                    let baseline = Set(discoveredApps.map(\.bundleIdentifier))
+                                    Task { await viewModel.setAppProtectionMode(mode, baselineApprovedApps: baseline) }
+                                } label: {
+                                    HStack(alignment: .top, spacing: 10) {
+                                        Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                            .padding(.top, 2)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(mode.displayTitle)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            Text(mode.shortDescription)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                        Spacer()
                                     }
-                                    Spacer()
+                                }
+                                .buttonStyle(.plain)
+
+                                if showScopePicker {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Picker(
+                                            "Smart Protection Scope",
+                                            selection: Binding(
+                                                get: { viewModel.smartQuarantineScope },
+                                                set: { scope in
+                                                    Task { await viewModel.setSmartQuarantineScope(scope) }
+                                                }
+                                            )
+                                        ) {
+                                            ForEach(SmartQuarantineScope.allCases, id: \.self) { scope in
+                                                Text(scope.displayTitle).tag(scope)
+                                            }
+                                        }
+                                        .pickerStyle(.segmented)
+                                        .labelsHidden()
+
+                                        Text(
+                                            viewModel.effectiveAppProtectionMode == .off
+                                                ? "\(viewModel.smartQuarantineScope.shortDescription) Select scope, then click Smart Protection above to enable."
+                                                : viewModel.smartQuarantineScope.shortDescription
+                                        )
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    .padding(.leading, 26)
                                 }
                             }
-                            .buttonStyle(.plain)
                             .padding(9)
                             .background(isSelected ? Color.accentColor.opacity(0.1) : Color.secondary.opacity(0.05))
                             .clipShape(RoundedRectangle(cornerRadius: 8))

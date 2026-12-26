@@ -24,6 +24,9 @@ public struct RunningProcessInfo: Equatable, Sendable {
     public let declaresHTTPHandler: Bool
     public let hasEmbeddedWebEngine: Bool
     public let isIOSAppWrapper: Bool
+    public let linksWebKitFramework: Bool
+    public let hasMediaDownloaderOrP2P: Bool
+    public let mediaDownloaderSignal: String?
     public let commandLineArgs: [String]
     public let suspiciousDyldReason: String?
     public let dynamicCSFlags: UInt32?
@@ -55,6 +58,9 @@ public struct RunningProcessInfo: Equatable, Sendable {
         declaresHTTPHandler: Bool = false,
         hasEmbeddedWebEngine: Bool = false,
         isIOSAppWrapper: Bool = false,
+        linksWebKitFramework: Bool = false,
+        hasMediaDownloaderOrP2P: Bool = false,
+        mediaDownloaderSignal: String? = nil,
         commandLineArgs: [String] = [],
         suspiciousDyldReason: String? = nil,
         dynamicCSFlags: UInt32? = nil,
@@ -105,6 +111,9 @@ public struct RunningProcessInfo: Equatable, Sendable {
         self.declaresHTTPHandler = declaresHTTPHandler
         self.hasEmbeddedWebEngine = hasEmbeddedWebEngine
         self.isIOSAppWrapper = isIOSAppWrapper
+        self.linksWebKitFramework = linksWebKitFramework
+        self.hasMediaDownloaderOrP2P = hasMediaDownloaderOrP2P
+        self.mediaDownloaderSignal = mediaDownloaderSignal
         self.commandLineArgs = commandLineArgs
         self.suspiciousDyldReason = suspiciousDyldReason
         self.dynamicCSFlags = dynamicCSFlags
@@ -439,7 +448,8 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         var csFlags: UInt32? = nil
 
         let isSSHBinary = SSHTunnelFlagGuard.isSSHExecutable(path)
-        if isSSHBinary, let parsed = ProcessArgsInspector.readProcessArgsAndEnv(pid: pid) {
+        let isPythonBinary = AppBundleInspector.isPythonExecutable(path)
+        if (isSSHBinary || isPythonBinary), let parsed = ProcessArgsInspector.readProcessArgsAndEnv(pid: pid) {
             args = parsed.args
         } else if !isAppleSystemDaemon && !isAppleDeveloperCLI {
             let sidLower = (inspection?.signingIdentifier ?? inspection?.bundleIdentifier)?.lowercased() ?? ""
@@ -470,6 +480,15 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
             }
         }
 
+        let procName = path.split(separator: "/").last.map(String.init) ?? path
+        let standaloneDownloaderSignal = inspection == nil
+            ? AppBundleInspector.detectStandaloneMediaDownloaderSignal(
+                executablePath: path,
+                processName: procName,
+                commandLineArgs: args
+            )
+            : nil
+
         return RunningProcessInfo(
             pid: pid,
             ppid: ppid,
@@ -490,6 +509,9 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
             declaresHTTPHandler: inspection?.declaresHTTPHandler ?? false,
             hasEmbeddedWebEngine: inspection?.hasEmbeddedWebEngine ?? false,
             isIOSAppWrapper: inspection?.isIOSAppWrapper ?? false,
+            linksWebKitFramework: inspection?.linksWebKitFramework ?? false,
+            hasMediaDownloaderOrP2P: (inspection?.hasMediaDownloaderOrP2P ?? false) || standaloneDownloaderSignal != nil,
+            mediaDownloaderSignal: inspection?.mediaDownloaderSignal ?? standaloneDownloaderSignal,
             commandLineArgs: args,
             suspiciousDyldReason: suspiciousDyld,
             dynamicCSFlags: csFlags,
@@ -1208,6 +1230,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let demoteTier6ToAudit: Bool
         let installWindowActive: Bool
         let developerWorkspaces: [DeveloperWorkspaceEntry]
+        let smartQuarantineScope: SmartQuarantineScope
+        let effectiveProtectionMode: AppProtectionMode
     }
 
     private struct CleanProcessKey: Hashable {
@@ -1497,7 +1521,9 @@ public final class ProcessEnforcer: @unchecked Sendable {
             allowanceEligibleApps: allowanceActive ? config.appBlocker.dailyAllowance.eligibleAppIdentifiers : [],
             demoteTier6ToAudit: demoteTier6ToAudit,
             installWindowActive: installWindowActive,
-            developerWorkspaces: safeWorkspaces
+            developerWorkspaces: safeWorkspaces,
+            smartQuarantineScope: config.appBlocker.smartQuarantineScope,
+            effectiveProtectionMode: config.appBlocker.effectiveProtectionMode
         )
 
         let compiledRules: CompiledRuleSet
@@ -1797,13 +1823,22 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 ) != nil
             let isTransientLocation = AppBundleInspector.isTransientDownloadLocation(proc.executablePath)
             let isStrictLockdownMode = config.appBlocker.effectiveProtectionMode == .strictLockdown
-            let isNewAppGuardTarget = proc.isInsideAppBundle
-                || isTransientLocation
-                || proc.hasQuarantineXattr
-                || hasTaintedDropAncestor
-                || proc.declaresHTTPHandler
-                || proc.hasEmbeddedWebEngine
-                || isStrictLockdownMode
+            let isWebAndDownloaderScope = !isStrictLockdownMode && config.appBlocker.smartQuarantineScope == .webAndDownloaderApps
+            let smartRiskLabel = Self.smartQuarantineRiskLabel(for: proc)
+            let isNewAppGuardTarget: Bool
+            if isStrictLockdownMode {
+                isNewAppGuardTarget = true
+            } else if isWebAndDownloaderScope {
+                isNewAppGuardTarget = smartRiskLabel != nil
+            } else {
+                isNewAppGuardTarget = proc.isInsideAppBundle
+                    || isTransientLocation
+                    || proc.hasQuarantineXattr
+                    || hasTaintedDropAncestor
+                    || proc.declaresHTTPHandler
+                    || proc.hasEmbeddedWebEngine
+                    || smartRiskLabel != nil
+            }
             let hitNewAppGuard = newAppGuard
                 && isNewAppGuardTarget
                 && !installWindowActive
@@ -1945,8 +1980,10 @@ public final class ProcessEnforcer: @unchecked Sendable {
             } else if hitNewAppGuard {
                 if isCircuitBreakerTier6Audit {
                     reasonTag = "New-App Guard (Circuit Breaker Safe Mode)"
+                } else if isPureLearningAuditHit {
+                    reasonTag = smartRiskLabel.map { "New-App Guard (Learning · \($0))" } ?? "New-App Guard (Learning)"
                 } else {
-                    reasonTag = isPureLearningAuditHit ? "New-App Guard (Learning)" : "New-App Guard"
+                    reasonTag = smartRiskLabel.map { "New-App Guard · \($0)" } ?? "New-App Guard"
                 }
                 deepLinkTab = "appBlocker"
             } else {
@@ -1963,7 +2000,10 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 || hitIPhoneMirroring
                 || hitVMOrRemoteDesktop
                 || hitSSHTunnel
-            let isBrowserOrWebEngine = proc.declaresHTTPHandler || proc.hasEmbeddedWebEngine
+            let isBrowserOrWebEngine = proc.declaresHTTPHandler
+                || proc.hasEmbeddedWebEngine
+                || proc.linksWebKitFramework
+                || proc.isIOSAppWrapper
             let canApproveFromQuarantine = (hitNewAppGuard || hitEmbeddedWeb)
                 && !isTamperEvent
                 && !hitAlwaysApp
@@ -2114,6 +2154,32 @@ public final class ProcessEnforcer: @unchecked Sendable {
             isTrustedSigningAuthority: chosen.hasTrustedSigningAuthorityEffective
         )
         return (name, groupKey)
+    }
+
+    public static func smartQuarantineRiskLabel(for proc: RunningProcessInfo) -> String? {
+        if proc.declaresHTTPHandler {
+            return "Browser"
+        }
+        if proc.hasEmbeddedWebEngine {
+            return "Embedded Browser (Electron/CEF)"
+        }
+        if proc.isIOSAppWrapper {
+            return "iOS App"
+        }
+        if proc.hasMediaDownloaderOrP2P {
+            return proc.mediaDownloaderSignal ?? "Media Downloader"
+        }
+        if let standalone = AppBundleInspector.detectStandaloneMediaDownloaderSignal(
+            executablePath: proc.executablePath,
+            processName: proc.processName,
+            commandLineArgs: proc.commandLineArgs
+        ) {
+            return standalone
+        }
+        if proc.linksWebKitFramework {
+            return "In-App Browser (WebKit)"
+        }
+        return nil
     }
 
     private static func evaluateTrustRules(

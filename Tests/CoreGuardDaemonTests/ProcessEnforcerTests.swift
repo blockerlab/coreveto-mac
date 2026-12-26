@@ -1685,4 +1685,223 @@ struct ProcessEnforcerTests {
         #expect(ProcessEnforcer.isAppleDeveloperToolchainPath("/Applications/Xcode-16.2.app/Contents/Developer/usr/bin/clang") == true)
         #expect(ProcessEnforcer.isAppleDeveloperToolchainPath("/Users/alice/Downloads/swift-frontend") == false)
     }
+
+    private static func makeSyntheticThinMachO64(dylibPath: String) -> Data {
+        func appendLE32(_ value: UInt32, to data: inout Data) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        var pathBytes = Array(dylibPath.utf8)
+        pathBytes.append(0)
+        let rawCmdSize = 24 + pathBytes.count
+        let alignedCmdSize = (rawCmdSize + 7) & ~7
+
+        var cmd = Data()
+        appendLE32(0x0c, to: &cmd) // LC_LOAD_DYLIB
+        appendLE32(UInt32(alignedCmdSize), to: &cmd)
+        appendLE32(24, to: &cmd) // name offset
+        appendLE32(0, to: &cmd) // timestamp
+        appendLE32(0, to: &cmd) // current_version
+        appendLE32(0, to: &cmd) // compatibility_version
+        cmd.append(contentsOf: pathBytes)
+        while cmd.count < alignedCmdSize {
+            cmd.append(0)
+        }
+
+        var header = Data()
+        appendLE32(0xfeed_facf, to: &header) // MH_MAGIC_64
+        appendLE32(0x0100_000c, to: &header) // arm64
+        appendLE32(0, to: &header)
+        appendLE32(2, to: &header) // MH_EXECUTE
+        appendLE32(1, to: &header) // ncmds
+        appendLE32(UInt32(cmd.count), to: &header) // sizeofcmds
+        appendLE32(0, to: &header) // flags
+        appendLE32(0, to: &header) // reserved
+        header.append(cmd)
+        return header
+    }
+
+    private static func makeSyntheticFatMachO(slice: Data) -> Data {
+        func appendBE32(_ value: UInt32, to data: inout Data) {
+            var be = value.bigEndian
+            withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+        }
+        var data = Data()
+        appendBE32(0xcafe_babe, to: &data) // FAT_MAGIC
+        appendBE32(1, to: &data) // nfat_arch
+        let sliceOffset: UInt32 = 4096
+        appendBE32(0x0100_000c, to: &data) // cputype
+        appendBE32(0, to: &data) // cpusubtype
+        appendBE32(sliceOffset, to: &data) // offset
+        appendBE32(UInt32(slice.count), to: &data) // size
+        appendBE32(12, to: &data) // align
+        while data.count < Int(sliceOffset) {
+            data.append(0)
+        }
+        data.append(slice)
+        return data
+    }
+
+    @Test("AppBundleInspector detects Mach-O WebKit/libtorrent, magnet/yt-dlp bundles, and standalone media downloaders")
+    func machOWebKitAndDownloaderDetection() throws {
+        // Synthetic thin 64-bit Mach-O linking WebKit
+        let webKitMachO = Self.makeSyntheticThinMachO64(
+            dylibPath: "/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit"
+        )
+        let webKitSig = AppBundleInspector.inspectMachOLinkedSignals(from: webKitMachO)
+        #expect(webKitSig.linksWebKitFramework == true)
+        #expect(webKitSig.linksLibTorrent == false)
+
+        // Synthetic FAT Mach-O linking libtorrent
+        let torrentSlice = Self.makeSyntheticThinMachO64(dylibPath: "@rpath/libtorrent-rasterbar.2.0.dylib")
+        let fatTorrent = Self.makeSyntheticFatMachO(slice: torrentSlice)
+        let torrentSig = AppBundleInspector.inspectMachOLinkedSignals(from: fatTorrent)
+        #expect(torrentSig.linksWebKitFramework == false)
+        #expect(torrentSig.linksLibTorrent == true)
+
+        // Plain non-Mach-O data fails closed safely
+        let plainSig = AppBundleInspector.inspectMachOLinkedSignals(from: Data("#!/bin/sh\necho hello\n".utf8))
+        #expect(plainSig == AppBundleInspector.MachOLinkedSignals())
+
+        // Temp .app bundle with magnet URL scheme, .torrent doc type, and bundled yt-dlp
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-dl-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let appURL = tempRoot.appendingPathComponent("MediaGrabber.app", isDirectory: true)
+        let macOSDir = appURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let resDir = appURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try FileManager.default.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: resDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let plist: [String: Any] = [
+            "CFBundleName": "MediaGrabber",
+            "CFBundleIdentifier": "com.example.mediagrabber",
+            "CFBundleExecutable": "MediaGrabber",
+            "CFBundleURLTypes": [["CFBundleURLSchemes": ["magnet"]]],
+            "CFBundleDocumentTypes": [["CFBundleTypeExtensions": ["torrent"]]],
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try plistData.write(to: appURL.appendingPathComponent("Contents/Info.plist"))
+        try webKitMachO.write(to: macOSDir.appendingPathComponent("MediaGrabber"))
+        try Data("#!/bin/sh\n".utf8).write(to: resDir.appendingPathComponent("yt-dlp"))
+
+        let inspected = try #require(AppBundleInspector.inspectAppBundle(at: appURL))
+        #expect(inspected.linksWebKitFramework == true)
+        #expect(inspected.hasMediaDownloaderOrP2P == true)
+        #expect(inspected.mediaDownloaderSignal == "Torrent / P2P")
+
+        // Standalone CLI downloader detection (never flags curl, wget, ffmpeg, or normal scripts)
+        #expect(
+            AppBundleInspector.detectStandaloneMediaDownloaderSignal(
+                executablePath: "/opt/homebrew/bin/yt-dlp",
+                processName: "yt-dlp",
+                commandLineArgs: ["/opt/homebrew/bin/yt-dlp"]
+            ) == "Media Downloader"
+        )
+        #expect(
+            AppBundleInspector.detectStandaloneMediaDownloaderSignal(
+                executablePath: "/opt/homebrew/opt/python@3.12/bin/python3.12",
+                processName: "python3.12",
+                commandLineArgs: ["python3", "-m", "yt_dlp", "example.com"]
+            ) == "Media Downloader"
+        )
+        #expect(
+            AppBundleInspector.detectStandaloneMediaDownloaderSignal(
+                executablePath: "/usr/bin/curl",
+                processName: "curl",
+                commandLineArgs: ["curl", "-O", "example.com"]
+            ) == nil
+        )
+        #expect(
+            AppBundleInspector.detectStandaloneMediaDownloaderSignal(
+                executablePath: "/opt/homebrew/bin/ffmpeg",
+                processName: "ffmpeg",
+                commandLineArgs: ["ffmpeg", "-version"]
+            ) == nil
+        )
+        #expect(
+            AppBundleInspector.detectStandaloneMediaDownloaderSignal(
+                executablePath: "/opt/homebrew/bin/python3",
+                processName: "python3",
+                commandLineArgs: ["python3", "manage.py", "runserver"]
+            ) == nil
+        )
+    }
+
+    @Test("ProcessEnforcer SmartQuarantineScope.webAndDownloaderApps isolates risk apps while allowing harmless utilities")
+    func smartQuarantineWebAndDownloaderScopeEnforcement() {
+        let controller = MockProcessController()
+        controller.processes = [
+            RunningProcessInfo(
+                pid: 3101,
+                executablePath: "/Applications/HarmlessCalc.app/Contents/MacOS/HarmlessCalc",
+                bundleIdentifier: "com.example.HarmlessCalc",
+                signingIdentifier: "com.example.HarmlessCalc",
+                hasValidCodeSignature: true
+            ),
+            RunningProcessInfo(
+                pid: 3102,
+                executablePath: "/Applications/MiniWeb.app/Contents/MacOS/MiniWeb",
+                bundleIdentifier: "com.example.MiniWeb",
+                signingIdentifier: "com.example.MiniWeb",
+                hasValidCodeSignature: true,
+                linksWebKitFramework: true
+            ),
+            RunningProcessInfo(
+                pid: 3103,
+                executablePath: "/Applications/SomeiOSApp.app/Wrapper/SomeiOSApp.app/SomeiOSApp",
+                bundleIdentifier: "com.example.SomeiOSApp",
+                signingIdentifier: "com.example.SomeiOSApp",
+                hasValidCodeSignature: true,
+                isIOSAppWrapper: true
+            ),
+            RunningProcessInfo(
+                pid: 3104,
+                executablePath: "/opt/homebrew/opt/python@3.12/bin/python3.12",
+                processName: "python3.12",
+                hasValidCodeSignature: false,
+                commandLineArgs: ["python3", "-m", "yt_dlp", "example.com"]
+            ),
+            RunningProcessInfo(
+                pid: 3105,
+                executablePath: "/Applications/ApprovedWebKit.app/Contents/MacOS/ApprovedWebKit",
+                bundleIdentifier: "com.example.ApprovedWebKit",
+                signingIdentifier: "com.example.ApprovedWebKit",
+                hasValidCodeSignature: true,
+                linksWebKitFramework: true
+            ),
+        ]
+
+        var config = PolicyConfiguration.default
+        config.appBlocker.protectionMode = .smartProtection
+        config.appBlocker.newAppGuardMode = .delayBeforeLaunch
+        config.appBlocker.smartQuarantineScope = .webAndDownloaderApps
+        config.appBlocker.approvedAppIdentifiers = ["com.example.ApprovedWebKit"]
+
+        let enforcer = ProcessEnforcer(controller: controller, selfPID: 999, gracePeriod: 2.0)
+        let scoped = enforcer.enforce(with: config)
+
+        // Harmless utility & approved WebKit app allowed
+        #expect(!scoped.sentSIGTERM.contains(3101))
+        #expect(!scoped.sentSIGTERM.contains(3105))
+
+        // Risk apps quarantined with exact tags
+        let miniWeb = scoped.terminatedEvents.first { $0.pid == 3102 }
+        #expect(miniWeb?.reasonTag == "New-App Guard · In-App Browser (WebKit)")
+        #expect(miniWeb?.canApproveFromQuarantine == true)
+        #expect(miniWeb?.isBrowserOrWebEngine == true)
+
+        let iosApp = scoped.terminatedEvents.first { $0.pid == 3103 }
+        #expect(iosApp?.reasonTag == "New-App Guard · iOS App")
+        #expect(iosApp?.isBrowserOrWebEngine == true)
+
+        let ytdlp = scoped.terminatedEvents.first { $0.pid == 3104 }
+        #expect(ytdlp?.reasonTag == "New-App Guard · Media Downloader")
+
+        // Under .allNewApps, the harmless utility IS quarantined too
+        config.appBlocker.smartQuarantineScope = .allNewApps
+        let allNew = enforcer.enforce(with: config)
+        let calc = allNew.terminatedEvents.first { $0.pid == 3101 }
+        #expect(calc?.reasonTag == "New-App Guard")
+    }
 }

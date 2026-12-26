@@ -1459,6 +1459,7 @@ public struct AppBlockerPolicy: Codable, Equatable, Sendable {
     public var dailySchedule: DailyScheduleWindow
     public var newAppGuardMode: NewAppGuardMode
     public var protectionMode: AppProtectionMode?
+    public var smartQuarantineScope: SmartQuarantineScope
     public var activeInstallWindow: InstallWindowState
     public var developerWorkspaces: [DeveloperWorkspaceEntry]
     public var approvedAppIdentifiers: Set<String>
@@ -1493,6 +1494,7 @@ public struct AppBlockerPolicy: Codable, Equatable, Sendable {
         dailySchedule: DailyScheduleWindow = DailyScheduleWindow(),
         newAppGuardMode: NewAppGuardMode = .off,
         protectionMode: AppProtectionMode? = nil,
+        smartQuarantineScope: SmartQuarantineScope = .allNewApps,
         activeInstallWindow: InstallWindowState = InstallWindowState(),
         developerWorkspaces: [DeveloperWorkspaceEntry] = [],
         approvedAppIdentifiers: Set<String> = [],
@@ -1512,6 +1514,7 @@ public struct AppBlockerPolicy: Codable, Equatable, Sendable {
         self.dailySchedule = dailySchedule
         self.newAppGuardMode = newAppGuardMode
         self.protectionMode = protectionMode
+        self.smartQuarantineScope = smartQuarantineScope
         self.activeInstallWindow = activeInstallWindow
         self.developerWorkspaces = developerWorkspaces
         self.approvedAppIdentifiers = approvedAppIdentifiers
@@ -1534,6 +1537,7 @@ public struct AppBlockerPolicy: Codable, Equatable, Sendable {
         self.dailySchedule = try c.decode(DailyScheduleWindow.self, forKey: .dailySchedule)
         self.newAppGuardMode = try c.decode(NewAppGuardMode.self, forKey: .newAppGuardMode)
         self.protectionMode = try c.decodeIfPresent(AppProtectionMode.self, forKey: .protectionMode)
+        self.smartQuarantineScope = try c.decodeIfPresent(SmartQuarantineScope.self, forKey: .smartQuarantineScope) ?? .allNewApps
         self.activeInstallWindow = try c.decodeIfPresent(InstallWindowState.self, forKey: .activeInstallWindow) ?? InstallWindowState()
         self.developerWorkspaces = try c.decodeIfPresent([DeveloperWorkspaceEntry].self, forKey: .developerWorkspaces) ?? []
         self.approvedAppIdentifiers = try c.decode(Set<String>.self, forKey: .approvedAppIdentifiers)

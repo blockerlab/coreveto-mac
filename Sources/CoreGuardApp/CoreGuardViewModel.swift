@@ -1374,8 +1374,16 @@ public final class CoreGuardViewModel {
         configuration.appBlocker.developerWorkspaces
     }
 
+    public var smartQuarantineScope: SmartQuarantineScope {
+        configuration.appBlocker.smartQuarantineScope
+    }
+
     public func setAppProtectionMode(_ mode: AppProtectionMode, baselineApprovedApps: Set<String>) async {
         await submit(.setAppProtectionMode(mode, baselineApprovedApps: baselineApprovedApps))
+    }
+
+    public func setSmartQuarantineScope(_ scope: SmartQuarantineScope) async {
+        await submit(.setSmartQuarantineScope(scope))
     }
 
     public func requestInstallWindow(minutes: Int, baselineBundleIDs: Set<String>) async {
@@ -1486,6 +1494,21 @@ public final class CoreGuardViewModel {
                 appName = display
             } else {
                 appName = event.target
+            }
+            if event.reason.localizedCaseInsensitiveContains("New-App Guard") {
+                let riskSuffix: String?
+                if let range = event.reason.range(of: " · ") {
+                    let suffix = String(event.reason[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    riskSuffix = suffix.isEmpty ? nil : suffix
+                } else {
+                    riskSuffix = nil
+                }
+                return (
+                    title: riskSuffix.map { "New App Quarantined — \($0)" } ?? "New App Quarantined",
+                    body: "\(appName) was quarantined (\(event.reason)). Click to approve or dismiss in App Inbox.",
+                    deepLinkTab: "appBlocker",
+                    playSound: true
+                )
             }
             if event.reason.localizedCaseInsensitiveContains("Embedded Web Engine") {
                 return (

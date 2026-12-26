@@ -109,6 +109,7 @@ public enum PolicyAction: Equatable, Sendable {
     case removeBlockSet(id: UUID)
     case setNewAppGuardMode(NewAppGuardMode, baselineApprovedApps: Set<String>)
     case setAppProtectionMode(AppProtectionMode, baselineApprovedApps: Set<String>)
+    case setSmartQuarantineScope(SmartQuarantineScope)
     case requestInstallWindow(durationMinutes: Int, baselineBundleIDs: Set<String>)
     case endInstallWindowEarly
     case addDeveloperWorkspace(folderPath: String, displayName: String?)
@@ -254,6 +255,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case removeBlockSet(id: UUID)
     case setNewAppGuardMode(NewAppGuardMode)
     case setAppProtectionMode(AppProtectionMode)
+    case setSmartQuarantineScope(SmartQuarantineScope)
     case requestInstallWindow(durationMinutes: Int, baselineBundleIDs: Set<String>)
     case addDeveloperWorkspace(DeveloperWorkspaceEntry)
     case approveNewApp(identifier: String)
@@ -452,6 +454,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "app.newAppGuard"
         case .setAppProtectionMode:
             return "app.protectionMode"
+        case .setSmartQuarantineScope:
+            return "app.smartQuarantineScope"
         case .requestInstallWindow:
             return "app.installWindow"
         case let .addDeveloperWorkspace(entry):
@@ -707,6 +711,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Change New-App Guard mode to \(mode.displayName)"
         case let .setAppProtectionMode(mode):
             return "Switch App Protection Mode to \(mode.displayTitle)"
+        case let .setSmartQuarantineScope(scope):
+            return "Set Smart Protection scope to \(scope.displayTitle)"
         case let .requestInstallWindow(durationMinutes, _):
             return "Open \(durationMinutes)-minute Install New App Window"
         case let .addDeveloperWorkspace(entry):
