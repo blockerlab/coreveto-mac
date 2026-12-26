@@ -476,6 +476,94 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         }
     }
 
+    private func applySyncResultsLocked(
+        feedsToFetch: [RemoteBlocklistFeed],
+        fetchedResults: [RemoteBlocklistFeed: Result<FeedFetchOutcome, Error>],
+        hitRateLimit: Bool,
+        at now: Date
+    ) -> (entries: [RemoteBlocklistFeed: [String]], manifest: Manifest, generation: UInt64, errors: [String], succeededCount: Int) {
+        var errors: [String] = []
+        var succeededCount = 0
+
+        for feed in feedsToFetch {
+            switch fetchedResults[feed] {
+            case let .success(outcome):
+                succeededCount += 1
+                switch outcome {
+                case let .updated(entries, etag, lastModified):
+                    entriesByFeed[feed] = entries
+                    let fileURL = listsDirectoryURL.appendingPathComponent(feed.fileName, isDirectory: false)
+                    let joined = entries.joined(separator: "\n") + "\n"
+                    if (try? String(contentsOf: fileURL, encoding: .utf8)) != joined {
+                        try? Data(joined.utf8).write(to: fileURL, options: [.atomic])
+                        _ = Darwin.chmod(fileURL.path, 0o600)
+                    }
+                    if let etag, !etag.isEmpty {
+                        var map = manifest.etagByFeed ?? [:]
+                        map[feed.fileName] = etag
+                        manifest.etagByFeed = map
+                    }
+                    if let lastModified, !lastModified.isEmpty {
+                        var map = manifest.lastModifiedByFeed ?? [:]
+                        map[feed.fileName] = lastModified
+                        manifest.lastModifiedByFeed = map
+                    }
+                case let .notModified(etag, lastModified):
+                    if let etag, !etag.isEmpty {
+                        var map = manifest.etagByFeed ?? [:]
+                        map[feed.fileName] = etag
+                        manifest.etagByFeed = map
+                    }
+                    if let lastModified, !lastModified.isEmpty {
+                        var map = manifest.lastModifiedByFeed ?? [:]
+                        map[feed.fileName] = lastModified
+                        manifest.lastModifiedByFeed = map
+                    }
+                }
+            case let .failure(error):
+                errors.append("\(feed.fileName): \(error.localizedDescription)")
+            case .none:
+                break
+            }
+        }
+
+        if errors.isEmpty {
+            manifest.lastSucceededAt = now
+            manifest.lastError = nil
+            manifest.consecutiveFailures = nil
+            manifest.nextRetryAfter = nil
+        } else if hitRateLimit {
+            let failures = (manifest.consecutiveFailures ?? 0) + 1
+            manifest.consecutiveFailures = failures
+            let backoffSeconds = TimeInterval(min(6 * 3600, 3600 * (1 << min(failures - 1, 2))))
+            manifest.nextRetryAfter = now.addingTimeInterval(backoffSeconds)
+            if succeededCount > 0 {
+                manifest.lastSucceededAt = now
+            }
+            manifest.lastError = "GitLab rate-limited sync (HTTP 429); using cached lists and retrying in \(Int(backoffSeconds / 60)) min."
+        } else if succeededCount > 0 {
+            manifest.lastSucceededAt = now
+            manifest.lastError = "Partial sync (\(errors.count) feed error(s)): \(errors.first ?? "")"
+            manifest.consecutiveFailures = nil
+            manifest.nextRetryAfter = nil
+        } else {
+            let failures = (manifest.consecutiveFailures ?? 0) + 1
+            manifest.consecutiveFailures = failures
+            let backoffSeconds = TimeInterval(min(6 * 3600, 10 * 60 * (1 << min(failures - 1, 5))))
+            manifest.nextRetryAfter = now.addingTimeInterval(backoffSeconds)
+            manifest.lastError = errors.first ?? "Remote feed download failed."
+        }
+        isSyncing = false
+        cacheGeneration &+= 1
+        let finishedGeneration = cacheGeneration
+
+        if let encodedManifest = try? CoreGuardCodec.makePrettyEncoder().encode(manifest) {
+            try? encodedManifest.write(to: manifestURL, options: [.atomic])
+            _ = Darwin.chmod(manifestURL.path, 0o600)
+        }
+        return (entriesByFeed, manifest, finishedGeneration, errors, succeededCount)
+    }
+
     private func finishSync(
         policy: RemoteBlocklistsPolicy,
         feedsToFetch: [RemoteBlocklistFeed],
@@ -484,88 +572,19 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         baseURL: String,
         at now: Date
     ) -> (bundle: RemoteBlocklistBundle, status: RemoteBlocklistStatus) {
-        var errors: [String] = []
-        var succeededCount = 0
-
-        let (finalEntries, finalManifest, finishedGeneration) = lock.withLock { () -> ([RemoteBlocklistFeed: [String]], Manifest, UInt64) in
-            for feed in feedsToFetch {
-                switch fetchedResults[feed] {
-                case let .success(outcome):
-                    succeededCount += 1
-                    switch outcome {
-                    case let .updated(entries, etag, lastModified):
-                        entriesByFeed[feed] = entries
-                        let fileURL = listsDirectoryURL.appendingPathComponent(feed.fileName, isDirectory: false)
-                        let joined = entries.joined(separator: "\n") + "\n"
-                        if (try? String(contentsOf: fileURL, encoding: .utf8)) != joined {
-                            try? Data(joined.utf8).write(to: fileURL, options: [.atomic])
-                            _ = Darwin.chmod(fileURL.path, 0o600)
-                        }
-                        if let etag, !etag.isEmpty {
-                            var map = manifest.etagByFeed ?? [:]
-                            map[feed.fileName] = etag
-                            manifest.etagByFeed = map
-                        }
-                        if let lastModified, !lastModified.isEmpty {
-                            var map = manifest.lastModifiedByFeed ?? [:]
-                            map[feed.fileName] = lastModified
-                            manifest.lastModifiedByFeed = map
-                        }
-                    case let .notModified(etag, lastModified):
-                        if let etag, !etag.isEmpty {
-                            var map = manifest.etagByFeed ?? [:]
-                            map[feed.fileName] = etag
-                            manifest.etagByFeed = map
-                        }
-                        if let lastModified, !lastModified.isEmpty {
-                            var map = manifest.lastModifiedByFeed ?? [:]
-                            map[feed.fileName] = lastModified
-                            manifest.lastModifiedByFeed = map
-                        }
-                    }
-                case let .failure(error):
-                    errors.append("\(feed.fileName): \(error.localizedDescription)")
-                case .none:
-                    break
-                }
-            }
-
-            if errors.isEmpty {
-                manifest.lastSucceededAt = now
-                manifest.lastError = nil
-                manifest.consecutiveFailures = nil
-                manifest.nextRetryAfter = nil
-            } else if hitRateLimit {
-                let failures = (manifest.consecutiveFailures ?? 0) + 1
-                manifest.consecutiveFailures = failures
-                let backoffSeconds = TimeInterval(min(6 * 3600, 3600 * (1 << min(failures - 1, 2))))
-                manifest.nextRetryAfter = now.addingTimeInterval(backoffSeconds)
-                if succeededCount > 0 {
-                    manifest.lastSucceededAt = now
-                }
-                manifest.lastError = "GitLab rate-limited sync (HTTP 429); using cached lists and retrying in \(Int(backoffSeconds / 60)) min."
-            } else if succeededCount > 0 {
-                manifest.lastSucceededAt = now
-                manifest.lastError = "Partial sync (\(errors.count) feed error(s)): \(errors.first ?? "")"
-                manifest.consecutiveFailures = nil
-                manifest.nextRetryAfter = nil
-            } else {
-                let failures = (manifest.consecutiveFailures ?? 0) + 1
-                manifest.consecutiveFailures = failures
-                let backoffSeconds = TimeInterval(min(6 * 3600, 10 * 60 * (1 << min(failures - 1, 5))))
-                manifest.nextRetryAfter = now.addingTimeInterval(backoffSeconds)
-                manifest.lastError = errors.first ?? "Remote feed download failed."
-            }
-            isSyncing = false
-            cacheGeneration &+= 1
-            let finishedGeneration = cacheGeneration
-
-            if let encodedManifest = try? CoreGuardCodec.makePrettyEncoder().encode(manifest) {
-                try? encodedManifest.write(to: manifestURL, options: [.atomic])
-                _ = Darwin.chmod(manifestURL.path, 0o600)
-            }
-            return (entriesByFeed, manifest, finishedGeneration)
+        let locked = lock.withLock {
+            applySyncResultsLocked(
+                feedsToFetch: feedsToFetch,
+                fetchedResults: fetchedResults,
+                hitRateLimit: hitRateLimit,
+                at: now
+            )
         }
+        let finalEntries = locked.entries
+        let finalManifest = locked.manifest
+        let finishedGeneration = locked.generation
+        let errors = locked.errors
+        let succeededCount = locked.succeededCount
 
         if hitRateLimit {
             let retryMins = Int((finalManifest.nextRetryAfter?.timeIntervalSince(now) ?? 3600) / 60)

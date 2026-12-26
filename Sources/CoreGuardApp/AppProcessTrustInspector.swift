@@ -118,8 +118,15 @@ public enum AppProcessTrustInspector {
                     for k in oldest { l1Entries.removeValue(forKey: k) }
                 }
                 accessSeq &+= 1
-                let hadValid = currentCSFlags.map { ($0 & AppProcessTrustInspector.csValid) != 0 } ?? profile.isValidSignature
-                let wasDebugged = currentCSFlags.map { ($0 & AppProcessTrustInspector.csDebugged) != 0 } ?? false
+                let hadValid: Bool
+                let wasDebugged: Bool
+                if let flags = currentCSFlags {
+                    hadValid = (flags & AppProcessTrustInspector.csValid) != 0
+                    wasDebugged = (flags & AppProcessTrustInspector.csDebugged) != 0
+                } else {
+                    hadValid = profile.isValidSignature
+                    wasDebugged = false
+                }
                 l1Entries[key] = L1Entry(
                     profile: profile,
                     hadValidCSFlag: hadValid,
