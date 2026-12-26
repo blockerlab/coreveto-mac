@@ -140,7 +140,7 @@ fi
 GITHUB_MIRROR_ASKPASS_TOKEN="$TOKEN" \
 GIT_ASKPASS="$ASKPASS_SCRIPT" \
 GIT_TERMINAL_PROMPT=0 \
-  git push "$GITHUB_REMOTE_URL" "${REFS[@]}"
+  git -c credential.helper= push "$GITHUB_REMOTE_URL" "${REFS[@]}"
 
 if [[ "$CODE_ONLY" -eq 1 ]]; then
   echo "Mirrored code to https://github.com/${GITHUB_REPO} (--code-only)."
