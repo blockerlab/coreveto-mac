@@ -161,9 +161,12 @@ struct CoreGuardDaemonMain {
             let stateActor = try DaemonStateActor(
                 stateDirectoryPath: options.stateDirectoryPath,
                 updateManager: updateManager,
-                updateInstallHandler: {
+                updateInstallHandler: { abortIfTCCResetRequired in
                     let manager = DaemonLifecycleManager(environment: .production)
-                    let manifest = try await updateManager.downloadAndInstallVerifiedUpdate(lifecycle: manager)
+                    let manifest = try await updateManager.downloadAndInstallVerifiedUpdate(
+                        lifecycle: manager,
+                        abortIfTCCResetRequired: abortIfTCCResetRequired
+                    )
                     restartDaemonClosure()
                     return manifest
                 },

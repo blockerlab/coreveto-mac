@@ -33,6 +33,41 @@ struct MenuBarPopoverView: View {
 
             Divider()
 
+            if case let .disconnected(reason) = viewModel.connectionMode {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Protection Service Disconnected", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text(
+                        viewModel.isOSProtectionInstalled
+                            ? "The background service is restarting or needs re-registration after an update (\(reason))."
+                            : "Enable OS protection in CoreVeto to start the background service."
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        if viewModel.isOSProtectionInstalled {
+                            Button(viewModel.isInstallingOSProtection ? "Repairing..." : "Start / Repair Service...") {
+                                Task { await viewModel.updateHelperDaemon() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                            .tint(.orange)
+                            .disabled(viewModel.isInstallingOSProtection)
+                        }
+                        Button("Retry") {
+                            Task { await viewModel.retryDaemonConnection() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
             if viewModel.bootCircuitBreakerTripped {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("Safe Mode Fallback Active", systemImage: "exclamationmark.triangle.fill")

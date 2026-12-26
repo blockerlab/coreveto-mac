@@ -555,6 +555,9 @@ public final class CoreGuardViewModel {
                 for _ in 0..<3 {
                     try? await Task.sleep(for: .milliseconds(500))
                     if let retryResp = try? await client.send(.getSnapshot) {
+                        if case let .error(message) = retryResp {
+                            connectionMode = .disconnected(reason: message)
+                        }
                         applyResponse(retryResp)
                         return
                     }

@@ -110,7 +110,7 @@ public actor DaemonStateActor {
     }
 
     private let updateManager: AppUpdateManager
-    private let updateInstallHandler: (@Sendable () async throws -> ReleaseManifest)?
+    private let updateInstallHandler: (@Sendable (_ abortIfTCCResetRequired: Bool) async throws -> ReleaseManifest)?
     private let uninstallHandler: (@Sendable () async -> Void)?
     private let restartDaemonHandler: (@Sendable () -> Void)?
     private let bootCircuitBreaker: BootHealthCircuitBreaker
@@ -150,7 +150,7 @@ public actor DaemonStateActor {
         enableDoHBypassAutoSync: Bool? = nil,
         enableFileTamperWatcher: Bool = true,
         updateManager: AppUpdateManager? = nil,
-        updateInstallHandler: (@Sendable () async throws -> ReleaseManifest)? = nil,
+        updateInstallHandler: (@Sendable (_ abortIfTCCResetRequired: Bool) async throws -> ReleaseManifest)? = nil,
         uninstallHandler: (@Sendable () async -> Void)? = nil,
         restartDaemonHandler: (@Sendable () -> Void)? = nil,
         bootCircuitBreaker: BootHealthCircuitBreaker? = nil,
@@ -1021,7 +1021,12 @@ public actor DaemonStateActor {
         try? persistCurrentState()
 
         let manager = DaemonLifecycleManager(environment: .production)
-        let overrideHandler = updateInstallHandler
+        let overrideHandler: (@Sendable () async throws -> ReleaseManifest)?
+        if let handler = updateInstallHandler {
+            overrideHandler = { try await handler(true) }
+        } else {
+            overrideHandler = nil
+        }
         let started = updateManager.startAsyncVerifiedUpdateInstall(
             lifecycle: manager,
             currentVersion: Self.version,
@@ -1829,7 +1834,12 @@ public actor DaemonStateActor {
 
         case .installVerifiedAppUpdate:
             let manager = DaemonLifecycleManager(environment: .production)
-            let overrideHandler = updateInstallHandler
+            let overrideHandler: (@Sendable () async throws -> ReleaseManifest)?
+            if let handler = updateInstallHandler {
+                overrideHandler = { try await handler(false) }
+            } else {
+                overrideHandler = nil
+            }
             let status = updateManager.startAsyncVerifiedUpdateInstall(
                 lifecycle: manager,
                 currentVersion: Self.version,

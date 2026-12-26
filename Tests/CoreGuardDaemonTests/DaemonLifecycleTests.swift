@@ -21,6 +21,10 @@ final class MockFileFlagController: FileFlagControlling, Sendable {
         state.withLock { $0.operations }
     }
 
+    func clearRecordedOperations() {
+        state.withLock { $0.operations.removeAll() }
+    }
+
     func setSystemImmutable(_ immutable: Bool, at url: URL) throws {
         if let error = shouldFailHandler?(immutable, url) {
             throw error
@@ -1715,6 +1719,80 @@ struct DaemonLifecycleTests {
         } else {
             Issue.record("Expected actionApplied response when profile pane is locked and profile is installed")
         }
+    }
+
+    @Test("install with skipSelfBootout preserves unchanged LaunchDaemon plist inode and schg flag to prevent BTM UUID churn")
+    func skipSelfBootoutPreservesUnchangedPlistInodeAndFlag() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-btm-inode-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fakeApp = root.appendingPathComponent("CoreGuardApp.app", isDirectory: true)
+        let helpersDir = fakeApp.appendingPathComponent("Contents/Helpers", isDirectory: true)
+        let macOSDir = fakeApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: helpersDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        let daemonSrc = helpersDir.appendingPathComponent("coreguardd")
+        let appExec = macOSDir.appendingPathComponent("CoreGuardApp")
+        try Data("#!/bin/sh\necho v1\n".utf8).write(to: daemonSrc)
+        try Data("#!/bin/sh\necho app\n".utf8).write(to: appExec)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: daemonSrc.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: appExec.path)
+
+        let env = InstallEnvironment.testing(rootURL: root)
+        let runner = MockCommandRunner()
+        let flags = MockFileFlagController()
+        let manager = DaemonLifecycleManager(environment: env, runner: runner, fileFlags: flags)
+
+        // Initial install writes and locks daemon binary + plists + installed app record
+        try manager.install(from: daemonSrc)
+        #expect(flags.isSystemImmutable(at: env.launchDaemonPlistURL) == true)
+        #expect(flags.isSystemImmutable(at: env.launchAgentPlistURL) == true)
+        #expect(flags.isSystemImmutable(at: env.installedAppRecordURL) == true)
+
+        var stBefore = Darwin.stat()
+        #expect(Darwin.lstat(env.launchDaemonPlistURL.path, &stBefore) == 0)
+        var agentBefore = Darwin.stat()
+        #expect(Darwin.lstat(env.launchAgentPlistURL.path, &agentBefore) == 0)
+
+        // Upgrade daemon binary ONLY with skipSelfBootout = true
+        flags.clearRecordedOperations()
+        try Data("#!/bin/sh\necho v2-updated\n".utf8).write(to: daemonSrc)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: daemonSrc.path)
+        try manager.install(from: daemonSrc, skipSelfBootout: true)
+
+        // Daemon binary WAS replaced and re-locked
+        #expect(try String(contentsOf: env.daemonBinaryURL, encoding: .utf8).contains("v2-updated"))
+        #expect(flags.isSystemImmutable(at: env.daemonBinaryURL) == true)
+
+        // Unchanged LaunchDaemon & LaunchAgent plists kept exact inode, mtime, and were NEVER unlocked
+        var stAfter = Darwin.stat()
+        #expect(Darwin.lstat(env.launchDaemonPlistURL.path, &stAfter) == 0)
+        #expect(stAfter.st_ino == stBefore.st_ino)
+        #expect(stAfter.st_mtimespec.tv_sec == stBefore.st_mtimespec.tv_sec)
+        #expect(stAfter.st_mtimespec.tv_nsec == stBefore.st_mtimespec.tv_nsec)
+
+        var agentAfter = Darwin.stat()
+        #expect(Darwin.lstat(env.launchAgentPlistURL.path, &agentAfter) == 0)
+        #expect(agentAfter.st_ino == agentBefore.st_ino)
+
+        let ops = flags.recordedOperations
+        #expect(!ops.contains { $0.path == env.launchDaemonPlistURL.path && !$0.immutable })
+        #expect(!ops.contains { $0.path == env.launchAgentPlistURL.path && !$0.immutable })
+        #expect(!ops.contains { $0.path == env.installedAppRecordURL.path && !$0.immutable })
+
+        // Corrupting the plist causes the next install to repair and re-lock it
+        try flags.setSystemImmutable(false, at: env.launchDaemonPlistURL)
+        try Data("corrupt".utf8).write(to: env.launchDaemonPlistURL)
+        try flags.setSystemImmutable(true, at: env.launchDaemonPlistURL)
+        flags.clearRecordedOperations()
+
+        try manager.install(from: daemonSrc, skipSelfBootout: true)
+        let repairedData = try Data(contentsOf: env.launchDaemonPlistURL)
+        #expect(repairedData == (try manager.generateLaunchDaemonPlist()))
+        #expect(flags.isSystemImmutable(at: env.launchDaemonPlistURL) == true)
+        #expect(flags.recordedOperations.contains { $0.path == env.launchDaemonPlistURL.path && !$0.immutable })
     }
 }
 

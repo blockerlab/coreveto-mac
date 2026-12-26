@@ -358,12 +358,44 @@ public struct DaemonLifecycleManager: Sendable {
             )
         }
 
+        // Pre-generate plist/record payloads so unchanged LaunchDaemon/LaunchAgent plists keep their
+        // exact inode and SF_IMMUTABLE flag during in-app updates (avoiding macOS BTM UUID churn / LWCR exit 78).
+        let plistData = try generateLaunchDaemonPlist()
+        let appExecutableURL = Self.resolveAppExecutableURL(fromDaemonSource: sourceExecutableURL)
+        let agentData = try appExecutableURL.map { try generateLaunchAgentPlist(appExecutableURL: $0) }
+        let recordData = appExecutableURL.map { Data(($0.path + "\n").utf8) }
+        let launchDaemonPlistUnchanged = fileMatchesExpectedContentAndMetadata(
+            at: environment.launchDaemonPlistURL,
+            expectedData: plistData,
+            expectedPermissions: 0o644
+        )
+        let launchAgentPlistUnchanged = agentData.map {
+            fileMatchesExpectedContentAndMetadata(
+                at: environment.launchAgentPlistURL,
+                expectedData: $0,
+                expectedPermissions: 0o644
+            )
+        } ?? false
+        let installedAppRecordUnchanged = recordData.map {
+            fileMatchesExpectedContentAndMetadata(
+                at: environment.installedAppRecordURL,
+                expectedData: $0,
+                expectedPermissions: 0o600
+            )
+        } ?? false
+
         // Unprotect existing files during upgrade before replacing.
         try? fileFlags.setSystemImmutable(false, at: environment.daemonBinaryURL)
-        try? fileFlags.setSystemImmutable(false, at: environment.launchDaemonPlistURL)
-        try? fileFlags.setSystemImmutable(false, at: environment.launchAgentPlistURL)
+        if !launchDaemonPlistUnchanged {
+            try? fileFlags.setSystemImmutable(false, at: environment.launchDaemonPlistURL)
+        }
+        if appExecutableURL != nil && !launchAgentPlistUnchanged {
+            try? fileFlags.setSystemImmutable(false, at: environment.launchAgentPlistURL)
+        }
         try? fileFlags.setSystemImmutable(false, at: environment.enforcementEnvironment.sudoersDropInURL)
-        try? fileFlags.setSystemImmutable(false, at: environment.installedAppRecordURL)
+        if appExecutableURL != nil && !installedAppRecordUnchanged {
+            try? fileFlags.setSystemImmutable(false, at: environment.installedAppRecordURL)
+        }
         try? fileFlags.setSystemImmutable(false, at: environment.localSignerKeychainURL)
         try? fileFlags.setSystemImmutable(false, at: environment.localSignerPasswordURL)
         if let existingAppURL = Self.resolveInstalledAppBundleURL(fromRecordURL: environment.installedAppRecordURL) {
@@ -397,24 +429,27 @@ public struct DaemonLifecycleManager: Sendable {
         _ = Darwin.chmod(environment.daemonBinaryURL.path, 0o755)
         setRootOwnershipIfApplicable(at: environment.daemonBinaryURL)
 
-        // Write LaunchDaemon plist (0o644 root:wheel required by launchd)
-        let plistData = try generateLaunchDaemonPlist()
-        try plistData.write(to: environment.launchDaemonPlistURL, options: [.atomic])
-        _ = Darwin.chmod(environment.launchDaemonPlistURL.path, 0o644)
-        setRootOwnershipIfApplicable(at: environment.launchDaemonPlistURL)
+        // Write LaunchDaemon plist (0o644 root:wheel required by launchd) only when changed
+        if !launchDaemonPlistUnchanged {
+            try plistData.write(to: environment.launchDaemonPlistURL, options: [.atomic])
+            _ = Darwin.chmod(environment.launchDaemonPlistURL.path, 0o644)
+            setRootOwnershipIfApplicable(at: environment.launchDaemonPlistURL)
+        }
 
-        // Write LaunchAgent plist + installed app path record when installed from a CoreGuardApp.app bundle
-        let appExecutableURL = Self.resolveAppExecutableURL(fromDaemonSource: sourceExecutableURL)
-        if let appExecutableURL {
-            try fm.createDirectory(at: environment.launchAgentPlistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let agentData = try generateLaunchAgentPlist(appExecutableURL: appExecutableURL)
-            try agentData.write(to: environment.launchAgentPlistURL, options: [.atomic])
-            _ = Darwin.chmod(environment.launchAgentPlistURL.path, 0o644)
-            setRootOwnershipIfApplicable(at: environment.launchAgentPlistURL)
+        // Write LaunchAgent plist + installed app path record only when changed
+        if appExecutableURL != nil, let agentData, let recordData {
+            if !launchAgentPlistUnchanged {
+                try fm.createDirectory(at: environment.launchAgentPlistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try agentData.write(to: environment.launchAgentPlistURL, options: [.atomic])
+                _ = Darwin.chmod(environment.launchAgentPlistURL.path, 0o644)
+                setRootOwnershipIfApplicable(at: environment.launchAgentPlistURL)
+            }
 
-            try Data((appExecutableURL.path + "\n").utf8).write(to: environment.installedAppRecordURL, options: [.atomic])
-            _ = Darwin.chmod(environment.installedAppRecordURL.path, 0o600)
-            setRootOwnershipIfApplicable(at: environment.installedAppRecordURL)
+            if !installedAppRecordUnchanged {
+                try recordData.write(to: environment.installedAppRecordURL, options: [.atomic])
+                _ = Darwin.chmod(environment.installedAppRecordURL.path, 0o600)
+                setRootOwnershipIfApplicable(at: environment.installedAppRecordURL)
+            }
         }
 
         // Install /etc/sudoers.d/coreguard validated with visudo -cf
@@ -424,10 +459,16 @@ public struct DaemonLifecycleManager: Sendable {
 
         // Apply system immutable flag (chflags schg)
         try fileFlags.setSystemImmutable(true, at: environment.daemonBinaryURL)
-        try fileFlags.setSystemImmutable(true, at: environment.launchDaemonPlistURL)
+        if !launchDaemonPlistUnchanged || !fileFlags.isSystemImmutable(at: environment.launchDaemonPlistURL) {
+            try fileFlags.setSystemImmutable(true, at: environment.launchDaemonPlistURL)
+        }
         if appExecutableURL != nil {
-            try fileFlags.setSystemImmutable(true, at: environment.launchAgentPlistURL)
-            try fileFlags.setSystemImmutable(true, at: environment.installedAppRecordURL)
+            if !launchAgentPlistUnchanged || !fileFlags.isSystemImmutable(at: environment.launchAgentPlistURL) {
+                try fileFlags.setSystemImmutable(true, at: environment.launchAgentPlistURL)
+            }
+            if !installedAppRecordUnchanged || !fileFlags.isSystemImmutable(at: environment.installedAppRecordURL) {
+                try fileFlags.setSystemImmutable(true, at: environment.installedAppRecordURL)
+            }
         }
         if FileManager.default.fileExists(atPath: environment.localSignerKeychainURL.path) {
             try? fileFlags.setSystemImmutable(true, at: environment.localSignerKeychainURL)
@@ -638,6 +679,29 @@ public struct DaemonLifecycleManager: Sendable {
         }
     }
 
+    private func fileMatchesExpectedContentAndMetadata(
+        at url: URL,
+        expectedData: Data,
+        expectedPermissions: mode_t
+    ) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(url.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              (st.st_mode & 0o777) == expectedPermissions
+        else {
+            return false
+        }
+        if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
+            guard st.st_uid == 0 && st.st_gid == 0 else {
+                return false
+            }
+        }
+        guard let existing = try? Data(contentsOf: url) else {
+            return false
+        }
+        return existing == expectedData
+    }
+
     private func setRootOwnershipIfApplicable(at url: URL) {
         guard !environment.requiresRootForOwnershipAndFlags || Darwin.geteuid() == 0 else {
             return
@@ -726,9 +790,6 @@ public struct DaemonLifecycleManager: Sendable {
             Self.setCoreGuardAppBundleImmutable(false, at: existingAppURL, using: fileFlags)
         }
         try? fileFlags.setSystemImmutable(false, at: environment.daemonBinaryURL)
-        try? fileFlags.setSystemImmutable(false, at: environment.launchDaemonPlistURL)
-        try? fileFlags.setSystemImmutable(false, at: environment.launchAgentPlistURL)
-        try? fileFlags.setSystemImmutable(false, at: environment.installedAppRecordURL)
         try? fileFlags.setSystemImmutable(false, at: environment.localSignerKeychainURL)
         try? fileFlags.setSystemImmutable(false, at: environment.localSignerPasswordURL)
 
