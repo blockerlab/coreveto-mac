@@ -357,6 +357,7 @@ public final class CoreGuardViewModel {
     private var lastSeenBlockedEventID: UUID?
     private var hasInitializedBlockedEventBaseline = false
     private var lastSystemBannerPostedAt: Date?
+    private var lastProcessBannerPostedAt: [String: Date] = [:]
     private var toastDismissTask: Task<Void, Never>?
 
     public init(
@@ -1476,6 +1477,49 @@ public final class CoreGuardViewModel {
         latestTriggeredBlockNotification = nil
     }
 
+    public static func systemNotificationPayload(
+        for event: BlockedEventRecord
+    ) -> (title: String, body: String, deepLinkTab: String, playSound: Bool) {
+        if event.kind == .processTerminated {
+            let appName: String
+            if let display = event.displayName, !display.isEmpty {
+                appName = display
+            } else {
+                appName = event.target
+            }
+            if event.reason.localizedCaseInsensitiveContains("Embedded Web Engine") {
+                return (
+                    title: "App Closed — Embedded Web-Engine Rule",
+                    body: "\(appName) was closed by Embedded App Containment. Click to approve it in CoreVeto.",
+                    deepLinkTab: "browserHardening",
+                    playSound: true
+                )
+            }
+            if event.reason.localizedCaseInsensitiveContains("Browser")
+                || event.reason.localizedCaseInsensitiveContains("Safari")
+            {
+                return (
+                    title: "Browser Closed by CoreVeto",
+                    body: "\(appName) — \(event.reason). Click to manage allowed browsers.",
+                    deepLinkTab: "browserHardening",
+                    playSound: true
+                )
+            }
+            return (
+                title: "App Closed by CoreVeto",
+                body: "\(appName) — \(event.reason). Click to inspect or approve.",
+                deepLinkTab: "appBlocker",
+                playSound: true
+            )
+        }
+        return (
+            title: "CoreVeto Blocked Content",
+            body: "\(event.target) — \(event.reason)",
+            deepLinkTab: "activity",
+            playSound: false
+        )
+    }
+
     private func handleBlockedEventNotifications(events: [BlockedEventRecord]) {
         let latest = events.last
         guard hasInitializedBlockedEventBaseline else {
@@ -1500,17 +1544,37 @@ public final class CoreGuardViewModel {
             return
         }
         let currentNow = Date()
-        if let lastPosted = lastSystemBannerPostedAt, currentNow.timeIntervalSince(lastPosted) < 5.0 {
-            return
+        if latest.kind == .processTerminated {
+            let key = "\(latest.target.lowercased())|\(latest.reason.lowercased())"
+            if let lastPosted = lastProcessBannerPostedAt[key],
+               currentNow.timeIntervalSince(lastPosted) < 3.0
+            {
+                return
+            }
+            lastProcessBannerPostedAt[key] = currentNow
+            if lastProcessBannerPostedAt.count > 64 {
+                lastProcessBannerPostedAt = lastProcessBannerPostedAt.filter {
+                    currentNow.timeIntervalSince($0.value) < 30.0
+                }
+            }
+        } else {
+            if let lastPosted = lastSystemBannerPostedAt,
+               currentNow.timeIntervalSince(lastPosted) < 5.0
+            {
+                return
+            }
+            lastSystemBannerPostedAt = currentNow
         }
-        lastSystemBannerPostedAt = currentNow
+
+        let payload = Self.systemNotificationPayload(for: latest)
         Task { @MainActor in
             let center = UNUserNotificationCenter.current()
-            _ = try? await center.requestAuthorization(options: [.alert])
+            _ = try? await center.requestAuthorization(options: [.alert, .sound])
             let content = UNMutableNotificationContent()
-            content.title = "CoreVeto Blocked Content"
-            content.body = "\(latest.target) — \(latest.reason)"
-            content.sound = nil
+            content.title = payload.title
+            content.body = payload.body
+            content.sound = payload.playSound ? .default : nil
+            content.userInfo = ["deepLinkTab": payload.deepLinkTab]
             let request = UNNotificationRequest(
                 identifier: "coreguard.block.\(latest.id.uuidString)",
                 content: content,

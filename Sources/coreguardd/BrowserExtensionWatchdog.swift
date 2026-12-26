@@ -377,8 +377,11 @@ public final class BrowserExtensionWatchdog: @unchecked Sendable {
                     result.append(ExpectedExtension(rawToken: raw, displayName: raw, candidateIDs: [geckoID]))
                 }
             } else {
-                // Plucky Lite is Edge-only on Chromium browsers.
+                // Plucky Lite and Edge Add-ons URLs are Edge-only on Chromium browsers.
                 if (lower == "plucky lite" || lower == "plucky") && kind != .edge {
+                    continue
+                }
+                if kind != .edge, BrowserExtensionParser.parse(raw)?.store == .edgeAddons {
                     continue
                 }
                 let ids = BrowserExtensionParser.knownExtensionIDs(for: raw)

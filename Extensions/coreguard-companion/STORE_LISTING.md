@@ -43,20 +43,16 @@ Output directory: `dist/stores/`
 ### Full Description
 
 ```text
-CoreVeto is an open-source (Apache 2.0), 100% local focus companion by Blocker Lab (companion for CoreVeto / CoreGuard on macOS & Windows and CoreDPC on Android). It makes zero network requests, loads no remote code, and collects zero telemetry.
+CoreVeto is an open-source (Apache 2.0), local-only focus companion extension by Blocker Lab. It enforces distraction-control policies configured locally through standard browser enterprise policy, makes zero network requests, loads no remote code, and collects zero telemetry.
 
 Features:
-• Distraction-Removal Presets: Hide YouTube Shorts, Home Feed, Up-Next sidebar/end screens, Comments, and Instagram/Facebook/Reddit/X/LinkedIn algorithmic feeds while keeping Search and DMs usable.
-• Per-Site Media & Element Rules: Control images, video, or audio globally or per site, keep allow exceptions for work sites, and hide custom CSS selectors when pages load.
-• Temporary Rule Expiry: Rules with an expiry timestamp automatically re-sync when they expire.
-• Keyword Guard: Redirects tabs (including SPA navigations) when the URL or page title matches a configured keyword rule.
-• Block Page Styles: Choose Standard, Simple, or Blank blocked pages.
-• Local Activity Log: Inspect up to 100 recent local rule matches in session memory with a "This Tab" filter and Clear button.
-• Preview Mode: When no managed enterprise policy is present, the popup runs safely in Preview mode showing status and local activity.
-
-Website & open-source repository:
-https://blockerlab.com
-https://gitlab.com/blockerlab/coreguard-mac
+• Distraction-Removal Presets: Hide algorithmic home feeds, short-form video shelves, recommended sidebars, end screens, and comment sections on supported video and social sites while keeping search and direct messages usable.
+• Per-Site Media & Element Rules: Block images, video, or audio globally or on specific sites, keep allowlist exceptions for work sites, and hide custom CSS selectors as pages load.
+• Temporary Rule Expiry: Rules with an expiration timestamp automatically re-sync when they expire.
+• Keyword Guard: Redirects tabs when the page address or title matches a locally configured keyword rule.
+• Block Page Styles: Choose Standard, Simple, or Blank local block pages.
+• Local Activity Log: View up to 100 recent local rule matches in session memory with a "This Tab" filter and Clear button.
+• Preview Mode: When no local enterprise policy is present, the popup runs safely in Preview mode showing status and local activity.
 ```
 
 ---

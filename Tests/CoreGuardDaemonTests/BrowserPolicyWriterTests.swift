@@ -53,7 +53,7 @@ struct BrowserPolicyWriterTests {
         #expect(edgePlist["ForceBingSafeSearch"] as? Int == 2)
         let edgeExts = try #require(edgePlist["ExtensionInstallForcelist"] as? [String])
         #expect(edgeExts.contains { $0.hasPrefix("odfafepnkmbhccpbejgmiehpchacaeak;") })
-        #expect(edgeExts.contains { $0.hasPrefix("ddkjannfhhnihujecfhbmklehcfjeoed;") })
+        #expect(edgeExts.contains { $0.hasPrefix("cimighlppcgcoapaliogpjjdehbnofhn;") })
 
         // Brave
         #expect(FileManager.default.fileExists(atPath: env.managedPreferencesDirectory.appendingPathComponent("com.brave.Browser.plist").path))
@@ -351,11 +351,13 @@ struct BrowserPolicyWriterTests {
         let chromeForce = try #require(chromePlist["ExtensionInstallForcelist"] as? [String])
         let edgeForce = try #require(edgePlist["ExtensionInstallForcelist"] as? [String])
         #expect(chromeForce.contains("\(chromeStoreID);\(BrowserExtensionParser.chromeUpdateURL)"))
+        // Edge Add-ons URLs must never leak into Chrome or Brave.
+        #expect(!chromeForce.contains("\(edgeStoreID);\(BrowserExtensionParser.edgeUpdateURL)"))
         #expect(edgeForce.contains("\(chromeStoreID);\(BrowserExtensionParser.chromeUpdateURL)"))
         #expect(edgeForce.contains("\(edgeStoreID);\(BrowserExtensionParser.edgeUpdateURL)"))
 
         #expect((chromePlist["ExtensionInstallBlocklist"] as? [String]) == ["*"])
-        #expect((chromePlist["ExtensionInstallAllowlist"] as? [String]) == [chromeStoreID, edgeStoreID])
+        #expect((chromePlist["ExtensionInstallAllowlist"] as? [String]) == [chromeStoreID])
         #expect((edgePlist["ExtensionInstallBlocklist"] as? [String]) == ["*"])
         #expect((edgePlist["ExtensionInstallAllowlist"] as? [String]) == [chromeStoreID, edgeStoreID])
 
@@ -381,6 +383,55 @@ struct BrowserPolicyWriterTests {
         let fxAfterPolicies = try #require(fxAfterJSON["policies"] as? [String: Any])
         let fxAfterExt = try #require(fxAfterPolicies["ExtensionSettings"] as? [String: [String: Any]])
         #expect(fxAfterExt["*"] == nil)
+    }
+
+    @Test("BrowserPolicyWriter maps AdGuard, BlockSite/Blocksi, bare Chromium IDs, and uBOL Firefox cross-store correctly")
+    func crossStoreExtensionMappings() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-cross-ext-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = EnforcementEnvironment.testing(rootURL: root)
+        let writer = BrowserPolicyWriter()
+        let bareID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+        var config = PolicyConfiguration.default
+        config.browserHardening.managedBrowsersEnabled = true
+        config.browserHardening.forceExtensions = [
+            "AdGuard AdBlocker",
+            "BlockSite",
+            "Blocksi",
+            "uBlock Origin Lite",
+            bareID,
+        ]
+        try writer.sync(config: config, in: env, writeFirefoxIfMissingBundle: true)
+
+        let chromePlist = try #require(PropertyListSerialization.propertyList(
+            from: Data(contentsOf: env.managedPreferencesDirectory.appendingPathComponent("com.google.Chrome.plist")),
+            format: nil
+        ) as? [String: Any])
+        let edgePlist = try #require(PropertyListSerialization.propertyList(
+            from: Data(contentsOf: env.managedPreferencesDirectory.appendingPathComponent("com.microsoft.Edge.plist")),
+            format: nil
+        ) as? [String: Any])
+
+        let chromeForce = try #require(chromePlist["ExtensionInstallForcelist"] as? [String])
+        let edgeForce = try #require(edgePlist["ExtensionInstallForcelist"] as? [String])
+
+        #expect(chromeForce.contains("bgnkhhnnamicmpeenaelnjfhikgbkllg;\(BrowserExtensionParser.chromeUpdateURL)"))
+        #expect(edgeForce.contains("pdffkfellgipmhklpdmokmckkkfcopbh;\(BrowserExtensionParser.edgeUpdateURL)"))
+
+        #expect(edgeForce.contains("eiimnmioipafcokbfikbljfdeojpcgbh;\(BrowserExtensionParser.chromeUpdateURL)"))
+        #expect(edgeForce.contains("celjchjgliegnlalhjegfcaacphgdkij;\(BrowserExtensionParser.chromeUpdateURL)"))
+
+        #expect(chromeForce.contains("\(bareID);\(BrowserExtensionParser.chromeUpdateURL)"))
+        #expect(edgeForce.contains("\(bareID);\(BrowserExtensionParser.chromeUpdateURL)"))
+
+        let fxJSON = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: env.firefoxPoliciesURL)) as? [String: Any])
+        let fxPolicies = try #require(fxJSON["policies"] as? [String: Any])
+        let fxExt = try #require(fxPolicies["ExtensionSettings"] as? [String: [String: Any]])
+        #expect(fxExt["uBlock0@raymondhill.net"]?["install_url"] as? String == "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi")
     }
 
     @Test("BrowserPolicyWriter writes Plucky Lite for Edge only and handles 3-way YouTubeRestrictionMode")

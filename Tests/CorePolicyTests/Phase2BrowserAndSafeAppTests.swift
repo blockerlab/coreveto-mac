@@ -6,8 +6,8 @@ import Testing
 struct Phase2BrowserAndSafeAppTests {
     @Test("BrowserExtensionParser parses Chrome Web Store URLs, Edge Add-ons URLs, Firefox IDs, and built-in presets")
     func browserExtensionParsing() {
-        let sampleChromeID = "cjpalhdlnbpafiamejdnhcphjbkeiagm"
-        let sampleEdgeID = "odfafepnkmbhccpbejgmiehpchacaeak"
+        let sampleChromeID = "abcdefghijklmnopabcdefghijklmnop"
+        let sampleEdgeID = "ponmlkjihgfedcbaponmlkjihgfedcba"
 
         let newChromeURL = "https://chromewebstore.google.com/detail/sample-content-blocker/\(sampleChromeID)?hl=en"
         let parsedNewChrome = BrowserExtensionParser.parse(newChromeURL)

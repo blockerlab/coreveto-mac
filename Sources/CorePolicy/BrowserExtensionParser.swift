@@ -64,7 +64,7 @@ public enum BrowserExtensionParser {
         ],
         "ublock origin lite": [
             "ddkjiahejlhfcafbddmgiahcphecmpfh",
-            "ddkjannfhhnihujecfhbmklehcfjeoed",
+            "cimighlppcgcoapaliogpjjdehbnofhn",
         ],
         "plucky lite": [
             "mbiehjpcjnckjbpegnahbjgeddpmeigj",
@@ -74,21 +74,80 @@ public enum BrowserExtensionParser {
             "mbiehjpcjnckjbpegnahbjgeddpmeigj",
             "chnpoommpdaincgmgkdgmgllfppffncf",
         ],
-        "adguard adblocker": ["bgnkhhnnamicmpeenaelnjfhikgbkllg"],
-        "adguard": ["bgnkhhnnamicmpeenaelnjfhikgbkllg"],
+        "adguard adblocker": [
+            "bgnkhhnnamicmpeenaelnjfhikgbkllg",
+            "pdffkfellgipmhklpdmokmckkkfcopbh",
+        ],
+        "adguard": [
+            "bgnkhhnnamicmpeenaelnjfhikgbkllg",
+            "pdffkfellgipmhklpdmokmckkkfcopbh",
+        ],
         "blocksite": ["eiimnmioipafcokbfikbljfdeojpcgbh"],
         "blocksi": ["celjchjgliegnlalhjegfcaacphgdkij"],
         "blocksi ai web filter": ["celjchjgliegnlalhjegfcaacphgdkij"],
+    ]
+
+    /// Maps known Chromium 32-char extension IDs (from either Chrome Web Store or Edge Add-ons)
+    /// back to their canonical multi-browser preset name.
+    private static let chromiumIDToCanonicalPreset: [String: String] = [
+        coreVetoChromeExtensionID: "CoreVeto",
+        coreVetoEdgeExtensionID: "CoreVeto",
+        "cjpalhdlnbpafiamejdnhcphjbkeiagm": "uBlock Origin",
+        "odfafepnkmbhccpbejgmiehpchacaeak": "uBlock Origin",
+        "ddkjiahejlhfcafbddmgiahcphecmpfh": "uBlock Origin Lite",
+        "cimighlppcgcoapaliogpjjdehbnofhn": "uBlock Origin Lite",
+        "mbiehjpcjnckjbpegnahbjgeddpmeigj": "Plucky Lite",
+        "chnpoommpdaincgmgkdgmgllfppffncf": "Plucky Lite",
+        "bgnkhhnnamicmpeenaelnjfhikgbkllg": "AdGuard AdBlocker",
+        "pdffkfellgipmhklpdmokmckkkfcopbh": "AdGuard AdBlocker",
+        "eiimnmioipafcokbfikbljfdeojpcgbh": "BlockSite",
+        "celjchjgliegnlalhjegfcaacphgdkij": "Blocksi AI Web Filter",
     ]
 
     public static let builtInFirefoxExtensionIDs: [String: String] = [
         "coreveto": coreVetoFirefoxExtensionID,
         "coreveto companion": coreVetoFirefoxExtensionID,
         "ublock origin": "uBlock0@raymondhill.net",
-        "ublock origin lite": "uBOLite@raymondhill.net",
+        // uBlock Origin Lite was withdrawn from Mozilla AMO; Firefox runs full uBlock Origin.
+        "ublock origin lite": "uBlock0@raymondhill.net",
         "adguard adblocker": "adguardadblocker@adguard.com",
         "adguard": "adguardadblocker@adguard.com",
     ]
+
+    /// Returns the canonical multi-browser preset name if the given 32-char Chromium ID matches a built-in preset.
+    public static func canonicalPresetName(forExtensionID id: String) -> String? {
+        let lower = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return chromiumIDToCanonicalPreset[lower]
+    }
+
+    /// Returns a clean, human-readable label for a stored forced extension rule.
+    public static func displayLabel(for rawRule: String) -> String {
+        let trimmed = rawRule.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return rawRule }
+        if let preset = builtInPresets[trimmed.lowercased()] {
+            return preset
+        }
+        guard let parsed = parse(trimmed) else { return trimmed }
+        if parsed.store == .builtInPreset, let name = parsed.friendlyName {
+            return name
+        }
+        if let id = parsed.extensionID {
+            let short = id.count > 14 ? "\(id.prefix(8))…\(id.suffix(4))" : id
+            switch parsed.store {
+            case .builtInPreset:
+                return parsed.friendlyName ?? short
+            case .chromeWebStore:
+                return parsed.friendlyName.map { "\($0) (Chrome Store)" } ?? "Chrome Store · \(short)"
+            case .edgeAddons:
+                return parsed.friendlyName.map { "\($0) (Edge Add-on)" } ?? "Edge Add-on · \(short)"
+            case .firefoxAddons:
+                return trimmed
+            case .custom:
+                return isValidChromiumExtensionID(id) ? "Chromium ID · \(short)" : trimmed
+            }
+        }
+        return trimmed
+    }
 
     public static func knownFirefoxExtensionID(for raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -143,6 +202,15 @@ public enum BrowserExtensionParser {
             let left = trimmed[..<semicolonIdx].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let right = trimmed[trimmed.index(after: semicolonIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
             if isValidChromiumExtensionID(left), !right.isEmpty {
+                if let canonical = canonicalPresetName(forExtensionID: left) {
+                    return ParsedBrowserExtension(
+                        normalizedRule: canonical,
+                        extensionID: left,
+                        updateURL: nil,
+                        store: .builtInPreset,
+                        friendlyName: canonical
+                    )
+                }
                 let lowerURL = right.lowercased()
                 let store: ExtensionStoreKind
                 if lowerURL.contains("edge.microsoft.com") {
@@ -166,6 +234,15 @@ public enum BrowserExtensionParser {
             let segments = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
             if host == "chromewebstore.google.com" || host == "chrome.google.com" {
                 if let match = extractStoreMatch(from: segments, ignoredSlugs: ["detail", "webstore", "category", "extensions"]) {
+                    if let canonical = canonicalPresetName(forExtensionID: match.id) {
+                        return ParsedBrowserExtension(
+                            normalizedRule: canonical,
+                            extensionID: match.id,
+                            updateURL: nil,
+                            store: .builtInPreset,
+                            friendlyName: canonical
+                        )
+                    }
                     return ParsedBrowserExtension(
                         normalizedRule: "\(match.id);\(chromeUpdateURL)",
                         extensionID: match.id,
@@ -176,6 +253,15 @@ public enum BrowserExtensionParser {
                 }
             } else if host == "microsoftedge.microsoft.com" {
                 if let match = extractStoreMatch(from: segments, ignoredSlugs: ["detail", "addons", "category"]) {
+                    if let canonical = canonicalPresetName(forExtensionID: match.id) {
+                        return ParsedBrowserExtension(
+                            normalizedRule: canonical,
+                            extensionID: match.id,
+                            updateURL: nil,
+                            store: .builtInPreset,
+                            friendlyName: canonical
+                        )
+                    }
                     return ParsedBrowserExtension(
                         normalizedRule: "\(match.id);\(edgeUpdateURL)",
                         extensionID: match.id,
@@ -189,6 +275,15 @@ public enum BrowserExtensionParser {
 
         let lower = trimmed.lowercased()
         if isValidChromiumExtensionID(lower) {
+            if let canonical = canonicalPresetName(forExtensionID: lower) {
+                return ParsedBrowserExtension(
+                    normalizedRule: canonical,
+                    extensionID: lower,
+                    updateURL: nil,
+                    store: .builtInPreset,
+                    friendlyName: canonical
+                )
+            }
             return ParsedBrowserExtension(
                 normalizedRule: lower,
                 extensionID: lower,

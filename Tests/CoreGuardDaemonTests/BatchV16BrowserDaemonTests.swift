@@ -338,5 +338,14 @@ struct BatchV16BrowserDaemonTests {
         // After install grace expires, watchdog resumes alerting missing extensions
         let afterGrace = watchdog.evaluate(runningProcesses: [chromeProc], config: config, consoleHomeURL: home, at: extAddedAt.addingTimeInterval(310))
         #expect(afterGrace.activeAlerts.count == 1)
+
+        // Edge Add-ons custom URLs are skipped on Chrome/Brave while checked on Edge.
+        let edgeOnlyURL = "https://microsoftedge.microsoft.com/addons/detail/edge-only-ext/ffffffffffffffffffffffffffffffff"
+        var edgeOnlyConfig = PolicyConfiguration.default
+        edgeOnlyConfig.browserHardening.managedBrowsersEnabled = true
+        edgeOnlyConfig.browserHardening.forceExtensions = [edgeOnlyURL]
+        let edgeOnlyStatuses = watchdog.inspectStatuses(config: edgeOnlyConfig, runningProcesses: [chromeProc], consoleUserHomeURL: home, now: checkNow)
+        #expect(edgeOnlyStatuses.allSatisfy { $0.browser != .chrome && $0.browser != .brave })
+        #expect(edgeOnlyStatuses.contains { $0.browser == .edge })
     }
 }

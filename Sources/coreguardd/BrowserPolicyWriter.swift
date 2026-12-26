@@ -15,8 +15,23 @@ public struct BrowserPolicyWriter: Sendable {
     private struct ExtensionMapping: Sendable {
         let chromiumID: String?
         let edgeID: String?
+        let edgeUsesChromeStore: Bool
         let firefoxID: String?
         let firefoxInstallURL: String?
+
+        init(
+            chromiumID: String?,
+            edgeID: String?,
+            edgeUsesChromeStore: Bool = false,
+            firefoxID: String?,
+            firefoxInstallURL: String?
+        ) {
+            self.chromiumID = chromiumID
+            self.edgeID = edgeID
+            self.edgeUsesChromeStore = edgeUsesChromeStore
+            self.firefoxID = firefoxID
+            self.firefoxInstallURL = firefoxInstallURL
+        }
     }
 
     public static let chromiumTargets: [ChromiumBrowserTarget] = [
@@ -61,9 +76,10 @@ public struct BrowserPolicyWriter: Sendable {
         ),
         "ublock origin lite": ExtensionMapping(
             chromiumID: "ddkjiahejlhfcafbddmgiahcphecmpfh",
-            edgeID: "ddkjannfhhnihujecfhbmklehcfjeoed",
-            firefoxID: "uBOLite@raymondhill.net",
-            firefoxInstallURL: "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin-lite/latest.xpi"
+            edgeID: "cimighlppcgcoapaliogpjjdehbnofhn",
+            // uBlock Origin Lite was withdrawn from Mozilla AMO; Firefox runs full uBlock Origin.
+            firefoxID: "uBlock0@raymondhill.net",
+            firefoxInstallURL: "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"
         ),
         "plucky lite": ExtensionMapping(
             chromiumID: nil,
@@ -79,31 +95,34 @@ public struct BrowserPolicyWriter: Sendable {
         ),
         "adguard adblocker": ExtensionMapping(
             chromiumID: "bgnkhhnnamicmpeenaelnjfhikgbkllg",
-            edgeID: "bgnkhhnnamicmpeenaelnjfhikgbkllg",
+            edgeID: "pdffkfellgipmhklpdmokmckkkfcopbh",
             firefoxID: "adguardadblocker@adguard.com",
             firefoxInstallURL: "https://addons.mozilla.org/firefox/downloads/latest/adguard-adblocker/latest.xpi"
         ),
         "adguard": ExtensionMapping(
             chromiumID: "bgnkhhnnamicmpeenaelnjfhikgbkllg",
-            edgeID: "bgnkhhnnamicmpeenaelnjfhikgbkllg",
+            edgeID: "pdffkfellgipmhklpdmokmckkkfcopbh",
             firefoxID: "adguardadblocker@adguard.com",
             firefoxInstallURL: "https://addons.mozilla.org/firefox/downloads/latest/adguard-adblocker/latest.xpi"
         ),
         "blocksite": ExtensionMapping(
             chromiumID: "eiimnmioipafcokbfikbljfdeojpcgbh",
             edgeID: "eiimnmioipafcokbfikbljfdeojpcgbh",
+            edgeUsesChromeStore: true,
             firefoxID: nil,
             firefoxInstallURL: nil
         ),
         "blocksi": ExtensionMapping(
             chromiumID: "celjchjgliegnlalhjegfcaacphgdkij",
             edgeID: "celjchjgliegnlalhjegfcaacphgdkij",
+            edgeUsesChromeStore: true,
             firefoxID: nil,
             firefoxInstallURL: nil
         ),
         "blocksi ai web filter": ExtensionMapping(
             chromiumID: "celjchjgliegnlalhjegfcaacphgdkij",
             edgeID: "celjchjgliegnlalhjegfcaacphgdkij",
+            edgeUsesChromeStore: true,
             firefoxID: nil,
             firefoxInstallURL: nil
         ),
@@ -841,10 +860,6 @@ public struct BrowserPolicyWriter: Sendable {
         extensions: Set<String>,
         target: ChromiumBrowserTarget
     ) -> [String] {
-        let defaultUpdateURL = target.isEdge
-            ? BrowserExtensionParser.edgeUpdateURL
-            : BrowserExtensionParser.chromeUpdateURL
-
         var results: [String] = []
         var seen = Set<String>()
         for raw in extensions.sorted() {
@@ -852,16 +867,50 @@ public struct BrowserPolicyWriter: Sendable {
             guard !trimmed.isEmpty else { continue }
             let resolved: String?
             if let mapped = Self.knownExtensions[trimmed.lowercased()] {
-                if let id = target.isEdge ? mapped.edgeID : mapped.chromiumID {
-                    resolved = "\(id);\(defaultUpdateURL)"
+                if target.isEdge {
+                    if let id = mapped.edgeID {
+                        let updateURL = mapped.edgeUsesChromeStore
+                            ? BrowserExtensionParser.chromeUpdateURL
+                            : BrowserExtensionParser.edgeUpdateURL
+                        resolved = "\(id);\(updateURL)"
+                    } else {
+                        resolved = nil
+                    }
+                } else if let id = mapped.chromiumID {
+                    resolved = "\(id);\(BrowserExtensionParser.chromeUpdateURL)"
                 } else {
                     resolved = nil
                 }
-            } else if let parsed = BrowserExtensionParser.parse(trimmed), let id = parsed.extensionID {
-                if let explicitUpdateURL = parsed.updateURL, parsed.store != .firefoxAddons {
-                    resolved = "\(id);\(explicitUpdateURL)"
-                } else if BrowserExtensionParser.isValidChromiumExtensionID(id) {
-                    resolved = "\(id);\(defaultUpdateURL)"
+            } else if let parsed = BrowserExtensionParser.parse(trimmed) {
+                if parsed.store == .builtInPreset,
+                   let mapped = Self.knownExtensions[parsed.normalizedRule.lowercased()]
+                {
+                    if target.isEdge {
+                        if let id = mapped.edgeID {
+                            let updateURL = mapped.edgeUsesChromeStore
+                                ? BrowserExtensionParser.chromeUpdateURL
+                                : BrowserExtensionParser.edgeUpdateURL
+                            resolved = "\(id);\(updateURL)"
+                        } else {
+                            resolved = nil
+                        }
+                    } else if let id = mapped.chromiumID {
+                        resolved = "\(id);\(BrowserExtensionParser.chromeUpdateURL)"
+                    } else {
+                        resolved = nil
+                    }
+                } else if parsed.store == .edgeAddons && !target.isEdge {
+                    // Never emit Microsoft Edge Add-ons URLs into Chrome or Brave.
+                    resolved = nil
+                } else if let id = parsed.extensionID {
+                    if let explicitUpdateURL = parsed.updateURL, parsed.store != .firefoxAddons {
+                        resolved = "\(id);\(explicitUpdateURL)"
+                    } else if BrowserExtensionParser.isValidChromiumExtensionID(id) {
+                        // Bare 32-char Chromium IDs use Chrome Web Store across Chrome, Brave, and Edge.
+                        resolved = "\(id);\(BrowserExtensionParser.chromeUpdateURL)"
+                    } else {
+                        resolved = nil
+                    }
                 } else {
                     resolved = nil
                 }

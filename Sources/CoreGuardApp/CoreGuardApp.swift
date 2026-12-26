@@ -2,6 +2,7 @@ import AppKit
 import CorePolicy
 import Security
 import SwiftUI
+import UserNotifications
 
 enum SingleInstanceGuard {
     static let activateMainWindowNotification = Notification.Name("com.blockerlab.coreguard.app.activateMainWindow")
@@ -147,8 +148,9 @@ enum QuitProtectionPolicy {
 }
 
 @MainActor
-final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate {
+final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     var openMainWindowHandler: (() -> Void)?
+    var selectTabFromNotificationHandler: ((String) -> Void)?
     var shouldBlockUserQuitHandler: (() -> Bool)?
     let launchedAsBackgroundAgent = CommandLine.arguments.contains("--background-agent")
     var didSuppressInitialBackgroundWindow = false
@@ -178,6 +180,11 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if Bundle.main.bundleURL.pathExtension == "app",
+           Bundle.main.bundleIdentifier != nil
+        {
+            UNUserNotificationCenter.current().delegate = self
+        }
         ProcessInfo.processInfo.disableAutomaticTermination("CoreGuard continuous background protection")
         ProcessInfo.processInfo.disableSuddenTermination()
         backgroundProtectionActivity = ProcessInfo.processInfo.beginActivity(
@@ -300,6 +307,26 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate {
         }
         return true
     }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let deepLinkTab = response.notification.request.content.userInfo["deepLinkTab"] as? String
+        await MainActor.run {
+            self.showMainWindow()
+            if let deepLinkTab {
+                self.selectTabFromNotificationHandler?(deepLinkTab)
+            }
+        }
+    }
 }
 
 @main
@@ -328,6 +355,18 @@ struct CoreGuardApp: App {
                 .onAppear {
                     appDelegate.openMainWindowHandler = { [openWindow] in
                         openWindow(id: "main")
+                    }
+                    appDelegate.selectTabFromNotificationHandler = { [viewModel] tab in
+                        switch tab {
+                        case "browserHardening":
+                            viewModel.selectedTab = .browserHardening
+                        case "appBlocker":
+                            viewModel.selectedTab = .appBlocker
+                        case "activity":
+                            viewModel.selectedTab = .auditLog
+                        default:
+                            break
+                        }
                     }
                     appDelegate.shouldBlockUserQuitHandler = { [viewModel] in
                         viewModel.shouldBlockUserQuit
@@ -377,6 +416,20 @@ struct CoreGuardApp: App {
                     if appDelegate.openMainWindowHandler == nil {
                         appDelegate.openMainWindowHandler = { [openWindow] in
                             openWindow(id: "main")
+                        }
+                    }
+                    if appDelegate.selectTabFromNotificationHandler == nil {
+                        appDelegate.selectTabFromNotificationHandler = { [viewModel] tab in
+                            switch tab {
+                            case "browserHardening":
+                                viewModel.selectedTab = .browserHardening
+                            case "appBlocker":
+                                viewModel.selectedTab = .appBlocker
+                            case "activity":
+                                viewModel.selectedTab = .auditLog
+                            default:
+                                break
+                            }
                         }
                     }
                     if appDelegate.shouldBlockUserQuitHandler == nil {

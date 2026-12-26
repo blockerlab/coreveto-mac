@@ -35,12 +35,19 @@ struct BatchV16BrowserFeaturesTests {
         #expect(pluckyIDs.contains("mbiehjpcjnckjbpegnahbjgeddpmeigj"))
         #expect(pluckyIDs.contains("chnpoommpdaincgmgkdgmgllfppffncf"))
 
-        #expect(BrowserExtensionParser.knownExtensionIDs(for: "AdGuard AdBlocker") == ["bgnkhhnnamicmpeenaelnjfhikgbkllg"])
+        #expect(BrowserExtensionParser.knownExtensionIDs(for: "AdGuard AdBlocker") == [
+            "bgnkhhnnamicmpeenaelnjfhikgbkllg",
+            "pdffkfellgipmhklpdmokmckkkfcopbh",
+        ])
+        #expect(BrowserExtensionParser.knownExtensionIDs(for: "uBlock Origin Lite") == [
+            "ddkjiahejlhfcafbddmgiahcphecmpfh",
+            "cimighlppcgcoapaliogpjjdehbnofhn",
+        ])
         #expect(BrowserExtensionParser.knownExtensionIDs(for: "BlockSite") == ["eiimnmioipafcokbfikbljfdeojpcgbh"])
         #expect(BrowserExtensionParser.knownExtensionIDs(for: "Blocksi") == ["celjchjgliegnlalhjegfcaacphgdkij"])
 
         #expect(BrowserExtensionParser.knownFirefoxExtensionID(for: "uBlock Origin") == "uBlock0@raymondhill.net")
-        #expect(BrowserExtensionParser.knownFirefoxExtensionID(for: "uBlock Origin Lite") == "uBOLite@raymondhill.net")
+        #expect(BrowserExtensionParser.knownFirefoxExtensionID(for: "uBlock Origin Lite") == "uBlock0@raymondhill.net")
         #expect(BrowserExtensionParser.knownFirefoxExtensionID(for: "AdGuard") == "adguardadblocker@adguard.com")
         #expect(BrowserExtensionParser.knownFirefoxExtensionID(for: "coreguard-companion@blockerlab.org") == "coreguard-companion@blockerlab.org")
         #expect(BrowserExtensionParser.knownFirefoxExtensionID(for: "Plucky Lite") == nil)
@@ -51,6 +58,24 @@ struct BatchV16BrowserFeaturesTests {
             "ojggippnioiklpoieenpbgkndnnmobel",
         ])
         #expect(BrowserExtensionParser.knownFirefoxExtensionID(for: "CoreVeto") == "coreveto@blockerlab.com")
+
+        // Reverse ID lookup normalizes pasted preset store URLs to canonical multi-browser presets.
+        let ubolChrome = BrowserExtensionParser.parse("https://chromewebstore.google.com/detail/ublock-origin-lite/ddkjiahejlhfcafbddmgiahcphecmpfh")
+        #expect(ubolChrome?.store == .builtInPreset)
+        #expect(ubolChrome?.normalizedRule == "uBlock Origin Lite")
+
+        let ubolEdge = BrowserExtensionParser.parse("https://microsoftedge.microsoft.com/addons/detail/ublock-origin-lite/cimighlppcgcoapaliogpjjdehbnofhn")
+        #expect(ubolEdge?.store == .builtInPreset)
+        #expect(ubolEdge?.normalizedRule == "uBlock Origin Lite")
+
+        let adguardEdge = BrowserExtensionParser.parse("https://microsoftedge.microsoft.com/addons/detail/adguard-adblocker/pdffkfellgipmhklpdmokmckkkfcopbh")
+        #expect(adguardEdge?.store == .builtInPreset)
+        #expect(adguardEdge?.normalizedRule == "AdGuard AdBlocker")
+
+        #expect(BrowserExtensionParser.displayLabel(for: "uBlock Origin Lite") == "uBlock Origin Lite")
+        #expect(BrowserExtensionParser.displayLabel(for: "https://chromewebstore.google.com/detail/ublock-origin-lite/ddkjiahejlhfcafbddmgiahcphecmpfh") == "uBlock Origin Lite")
+        #expect(BrowserExtensionParser.displayLabel(for: "https://chromewebstore.google.com/detail/sample-content-blocker/cccccccccccccccccccccccccccccccc") == "Sample Content Blocker (Chrome Store)")
+        #expect(BrowserExtensionParser.displayLabel(for: "dddddddddddddddddddddddddddddddd") == "Chromium ID · dddddddd…dddd")
     }
 
     @Test("Distraction presets obey SEC-07 asymmetry: enable immediate, disable queued")

@@ -8,47 +8,49 @@ struct BrowserHardeningView: View {
     @State private var newExtension: String = ""
     @State private var installedEmbeddedApps: [InstalledApplicationInfo] = []
 
-    @State private var showUnmanagedDetails: Bool = false
+    @State private var showUnmanagedList: Bool = false
     @State private var showProtectionDetails: Bool = false
-    @State private var showAdvancedSection: Bool = false
     @State private var showEmbeddedAppsPreview: Bool = false
 
-    private static let recommendedExtensions = [
-        "CoreVeto",
-        "uBlock Origin Lite",
-        "AdGuard AdBlocker",
-        "Blocksi",
-        "BlockSite",
-        "Plucky Lite",
+    private static let recommendedPresets: [(rule: String, label: String)] = [
+        ("CoreVeto", "CoreVeto"),
+        ("uBlock Origin Lite", "uBlock Origin Lite"),
+        ("uBlock Origin", "uBlock Origin"),
+        ("AdGuard AdBlocker", "AdGuard"),
+        ("Blocksi AI Web Filter", "Blocksi"),
+        ("BlockSite", "BlockSite"),
+        ("Plucky Lite", "Plucky Lite (Edge)"),
     ]
-    private static let singleBrowserButtonOrder: [(kind: ManagedBrowserKind, label: String)] = [
-        (.edge, "Edge Only"),
-        (.chrome, "Chrome Only"),
-        (.brave, "Brave Only"),
-        (.firefox, "Firefox Only"),
+
+    private static let browserChipOrder: [(kind: ManagedBrowserKind?, shortName: String, tooltip: String)] = [
+        (.chrome, "Chrome", "Google Chrome — full managed policy, forced extensions, incognito/DevTools/escape locks."),
+        (.edge, "Edge", "Microsoft Edge — full managed policy, forced extensions, incognito/DevTools/escape locks."),
+        (.brave, "Brave", "Brave Browser — full managed policy, forced extensions, incognito/DevTools/escape locks."),
+        (.firefox, "Firefox", "Mozilla Firefox — full policies.json support, forced extensions, private/about:config locks."),
+        (nil, "Safari", "Apple Safari — basic URL, DNS, hosts & Private Relay controls only. No managed extension or incognito policies."),
     ]
+
+    private static let statusBrowserOrder: [ManagedBrowserKind] = [.chrome, .edge, .brave, .firefox]
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("Browsers")
-                        .font(.title2.bold())
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Browsers")
+                    .font(.title2.bold())
 
-                    activeAdvancedChipsBar(proxy: proxy)
+                legacyTextOnlyBanner
 
-                    InlinePendingCooldownsCard(
-                        title: "Pending Browser Changes",
-                        changes: viewModel.pendingBrowserChanges,
-                        viewModel: viewModel
-                    )
+                InlinePendingCooldownsCard(
+                    title: "Pending Browser Changes",
+                    changes: viewModel.pendingBrowserChanges,
+                    viewModel: viewModel
+                )
 
-                    allowedBrowsersCard
-                    browserProtectionLevelCard(proxy: proxy)
-                    advancedAndGranularCard
-                }
-                .padding()
+                allowedBrowsersCard
+                enforcedExtensionsCard
+                browserProtectionsCard
             }
+            .padding()
         }
         .onAppear {
             if installedEmbeddedApps.isEmpty {
@@ -57,91 +59,30 @@ struct BrowserHardeningView: View {
         }
     }
 
-    // MARK: - Zero-Silent-Locks Active Chips
+    // MARK: - Legacy Text-Only Banner (Conditional)
 
     @ViewBuilder
-    private func activeAdvancedChipsBar(proxy: ScrollViewProxy) -> some View {
-        let bh = viewModel.configuration.browserHardening
-        let showChips = bh.textOnlyNoImagesMode
-            || bh.blockEmbeddedWebViewApps
-            || !bh.forceExtensions.isEmpty
-
-        if showChips {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if bh.textOnlyNoImagesMode {
-                        Button {
-                            Task { await viewModel.submit(.setTextOnlyNoImagesMode(false)) }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "photo.badge.minus")
-                                    .font(.caption2)
-                                Text("Legacy Text-Only Mode Active · Turn Off")
-                                    .font(.caption2.weight(.semibold))
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Color.orange.opacity(0.16), in: Capsule())
-                            .foregroundStyle(.orange)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    if bh.blockEmbeddedWebViewApps {
-                        advancedJumpChip(
-                            title: "Embedded Web-Engine Apps Blocked",
-                            systemImage: "app.badge.xmark",
-                            tint: .orange
-                        ) {
-                            jumpToAdvanced(anchor: "browser-advanced-media", proxy: proxy)
-                        }
-                    }
-                    if !bh.forceExtensions.isEmpty {
-                        advancedJumpChip(
-                            title: "\(bh.forceExtensions.count) Forced Extension\(bh.forceExtensions.count == 1 ? "" : "s")",
-                            systemImage: "puzzlepiece.extension.fill",
-                            tint: .blue
-                        ) {
-                            jumpToAdvanced(anchor: "browser-advanced-extensions", proxy: proxy)
-                        }
-                    }
+    private var legacyTextOnlyBanner: some View {
+        if viewModel.configuration.browserHardening.textOnlyNoImagesMode {
+            Button {
+                Task { await viewModel.submit(.setTextOnlyNoImagesMode(false)) }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "photo.badge.minus")
+                        .font(.caption2)
+                    Text("Legacy Text-Only Mode Active · Turn Off")
+                        .font(.caption.weight(.semibold))
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.orange.opacity(0.16), in: Capsule())
+                .foregroundStyle(.orange)
             }
+            .buttonStyle(.plain)
         }
     }
 
-    private func advancedJumpChip(
-        title: String,
-        systemImage: String,
-        tint: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: systemImage)
-                    .font(.caption2)
-                Text("\(title) · Manage")
-                    .font(.caption2.weight(.semibold))
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(tint.opacity(0.14), in: Capsule())
-            .foregroundStyle(tint)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func jumpToAdvanced(anchor: String, proxy: ScrollViewProxy) {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            showAdvancedSection = true
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            withAnimation(.easeInOut(duration: 0.25)) {
-                proxy.scrollTo(anchor, anchor: .top)
-            }
-        }
-    }
-
-    // MARK: - Block 1: Allowed Browsers
+    // MARK: - Card 1: Allowed Browsers & Containment
 
     private var allowedBrowsersCard: some View {
         let bh = viewModel.configuration.browserHardening
@@ -149,76 +90,42 @@ struct BrowserHardeningView: View {
         let totalAllowed = allowed.count + (bh.allowSafari ? 1 : 0)
         let statusText: String
         let statusColor: Color
-        if bh.isSingleBrowserMode, let only = allowed.first {
-            statusText = "Single-Browser: \(only.displayName)"
+        if allowed.count == 1, !bh.allowSafari, let only = allowed.first {
+            statusText = "\(shortName(for: only)) Only"
+            statusColor = .green
+        } else if allowed.isEmpty && bh.allowSafari {
+            statusText = "Safari Only"
             statusColor = .green
         } else if totalAllowed == 5 {
-            statusText = "All 5 Browsers Allowed"
+            statusText = "5/5 Allowed"
             statusColor = .secondary
         } else {
-            statusText = "\(totalAllowed)/5 Browsers Allowed"
+            statusText = "\(totalAllowed)/5 Allowed"
             statusColor = .blue
         }
 
         return GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     PolicySectionHeader(
                         "Allowed Browsers",
                         systemImage: "safari",
                         help: PolicyHelpContent(
                             title: "Allowed Browsers",
-                            summary: "Choose which browsers are permitted on this Mac, and block every other unmanaged or newly downloaded browser app.",
-                            howToUse: "Click any browser card to allow or block it, or pick a 1-click Single-Browser preset.",
+                            summary: "Select which supported browsers may run on this Mac. Unlisted browsers and optional embedded Chromium desktop apps can be blocked automatically.",
+                            howToUse: "Click any browser pill to allow or block it, or use the Only menu for 1-click Single-Browser Mode.",
                             cooldownNote: "Blocking a browser applies immediately; re-allowing a blocked browser or disabling unmanaged browser blocking requires a Critical cooldown."
                         )
                     )
                     Spacer()
                     Text(statusText)
-                        .font(.caption.weight(.semibold))
+                        .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(statusColor.opacity(0.15), in: Capsule())
                         .foregroundStyle(statusColor)
-                }
 
-                VStack(spacing: 10) {
-                    browserAllowanceCard(
-                        title: "Safari",
-                        subtitle: "Apple built-in browser",
-                        isAllowed: bh.allowSafari
-                    ) {
-                        Task { await viewModel.submit(.setAllowSafari(!bh.allowSafari)) }
-                    }
-
-                    LazyVGrid(
-                        columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                        spacing: 10
-                    ) {
-                        ForEach(ManagedBrowserKind.allCases) { kind in
-                            let isAllowed = allowed.contains(kind)
-                            browserAllowanceCard(
-                                title: kind.displayName,
-                                subtitle: "Managed policy support",
-                                isAllowed: isAllowed
-                            ) {
-                                var next = allowed
-                                if isAllowed {
-                                    next.remove(kind)
-                                } else {
-                                    next.insert(kind)
-                                }
-                                Task { await viewModel.submit(.setAllowedManagedBrowsers(next)) }
-                            }
-                        }
-                    }
-                }
-
-                HStack(spacing: 6) {
-                    Text("Quick Setup:")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("Allow All") {
+                    Button("All") {
                         Task {
                             await viewModel.submit(.setAllowedManagedBrowsers(Set(ManagedBrowserKind.allCases)))
                             if !viewModel.configuration.browserHardening.allowSafari {
@@ -230,43 +137,92 @@ struct BrowserHardeningView: View {
                     .controlSize(.small)
                     .disabled(totalAllowed == 5)
 
-                    ForEach(Self.singleBrowserButtonOrder, id: \.kind) { item in
-                        let isThisSingle = allowed == [item.kind] && !bh.allowSafari && bh.blockUnmanagedBrowsers
-                        if isThisSingle {
-                            Button(item.label) {
-                                Task { await activateSingleBrowserMode(item.kind) }
+                    Menu("Only") {
+                        ForEach(ManagedBrowserKind.allCases) { kind in
+                            Button("\(kind.displayName) Only") {
+                                Task { await activateSingleBrowserMode(kind) }
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.green)
-                            .controlSize(.small)
-                        } else {
-                            Button(item.label) {
-                                Task { await activateSingleBrowserMode(item.kind) }
+                        }
+                        Divider()
+                        Button("Safari Only") {
+                            Task { await activateSafariOnlyMode() }
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 112, maximum: 165), spacing: 8)],
+                    alignment: .leading,
+                    spacing: 8
+                ) {
+                    ForEach(Array(Self.browserChipOrder.enumerated()), id: \.offset) { _, item in
+                        let isAllowed: Bool = item.kind.map { allowed.contains($0) } ?? bh.allowSafari
+                        browserPill(
+                            title: item.shortName,
+                            isBasic: item.kind == nil,
+                            isAllowed: isAllowed,
+                            tooltip: item.tooltip
+                        ) {
+                            if let kind = item.kind {
+                                var next = allowed
+                                if isAllowed {
+                                    next.remove(kind)
+                                } else {
+                                    next.insert(kind)
+                                }
+                                Task { await viewModel.submit(.setAllowedManagedBrowsers(next)) }
+                            } else {
+                                Task { await viewModel.submit(.setAllowSafari(!bh.allowSafari)) }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
                         }
                     }
                 }
 
+                Text("5 supported browsers (4 full policy + Safari basic). All ~45 other browsers (Arc, Opera, Vivaldi, Zen, Orion, Tor…) are unmanaged.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
                 Divider()
 
                 PolicyToggleRow(
-                    title: "Block all other unmanaged browsers",
-                    subtitle: "Closes unlisted browsers (Arc, Opera, Vivaldi, Tor, etc.) and auto-detects newly downloaded browser apps.",
+                    title: "Block all other browsers",
+                    subtitle: "Closes unlisted browsers (Arc, Opera, Vivaldi, Zen, Orion, Tor, etc.) outside your allowed list above.",
                     isOn: Binding(
-                        get: { viewModel.configuration.browserHardening.hasAnyUnmanagedBrowserBlockActive },
+                        get: { bh.hasAnyUnmanagedBrowserBlockActive },
                         set: { value in
                             Task { await viewModel.submit(.setBlockUnmanagedBrowsersBundle(value)) }
                         }
                     ),
                     help: PolicyHelpContent(
-                        title: "Block Unmanaged Browsers",
-                        summary: "Prevents bypassing CoreVeto's SafeSearch, blocklists, or extension rules by opening an unsupported or newly downloaded browser.",
+                        title: "Block All Other Browsers",
+                        summary: "Prevents bypassing SafeSearch, blocklists, or extension rules by opening an unsupported or newly downloaded browser.",
                         howToUse: "Recommended ON. Pair with Single-Browser Mode for maximum simplicity.",
                         cooldownNote: "Disabling requires a Critical cooldown."
                     )
                 )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle(
+                        isOn: Binding(
+                            get: { bh.autoDetectHeuristicBrowsers },
+                            set: { value in
+                                Task { await viewModel.submit(.setAutoDetectHeuristicBrowsers(value)) }
+                            }
+                        )
+                    ) {
+                        Text("Auto-detect unknown browsers (HTTP/HTTPS handlers)")
+                            .font(.caption.weight(.medium))
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+
+                    Text("Also closes unlisted apps that register as http/https web browsers (disable if a non-browser app triggers a false positive).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.leading, 18)
 
                 if bh.hasAnyUnmanagedBrowserBlockActive && !bh.isFullUnmanagedBrowserBlockActive {
                     HStack(spacing: 10) {
@@ -280,7 +236,7 @@ struct BrowserHardeningView: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                         Spacer()
-                        Button("Enable Full Unmanaged Block") {
+                        Button("Enable Both") {
                             Task { await viewModel.submit(.setBlockUnmanagedBrowsersBundle(true)) }
                         }
                         .buttonStyle(.borderedProminent)
@@ -289,88 +245,403 @@ struct BrowserHardeningView: View {
                     }
                     .padding(8)
                     .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
-                    .padding(.leading, 20)
+                    .padding(.leading, 18)
                 }
 
-                ClickableDisclosureGroup(isExpanded: $showUnmanagedDetails) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        detailRow(
-                            title: "Known unmanaged browser watchdog",
-                            detail: "ProcessEnforcer automatically terminates known unmanaged browser executables (Tor Browser, Arc, Opera, Vivaldi, Orion, DuckDuckGo, Chromium, etc.)."
-                        )
-                        detailRow(
-                            title: "Heuristic HTTP/HTTPS handler detection",
-                            detail: "Inspects running app bundles for CFBundleURLTypes declaring http/https handlers and terminates unapproved browsers outside your Allowed Browsers list."
-                        )
+                ClickableDisclosureGroup(isExpanded: $showUnmanagedList) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Known unmanaged browsers include Arc, Dia, Opera, Opera GX, Vivaldi, Orion, Zen, Tor Browser, DuckDuckGo, Chromium, Waterfox, LibreWolf, Floorp, Mullvad Browser, Pale Moon, SeaMonkey, Min, SigmaOS, Sidekick, Wavebox, and ~25 others.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text("Auto-detection inspects CFBundleURLTypes for http/https handlers and bundled Chromium/Gecko frameworks.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
+                    .padding(.leading, 8)
                 } label: {
-                    Text("What this enforces")
+                    Text("View unmanaged browser list")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.leading, 20)
+                .padding(.leading, 18)
+
+                Divider()
+
+                PolicyToggleRow(
+                    title: "Embedded App Containment (Electron, CEF, NW.js, Qt)",
+                    subtitle: "Closes unapproved Chromium-based desktop apps (e.g. Discord, Slack, VS Code) to prevent built-in browser bypasses. DNS, hosts & keyword rules already filter web traffic inside in-app browsers without closing apps — macOS notifies you whenever an app is closed.",
+                    isOn: Binding(
+                        get: { bh.blockEmbeddedWebViewApps },
+                        set: { value in
+                            Task { await viewModel.submit(.setBlockEmbeddedWebViewApps(value)) }
+                        }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Embedded App Containment",
+                        summary: "Electron, CEF, NW.js, and Qt WebEngine apps bundle a full Chromium runtime inside the app itself, so closing the engine closes the app. Native macOS WKWebView/SFSafariViewService sheets are not killed.",
+                        howToUse: "Approve any desktop apps you need below first. If an app gets closed later, click its macOS notification to jump right here and approve it.",
+                        cooldownNote: "Disabling requires a Critical cooldown."
+                    )
+                )
+
+                embeddedWebEnginePreviewDisclosure
+                    .padding(.leading, 18)
             }
             .padding(.vertical, 4)
         }
     }
 
-    private func browserAllowanceCard(
+    private func browserPill(
         title: String,
-        subtitle: String,
+        isBasic: Bool,
         isAllowed: Bool,
+        tooltip: String,
         action: @escaping () -> Void
     ) -> some View {
         let iconName = isAllowed ? "checkmark.circle.fill" : "nosign"
         let iconColor: Color = isAllowed ? .green : .secondary
-        let titleColor: Color = isAllowed ? .primary : .secondary
-        let subText = isAllowed ? subtitle : "Blocked"
-        let subColor: Color = isAllowed ? .secondary : .orange
-        let fillColor: Color = isAllowed ? Color.green.opacity(0.08) : Color.secondary.opacity(0.05)
-        let strokeColor: Color = isAllowed ? Color.green.opacity(0.4) : Color.clear
+        let fillColor: Color = isAllowed ? Color.green.opacity(0.09) : Color.secondary.opacity(0.06)
+        let strokeColor: Color = isAllowed ? Color.green.opacity(0.45) : Color.secondary.opacity(0.18)
 
         return Button(action: action) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Image(systemName: iconName)
+                    .font(.caption)
                     .foregroundStyle(iconColor)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(titleColor)
-                    Text(subText)
+                Text(title)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(isAllowed ? .primary : .secondary)
+                    .lineLimit(1)
+                if isBasic {
+                    Text("Basic")
                         .font(.caption2)
-                        .foregroundStyle(subColor)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
                 }
-                Spacer()
+                Spacer(minLength: 0)
             }
-            .padding(9)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
             .background(fillColor, in: RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .stroke(strokeColor, lineWidth: 1.5)
+                    .stroke(strokeColor, lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
+        .help(tooltip)
     }
 
-    // MARK: - Block 2: Browser Protections + YouTube Filtering
+    private var embeddedWebEnginePreviewDisclosure: some View {
+        let approvedLower = Set(viewModel.configuration.appBlocker.approvedAppIdentifiers.map { $0.lowercased() })
+        let protectedLower = Set(viewModel.configuration.resourceProtection.protectedApps.map { $0.bundleIdentifier.lowercased() })
 
-    private func browserProtectionLevelCard(proxy: ScrollViewProxy) -> some View {
+        return ClickableDisclosureGroup(isExpanded: $showEmbeddedAppsPreview) {
+            VStack(alignment: .leading, spacing: 6) {
+                if installedEmbeddedApps.isEmpty {
+                    Text("No non-browser apps bundling Electron, CEF, NW.js, or Qt WebEngine were found in Applications.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(installedEmbeddedApps) { app in
+                        let appLower = app.bundleIdentifier.lowercased()
+                        let isApproved = approvedLower.contains(appLower)
+                        let isProtected = protectedLower.contains(appLower)
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(app.name)
+                                    .font(.caption.weight(.semibold))
+                                Text(app.bundleIdentifier)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if isApproved {
+                                SettingsBadgePill(text: "Approved ✓", color: .green)
+                            } else if isProtected {
+                                SettingsBadgePill(text: "Protected ✓", color: .blue)
+                            } else {
+                                SettingsBadgePill(text: "Will Be Blocked", color: .orange)
+                                Button("Approve") {
+                                    Task {
+                                        await viewModel.submit(
+                                            .approveNewApp(identifier: app.bundleIdentifier, isBrowserOrWebEngine: true)
+                                        )
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                        if app.id != installedEmbeddedApps.last?.id {
+                            Divider()
+                        }
+                    }
+                }
+            }
+            .padding(.leading, 8)
+        } label: {
+            Text("Installed Electron / CEF apps (\(installedEmbeddedApps.count))")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Card 2: Enforced Extensions (Single Home)
+
+    private var enforcedExtensionsCard: some View {
+        let bh = viewModel.configuration.browserHardening
+        let forceExtensions = bh.forceExtensions
+        let sortedExtensions = forceExtensions.sorted()
+        let existingCanonical = Set(forceExtensions.map {
+            BrowserExtensionParser.parse($0)?.normalizedRule.lowercased() ?? $0.lowercased()
+        })
+        let statuses = viewModel.forcedExtensionStatuses
+        let needsReload = !statuses.isEmpty && statuses.contains { $0.state != .installed }
+        let restartKinds = Array(Set(statuses.filter { $0.state == .restartRequired }.map(\.browser)))
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                PolicySectionHeader(
+                    "Enforced Extensions (\(forceExtensions.count))",
+                    systemImage: "puzzlepiece.extension",
+                    help: PolicyHelpContent(
+                        title: "Enforced Extensions",
+                        summary: "Force-install content blockers or accountability extensions into Chrome, Edge, Brave, and Firefox, and lock down unapproved extensions.",
+                        howToUse: "Click a quick-add preset, or paste any Chrome Web Store URL (chromewebstore.google.com) — it works automatically across Chrome, Brave, AND Edge.",
+                        cooldownNote: "Removing a forced extension requires a Standard cooldown; disabling unapproved extension blocking or the tamper watchdog requires a Critical cooldown."
+                    )
+                )
+
+                PolicyToggleRow(
+                    title: "Block Unapproved Extensions (Allow Forced Only)",
+                    subtitle: "Sets ExtensionInstallBlocklist=[\"*\"] and blocks developer mode so VPN/bypass extensions cannot be installed.",
+                    isOn: Binding(
+                        get: { bh.blockUnapprovedExtensions },
+                        set: { value in Task { await viewModel.submit(.setBlockUnapprovedExtensions(value)) } }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Block Unapproved Extensions",
+                        summary: "Blocks every extension except your enforced list below (and CoreVeto's companion extension).",
+                        howToUse: "Add any extensions you want to keep below before enabling.",
+                        cooldownNote: "Critical cooldown to disable."
+                    )
+                )
+
+                PolicyToggleRow(
+                    title: "Extension Tamper Watchdog",
+                    subtitle: "Watches Chrome, Edge, Brave, and Firefox profiles for disabled or removed forced extensions (60s launch grace, 10s warning before closing).",
+                    isOn: Binding(
+                        get: { bh.extensionTamperWatchdogEnabled },
+                        set: { value in Task { await viewModel.submit(.setExtensionTamperWatchdogEnabled(value)) } }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Extension Tamper Watchdog",
+                        summary: "Inspects browser Preferences and Firefox extensions.json across profiles. If a forced extension is tampered with, shows a 10-second HUD warning before closing the browser.",
+                        howToUse: "Requires at least one enforced extension.",
+                        cooldownNote: "Critical cooldown to disable."
+                    )
+                )
+
+                if !viewModel.extensionTamperAlerts.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(viewModel.extensionTamperAlerts) { alert in
+                            let remaining = max(0, Int(ceil(alert.willCloseAt.timeIntervalSince(viewModel.now))))
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.shield.fill")
+                                    .foregroundStyle(.red)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("\(alert.browserDisplayName) (\(alert.profileName)): \(alert.extensionDisplayName) tampered")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.red)
+                                    Text("\(alert.detail) Closing browser in \(remaining)s unless restored.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .padding(8)
+                            .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+
+                PolicyToggleRow(
+                    title: "Protect Forced Extension Settings on Disk",
+                    subtitle: "Locks extension preference and state folders against on-disk tampering.",
+                    isOn: Binding(
+                        get: { bh.protectForcedExtensionSettingsOnDisk },
+                        set: { value in Task { await viewModel.submit(.setProtectForcedExtensionSettingsOnDisk(value)) } }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Protect Forced Extension Settings on Disk",
+                        summary: "Applies system tamper locks to browser extension storage folders.",
+                        howToUse: "Recommended ON when enforcing extensions.",
+                        cooldownNote: "Critical cooldown to disable."
+                    )
+                )
+
+                Divider()
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Text("Quick Add:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ForEach(Self.recommendedPresets, id: \.rule) { preset in
+                            let isAlreadyAdded = existingCanonical.contains(preset.rule.lowercased())
+                            Button("+ \(preset.label)") {
+                                Task { await viewModel.submit(.addForcedExtensions([preset.rule])) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isAlreadyAdded)
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Paste Chrome Web Store URL (Chrome/Brave/Edge), Firefox ID, or name…", text: $newExtension)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(addExtension)
+                    Button("Add", action: addExtension)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(newExtension.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if let parsed = BrowserExtensionParser.parse(newExtension),
+                   !newExtension.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    let isWarning = parsed.store == .edgeAddons
+                    HStack(spacing: 6) {
+                        Image(systemName: isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(isWarning ? .orange : .green)
+                            .font(.caption)
+                        Text(extensionPreviewText(for: parsed))
+                            .font(.caption)
+                            .foregroundStyle(isWarning ? .orange : .secondary)
+                    }
+                }
+
+                if sortedExtensions.isEmpty {
+                    Text("No enforced extensions configured.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(sortedExtensions, id: \.self) { ext in
+                            let matchingStatuses = statuses
+                                .filter { $0.extensionName.caseInsensitiveCompare(ext) == .orderedSame }
+                                .sorted { lhs, rhs in
+                                    let li = Self.statusBrowserOrder.firstIndex(of: lhs.browser) ?? 99
+                                    let ri = Self.statusBrowserOrder.firstIndex(of: rhs.browser) ?? 99
+                                    return li < ri
+                                }
+                            HStack(alignment: .center, spacing: 8) {
+                                Text(BrowserExtensionParser.displayLabel(for: ext))
+                                    .font(.callout.weight(.medium))
+                                    .lineLimit(1)
+                                    .help(ext)
+
+                                if !matchingStatuses.isEmpty {
+                                    HStack(spacing: 4) {
+                                        ForEach(matchingStatuses) { status in
+                                            inlineStatusPill(status)
+                                        }
+                                    }
+                                }
+
+                                Spacer(minLength: 4)
+
+                                Button(role: .destructive) {
+                                    Task { await viewModel.submit(.removeForcedExtensions([ext])) }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Remove \(BrowserExtensionParser.displayLabel(for: ext))")
+                            }
+                            .padding(.vertical, 3)
+                            if ext != sortedExtensions.last {
+                                Divider()
+                            }
+                        }
+                    }
+
+                    if needsReload {
+                        HStack(spacing: 10) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(.orange)
+                            Text("Quit (⌘Q) & reopen affected browsers, then wait 15–60s for download.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 8)
+                            if !restartKinds.isEmpty {
+                                Button("Restart Affected Browsers") {
+                                    Task { await viewModel.restartBrowsersForPolicyReload(restartKinds) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(8)
+                        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func inlineStatusPill(_ status: ForcedExtensionBrowserStatus) -> some View {
+        let color: Color
+        let glyph: String
+        switch status.state {
+        case .installed:
+            color = .green
+            glyph = "✓"
+        case .restartRequired:
+            color = .orange
+            glyph = "↻"
+        case .installing:
+            color = .blue
+            glyph = "…"
+        case .notInstalled:
+            color = .secondary
+            glyph = "—"
+        }
+        return Text("\(shortName(for: status.browser)) \(glyph)")
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.12), in: Capsule())
+            .foregroundStyle(color)
+            .help("\(status.browser.displayName): \(status.state.displayLabel) — \(status.detail)")
+    }
+
+    // MARK: - Card 3: Browser Protections (Unified, No Duplicates)
+
+    private var browserProtectionsCard: some View {
         let bh = viewModel.configuration.browserHardening
         let recommendedAllOn = bh.isFullStandardProtectionActive && bh.lockBrowserProxyDirect
 
         return GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 8) {
                     PolicySectionHeader(
                         "Browser Protections",
                         systemImage: "lock.shield",
                         help: PolicyHelpContent(
                             title: "Browser Protections",
-                            summary: "Directly toggle individual enterprise browser locks for Chrome, Edge, Brave, and Firefox. Every switch takes effect immediately when tightening.",
-                            howToUse: "Click Apply Recommended to enable all core anti-bypass browser protections in one step, then customize any individual switch below.",
-                            cooldownNote: "Turning off an active lock requires a cooldown."
+                            summary: "Enterprise policy locks for Chrome, Edge, Brave, and Firefox (plus Safari Private Relay sinkholing). Tightening applies immediately.",
+                            howToUse: "Click Apply Recommended to enable core anti-bypass locks in one step, then adjust individual locks below.",
+                            cooldownNote: "Turning off an active lock requires a Standard or Critical cooldown."
                         )
                     )
                     Spacer()
@@ -391,6 +662,20 @@ struct BrowserHardeningView: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
+
+                    if bh.managedBrowsersEnabled {
+                        Menu {
+                            Button("Pause Managed Browser Engine (Cooldown)", role: .destructive) {
+                                Task { await viewModel.submit(.setManagedBrowsersEnabled(false)) }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .foregroundStyle(.secondary)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("Troubleshooting actions")
+                    }
                 }
 
                 PolicyToggleRow(
@@ -402,7 +687,7 @@ struct BrowserHardeningView: View {
                     ),
                     help: PolicyHelpContent(
                         title: "Disable Incognito",
-                        summary: "Blocks private browsing windows via enterprise policy.",
+                        summary: "Blocks private browsing windows via enterprise policy in Chrome, Edge, Brave, and Firefox.",
                         howToUse: "Recommended ON for daily protection.",
                         cooldownNote: "Critical cooldown to disable."
                     )
@@ -439,31 +724,16 @@ struct BrowserHardeningView: View {
                 )
 
                 PolicyToggleRow(
-                    title: "Block Unapproved Extensions (Allow Forced Only)",
-                    subtitle: "Stops installing unapproved VPN or bypass extensions.",
-                    isOn: Binding(
-                        get: { bh.blockUnapprovedExtensions },
-                        set: { value in Task { await viewModel.submit(.setBlockUnapprovedExtensions(value)) } }
-                    ),
-                    help: PolicyHelpContent(
-                        title: "Block Unapproved Extensions",
-                        summary: "Sets ExtensionInstallBlocklist=[\"*\"] and blocks developer mode.",
-                        howToUse: "Add any extensions you want to keep under Forced Extensions below first.",
-                        cooldownNote: "Critical cooldown to disable."
-                    )
-                )
-
-                PolicyToggleRow(
                     title: "Block Internal Browser Escape Pages",
-                    subtitle: "Blocks chrome://extensions, chrome://flags, edge://settings, and about:config.",
+                    subtitle: "Chrome, Edge, Brave & Firefox only (blocks chrome://flags, about:config & CLI bypass flags; does not apply to Safari).",
                     isOn: Binding(
                         get: { bh.blockInternalBrowserEscapeRoutes },
                         set: { value in Task { await viewModel.submit(.setBlockInternalBrowserEscapeRoutes(value)) } }
                     ),
                     help: PolicyHelpContent(
                         title: "Block Internal Escape Pages",
-                        summary: "Blocks chrome://flags, chrome://extensions, edge://settings, and Firefox about:config.",
-                        howToUse: "Recommended ON.",
+                        summary: "Blocks chrome://flags, chrome://extensions, edge://settings, Firefox about:config/Safe Mode, and extension-override CLI flags.",
+                        howToUse: "Applies to Chrome, Edge, Brave, and Firefox only. Safari has no enterprise policy for internal pages.",
                         cooldownNote: "Critical cooldown to disable."
                     )
                 )
@@ -483,9 +753,54 @@ struct BrowserHardeningView: View {
                     )
                 )
 
+                PolicyToggleRow(
+                    title: "Disable Browser History Deletion",
+                    subtitle: "Prevents clearing browsing history in Chrome, Edge, Brave, and Firefox.",
+                    isOn: Binding(
+                        get: { bh.disableHistoryDeletion },
+                        set: { value in Task { await viewModel.submit(.setDisableHistoryDeletion(value)) } }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Disable History Deletion",
+                        summary: "Sets AllowDeletingBrowserHistory=false (Chromium) and DisableForgetButton=true with locked history prefs (Firefox).",
+                        howToUse: "Optional accountability lock.",
+                        cooldownNote: "Standard cooldown to disable."
+                    )
+                )
+
+                PolicyToggleRow(
+                    title: "Disable Browser Developer Tools",
+                    subtitle: "Blocks DevTools, DOM/extension inspector, and remote debugging flags.",
+                    isOn: Binding(
+                        get: { bh.disableDeveloperTools },
+                        set: { value in Task { await viewModel.submit(.setDisableDeveloperTools(value)) } }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Disable Developer Tools",
+                        summary: "Disables DevTools (Inspector/Console/Network) in Chrome, Edge, Brave, and Firefox.",
+                        howToUse: "Leave OFF if you do web development.",
+                        cooldownNote: "Standard cooldown to disable."
+                    )
+                )
+
+                PolicyToggleRow(
+                    title: "Block .dmg & .pkg Installer Downloads",
+                    subtitle: "Blocks downloading macOS .dmg and .pkg installers inside allowed browsers.",
+                    isOn: Binding(
+                        get: { bh.blockInstallerDownloads },
+                        set: { value in Task { await viewModel.submit(.setBlockInstallerDownloads(value)) } }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Block Installer Downloads",
+                        summary: "Prevents downloading new macOS installer packages (.dmg / .pkg) through Chrome, Edge, Brave, Firefox, and Safari URL filtering.",
+                        howToUse: "Optional strict lock to prevent sideloading new apps or browsers.",
+                        cooldownNote: "Critical cooldown to disable."
+                    )
+                )
+
                 if bh.allowSafari {
                     PolicyToggleRow(
-                        title: "Block iCloud Private Relay Canary Domains",
+                        title: "Block iCloud Private Relay",
                         subtitle: "Prevents Safari Private Relay from tunneling past your DNS filter.",
                         isOn: Binding(
                             get: { bh.blockICloudPrivateRelay },
@@ -500,425 +815,29 @@ struct BrowserHardeningView: View {
                     )
                 }
 
-                PolicyToggleRow(
-                    title: "Extension Tamper Watchdog",
-                    subtitle: "Monitors Chrome, Edge, Brave, and Firefox profiles for disabled or removed forced extensions (60s launch grace, 10s warning before closing).",
-                    isOn: Binding(
-                        get: { bh.extensionTamperWatchdogEnabled },
-                        set: { value in Task { await viewModel.submit(.setExtensionTamperWatchdogEnabled(value)) } }
-                    ),
-                    help: PolicyHelpContent(
-                        title: "Extension Tamper Watchdog",
-                        summary: "Inspects Preferences / Secure Preferences and Firefox extensions.json across all profiles. If a forced extension is disabled or its manifest is missing, shows a 10-second HUD warning before closing the browser.",
-                        howToUse: "Requires at least one forced extension.",
-                        cooldownNote: "Critical cooldown to disable."
-                    )
-                )
-
-                if !viewModel.extensionTamperAlerts.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(viewModel.extensionTamperAlerts) { alert in
-                            let remaining = max(0, Int(ceil(alert.willCloseAt.timeIntervalSince(viewModel.now))))
-                            HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: "exclamationmark.shield.fill")
-                                    .foregroundStyle(.red)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(alert.browserDisplayName) (\(alert.profileName)): \(alert.extensionDisplayName) tampered")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.red)
-                                    Text("\(alert.detail) Closing browser in \(remaining)s unless restored.")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                            }
-                            .padding(8)
-                            .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                }
-
                 ClickableDisclosureGroup(isExpanded: $showProtectionDetails) {
                     VStack(alignment: .leading, spacing: 5) {
                         detailRow(
-                            title: "How these locks are enforced",
-                            detail: "Writes Chromium MCX plists (/Library/Managed Preferences/com.{google.Chrome,microsoft.Edge,brave.Browser}.plist) and Firefox policies.json: IncognitoModeAvailability=1, BrowserGuestModeEnabled=false, ProxyMode=direct, ExtensionInstallBlocklist=[\"*\"], internal escape URL blocks, SafeSearch opt-out blocks, and iCloud Private Relay canary host blocks."
+                            title: "Chrome, Edge & Brave (Managed Preferences)",
+                            detail: "Written to /Library/Managed Preferences/com.{google.Chrome,microsoft.Edge,brave.Browser}.plist (plus static locks in coreguard-browsers.mobileconfig when installed)."
                         )
                         detailRow(
-                            title: "Extra strict locks",
-                            detail: "History deletion, Developer Tools, .dmg/.pkg download blocks, and Strict YouTube Mode are available in More Browser Locks & Extensions below."
+                            title: "Firefox (policies.json)",
+                            detail: "Written to /Applications/Firefox.app/Contents/Resources/distribution/policies.json."
+                        )
+                        detailRow(
+                            title: "Safari (Runtime & DNS)",
+                            detail: "Apple does not expose enterprise policies for Safari extensions, incognito, or internal pages. CoreVeto enforces Safari via URL/keyword scanning, system DoH, /etc/hosts, PF firewall, and Private Relay canary blocking."
                         )
                     }
+                    .padding(.leading, 8)
                 } label: {
-                    Text("What this enforces")
+                    Text("How these locks are enforced")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
-
             }
             .padding(.vertical, 4)
-        }
-    }
-
-    // MARK: - Block 3: More Browser Locks & Extensions
-
-    private var advancedAndGranularCard: some View {
-        GroupBox {
-            ClickableDisclosureGroup(isExpanded: $showAdvancedSection) {
-                VStack(alignment: .leading, spacing: 14) {
-                    forcedExtensionsSection
-                    Divider()
-                    moreBrowserLocksSection
-                    Divider()
-                    mediaAndContainmentSection
-                }
-                .padding(.top, 4)
-            } label: {
-                Text("More Browser Locks & Extensions")
-                    .font(.subheadline.weight(.semibold))
-            }
-            .padding(.vertical, 2)
-        }
-    }
-
-    private var mediaAndContainmentSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Embedded App Containment")
-                .font(.subheadline.weight(.semibold))
-                .id("browser-advanced-media")
-
-            PolicyToggleRow(
-                title: "Block Unapproved Embedded Web-Engine Apps (Electron, CEF, NW.js, Qt)",
-                subtitle: "Closes desktop apps that bundle an embedded browser unless approved below or in Apps.",
-                isOn: Binding(
-                    get: { viewModel.configuration.browserHardening.blockEmbeddedWebViewApps },
-                    set: { value in
-                        Task { await viewModel.submit(.setBlockEmbeddedWebViewApps(value)) }
-                    }
-                ),
-                help: PolicyHelpContent(
-                    title: "Block Embedded Web-Engine Apps",
-                    summary: "Prevents apps built on Electron, CEF, NW.js, or Qt WebEngine from acting as unmanaged mini-browsers.",
-                    howToUse: "Inspect affected installed apps below and approve ones you need before turning this on.",
-                    cooldownNote: "Disabling requires a Critical cooldown."
-                )
-            )
-
-            embeddedWebEnginePreviewDisclosure
-        }
-    }
-
-    private var forcedExtensionsSection: some View {
-        let forceExtensions = viewModel.configuration.browserHardening.forceExtensions
-
-        return VStack(alignment: .leading, spacing: 10) {
-            PolicySectionHeader(
-                "Forced Extensions (\(forceExtensions.count))",
-                systemImage: "puzzlepiece.extension",
-                help: PolicyHelpContent(
-                    title: "Forced Extensions",
-                    summary: "Force-installs content blockers or filter extensions into Chrome, Edge, Brave, and Firefox.",
-                    howToUse: "Use quick presets or paste a Chrome Web Store / Edge Add-ons URL or extension ID.",
-                    cooldownNote: "Removing a forced extension requires a Standard cooldown."
-                )
-            )
-            .id("browser-advanced-extensions")
-
-            PolicyToggleRow(
-                title: "Block Unapproved Extensions (Allow Forced Extensions Only)",
-                subtitle: "Sets ExtensionInstallBlocklist=[\"*\"] and blocks developer mode.",
-                isOn: Binding(
-                    get: { viewModel.configuration.browserHardening.blockUnapprovedExtensions },
-                    set: { value in
-                        Task { await viewModel.submit(.setBlockUnapprovedExtensions(value)) }
-                    }
-                ),
-                help: PolicyHelpContent(
-                    title: "Block Unapproved Extensions",
-                    summary: "Prevents installing bypass/VPN extensions not in your Forced Extensions allowlist.",
-                    howToUse: "Included automatically in Standard and Strict Browser Protection Levels.",
-                    cooldownNote: "Disabling requires a Critical cooldown."
-                )
-            )
-
-            PolicyToggleRow(
-                title: "Protect Forced Extension Settings on Disk",
-                subtitle: "Locks extension preference/state folders append-only against tampering.",
-                isOn: Binding(
-                    get: { viewModel.configuration.browserHardening.protectForcedExtensionSettingsOnDisk },
-                    set: { value in
-                        Task { await viewModel.submit(.setProtectForcedExtensionSettingsOnDisk(value)) }
-                    }
-                ),
-                help: PolicyHelpContent(
-                    title: "Protect Forced Extension Settings on Disk",
-                    summary: "Applies system tamper locks to browser extension storage folders.",
-                    howToUse: "Included automatically in Standard and Strict Browser Protection Levels.",
-                    cooldownNote: "Disabling requires a Critical cooldown."
-                )
-            )
-
-            HStack(spacing: 8) {
-                Text("Quick Add:")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                ForEach(Self.recommendedExtensions, id: \.self) { ext in
-                    let label = ext == "Plucky Lite" ? "+ Plucky Lite (Edge)" : "+ \(ext)"
-                    Button(label) {
-                        Task { await viewModel.submit(.addForcedExtensions([ext])) }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(forceExtensions.contains(ext))
-                }
-            }
-
-            HStack {
-                TextField("Paste Edge Add-ons / Chrome Web Store URL, extension ID, or name...", text: $newExtension)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit(addExtension)
-                Button("Force Extension", action: addExtension)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(newExtension.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-
-            if let parsed = BrowserExtensionParser.parse(newExtension), !newExtension.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                    Text(extensionPreviewText(for: parsed))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if forceExtensions.isEmpty {
-                Text("No forced extensions configured.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(forceExtensions.sorted(), id: \.self) { ext in
-                    HStack {
-                        Text(ext)
-                            .font(.system(.caption, design: .monospaced))
-                        Spacer()
-                        Button("Remove", role: .destructive) {
-                            Task { await viewModel.submit(.removeForcedExtensions([ext])) }
-                        }
-                        .buttonStyle(.borderless)
-                        .controlSize(.small)
-                    }
-                }
-
-                let statuses = viewModel.forcedExtensionStatuses
-                if !statuses.isEmpty {
-                    let needsReload = statuses.contains { $0.state != .installed }
-                    let restartKinds = Array(Set(statuses.filter { $0.state == .restartRequired }.map(\.browser)))
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Per-Browser Install Status")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 6)], alignment: .leading, spacing: 6) {
-                            ForEach(statuses) { status in
-                                let pillColor: Color = {
-                                    switch status.state {
-                                    case .installed: return .green
-                                    case .restartRequired: return .orange
-                                    case .installing: return .blue
-                                    case .notInstalled: return .secondary
-                                    }
-                                }()
-                                HStack(spacing: 6) {
-                                    Image(systemName: status.state == .installed ? "checkmark.circle.fill" : (status.state == .restartRequired ? "arrow.clockwise.circle.fill" : (status.state == .installing ? "arrow.down.circle.fill" : "circle.dashed")))
-                                        .font(.caption)
-                                        .foregroundStyle(pillColor)
-                                    VStack(alignment: .leading, spacing: 0) {
-                                        Text("\(status.browser.displayName) · \(status.extensionName)")
-                                            .font(.caption2.weight(.semibold))
-                                            .lineLimit(1)
-                                        Text(status.state.displayLabel)
-                                            .font(.caption2)
-                                            .foregroundStyle(pillColor)
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(pillColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                                .help(status.detail)
-                            }
-                        }
-
-                        if needsReload {
-                            HStack(spacing: 10) {
-                                Image(systemName: "info.circle.fill")
-                                    .foregroundStyle(.orange)
-                                Text("Forced extensions apply after you fully quit (⌘Q) and reopen your browser, then allow 15–60 seconds to download. A Mac restart is rarely needed.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer(minLength: 8)
-                                if !restartKinds.isEmpty {
-                                    Button("Restart Affected Browsers") {
-                                        Task { await viewModel.restartBrowsersForPolicyReload(restartKinds) }
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.orange)
-                                    .controlSize(.small)
-                                }
-                            }
-                            .padding(8)
-                            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                        }
-                    }
-                    .padding(.top, 4)
-                }
-            }
-        }
-    }
-
-    private var moreBrowserLocksSection: some View {
-        let bh = viewModel.configuration.browserHardening
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Strict & Troubleshooting Locks")
-                    .font(.subheadline.weight(.semibold))
-                    .id("browser-advanced-granular")
-                Spacer()
-                if bh.managedBrowsersEnabled {
-                    Button("Pause Managed Browser Engine (Cooldown)") {
-                        Task { await viewModel.submit(.setManagedBrowsersEnabled(false)) }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-            }
-
-            PolicyToggleRow(
-                title: "Disable Browser History Deletion",
-                isOn: Binding(
-                    get: { bh.disableHistoryDeletion },
-                    set: { value in Task { await viewModel.submit(.setDisableHistoryDeletion(value)) } }
-                ),
-                help: PolicyHelpContent(
-                    title: "Disable History Deletion",
-                    summary: "Prevents clearing browsing history.",
-                    howToUse: "Optional strict accountability lock.",
-                    cooldownNote: "Standard cooldown to disable."
-                )
-            )
-
-            PolicyToggleRow(
-                title: "Disable Browser Developer Tools (DOM & Extension Inspector)",
-                isOn: Binding(
-                    get: { bh.disableDeveloperTools },
-                    set: { value in Task { await viewModel.submit(.setDisableDeveloperTools(value)) } }
-                ),
-                help: PolicyHelpContent(
-                    title: "Disable Developer Tools",
-                    summary: "Disables DevTools (Inspector/Console/Network) in managed browsers.",
-                    howToUse: "Leave OFF if you do web development.",
-                    cooldownNote: "Standard cooldown to disable."
-                )
-            )
-
-            PolicyToggleRow(
-                title: "Block .dmg & .pkg Installer Downloads in Managed Browsers",
-                isOn: Binding(
-                    get: { bh.blockInstallerDownloads },
-                    set: { value in Task { await viewModel.submit(.setBlockInstallerDownloads(value)) } }
-                ),
-                help: PolicyHelpContent(
-                    title: "Block Installer Downloads",
-                    summary: "Blocks downloading macOS .dmg and .pkg files inside managed browsers.",
-                    howToUse: "Optional strict lock to prevent downloading new apps/browsers.",
-                    cooldownNote: "Critical cooldown to disable."
-                )
-            )
-
-            PolicyToggleRow(
-                title: "Block Known Unmanaged Browsers",
-                isOn: Binding(
-                    get: { bh.blockUnmanagedBrowsers },
-                    set: { value in Task { await viewModel.submit(.setBlockUnmanagedBrowsers(value)) } }
-                ),
-                help: PolicyHelpContent(
-                    title: "Block Known Unmanaged Browsers",
-                    summary: "Automatically closes known unmanaged browsers (Tor, Arc, Opera, Vivaldi, Orion, Chromium, etc.).",
-                    howToUse: "Controlled automatically by Block all other unmanaged browsers above.",
-                    cooldownNote: "Critical cooldown to disable."
-                )
-            )
-
-            PolicyToggleRow(
-                title: "Auto-Detect Unknown Browsers (HTTP/HTTPS Handlers)",
-                isOn: Binding(
-                    get: { bh.autoDetectHeuristicBrowsers },
-                    set: { value in Task { await viewModel.submit(.setAutoDetectHeuristicBrowsers(value)) } }
-                ),
-                help: PolicyHelpContent(
-                    title: "Heuristic Browser Detection",
-                    summary: "Detects newly downloaded browsers claiming http/https URL schemes.",
-                    howToUse: "Controlled automatically by Block all other unmanaged browsers above.",
-                    cooldownNote: "Critical cooldown to disable."
-                )
-            )
-        }
-    }
-
-    private var embeddedWebEnginePreviewDisclosure: some View {
-        let approvedLower = Set(viewModel.configuration.appBlocker.approvedAppIdentifiers.map { $0.lowercased() })
-        let protectedLower = Set(viewModel.configuration.resourceProtection.protectedApps.map { $0.bundleIdentifier.lowercased() })
-
-        return ClickableDisclosureGroup(isExpanded: $showEmbeddedAppsPreview) {
-            VStack(alignment: .leading, spacing: 6) {
-                if installedEmbeddedApps.isEmpty {
-                    Text("No non-browser apps bundling Electron, CEF, NW.js, or Qt WebEngine were found in Applications.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(installedEmbeddedApps) { app in
-                        let appLower = app.bundleIdentifier.lowercased()
-                        let isApproved = approvedLower.contains(appLower)
-                        let isProtected = protectedLower.contains(appLower)
-                        HStack(spacing: 8) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(app.name)
-                                    .font(.caption.weight(.semibold))
-                                Text(app.bundleIdentifier)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if isApproved {
-                                SettingsBadgePill(text: "Approved ✓", color: .green)
-                            } else if isProtected {
-                                SettingsBadgePill(text: "Protected ✓", color: .blue)
-                            } else {
-                                SettingsBadgePill(text: "Will Be Blocked", color: .orange)
-                                Button("Approve App") {
-                                    Task {
-                                        await viewModel.submit(
-                                            .approveNewApp(identifier: app.bundleIdentifier, isBrowserOrWebEngine: true)
-                                        )
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-                        }
-                        if app.id != installedEmbeddedApps.last?.id {
-                            Divider()
-                        }
-                    }
-                }
-            }
-            .padding(.leading, 8)
-        } label: {
-            Text("Installed Apps Affected by Embedded Web-Engine Rule (\(installedEmbeddedApps.count))")
-                .font(.caption.weight(.medium))
         }
     }
 
@@ -938,6 +857,15 @@ struct BrowserHardeningView: View {
 
     // MARK: - Actions & Helpers
 
+    private func shortName(for kind: ManagedBrowserKind) -> String {
+        switch kind {
+        case .chrome: return "Chrome"
+        case .edge: return "Edge"
+        case .brave: return "Brave"
+        case .firefox: return "Firefox"
+        }
+    }
+
     private func activateSingleBrowserMode(_ kind: ManagedBrowserKind) async {
         await viewModel.submit(.setAllowedManagedBrowsers([kind]))
         if viewModel.configuration.browserHardening.allowSafari {
@@ -951,6 +879,16 @@ struct BrowserHardeningView: View {
         }
     }
 
+    private func activateSafariOnlyMode() async {
+        await viewModel.submit(.setAllowedManagedBrowsers([]))
+        if !viewModel.configuration.browserHardening.allowSafari {
+            await viewModel.submit(.setAllowSafari(true))
+        }
+        if !viewModel.configuration.browserHardening.isFullUnmanagedBrowserBlockActive {
+            await viewModel.submit(.setBlockUnmanagedBrowsersBundle(true))
+        }
+    }
+
     private func loadInstalledEmbeddedApps() {
         Task.detached(priority: .utility) {
             let matches = CoreGuardViewModel.scanInstalledApplications().filter(\.hasEmbeddedWebEngine)
@@ -961,17 +899,26 @@ struct BrowserHardeningView: View {
     }
 
     private func extensionPreviewText(for parsed: ParsedBrowserExtension) -> String {
-        let id = parsed.extensionID ?? ""
-        let titlePart = parsed.friendlyName.map { " (\($0))" } ?? ""
         switch parsed.store {
+        case .builtInPreset:
+            let name = parsed.friendlyName ?? parsed.normalizedRule
+            return "Multi-browser preset: \(name) — auto-maps the right ID per browser"
         case .chromeWebStore:
-            return "Detected Chrome Web Store\(titlePart) · ID: \(id) — Chrome Web Store URLs work across Chrome, Brave, and Edge."
+            let id = parsed.extensionID ?? ""
+            let short = id.count > 12 ? "\(id.prefix(8))…" : id
+            return "Chrome Web Store (\(short)) — installs on Chrome, Brave & Edge"
         case .edgeAddons:
-            return "Detected Microsoft Edge Add-ons\(titlePart) · ID: \(id)"
+            let id = parsed.extensionID ?? ""
+            let short = id.count > 12 ? "\(id.prefix(8))…" : id
+            return "Edge Add-ons only (\(short)) — tip: paste the Chrome Web Store URL instead to cover Chrome, Brave & Edge"
         case .firefoxAddons:
-            return "Detected Firefox Add-ons ID: \(id)"
-        case .builtInPreset, .custom:
-            return "Detected \(parsed.store.rawValue) ID: \(id)"
+            return "Firefox Add-on (\(parsed.extensionID ?? parsed.normalizedRule)) — installs on Firefox"
+        case .custom:
+            if let id = parsed.extensionID, BrowserExtensionParser.isValidChromiumExtensionID(id) {
+                let short = id.count > 12 ? "\(id.prefix(8))…" : id
+                return "Chromium ID (\(short)) — installs via Chrome Web Store on Chrome, Brave & Edge"
+            }
+            return "Custom rule: \(parsed.normalizedRule)"
         }
     }
 
