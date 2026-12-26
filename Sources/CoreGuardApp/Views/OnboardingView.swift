@@ -4,8 +4,7 @@ import SwiftUI
 struct OnboardingView: View {
     @Bindable var viewModel: CoreGuardViewModel
 
-    @State private var standardDelayMinutes: Double = 15
-    @State private var criticalDelayMinutes: Double = 240
+    @State private var cooldownDelayMinutes: Double = 15
     @State private var emergencyPasscode: String = ""
     @State private var confirmPasscode: String = ""
     @State private var selectedStarterProfile: StarterProfilePreset? = .focusAndStudy
@@ -14,11 +13,12 @@ struct OnboardingView: View {
     private static let delayOptions: [(label: String, minutes: Double)] = [
         ("0m (Instant)", 0),
         ("5m", 5),
-        ("15m", 15),
+        ("15m (Recommended)", 15),
         ("1h", 60),
         ("4h", 240),
         ("12h", 720),
         ("24h", 1440),
+        ("48h", 2880),
     ]
 
     var body: some View {
@@ -71,8 +71,7 @@ struct OnboardingView: View {
                             currentConfiguration: viewModel.configuration,
                             currentCooldown: viewModel.cooldown,
                             onSelect: { preset in
-                                standardDelayMinutes = Double(preset.suggestedStandardDelayMinutes)
-                                criticalDelayMinutes = Double(preset.suggestedCriticalDelayMinutes)
+                                cooldownDelayMinutes = Double(preset.suggestedStandardDelayMinutes)
                                 applyRecommendedHardening = true
                             }
                         ) { _ in
@@ -95,41 +94,22 @@ struct OnboardingView: View {
                 GroupBox("Initial Policy Configuration") {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack {
-                            Text("Standard Cooldown:")
+                            Text("Cooldown Delay:")
                             PolicyHelpButton(
                                 content: PolicyHelpContent(
-                                    title: "Standard Cooldown",
-                                    summary: "Waiting period required before loosening everyday filters (domains, keywords, extensions, Focus Mode).",
-                                    howToUse: "Use 0m only while testing; choose 5m–1h for daily self-control. You can adjust this later in Cooldown Shield."
+                                    title: "Cooldown Delay",
+                                    summary: "Single waiting period required before turning off or weakening protections (including websites, keywords, DNS, browser locks, and Uninstall).",
+                                    howToUse: "Use 0m only while testing; choose 15m–4h for daily self-control. Tightening rules always applies immediately."
                                 )
                             )
                             Spacer()
-                            Picker("Standard Cooldown", selection: $standardDelayMinutes) {
+                            Picker("Cooldown Delay", selection: $cooldownDelayMinutes) {
                                 ForEach(Self.delayOptions, id: \.minutes) { option in
                                     Text(option.label).tag(option.minutes)
                                 }
                             }
                             .labelsHidden()
-                            .frame(width: 120)
-                        }
-
-                        HStack {
-                            Text("Critical Shield Minimum Floor:")
-                            PolicyHelpButton(
-                                content: PolicyHelpContent(
-                                    title: "Critical Shield Minimum Floor",
-                                    summary: "Minimum delay for core protections: DNS lock, firewall, browser enforcement, tamper protection, profile locks, and Uninstall.",
-                                    howToUse: "Set 0m for testing or 4h–24h for strong anti-impulse protection."
-                                )
-                            )
-                            Spacer()
-                            Picker("Critical Floor", selection: $criticalDelayMinutes) {
-                                ForEach(Self.delayOptions, id: \.minutes) { option in
-                                    Text(option.label).tag(option.minutes)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(width: 120)
+                            .frame(width: 170)
                         }
 
                         Divider()
@@ -206,8 +186,8 @@ struct OnboardingView: View {
                         Task {
                             let code = emergencyPasscode.isEmpty ? nil : emergencyPasscode
                             await viewModel.enableOSProtection(
-                                standardDelay: standardDelayMinutes * 60,
-                                criticalMinimumDelay: criticalDelayMinutes * 60,
+                                standardDelay: cooldownDelayMinutes * 60,
+                                criticalMinimumDelay: cooldownDelayMinutes * 60,
                                 passcode: code,
                                 applyHardening: applyRecommendedHardening,
                                 enterPermissionsStepIfNeeded: true,

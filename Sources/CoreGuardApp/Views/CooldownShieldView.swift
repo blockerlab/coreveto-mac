@@ -116,7 +116,7 @@ struct CooldownShieldView: View {
                 Task { await viewModel.submit(.requestUninstall) }
             }
         } message: {
-            Text("This queues a critical-tier pending change waiting \(CoreGuardFormatters.formatDelay(viewModel.cooldown.effectiveDelay(for: .critical))).")
+            Text("This queues an uninstall request waiting \(CoreGuardFormatters.formatDelay(viewModel.cooldown.effectiveDelay(for: .critical))).")
         }
         .alert("Enable Temporary Standard-User Lock?", isPresented: $showAdminDemotionConfirmation) {
             Button("Cancel", role: .cancel) {}
@@ -302,7 +302,7 @@ struct CooldownShieldView: View {
                         title: "Commitment Lock & Emergency Passcode",
                         summary: "Commitment Lock blocks confirming any loosening change until a chosen date/time. Emergency Passcode lets a trusted accountability partner override a cooldown.",
                         howToUse: "Set a Commitment Lock in Focus & Schedules, or give an Emergency Passcode to someone you trust.",
-                        cooldownNote: "Changing or removing an existing passcode without entering the current one waits out Critical Minimum Delay."
+                        cooldownNote: "Changing or removing an existing passcode without entering the current one waits out your Cooldown Delay."
                     )
                 )
 
@@ -645,7 +645,7 @@ struct CooldownShieldView: View {
                                     }
                                 )
                             ) {
-                                Text("Critical & Uninstall Only (Recommended)").tag(true)
+                                Text("Core Shields & Uninstall Only (Recommended)").tag(true)
                                 Text("All Pending Unlocks").tag(false)
                             }
                             .pickerStyle(.segmented)
@@ -1121,7 +1121,7 @@ struct CooldownShieldView: View {
                         title: "Tamper Protection Tier",
                         summary: "Protects CoreVeto's background service, clock integrity, and config files against bypassing or deletion.",
                         howToUse: "Choose Standard for most users (Terminal keeps working), or Strict to block Terminal, shells, and Activity Monitor while shielded.",
-                        cooldownNote: "Lowering tamper protections requires Critical Minimum Delay."
+                        cooldownNote: "Lowering tamper protections waits out your Cooldown Delay."
                     )
                 )
 
@@ -1310,7 +1310,7 @@ struct CooldownShieldView: View {
                     title: "Background Service Protection",
                     summary: "Keeps CoreVeto's background service alive and automatically restarts it if killed.",
                     howToUse: "Included in Standard and Strict tiers.",
-                    cooldownNote: "Critical cooldown to disable."
+                    cooldownNote: "Waits out your Cooldown Delay to disable."
                 )
             )
 
@@ -1325,7 +1325,7 @@ struct CooldownShieldView: View {
                     title: "System Time & Auth Lock",
                     summary: "Detects clock rollback via NTP (OnlineClockVerifier) and protects CoreVeto directories/daemons from CLI tampering.",
                     howToUse: "Included in Standard and Strict tiers.",
-                    cooldownNote: "Critical cooldown to disable."
+                    cooldownNote: "Waits out your Cooldown Delay to disable."
                 )
             )
 
@@ -1374,7 +1374,7 @@ struct CooldownShieldView: View {
                     title: "Lock Configuration Files",
                     summary: "Sets chflags schg on managed enforcement files so they cannot be edited directly.",
                     howToUse: "Included in Standard and Strict tiers.",
-                    cooldownNote: "Critical cooldown to disable."
+                    cooldownNote: "Waits out your Cooldown Delay to disable."
                 )
             )
 
@@ -1389,7 +1389,7 @@ struct CooldownShieldView: View {
                     title: "Block Terminal & Activity Monitor",
                     summary: "Terminates terminal and process-inspector apps while protections are active.",
                     howToUse: "Included in Strict tier.",
-                    cooldownNote: "Critical cooldown to disable."
+                    cooldownNote: "Waits out your Cooldown Delay to disable."
                 )
             )
 
@@ -1404,7 +1404,7 @@ struct CooldownShieldView: View {
                     title: "Block iPhone Mirroring",
                     summary: "Terminates com.apple.ScreenContinuity (iPhone Mirroring) while enabled. Leaves AirDrop, Universal Control, and Continuity Camera untouched.",
                     howToUse: "Enable if you want to close the Apple Continuity bypass without restricting your iPhone separately.",
-                    cooldownNote: "Critical cooldown to disable."
+                    cooldownNote: "Waits out your Cooldown Delay to disable."
                 )
             )
 
@@ -1419,7 +1419,7 @@ struct CooldownShieldView: View {
                     title: "Block VMs & Remote Desktop Clients",
                     summary: "Closes desktop virtual machines and remote-access clients that can present an unfiltered browser. Leaves Docker/OrbStack untouched.",
                     howToUse: "Enable when you do not need desktop VMs or remote control sessions while locked.",
-                    cooldownNote: "Critical cooldown to disable."
+                    cooldownNote: "Waits out your Cooldown Delay to disable."
                 )
             )
 
@@ -1434,7 +1434,7 @@ struct CooldownShieldView: View {
                     title: "Block SSH Proxy & Port-Forward Tunnels",
                     summary: "Inspects SSH launch arguments via KERN_PROCARGS2 to block SOCKS proxies, port forwards, and TUN tunnels without blocking regular SSH, ProxyJump (-J/-W), or remote commands.",
                     howToUse: "Recommended for developers using Balanced CLI mode who want to keep Terminal and SSH working.",
-                    cooldownNote: "Critical cooldown to disable."
+                    cooldownNote: "Waits out your Cooldown Delay to disable."
                 )
             )
         }
@@ -1465,7 +1465,7 @@ struct CooldownShieldView: View {
                     title: "Temporary Standard-User Lock (Opt-In)",
                     summary: "Temporarily removes your user from the macOS admin group via dseditgroup while protections are active.",
                     howToUse: "Only enable if you want macOS to block system-wide Admin prompts without waiting out a cooldown.",
-                    cooldownNote: "Disabling requires Critical Minimum Delay (or Emergency Passcode)."
+                    cooldownNote: "Disabling waits out your Cooldown Delay (or Emergency Passcode)."
                 )
             )
             .disabled(!viewModel.isConnectedAsRootDaemon && !shields.demoteAdminWhileLocked)
@@ -1660,7 +1660,7 @@ struct CooldownShieldView: View {
                         title: "Uninstall CoreVeto",
                         summary: "Safely stops CoreVeto background protection, clears locks, and restores your original system network and browser settings.",
                         howToUse: "Click 'Request Uninstall', wait out the Critical Cooldown (or override with your Emergency Override Passcode), then confirm within the 30-minute window. If `.mobileconfig` profiles are installed, CoreVeto shows their removal password before completing.",
-                        cooldownNote: "Always enforces Critical Minimum Delay."
+                        cooldownNote: "Always waits out your Cooldown Delay."
                     )
                 )
 
@@ -1880,11 +1880,19 @@ struct CooldownShieldView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
+                        Button("Export Portable Web Rules...") {
+                            viewModel.presentPortableWebRulesExportPanel()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Export universal web rules, keywords, category packs, SafeSearch, YouTube mode, and DNS preset for Windows & Android.")
+
                         Button("Import JSON...") {
                             viewModel.presentBackupImportPanel()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .help("Imports full macOS backups or cross-platform Portable Web Rules JSON from Windows/Android.")
                     }
 
                     Text(

@@ -373,7 +373,6 @@ struct UnifiedDNSView: View {
                             HStack(spacing: 8) {
                                 Text(change.mutation.summary)
                                     .font(.subheadline.weight(.medium))
-                                TierBadge(tier: change.tier)
                                 Spacer()
                                 if case .readyToConfirm = status {
                                     Button("Confirm Change") {

@@ -308,9 +308,6 @@ struct AuditLogView: View {
                                         .padding(.vertical, 1)
                                         .background(Color.secondary.opacity(0.15))
                                         .clipShape(Capsule())
-                                    if let tier = entry.tier {
-                                        TierBadge(tier: tier)
-                                    }
                                 }
                                 .font(.caption)
                                 .foregroundStyle(.secondary)

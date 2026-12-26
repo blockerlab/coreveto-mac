@@ -604,15 +604,24 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         }
 
         var lastFailure: Error = PolicyError.invalidRemoteFeedURL("No valid URL for \(feed.fileName)")
-        for url in candidates {
+        var sawRateLimit = false
+        for (idx, url) in candidates.enumerated() {
+            let isFallbackCandidate = idx > 0
             do {
                 let response = try await fetcher.fetchConditional(
                     url: url,
-                    etag: etag,
-                    lastModified: lastModified
+                    etag: isFallbackCandidate ? nil : etag,
+                    lastModified: isFallbackCandidate ? nil : lastModified
                 )
                 let statusCode = response.statusCode
                 if statusCode == 429 {
+                    sawRateLimit = true
+                    let hasFallbackHost = candidates.dropFirst(idx + 1).contains { $0.host?.lowercased() != url.host?.lowercased() }
+                    if hasFallbackHost {
+                        Self.logger.warning("Remote list \(feed.fileName, privacy: .public) rate-limited on \(url.host ?? "primary", privacy: .public) (HTTP 429); trying fallback mirror")
+                        lastFailure = RateLimitedError(fileName: feed.fileName)
+                        continue
+                    }
                     throw RateLimitedError(fileName: feed.fileName)
                 }
                 if statusCode == 304 {
@@ -639,6 +648,9 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
             } catch {
                 lastFailure = error
             }
+        }
+        if sawRateLimit, let rl = lastFailure as? RateLimitedError {
+            throw rl
         }
         throw lastFailure
     }

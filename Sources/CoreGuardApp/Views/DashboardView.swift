@@ -750,10 +750,6 @@ struct DashboardView: View {
 
             Spacer(minLength: 8)
 
-            if let tier = entry.tier {
-                TierBadge(tier: tier)
-            }
-
             Text(entry.timestamp.formatted(date: .omitted, time: .shortened))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.tertiary)

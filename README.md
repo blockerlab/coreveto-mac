@@ -1,95 +1,165 @@
 # CoreVeto for macOS *(formerly CoreGuard)*
 
-**Local-first, zero-telemetry self-control, packet-filter (`pf`) firewall, browser hardening, and tamper-resistant commitment locker for macOS 14+.**
+[![CI](https://github.com/blockerlab/coreveto-mac/actions/workflows/ci.yml/badge.svg)](https://github.com/blockerlab/coreveto-mac/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/blockerlab/coreveto-mac?label=Release&color=brightgreen)](https://gitlab.com/blockerlab/coreguard-mac/-/releases)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Zero Telemetry](https://img.shields.io/badge/Telemetry-Zero%20%7C%20100%25%20Local-brightgreen.svg)](SECURITY.md)
+[![Signed Releases](https://img.shields.io/badge/Updates-Ed25519%20%2B%20SHA--256-brightgreen.svg)](SECURITY.md)
+[![Platform](https://img.shields.io/badge/macOS-14%2B%20%28Classic%2010.9%E2%80%9313%29-informational.svg)](#supported-operating-systems)
 
-CoreVeto for macOS is built in pure **Swift 6** as a hardened root LaunchDaemon (`coreguardd`) paired with a native SwiftUI dashboard and interactive Accessibility Guard—giving you bypass-resistant content filtering and cooldown-gated locks with **zero cloud accounts, zero subscriptions, and zero telemetry**.
+**CoreVeto for macOS** is a free, open-source, zero-telemetry self-control app, packet-filter (`pf`) firewall, encrypted DNS/DoH enforcer, browser hardener, and tamper-resistant commitment locker for macOS. Built in **100% pure compiled Swift 6** (`coreguardd` root LaunchDaemon + native SwiftUI dashboard) with a companion **C11 + AppKit** Classic edition for OS X 10.9 – macOS 13.
 
-Part of the open-source **Blocker Lab** ecosystem alongside [CoreDPC for Android](https://gitlab.com/blockerlab/coredpc) and [CoreVeto / CoreGuard for Windows](https://gitlab.com/blockerlab/coreguard-windows), licensed under the **Apache License 2.0**.
+No cloud accounts. No subscriptions. No analytics. No kernel extensions. Every rule, blocklist check, and cooldown timer runs locally on your Mac.
 
----
-
-## Key Features (Product Overview)
-
-### 1. Unified Filtering DNS, Packet-Filter (`pf`) Firewall & Automatic Captive Portal
-- **System + Browser Encrypted DNS Enforcement:** Enforces CleanBrowsing Family, CleanBrowsing Adult, AdGuard Family, Cloudflare Family, Mullvad Family, Control D Family, Quad9, NextDNS, or custom DoH resolvers across both macOS and managed browsers.
-- **Root Packet-Filter (`pf`) Leak Protection:** Blocks plaintext/encrypted DNS bypasses on port `53`/`853`, blocks HTTP/3 QUIC (`UDP/443`) and known public DoH bypass IPs, scopes encrypted upstream DoH traffic cleanly, and blocks shared-host DoH endpoints in browser `URLBlocklist` / `WebsiteFilter.Block` so custom or looser profile-ID paths (`doh.cleanbrowsing.org/doh/<id>/`) cannot be opened in tabs.
-- **Strict Modes & Verified Captive-Portal Assist:** Supports **Standard**, **Strict Anti-Bypass**, **Allowlist-Only Mode**, and scheduled **Internet Blackout**, plus a hardware/OS-verified captive portal grace window for hotel, campus, and airport Wi-Fi sign-in.
-
-### 2. Managed Browser Hardening & Forced Extensions
-- **Native Enterprise Policies Across All Major Browsers:** Enforces system-level Managed Preferences (and locked `.mobileconfig` profiles) for **Google Chrome**, **Microsoft Edge**, **Brave Browser**, and **Mozilla Firefox**, alongside real-time Accessibility URL protection for **Safari**.
-- **Anti-Escape & Single-Browser Controls:** Disable Incognito / Private Browsing, block history deletion, block Guest mode & new profiles, disable Developer Tools, block internal escape URLs (`chrome://extensions`, `chrome://flags`, `about:config`), block installer downloads (`.dmg`, `.pkg`), block iCloud Private Relay, enforce **3-Way YouTube Restricted Mode** (Unrestricted, Moderate, Strict), lock SafeSearch URL parameters, enable Text-Only No-Images browsing, and terminate unmanaged/disguised browsers (`Single-Browser Mode` & heuristic engine detection).
-- **1-Click Forced Extensions & Policy Immutability:** Silently force-install and lock extensions including our Apache 2.0 **[CoreVeto](https://microsoftedge.microsoft.com/addons/detail/coreveto/ojggippnioiklpoieenpbgkndnnmobel)** companion extension ([Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/coreveto/ojggippnioiklpoieenpbgkndnnmobel) · [Firefox AMO](https://addons.mozilla.org/en-US/firefox/addon/coreveto/)), **uBlock Origin**, **uBlock Origin Lite**, **AdGuard AdBlocker**, **BlockSite**, **Blocksi AI Web Filter**, or any Chrome Web Store / Edge Add-ons / Firefox AMO URL—with optional Append-Only disk protection on extension policy/settings files without breaking updates.
-
-### 3. Web, `/etc/hosts` & Live Keyword Filter
-- **14 Auto-Syncing GitLab Community Blocklists + `/etc/hosts` Guard:** Syncs plain-text adult, proxy, AI NSFW, anonymous viewer, search engine, and unmanaged-browser feeds with HTML/captive-portal corruption protection and curates noisy/short (`< 3`-char) feed false positives.
-- **Custom Rules, Category Packs, Mixed Switches & Search Control:** Block custom domains, enable curated Category Packs (Social Media, Video Streaming, Gaming, VPNs & Proxies, Unmoderated AI), toggle per-platform **Mixed Web + App** switches (Telegram, Reddit, Discord, X, Instagram, TikTok, Snapchat, Tumblr) with path-level allowlist exceptions (`reddit.com/r/swift`), and lock approved search engines.
-- **Flexible Live Content Scanning:** Word-boundary matching across browser URLs, tab titles, and app windows with trusted-app auto-exemptions, Ignored Keywords, a configurable **Non-Browser Match Action** ladder (*Warn Only*, *Hide App*, *5s Grace Then Close*, *Close Immediately*), and an optional **Scan Live Text Fields While Typing** toggle so you can pause mid-typing interruptions while keeping page titles and URLs filtered.
-
-### 4. Surgical Screen Time, System Settings & Element Picker Locks
-- **Granular Date & Time Control:** Keep **System Settings → Date & Time** browsable while locking *Set Time and Date Automatically* **ON** and preventing manual clock/timezone tampering.
-- **0ms Pre-Click Screen Time & Privacy Locks:** Lock macOS Screen Time controls (*Content & Privacy*, *Limit Adult Websites*, *App Limits*, *Downtime*) and privacy/FDA panes directly via Accessibility—with no separate macOS parent account required.
-- **Live Element Picker + `.mobileconfig` Profiles:** Point and lock any Settings toggle or UI button using **Lock ON**, **Lock OFF**, **Lock Exact Value**, **Block Control**, or **Trap Mode (Close App on Click)**, plus generate password-protected `.mobileconfig` profiles sealed inside an offline cooldown-gated Recovery Card.
-
-### 5. App Blocker, Focus & Schedules, and App & Folder Protector
-- **Tamper-Resistant App Blocker & Smart Quarantine:** Block distracting apps 24/7 by name, bundle ID, or binary metadata, quarantine newly downloaded unknown apps (**New-App Guard**), start one-click timed Focus Commitment Locks, set recurring weekday schedules, or grant bounded **Daily Allowances**.
-- **Non-Destructive APFS App & Folder Protector:** Protect companion tools, folders, or app bundles using real APFS ACLs and system immutable (`schg`) flags with **15-minute cooldown-gated Update Windows** that re-verify code signatures (Team ID) before re-locking upgrades.
-
-### 6. Asymmetric Two-Tier Cooldown, CLI Shield & Admin Demotion
-- **Two-Tier Delays (0m–48h) & 30-Minute Confirmation Window:** Tightening rules takes effect immediately; loosening filters, unlocking protected apps/folders, or uninstalling requires waiting out separate **Standard** and **Critical** cooldown delays—or unlocking with an optional salted SHA-256 **Emergency Override Passcode**.
-- **Monotonic Clock-Tamper Defense:** Tracks monotonic uptime across sleeps and reboots so system clock rollbacks or forward jumps cannot bypass active timers or cooldowns.
-- **Balanced & Strict CLI Shield + Smart Admin Demotion:** Balanced mode keeps everyday developer tools (`brew`, `git`, `npm`, Xcode) working normally while blocking elevated tampering against `coreguardd`, `pf`, `/etc/hosts`, or clocks; optional **Temporary Standard-User Lock** demotes your account while locked and offers cooldown-gated 15m/30m **Temporary Admin Windows**.
-- **iCloud Auto-Sync & Portable Backups:** Automatically mirrors policy configurations for fast recovery across macOS reinstalls or machines.
+| Official Links | URL |
+| :--- | :--- |
+| **Primary Releases (GitLab)** | [gitlab.com/blockerlab/coreguard-mac/-/releases](https://gitlab.com/blockerlab/coreguard-mac/-/releases) |
+| **Automatic Mirror (GitHub)** | [github.com/blockerlab/coreveto-mac/releases](https://github.com/blockerlab/coreveto-mac/releases) |
+| **Website & Docs** | [blockerlab.com](https://blockerlab.com/) |
+| **AI / Machine Summary** | [`llms.txt`](llms.txt) |
+| **Security & Verification** | [`SECURITY.md`](SECURITY.md) · [`SECURITY_AND_AUDIT.md`](SECURITY_AND_AUDIT.md) |
 
 ---
 
-## Privacy & Zero-Telemetry Guarantee
+## Quick Install
 
-CoreVeto makes **zero** analytics, crash-reporting, or telemetry connections. See [SECURITY_AND_AUDIT.md](SECURITY_AND_AUDIT.md) and run `bash ./scripts/audit-source.sh` anytime to audit every outbound URL, privileged helper file, and binary signature in seconds.
-
----
-
-## Supported Operating Systems
-
-- **macOS 14.0+ (Sonoma, Sequoia, and Tahoe)** — Universal native Swift 6 binary supporting **Apple Silicon (`arm64`)** and **Intel (`x86_64`)**.
-- **OS X 10.9 Mavericks – macOS 13 Ventura** — **`CoreVeto Classic`** under `Classic/`: zero-Swift universal native C11 + AppKit build (`x86_64=10.9`, `arm64=11.0`) with bundled Apache-2.0 **mbedTLS 3.6.8** (`TLS 1.2/1.3`), **128 offline System Root CAs**, native `pf`, `LaunchDaemon`, `/etc/hosts`, `chflags schg`, **CoreVeto extension `3rdparty` managed policy** (9 distraction presets, per-site media/CSS rules, block page styles), **Extension Tamper Watchdog**, **Safari/AX Keyword Guard**, **Independent Block Sets & Rolling Hourly Budgets**, **Frozen Screen Lock**, **4 Starter Profiles**, **Local 24h Habit Insights**, **Ed25519 + SHA-256 verified update downloader**, and persistent two-tier cooldowns. Build & verify anytime with `bash ./Classic/scripts/build-macos-classic.sh` (zero CMake / zero Homebrew).
-
----
-
-## Installation
-
-### Option 1: Install or Upgrade Without Gatekeeper Warnings (Recommended)
+### Option 1: One-Command Verified Installer (Recommended — No Gatekeeper Warning)
 ```bash
 curl -fsSL https://gitlab.com/blockerlab/coreguard-mac/-/raw/main/scripts/install-from-gitlab.sh -o install-coreveto.sh
 bash install-coreveto.sh
 ```
-*(Downloads the installer script so you can inspect it first, then fetches the latest universal Apple Silicon + Intel `arm64`/`x86_64` archive, verifies `SHA256SUMS.txt` and `ReleaseSignature.json`, performs an in-place verified upgrade if `coreguardd` is already active, or installs cleanly to `/Applications/CoreGuardApp.app` without browser Gatekeeper quarantine. Official GitHub mirror: [github.com/blockerlab/coreveto-mac](https://github.com/blockerlab/coreveto-mac).)*
+Downloads the latest universal Apple Silicon + Intel (`arm64` / `x86_64`) archive, verifies `SHA256SUMS.txt` and Ed25519 `ReleaseSignature.json`, performs an in-place upgrade if `coreguardd` is already active, or installs cleanly to `/Applications/CoreGuardApp.app`.
 
 ### Option 2: Homebrew Cask
 ```bash
 brew install --cask --no-quarantine https://gitlab.com/blockerlab/coreguard-mac/-/raw/main/Casks/coreguard.rb
 ```
 
-### Option 3: Manual DMG Download & Verification
-1. Download `CoreGuard-macOS.dmg` from the [GitLab Releases](https://gitlab.com/blockerlab/coreguard-mac/-/releases) page and drag **CoreGuardApp.app** into **Applications**.
-2. Because this \$0 open-source release is ad-hoc signed rather than Apple Notarized (\$99/yr Developer ID), macOS attaches `com.apple.quarantine` to browser downloads. Clear it once before launching:
+### Option 3: Manual DMG Download
+1. Download `CoreGuard-macOS.dmg` (macOS 14+) or `CoreVeto-Classic-macOS.dmg` (OS X 10.9 – macOS 13) from [GitLab Releases](https://gitlab.com/blockerlab/coreguard-mac/-/releases) or [GitHub Mirror](https://github.com/blockerlab/coreveto-mac/releases).
+2. Drag **CoreGuardApp.app** to `/Applications`.
+3. Because open-source builds are ad-hoc signed rather than Apple Notarized (\$99/yr Developer ID), clear browser quarantine once:
    ```bash
    xattr -dr com.apple.quarantine /Applications/CoreGuardApp.app
    ```
-3. After enabling **OS Protection**, CoreVeto provisions a local per-machine Keychain signing identity and verifies all future **Check for Updates** upgrades offline via **Ed25519**, so updates work while locked without resetting **Accessibility**, **Full Disk Access**, or **App Management** permissions.
+4. Once **OS Protection** is enabled, CoreVeto creates a local Keychain signing identity and verifies all future **Check for Updates** upgrades offline via **Ed25519** (automatically falling back from GitLab to GitHub if GitLab is rate-limited or unreachable).
 
-### Option 4: Audit & Build From Source (Xcode Command Line Tools / Swift 6+)
+---
+
+## Objective Comparison
+
+| Capability | CoreVeto macOS | Cold Turkey | Freedom | NextDNS | Apple Screen Time |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Open Source (Apache 2.0)** | Yes | No | No | Client partial | No |
+| **Cost** | Free | Paid Pro | Subscription | Freemium | Built-in |
+| **Zero Cloud Account / Zero Telemetry** | Yes | Local | Cloud | Cloud | Apple ID |
+| **Unified Cooldown Delay (`0m`–`48h`)** | Yes | Paid timers | Session only | No | Passcode |
+| **Root `pf` DNS/QUIC/DoH Leak Lock** | Yes | No | VPN | DNS only | No |
+| **Managed Browser Policies & Forced Extensions** | Yes | Partial | No | No | Basic |
+| **Live Element Picker for System Settings** | Yes | No | No | No | No |
+| **Portable Web-Rules JSON (Mac/Win/Android)** | Yes | No | No | No | No |
+| **GitLab → GitHub Auto-Fallback Updates** | Yes | No | No | No | OS |
+
+---
+
+## Key Features
+
+### 1. Unified Filtering DNS, Packet-Filter (`pf`) Firewall & Captive Portal Assist
+- Enforces CleanBrowsing Family/Adult, AdGuard Family, Cloudflare Family, Mullvad Family, Control D Family, Quad9, NextDNS, or custom HTTPS DoH across macOS and managed browsers.
+- Root `pf` firewall blocks port `53`/`853` leaks, HTTP/3 QUIC (`UDP/443`), and known public DoH bypass IPs, while preventing shared-host DoH path bypasses in browsers.
+- Supports **Standard**, **Strict Anti-Bypass**, **Allowlist-Only**, and scheduled **Internet Blackout**, with verified captive-portal assist for hotel, campus, and airport Wi-Fi.
+
+### 2. Managed Browser Hardening & Forced Extensions
+- Native enterprise policies (and password-protected `.mobileconfig` profiles) for **Google Chrome**, **Microsoft Edge**, **Brave**, and **Mozilla Firefox**, plus real-time Accessibility URL protection for **Safari**.
+- Disables Incognito/Private mode, history deletion, Guest mode, DevTools, internal escape URLs (`chrome://flags`, `about:config`), installer downloads (`.dmg`, `.pkg`), and unmanaged/disguised browsers.
+- 3-Way **YouTube Restricted Mode** (Unrestricted, Moderate, Strict), SafeSearch URL lock, and 1-click forced extensions including **[CoreVeto](https://microsoftedge.microsoft.com/addons/detail/coreveto/ojggippnioiklpoieenpbgkndnnmobel)**, **uBlock Origin**, **uBlock Origin Lite**, **AdGuard**, **BlockSite**, and **Blocksi**.
+
+### 3. Web, `/etc/hosts`, Live Keyword Filter & Portable Web-Rules JSON v1
+- Syncs 14 plain-text blocklists automatically from **GitLab** with **automatic GitHub mirror fallback** (`raw.githubusercontent.com/blockerlab/coredpc/main/lists`).
+- Custom domains, Category Packs, Mixed Web + App switches (Telegram, Reddit, Discord, X, Instagram, TikTok, Snapchat, Tumblr), path allowlists (`reddit.com/r/swift`), and word-boundary keyword scanning with optional live text-field scanning toggle.
+- **Portable Web-Rules JSON v1 (`coreveto-web-rules`)**: Export your web rules, allowlists, keywords, SafeSearch, YouTube mode, DNS preset, and category packs and import them directly into CoreVeto Windows or CoreDPC Android without overwriting apps, timers, or passcodes.
+
+### 4. Surgical Screen Time, System Settings & Element Picker Locks
+- Keeps **System Settings → Date & Time** accessible while locking *Set Time and Date Automatically* ON.
+- Point-and-lock individual toggles or buttons via **Live Element Picker** (*Lock ON*, *Lock OFF*, *Lock Exact Value*, *Block Control*, *Trap Mode*).
+- Optional password-protected `.mobileconfig` profiles sealed with an offline cooldown-gated Recovery Card.
+
+### 5. App Blocker, Smart Protection Inbox & Folder Protector
+- **Smart Protection** quarantines newly installed unknown apps (or strictly **Web, In-App Browsers & Downloaders** so harmless offline utilities run freely) into the **Unified App Inbox**.
+- Non-destructive APFS ACL + `schg` **App & Folder Protector** with signature-verified update windows.
+
+### 6. Single Unified Cooldown Delay (`0m`–`48h`), CLI Shield & Admin Demotion
+- **One simple Cooldown Delay** applies uniformly across everyday filters, shields, and uninstall: tightening applies immediately; loosening waits out your single chosen delay (with a 30-minute confirmation window and optional salted SHA-256 Emergency Override Passcode).
+- Monotonic clock-tamper defense, **Balanced / Strict CLI Shield** (keeping `brew`, `git`, `npm`, Xcode smooth in Balanced mode), optional **Temporary Standard-User Lock**, and optional **0s–60s Unlock Pause** scoped to *Core Shields & Uninstall Only*.
+
+---
+
+## Transparency: Outbound Network Inventory
+
+CoreVeto contains **zero** analytics, crash-reporting, or tracking SDKs. Run `bash ./scripts/audit-source.sh` to verify every single hardcoded URL in `Sources/` & `Plugins/`:
+
+| Destination | Purpose | When Contacted |
+| :--- | :--- | :--- |
+| Your chosen DoH filtering resolver | Encrypted DNS resolution | When DNS enforcement is enabled |
+| `captive.apple.com` | OS captive-portal sign-in detection | Only during Wi-Fi portal checks |
+| `gitlab.com/blockerlab/coredpc` & `raw.githubusercontent.com/blockerlab/coredpc` | 14 plain-text community blocklist feeds (GitLab primary, GitHub fallback) | Only when Remote Blocklists sync is enabled |
+| `cdn.jsdelivr.net/gh/hagezi/...` & `raw.githubusercontent.com/hagezi/...` | Public DoH bypass IP list | Only when DoH bypass IP sync is enabled |
+| `clients2.google.com`, `edge.microsoft.com`, `addons.mozilla.org` | Official browser extension stores | Only when browser force-install/lookup is used |
+| `gitlab.com/blockerlab/coreguard-mac` & `github.com/blockerlab/coreveto-mac` | Signed release updates (`SHA256SUMS.txt` + Ed25519 `ReleaseSignature.json`) | Only on update checks |
+
+---
+
+## Supported Operating Systems
+
+- **macOS 14.0+ (Sonoma, Sequoia, Tahoe)** — Universal native Swift 6 (`arm64` + `x86_64`).
+- **OS X 10.9 Mavericks – macOS 13 Ventura** — **`CoreVeto Classic`** under `Classic/` (zero-Swift universal C11 + AppKit with bundled mbedTLS 3.6.8 & 128 System Root CAs). Build with `bash ./Classic/scripts/build-macos-classic.sh`.
+
+---
+
+## Blocker Lab Cross-Platform Ecosystem
+
+| Platform | Project | License | Links |
+| :--- | :--- | :--- | :--- |
+| **macOS** | **CoreVeto for macOS** | Apache 2.0 | [GitLab](https://gitlab.com/blockerlab/coreguard-mac) · [GitHub](https://github.com/blockerlab/coreveto-mac) |
+| **Windows** | **CoreVeto for Windows** | Apache 2.0 | [GitLab](https://gitlab.com/blockerlab/coreguard-windows) · [GitHub](https://github.com/blockerlab/coreveto-windows) |
+| **Android** | **CoreDPC for Android** | Apache 2.0 | [GitLab](https://gitlab.com/blockerlab/coredpc) · [GitHub](https://github.com/blockerlab/coredpc) |
+| **Browser** | **CoreVeto Extension** | Apache 2.0 | [Edge](https://microsoftedge.microsoft.com/addons/detail/coreveto/ojggippnioiklpoieenpbgkndnnmobel) · [Firefox](https://addons.mozilla.org/en-US/firefox/addon/coreveto/) |
+
+---
+
+## Audit & Build From Source
+
 ```bash
-git clone https://gitlab.com/blockerlab/coreguard-mac.git
-cd coreguard-mac
+git clone https://github.com/blockerlab/coreveto-mac.git
+cd coreveto-mac
 bash ./scripts/audit-source.sh
 bash ./scripts/test.sh
 swift package --disable-sandbox plugin --allow-writing-to-package-directory package-app -- --release
-cp -R dist/CoreGuardApp.app /Applications/CoreGuardApp.app
-open /Applications/CoreGuardApp.app
 ```
+
+Verify downloaded release checksums:
+```bash
+shasum -a 256 -c SHA256SUMS.txt
+```
+
+---
+
+## FAQ
+
+**Is CoreVeto free and completely offline/local?**
+Yes. CoreVeto is Apache 2.0 open source with zero accounts, subscriptions, ads, or telemetry.
+
+**Why does macOS say the app is not notarized?**
+Independent open-source releases are ad-hoc signed rather than paying Apple's \$99/year Developer ID fee. Use Option 1 (`install-from-gitlab.sh`) or run `xattr -dr com.apple.quarantine /Applications/CoreGuardApp.app` once; updates inside CoreVeto are verified cryptographically with Ed25519.
+
+**Can I share my blocklists between Mac, Windows, and Android?**
+Yes. Use **Export Portable Web Rules...** to generate a `coreveto-web-rules` JSON v1 file and import it on any other Blocker Lab app without overwriting device-specific app locks or passcodes.
+
+**How does GitHub CI work alongside GitLab?**
+GitLab hosts primary releases and source; free public **GitHub Actions** runs `audit-source.sh` and `test.sh` on every push to `main` and `v*` tag so both platforms display a live verified status badge without consuming GitLab compute minutes.
 
 ---
 
 ## License
 
-Open-source software licensed under the **Apache License 2.0**.
+Open-source software licensed under the [Apache License 2.0](LICENSE).

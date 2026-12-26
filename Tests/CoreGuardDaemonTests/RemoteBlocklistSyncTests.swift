@@ -368,8 +368,10 @@ struct RemoteBlocklistSyncTests {
         #expect(manager.isAutoSyncDue(for: policy, at: tStale) == true)
 
         let rateLimited = await manager.syncNow(for: policy, at: tStale)
-        // Must abort on first HTTP 429 without requesting the remaining feeds
-        #expect(fetcher.requestedURLs.count == 1)
+        // Must try primary + GitHub mirror fallback for the first feed, then abort remaining feeds immediately on HTTP 429
+        #expect(fetcher.requestedURLs.count == 2)
+        #expect(Set(fetcher.requestedURLs.compactMap(\.host)) == Set(["gitlab.com", "raw.githubusercontent.com"]))
+        #expect(fetcher.requestedURLs[0].lastPathComponent == fetcher.requestedURLs[1].lastPathComponent)
         #expect(rateLimited.bundle.keywords.contains("adultkeyword1"))
         #expect(rateLimited.status.lastError?.contains("HTTP 429") == true)
         #expect(manager.isRetryBackoffActive(at: tStale.addingTimeInterval(30)) == true)

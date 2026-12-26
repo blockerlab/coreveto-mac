@@ -35,6 +35,15 @@ public struct AppUpdateManager: Sendable {
     public static let defaultBaseDownloadsURL = URL(
         string: "https://gitlab.com/blockerlab/coreguard-mac/-/releases/permalink/latest/downloads"
     )!
+    public static let defaultFallbackBaseDownloadsURL = URL(
+        string: "https://github.com/blockerlab/coreveto-mac/releases/latest/download"
+    )!
+    private static let defaultGitLabTagReleasePrefixURL = URL(
+        string: "https://gitlab.com/blockerlab/coreguard-mac/-/releases"
+    )!
+    private static let defaultFallbackTagDownloadPrefixURL = URL(
+        string: "https://github.com/blockerlab/coreveto-mac/releases/download"
+    )!
 
     private final class CacheState: @unchecked Sendable {
         private let lock = NSLock()
@@ -212,17 +221,26 @@ public struct AppUpdateManager: Sendable {
     private let fetcher: any RemoteURLFetching
     private let runner: any CommandExecuting
     private let baseDownloadsURL: URL
+    private let fallbackBaseDownloadsURL: URL?
     private let cacheState = CacheState()
     private let installProgress = InstallProgressBox()
 
     public init(
         fetcher: any RemoteURLFetching = URLSessionRemoteFetcher(timeoutSeconds: 30),
         runner: any CommandExecuting = ProcessCommandRunner(),
-        baseDownloadsURL: URL = AppUpdateManager.defaultBaseDownloadsURL
+        baseDownloadsURL: URL = AppUpdateManager.defaultBaseDownloadsURL,
+        fallbackBaseDownloadsURL: URL? = nil
     ) {
         self.fetcher = fetcher
         self.runner = runner
         self.baseDownloadsURL = baseDownloadsURL
+        if let explicitFallback = fallbackBaseDownloadsURL {
+            self.fallbackBaseDownloadsURL = explicitFallback
+        } else if baseDownloadsURL == Self.defaultBaseDownloadsURL {
+            self.fallbackBaseDownloadsURL = Self.defaultFallbackBaseDownloadsURL
+        } else {
+            self.fallbackBaseDownloadsURL = nil
+        }
     }
 
     public static func parseSHA256(forFileName fileName: String, in checksumsText: String) -> String? {
@@ -247,7 +265,10 @@ public struct AppUpdateManager: Sendable {
         publicKeyBase64: String = ReleaseSignatureVerifier.officialPublicKeyBase64,
         at now: Date = Date()
     ) async -> AppUpdateStatus {
-        let signatureURL = baseDownloadsURL.appendingPathComponent("ReleaseSignature.json")
+        var candidateSignatureURLs: [URL] = [baseDownloadsURL.appendingPathComponent("ReleaseSignature.json")]
+        if let fallback = fallbackBaseDownloadsURL {
+            candidateSignatureURLs.append(fallback.appendingPathComponent("ReleaseSignature.json"))
+        }
         do {
             let envelopeData: Data
             if let cached = cacheState.snapshotEnvelope(now: now) {
@@ -259,20 +280,50 @@ public struct AppUpdateManager: Sendable {
                     latestVersion: nil,
                     updateAvailable: false,
                     checkedAt: now,
-                    errorMessage: "GitLab rate-limited update checks (HTTP 429). Next retry allowed in ~\(mins) min.",
+                    errorMessage: "Update servers temporarily rate-limited checks (HTTP 429). Next retry allowed in ~\(mins) min.",
                     state: "Failed"
                 )
                 installProgress.recordCheckResult(status)
                 return status
             } else {
-                let (data, statusCode) = try await fetcher.fetch(url: signatureURL)
-                guard (200 ... 299).contains(statusCode) else {
-                    if statusCode == 429 {
-                        cacheState.recordRateLimit(until: now.addingTimeInterval(30 * 60))
+                var fetchedData: Data?
+                var lastStatusCode = 0
+                var lastError: Error?
+                var allRateLimited = true
+
+                for (idx, sigURL) in candidateSignatureURLs.enumerated() {
+                    do {
+                        let (data, statusCode) = try await fetcher.fetch(url: sigURL)
+                        if (200 ... 299).contains(statusCode) {
+                            fetchedData = data
+                            break
+                        }
+                        lastStatusCode = statusCode
+                        if statusCode != 429 {
+                            allRateLimited = false
+                        }
+                        if idx + 1 < candidateSignatureURLs.count {
+                            Self.logger.warning("Update check on \(sigURL.host ?? "primary", privacy: .public) returned HTTP \(statusCode); trying fallback mirror")
+                        }
+                    } catch {
+                        allRateLimited = false
+                        lastError = error
+                        if idx + 1 < candidateSignatureURLs.count {
+                            Self.logger.warning("Update check on \(sigURL.host ?? "primary", privacy: .public) failed (\(error.localizedDescription, privacy: .public)); trying fallback mirror")
+                        }
                     }
-                    let message = statusCode == 429
-                        ? "GitLab temporarily rate-limited update checks from this IP (HTTP 429). Please retry later, or install an offline verified release bundle."
-                        : "Update check failed: ReleaseSignature.json returned HTTP \(statusCode)."
+                }
+
+                guard let data = fetchedData else {
+                    let message: String
+                    if allRateLimited && lastStatusCode == 429 {
+                        cacheState.recordRateLimit(until: now.addingTimeInterval(30 * 60))
+                        message = "Update servers temporarily rate-limited checks from this IP (HTTP 429). Please retry later, or install an offline verified release bundle."
+                    } else if lastStatusCode > 0 {
+                        message = "Update check failed: ReleaseSignature.json returned HTTP \(lastStatusCode)."
+                    } else {
+                        message = lastError?.localizedDescription ?? "Update check failed."
+                    }
                     let status = AppUpdateStatus(
                         currentVersion: currentVersion,
                         latestVersion: nil,
@@ -330,6 +381,28 @@ public struct AppUpdateManager: Sendable {
 
     public func currentStatus(currentVersion: String = CoreGuardPaths.daemonVersion) -> AppUpdateStatus {
         installProgress.snapshot(currentVersion: currentVersion)
+    }
+
+    private func fetchFirstSuccess(urls: [URL], resourceName: String) async throws -> Data {
+        var lastError: Error?
+        for (idx, url) in urls.enumerated() {
+            do {
+                let (data, statusCode) = try await fetcher.fetch(url: url)
+                if (200 ... 299).contains(statusCode) {
+                    return data
+                }
+                lastError = AppUpdateError.downloadFailed(statusCode: statusCode, resource: resourceName)
+                if idx + 1 < urls.count {
+                    Self.logger.warning("\(resourceName, privacy: .public) from \(url.host ?? "primary", privacy: .public) returned HTTP \(statusCode); trying fallback mirror")
+                }
+            } catch {
+                lastError = error
+                if idx + 1 < urls.count {
+                    Self.logger.warning("\(resourceName, privacy: .public) from \(url.host ?? "primary", privacy: .public) failed (\(error.localizedDescription, privacy: .public)); trying fallback mirror")
+                }
+            }
+        }
+        throw lastError ?? AppUpdateError.downloadFailed(statusCode: 0, resource: resourceName)
     }
 
     private static func isTransientDownloadError(_ error: Error) -> Bool {
@@ -403,8 +476,12 @@ public struct AppUpdateManager: Sendable {
         installProgress.markActiveIfIdle()
         do {
             // Resolve the target release version first so SHA256SUMS.txt + CoreGuard-macOS.zip are pinned
-            // to the exact version tag when using the official GitLab downloads endpoint (avoids permalink race).
-            var downloadRootURL = baseDownloadsURL
+            // to the exact version tag when using the official downloads endpoint (avoids permalink race),
+            // and automatically fall back to the GitHub release mirror on 429/5xx/network errors.
+            var candidateDownloadRoots: [URL] = [baseDownloadsURL]
+            if let fallback = fallbackBaseDownloadsURL {
+                candidateDownloadRoots.append(fallback)
+            }
             if baseDownloadsURL == Self.defaultBaseDownloadsURL {
                 installProgress.updateProgress(
                     state: "Downloading",
@@ -412,26 +489,32 @@ public struct AppUpdateManager: Sendable {
                     downloaded: nil,
                     total: nil
                 )
-                let sigURL = baseDownloadsURL.appendingPathComponent("ReleaseSignature.json")
-                let (sigData, sigStatus) = try await fetcher.fetch(url: sigURL)
-                guard (200 ... 299).contains(sigStatus) else {
-                    throw AppUpdateError.downloadFailed(statusCode: sigStatus, resource: "ReleaseSignature.json")
-                }
+                let sigData = try await fetchFirstSuccess(
+                    urls: candidateDownloadRoots.map { $0.appendingPathComponent("ReleaseSignature.json") },
+                    resourceName: "ReleaseSignature.json"
+                )
                 let previewManifest = try ReleaseSignatureVerifier.verifyEnvelopeData(
                     sigData,
                     minimumVersion: currentVersion,
                     publicKeyBase64: publicKeyBase64
                 )
-                if let pinned = URL(string: "https://gitlab.com/blockerlab/coreguard-mac/-/releases/v" + previewManifest.version + "/downloads") {
-                    downloadRootURL = pinned
+                let tagName = "v" + previewManifest.version
+                let pinnedGitLab = Self.defaultGitLabTagReleasePrefixURL
+                    .appendingPathComponent(tagName)
+                    .appendingPathComponent("downloads")
+                var pinnedRoots = [pinnedGitLab]
+                if fallbackBaseDownloadsURL != nil {
+                    pinnedRoots.append(
+                        Self.defaultFallbackTagDownloadPrefixURL.appendingPathComponent(tagName)
+                    )
                 }
+                candidateDownloadRoots = pinnedRoots
             }
 
-            let checksumsURL = downloadRootURL.appendingPathComponent("SHA256SUMS.txt")
-            let (sumsData, sumsStatus) = try await fetcher.fetch(url: checksumsURL)
-            guard (200 ... 299).contains(sumsStatus) else {
-                throw AppUpdateError.downloadFailed(statusCode: sumsStatus, resource: "SHA256SUMS.txt")
-            }
+            let sumsData = try await fetchFirstSuccess(
+                urls: candidateDownloadRoots.map { $0.appendingPathComponent("SHA256SUMS.txt") },
+                resourceName: "SHA256SUMS.txt"
+            )
             let sumsText = String(decoding: sumsData, as: UTF8.self)
             let archiveFileName: String
             let expectedZipSHA: String
@@ -450,50 +533,60 @@ public struct AppUpdateManager: Sendable {
             try fm.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             defer { try? fm.removeItem(at: workDir) }
 
-            let zipURL = downloadRootURL.appendingPathComponent(archiveFileName)
             let localZipURL = workDir.appendingPathComponent(archiveFileName, isDirectory: false)
             let progressBox = installProgress
-            let maxAttempts = 2
+            let maxAttemptsPerRoot = 2
             var lastDownloadError: Error?
             var zipDownloaded = false
 
-            for attempt in 1 ... maxAttempts {
-                try? fm.removeItem(at: localZipURL)
-                progressBox.updateProgress(
-                    state: "Downloading",
-                    message: attempt == 1
-                        ? "Downloading verified CoreVeto archive..."
-                        : "Retrying CoreVeto archive download (attempt \(attempt)/\(maxAttempts))...",
-                    downloaded: 0,
-                    total: nil
-                )
-                do {
-                    let zipStatus = try await fetcher.downloadFile(
-                        url: zipURL,
-                        destinationURL: localZipURL,
-                        inactivityTimeoutSeconds: inactivityTimeoutSeconds,
-                        totalTimeoutSeconds: 20 * 60,
-                        maxBytes: 350 * 1024 * 1024
-                    ) { downloaded, total in
-                        progressBox.updateProgress(
-                            state: "Downloading",
-                            message: "Downloading verified CoreVeto archive...",
-                            downloaded: downloaded,
-                            total: total
-                        )
+            rootLoop: for (rootIdx, rootURL) in candidateDownloadRoots.enumerated() {
+                let zipURL = rootURL.appendingPathComponent(archiveFileName)
+                let attempts = (rootIdx == 0) ? maxAttemptsPerRoot : 1
+                for attempt in 1 ... attempts {
+                    try? fm.removeItem(at: localZipURL)
+                    progressBox.updateProgress(
+                        state: "Downloading",
+                        message: rootIdx > 0
+                            ? "Downloading verified CoreVeto archive from GitHub mirror..."
+                            : (attempt == 1
+                                ? "Downloading verified CoreVeto archive..."
+                                : "Retrying CoreVeto archive download (attempt \(attempt)/\(attempts))..."),
+                        downloaded: 0,
+                        total: nil
+                    )
+                    do {
+                        let zipStatus = try await fetcher.downloadFile(
+                            url: zipURL,
+                            destinationURL: localZipURL,
+                            inactivityTimeoutSeconds: inactivityTimeoutSeconds,
+                            totalTimeoutSeconds: 20 * 60,
+                            maxBytes: 350 * 1024 * 1024
+                        ) { downloaded, total in
+                            progressBox.updateProgress(
+                                state: "Downloading",
+                                message: rootIdx > 0
+                                    ? "Downloading verified CoreVeto archive from GitHub mirror..."
+                                    : "Downloading verified CoreVeto archive...",
+                                downloaded: downloaded,
+                                total: total
+                            )
+                        }
+                        guard (200 ... 299).contains(zipStatus) else {
+                            throw AppUpdateError.downloadFailed(statusCode: zipStatus, resource: archiveFileName)
+                        }
+                        zipDownloaded = true
+                        break rootLoop
+                    } catch {
+                        lastDownloadError = error
+                        if attempt < attempts && Self.isTransientDownloadError(error) {
+                            Self.logger.warning("CoreVeto archive download hit transient error on attempt \(attempt): \(error.localizedDescription, privacy: .public); retrying once")
+                            continue
+                        }
+                        if rootIdx + 1 < candidateDownloadRoots.count {
+                            Self.logger.warning("CoreVeto archive download from \(rootURL.host ?? "primary", privacy: .public) failed (\(error.localizedDescription, privacy: .public)); trying fallback mirror")
+                        }
+                        break
                     }
-                    guard (200 ... 299).contains(zipStatus) else {
-                        throw AppUpdateError.downloadFailed(statusCode: zipStatus, resource: archiveFileName)
-                    }
-                    zipDownloaded = true
-                    break
-                } catch {
-                    lastDownloadError = error
-                    if attempt < maxAttempts && Self.isTransientDownloadError(error) {
-                        Self.logger.warning("CoreVeto archive download hit transient error on attempt \(attempt): \(error.localizedDescription, privacy: .public); retrying once")
-                        continue
-                    }
-                    throw error
                 }
             }
             if !zipDownloaded {

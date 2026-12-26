@@ -23,11 +23,11 @@ public enum StarterProfilePreset: String, CaseIterable, Identifiable, Codable, S
         case .focusAndStudy:
             return "Blocks distractions, keeps Safari & dev tools smooth."
         case .digitalMinimalist:
-            return "Cuts social/video feeds with strict YouTube & 4h floor."
+            return "Cuts social/video feeds with strict YouTube & 1h cooldown."
         case .familyCleanDevice:
             return "Full adult, AI, VPN & Screen Time protection for family Macs."
         case .strictUnbypassable:
-            return "Max anti-bypass lockdown with 24h critical cooldown."
+            return "Max anti-bypass lockdown with 24h cooldown."
         }
     }
 
@@ -43,19 +43,14 @@ public enum StarterProfilePreset: String, CaseIterable, Identifiable, Codable, S
     public var suggestedStandardDelayMinutes: Int {
         switch self {
         case .focusAndStudy: return 15
-        case .digitalMinimalist: return 30
-        case .familyCleanDevice: return 60
-        case .strictUnbypassable: return 60
+        case .digitalMinimalist: return 60
+        case .familyCleanDevice: return 240
+        case .strictUnbypassable: return 1440
         }
     }
 
     public var suggestedCriticalDelayMinutes: Int {
-        switch self {
-        case .focusAndStudy: return 60
-        case .digitalMinimalist: return 240
-        case .familyCleanDevice: return 240
-        case .strictUnbypassable: return 1440
-        }
+        suggestedStandardDelayMinutes
     }
 
     public var highlights: [String] {
@@ -66,7 +61,7 @@ public enum StarterProfilePreset: String, CaseIterable, Identifiable, Codable, S
                 "Standard Browser Protection, YouTube Moderate, SafeSearch & uBlock Origin",
                 "Social Media + Gaming & Chat category packs blocked",
                 "Standard Tamper Shield (Balanced CLI — brew, git, Xcode stay smooth)",
-                "Smart New-App Protection with 15m standard / 1h critical cooldown",
+                "Smart New-App Protection with 15m cooldown",
             ]
         case .digitalMinimalist:
             return [
@@ -74,7 +69,7 @@ public enum StarterProfilePreset: String, CaseIterable, Identifiable, Codable, S
                 "Strict Browser Protection, YouTube Strict & SafeSearch enforced",
                 "Social Media, Video Streaming & Adult packs + 6 social apps/sites blocked",
                 "Standard Tamper Shield (Balanced CLI) & Smart New-App Protection",
-                "30m standard / 4h critical cooldown floor against impulse unlocks",
+                "1h cooldown against impulse unlocks",
             ]
         case .familyCleanDevice:
             return [
@@ -82,7 +77,7 @@ public enum StarterProfilePreset: String, CaseIterable, Identifiable, Codable, S
                 "Strict Browser Protection, YouTube Strict, SafeSearch URL lock & installer block",
                 "Adult, VPN/Proxy & Unmoderated AI packs + 14 auto-syncing blocklists",
                 "Recommended Screen Time & Automatic Date/Time locks enabled",
-                "Safari allowed with filtering; 1h standard / 4h critical cooldown",
+                "Safari allowed with filtering; 4h cooldown",
             ]
         case .strictUnbypassable:
             return [
@@ -90,7 +85,7 @@ public enum StarterProfilePreset: String, CaseIterable, Identifiable, Codable, S
                 "Strict Browser Protection, proxy direct lock, Safari & embedded webviews blocked",
                 "Adult, VPN/Proxy & Unmoderated AI packs + auto-syncing blocklists",
                 "Strict Tamper Shield (strict CLI + Terminal/Activity Monitor locked)",
-                "Strict New-App Lockdown with 1h standard / 24h critical cooldown",
+                "Strict New-App Lockdown with 24h cooldown",
             ]
         }
     }
@@ -397,14 +392,13 @@ public enum StarterProfileCatalog {
         against currentConfig: PolicyConfiguration,
         currentCooldown: CooldownSettings
     ) -> StarterProfileDiffPreview {
-        let stdLabel = formatDelayMinutes(preset.suggestedStandardDelayMinutes)
-        let critLabel = formatDelayMinutes(preset.suggestedCriticalDelayMinutes)
-        let cooldownSummary = "Standard \(stdLabel) · Critical \(critLabel)"
+        let delayLabel = formatDelayMinutes(preset.suggestedStandardDelayMinutes)
+        let cooldownSummary = "Cooldown \(delayLabel)"
 
         var warnings: [String] = []
         if preset == .strictUnbypassable {
             warnings.append(
-                "24h critical cooldown: Terminal, Activity Monitor, Safari, and unapproved new apps will be locked immediately."
+                "24h cooldown: Terminal, Activity Monitor, Safari, and unapproved new apps will be locked immediately."
             )
         }
         if currentConfig.hasActiveRestrictions {

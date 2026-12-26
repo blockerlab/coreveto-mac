@@ -5,8 +5,7 @@ struct QuickSetupSheetView: View {
     @Bindable var viewModel: CoreGuardViewModel
     @Environment(\.dismiss) private var dismiss
 
-    @State private var standardDelayMinutes: Int = 15
-    @State private var criticalDelayMinutes: Int = 240
+    @State private var cooldownDelayMinutes: Int = 15
     @State private var cliLevel: CLISelfProtectionLevel = .balanced
     @State private var enableStandardUserLock: Bool = false
 
@@ -82,19 +81,15 @@ struct QuickSetupSheetView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Label("1. Cooldown & Balanced Anti-Tampering", systemImage: "hourglass.circle.fill")
                                 .font(.headline)
-                            Text("Recommended: 15m Standard Delay and 4h Critical Floor so impulsive bypasses wait while everyday developer tools (Homebrew, npm, Xcode) keep working via Balanced CLI protection.")
+                            Text("Recommended: 15m Cooldown Delay so impulsive bypasses wait while everyday developer tools (Homebrew, npm, Xcode) keep working via Balanced CLI protection.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             HStack(spacing: 12) {
-                                Picker("Delays", selection: $standardDelayMinutes) {
-                                    Text("Testing (0m / 0m)").tag(0)
-                                    Text("Balanced (15m / 4h Recommended)").tag(15)
-                                    Text("Strict (1h / 24h)").tag(60)
-                                }
-                                .onChange(of: standardDelayMinutes) { _, newValue in
-                                    if newValue == 0 { criticalDelayMinutes = 0 }
-                                    else if newValue == 15 { criticalDelayMinutes = 240 }
-                                    else { criticalDelayMinutes = 1440 }
+                                Picker("Cooldown Delay", selection: $cooldownDelayMinutes) {
+                                    Text("Testing (0m — Instant)").tag(0)
+                                    Text("Balanced (15m — Recommended)").tag(15)
+                                    Text("Strict (4h)").tag(240)
+                                    Text("Maximum (24h)").tag(1440)
                                 }
                             }
                             Picker("Command-Line Tamper Shield", selection: $cliLevel) {
@@ -192,8 +187,8 @@ struct QuickSetupSheetView: View {
                             extensions.append("Plucky Lite")
                         }
                         await viewModel.applyGuidedQuickSetup(
-                            standardDelayMinutes: standardDelayMinutes,
-                            criticalDelayMinutes: criticalDelayMinutes,
+                            standardDelayMinutes: cooldownDelayMinutes,
+                            criticalDelayMinutes: cooldownDelayMinutes,
                             cliLevel: cliLevel,
                             enableStandardUserLock: enableStandardUserLock,
                             enableDNSEnforcement: enableDNSEnforcement,

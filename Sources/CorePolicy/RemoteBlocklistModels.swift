@@ -27,6 +27,7 @@ public enum RemoteBlocklistFeed: String, Codable, Equatable, Hashable, Sendable,
     }
 
     public static let defaultBaseURL = "https://gitlab.com/blockerlab/coredpc/-/raw/main/lists"
+    public static let defaultFallbackBaseURL = "https://raw.githubusercontent.com/blockerlab/coredpc/main/lists"
 
     public var fileName: String { rawValue }
 
@@ -61,12 +62,21 @@ public enum RemoteBlocklistFeed: String, Codable, Equatable, Hashable, Sendable,
         }
 
         let direct = parsed.appendingPathComponent(fileName, isDirectory: false)
+        var results: [URL]
         if parsed.lastPathComponent.lowercased() == "lists" {
-            return [direct]
+            results = [direct]
+        } else {
+            let viaLists = parsed.appendingPathComponent("lists", isDirectory: true)
+                .appendingPathComponent(fileName, isDirectory: false)
+            results = trimmed.contains("/-/raw/") ? [viaLists, direct] : [direct, viaLists]
         }
-        let viaLists = parsed.appendingPathComponent("lists", isDirectory: true)
-            .appendingPathComponent(fileName, isDirectory: false)
-        return trimmed.contains("/-/raw/") ? [viaLists, direct] : [direct, viaLists]
+
+        if trimmed.lowercased() == Self.defaultBaseURL.lowercased(),
+           let fallbackBase = URL(string: Self.defaultFallbackBaseURL)
+        {
+            results.append(fallbackBase.appendingPathComponent(fileName, isDirectory: false))
+        }
+        return results
     }
 }
 

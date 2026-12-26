@@ -1,23 +1,42 @@
 # Security Policy
 
-## Project Scope & Transparency
+## Supported Versions
 
-**CoreVeto for macOS** (formerly CoreGuard for macOS) is an **Apache License 2.0**, 100% local, voluntary self-control and parental-control utility published by **Blocker Lab** (https://blockerlab.com).
+| Version | Supported |
+| :--- | :---: |
+| Latest `CoreVeto` release (`macOS 14+`) | Yes |
+| Latest `CoreVeto Classic` release (`OS X 10.9 – macOS 13`) | Yes |
+| Older releases | Upgrade to latest |
 
-- **Zero telemetry, zero analytics, zero cloud accounts:** All enforcement runs locally on the user's Mac (`coreguardd` + `CoreGuardApp`).
-- **No spyware or covert APIs:** Zero screen-recording, camera, microphone, location, photos, contacts, or remote-code-execution APIs.
-- **Reproducible source transparency:** Run `bash ./scripts/audit-source.sh` at any time to verify every hardcoded outbound URL, license header, privileged helper file, and local binary signature. See also [SECURITY_AND_AUDIT.md](SECURITY_AND_AUDIT.md).
-- **Verified updates:** Official release archives include `SHA256SUMS.txt` and an offline Ed25519 signature manifest (`ReleaseSignature.json`) verified before any upgrade is applied.
+## Zero-Telemetry & Source Transparency
 
-## Official Distribution Mirrors
+CoreVeto for macOS is open source under the **Apache License 2.0** and makes **zero** analytics, advertising, crash-reporting, or tracking connections.
 
-- **Primary Source & Releases (GitLab):** https://gitlab.com/blockerlab/coreguard-mac
-- **Official Mirror (GitHub):** https://github.com/blockerlab/coreveto-mac
+Every outbound URL in `Sources/` and `Plugins/` is strictly allowlisted and verified automatically on every CI run and locally via:
 
-Releases are built, signed, and checksummed locally and mirrored identically to both repositories.
+```bash
+bash ./scripts/audit-source.sh
+```
+
+See [SECURITY_AND_AUDIT.md](SECURITY_AND_AUDIT.md) for the complete privileged-helper inventory and architecture notes.
+
+## Official Distribution Channels & Verification
+
+Only download CoreVeto from official Blocker Lab repositories:
+- **Primary (GitLab):** https://gitlab.com/blockerlab/coreguard-mac/-/releases
+- **Mirror (GitHub):** https://github.com/blockerlab/coreveto-mac/releases
+
+All release archives ship with:
+- `SHA256SUMS.txt` — SHA-256 digests (`shasum -a 256 -c SHA256SUMS.txt`)
+- `ReleaseSignature.json` — Offline **Ed25519** signature verified automatically before in-place updates (including GitLab → GitHub fallback)
+
+## Threat Model & Non-Goals
+
+- **In scope:** Preventing impulsive browser/DNS/app/Settings bypasses, clock-tamper rollback, unauthorized uninstallation while cooldown is active, supply-chain tampering during updates, and secret exposure in backups.
+- **Out of scope:** Defending against an attacker with unrestricted physical access who erases the Mac or boots into Recovery/DFU mode without Apple Silicon MDM Recovery Lock configured.
 
 ## Reporting a Vulnerability
 
-Please report security vulnerabilities or tamper-bypass bugs privately to **support@blockerlab.com** (or open a confidential issue on GitLab: https://gitlab.com/blockerlab/coreguard-mac/-/issues).
-
-Include your macOS version, CoreVeto version, and reproduction steps. Do not post active privilege-escalation exploits or private bypass keys in public issue threads before a fix is released.
+If you discover a security vulnerability, bypass, or supply-chain issue, please report it privately before public disclosure:
+- Email: `support@blockerlab.com`
+- Or open a **confidential issue** on [GitLab](https://gitlab.com/blockerlab/coreguard-mac/-/issues)

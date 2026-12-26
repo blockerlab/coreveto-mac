@@ -70,7 +70,7 @@ struct BatchM2AppTrustTests {
         #expect(vm.configuration.webFilter.enabledCategoryPacks.contains(.gamingAndChat))
         #expect(vm.configuration.browserHardening.forceExtensions.contains("uBlock Origin"))
         #expect(vm.cooldown.standardDelay == 15 * 60)
-        #expect(vm.cooldown.criticalMinimumDelay == 60 * 60)
+        #expect(vm.cooldown.criticalMinimumDelay == 15 * 60)
 
         let json = try vm.exportStarterProfileJSON(.digitalMinimalist)
         let decoded = try CoreGuardCodec.makeDecoder().decode(CoreGuardBackupPayload.self, from: json)

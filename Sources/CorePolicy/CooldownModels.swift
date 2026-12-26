@@ -11,11 +11,11 @@ public enum CooldownConstants {
     /// Confirmation window duration after a cooldown elapses: 30 minutes (1,800 seconds).
     public static let confirmationWindow: TimeInterval = 30 * 60
 
-    /// Default standard-tier cooldown delay: 15 minutes (900 seconds).
+    /// Default cooldown delay: 15 minutes (900 seconds). Unified single delay by default.
     public static let defaultStandardDelay: TimeInterval = 15 * 60
 
-    /// Default critical-shield minimum delay floor: 4 hours (14,400 seconds).
-    public static let defaultCriticalMinimumDelay: TimeInterval = 4 * 60 * 60
+    /// Default critical minimum delay matches standard delay (single unified Cooldown Delay).
+    public static let defaultCriticalMinimumDelay: TimeInterval = 15 * 60
 
     /// Validates that a delay falls within the supported 5m–48h bounds.
     public static func validateDelay(_ delay: TimeInterval) throws {

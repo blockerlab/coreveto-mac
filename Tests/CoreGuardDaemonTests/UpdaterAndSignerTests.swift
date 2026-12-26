@@ -324,6 +324,76 @@ struct UpdaterAndSignerTests {
         #expect(AppUpdateManager.parseSHA256(forFileName: "missing.zip", in: sumsText) == nil)
     }
 
+    @Test("AppUpdateManager falls back from HTTP 429 primary to mirror and still rejects forged signatures")
+    func appUpdateManagerFallsBackToMirror() async throws {
+        struct HostSwitchFetcher: RemoteURLFetching {
+            let primaryStatus: Int
+            let fallbackData: Data
+            let fallbackStatus: Int
+
+            func fetch(url: URL) async throws -> (data: Data, statusCode: Int) {
+                if url.host == "primary.example" {
+                    return (Data(), primaryStatus)
+                }
+                return (fallbackData, fallbackStatus)
+            }
+
+            func fetchConditional(url: URL, etag: String?, lastModified: String?) async throws -> ConditionalFetchResponse {
+                let (data, code) = try await fetch(url: url)
+                return ConditionalFetchResponse(data: data, statusCode: code, etag: nil, lastModified: nil)
+            }
+
+            func downloadFile(
+                url: URL,
+                destinationURL: URL,
+                inactivityTimeoutSeconds: TimeInterval,
+                totalTimeoutSeconds: TimeInterval,
+                maxBytes: Int64,
+                onProgress: @escaping @Sendable (Int64, Int64?) -> Void
+            ) async throws -> Int {
+                500
+            }
+        }
+
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubB64 = signingKey.publicKey.rawRepresentation.base64EncodedString()
+        let privB64 = signingKey.rawRepresentation.base64EncodedString()
+        let manifest = ReleaseManifest(
+            version: "1.99.0",
+            buildNumber: 99,
+            appBinarySHA256: String(repeating: "a", count: 64),
+            daemonBinarySHA256: String(repeating: "b", count: 64),
+            publishedAtISO8601: "2026-12-26T22:00:00Z",
+            gitlabProject: ReleaseSignatureVerifier.gitlabProject
+        )
+        let envelope = try ReleaseSignatureVerifier.signManifest(manifest, privateKeyRawBase64: privB64)
+        let envelopeData = try JSONEncoder().encode(envelope)
+
+        let updater = AppUpdateManager(
+            fetcher: HostSwitchFetcher(primaryStatus: 429, fallbackData: envelopeData, fallbackStatus: 200),
+            runner: UpdaterMockCommandRunner(),
+            baseDownloadsURL: URL(string: "https://primary.example/downloads")!,
+            fallbackBaseDownloadsURL: URL(string: "https://fallback.example/downloads")!
+        )
+
+        let status = await updater.checkForUpdates(currentVersion: "1.0.0", publicKeyBase64: pubB64)
+        #expect(status.updateAvailable == true)
+        #expect(status.latestVersion == "1.99.0")
+        #expect(status.errorMessage == nil)
+
+        // Forged key on fallback must still be rejected.
+        let forgedUpdater = AppUpdateManager(
+            fetcher: HostSwitchFetcher(primaryStatus: 503, fallbackData: envelopeData, fallbackStatus: 200),
+            runner: UpdaterMockCommandRunner(),
+            baseDownloadsURL: URL(string: "https://primary.example/downloads")!,
+            fallbackBaseDownloadsURL: URL(string: "https://fallback.example/downloads")!
+        )
+        let badPub = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
+        let forged = await forgedUpdater.checkForUpdates(currentVersion: "1.0.0", publicKeyBase64: badPub)
+        #expect(forged.updateAvailable == false)
+        #expect(forged.errorMessage != nil)
+    }
+
     @Test("CodeSignatureDetails.requiresTCCResetOnUpgrade only triggers when signing identity changes")
     func codeSignatureTCCResetOnUpgrade() {
         let localDev = AppBundleInspector.CodeSignatureDetails(

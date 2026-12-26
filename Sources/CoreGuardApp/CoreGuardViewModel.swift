@@ -1261,6 +1261,11 @@ public final class CoreGuardViewModel {
         return try CoreGuardCodec.makePrettyEncoder().encode(payload)
     }
 
+    public func exportPortableWebRulesData() throws -> Data {
+        let payload = PortableWebRulesPayload.export(from: configuration, at: now)
+        return try payload.encodedPrettyData()
+    }
+
     public func exportStarterProfileJSON(_ preset: StarterProfilePreset) throws -> Data {
         let payload = preset.makeBackupPayload(at: now)
         return try CoreGuardCodec.makePrettyEncoder().encode(payload)
@@ -1313,10 +1318,21 @@ public final class CoreGuardViewModel {
         errorBannerMessage = nil
         now = Date()
         do {
+            if PortableWebRulesPayload.isPortableWebRulesJSON(data) {
+                let webRules = try PortableWebRulesPayload.decode(data)
+                let mergedConfig = webRules.applying(onto: configuration)
+                let backup = CoreGuardBackupPayload(
+                    exportedAt: now,
+                    configuration: mergedConfig,
+                    cooldown: cooldown
+                )
+                await importBackupPayload(backup, contextLabel: "Portable Web Rules")
+                return
+            }
             let backup = try CoreGuardCodec.makeDecoder().decode(CoreGuardBackupPayload.self, from: data)
             await importBackupPayload(backup, contextLabel: "Backup")
         } catch {
-            errorBannerMessage = "Failed to import backup JSON: \(error.localizedDescription)"
+            errorBannerMessage = "Failed to import JSON: \(error.localizedDescription)"
         }
     }
 
@@ -1626,6 +1642,28 @@ public final class CoreGuardViewModel {
             do {
                 try data.write(to: url, options: [.atomic])
                 statusBannerMessage = "Exported backup to \(url.lastPathComponent)."
+            } catch {
+                errorBannerMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func presentPortableWebRulesExportPanel(preferredDirectory: URL? = nil) {
+        guard let data = try? exportPortableWebRulesData() else {
+            errorBannerMessage = "Unable to encode Portable Web Rules."
+            return
+        }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "coreveto-web-rules.json"
+        panel.title = "Export Portable Web Rules (Mac / Windows / Android)"
+        if let preferredDirectory {
+            panel.directoryURL = preferredDirectory
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try data.write(to: url, options: [.atomic])
+                statusBannerMessage = "Exported Portable Web Rules to \(url.lastPathComponent)."
             } catch {
                 errorBannerMessage = error.localizedDescription
             }

@@ -1,0 +1,39 @@
+# CoreVeto for macOS
+
+> Open-source, Apache 2.0, zero-telemetry self-control app, root `pf` firewall, encrypted DNS/DoH enforcer, managed browser hardener, and tamper-resistant commitment locker for macOS 14+ (plus CoreVeto Classic C11/AppKit for OS X 10.9 – macOS 13).
+
+CoreVeto for macOS runs entirely locally with no cloud account, no subscription, no analytics, and no kernel extensions. Tightening protections takes effect immediately; loosening or uninstalling waits out a single unified Cooldown Delay (0m–48h) with optional salted SHA-256 emergency override passcode.
+
+## Official Links
+- Primary repository & releases (GitLab): https://gitlab.com/blockerlab/coreguard-mac
+- Mirror repository & CI (GitHub): https://github.com/blockerlab/coreveto-mac
+- Website: https://blockerlab.com/
+- Security policy: https://github.com/blockerlab/coreveto-mac/blob/main/SECURITY.md
+- Source audit report: https://github.com/blockerlab/coreveto-mac/blob/main/SECURITY_AND_AUDIT.md
+- License: Apache License 2.0
+
+## Key Capabilities
+- Pure compiled Swift 6 root LaunchDaemon (`coreguardd`) + native SwiftUI dashboard (`CoreGuardApp`)
+- Root `pf` leak protection (blocks port 53/853 DNS bypasses, QUIC UDP/443, and known DoH bypass IPs)
+- Encrypted DoH DNS enforcement (CleanBrowsing, AdGuard Family, Cloudflare Family, Mullvad, Control D, Quad9, NextDNS, custom HTTPS DoH) with captive portal assist
+- Managed enterprise policies & forced extensions for Chrome, Edge, Brave, Firefox, plus Accessibility URL guard for Safari
+- 3-way YouTube Restricted Mode (Unrestricted / Moderate / Strict) & SafeSearch enforcement
+- Smart Protection new-app quarantine (All New Apps or Web, In-App Browsers & Downloaders) with Unified App Inbox
+- Live Element Picker for macOS System Settings & Screen Time controls + password-protected `.mobileconfig` profiles
+- Portable Web-Rules JSON v1 (`format: "coreveto-web-rules"`, `schemaVersion: 1`) compatible with CoreVeto Windows and CoreDPC Android
+- Automatic GitLab-to-GitHub mirror fallback for updates and blocklist feeds with Ed25519 + SHA-256 verification
+
+## Supported Systems
+- macOS 14.0+ (Sonoma, Sequoia, Tahoe) — Universal `arm64` + `x86_64` Swift 6 binary
+- OS X 10.9 Mavericks – macOS 13 Ventura — `CoreVeto Classic` universal C11 + AppKit (`Classic/`)
+
+## Verification & Local Commands
+- Security & URL audit: `bash ./scripts/audit-source.sh`
+- Unit test suite: `bash ./scripts/test.sh`
+- Release checksum check: `shasum -a 256 -c SHA256SUMS.txt`
+
+## Ecosystem (Blocker Lab)
+- CoreVeto for Windows: https://github.com/blockerlab/coreveto-windows
+- CoreDPC for Android: https://github.com/blockerlab/coredpc
+- CoreVeto Extension (Edge): https://microsoftedge.microsoft.com/addons/detail/coreveto/ojggippnioiklpoieenpbgkndnnmobel
+- CoreVeto Extension (Firefox): https://addons.mozilla.org/en-US/firefox/addon/coreveto/

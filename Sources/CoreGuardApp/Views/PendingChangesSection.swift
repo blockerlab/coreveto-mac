@@ -168,7 +168,6 @@ struct InlinePendingCooldownsCard: View {
                         HStack(spacing: 8) {
                             Text(change.mutation.summary)
                                 .font(.subheadline.weight(.medium))
-                            TierBadge(tier: change.tier)
                             Spacer()
                             if case .readyToConfirm = status {
                                 Button("Confirm Change") {
@@ -417,7 +416,6 @@ private struct PendingChangeRow: View {
             HStack(alignment: .center, spacing: 8) {
                 Text(change.mutation.summary)
                     .font(.subheadline.weight(.semibold))
-                TierBadge(tier: change.tier)
                 Spacer()
 
                 if case .readyToConfirm = status {
@@ -455,7 +453,7 @@ private struct PendingChangeRow: View {
             let total = max(1, change.readyAt.timeIntervalSince(change.requestedAt))
             let elapsed = max(0, min(total, now.timeIntervalSince(change.requestedAt)))
             ProgressView(value: elapsed, total: total)
-                .tint(change.tier == .critical ? .red : .orange)
+                .tint(.orange)
         case .readyToConfirm:
             let windowTotal = max(1, change.expiresAt.timeIntervalSince(change.readyAt))
             let remaining = max(0, min(windowTotal, change.expiresAt.timeIntervalSince(now)))
