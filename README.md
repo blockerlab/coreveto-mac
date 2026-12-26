@@ -59,9 +59,10 @@ CoreVeto makes **zero** analytics, crash-reporting, or telemetry connections. Se
 
 ### Option 1: Install or Upgrade Without Gatekeeper Warnings (Recommended)
 ```bash
-curl -fsSL https://gitlab.com/blockerlab/coreguard-mac/-/raw/main/scripts/install-from-gitlab.sh | bash
+curl -fsSL https://gitlab.com/blockerlab/coreguard-mac/-/raw/main/scripts/install-from-gitlab.sh -o install-coreveto.sh
+bash install-coreveto.sh
 ```
-*(Downloads the latest universal Apple Silicon + Intel `arm64`/`x86_64` archive, verifies `SHA256SUMS.txt` and `ReleaseSignature.json`, performs an in-place verified upgrade if `coreguardd` is already active, or installs cleanly to `/Applications/CoreGuardApp.app` without browser Gatekeeper quarantine.)*
+*(Downloads the installer script so you can inspect it first, then fetches the latest universal Apple Silicon + Intel `arm64`/`x86_64` archive, verifies `SHA256SUMS.txt` and `ReleaseSignature.json`, performs an in-place verified upgrade if `coreguardd` is already active, or installs cleanly to `/Applications/CoreGuardApp.app` without browser Gatekeeper quarantine. Official GitHub mirror: [github.com/blockerlab/coreveto-mac](https://github.com/blockerlab/coreveto-mac).)*
 
 ### Option 2: Homebrew Cask
 ```bash
