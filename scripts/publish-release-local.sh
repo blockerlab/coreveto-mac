@@ -205,3 +205,16 @@ if [[ "${COREGUARD_SKIP_GITHUB_MIRROR:-0}" != "1" && -f "${REPO_ROOT}/scripts/mi
     bash "${REPO_ROOT}/scripts/mirror-github-local.sh" "${TAG}"
   fi
 fi
+
+if [[ "${COREGUARD_SKIP_STORE_PUBLISH:-0}" != "1" && -f "${REPO_ROOT}/scripts/publish-companion-stores-local.sh" ]]; then
+  if security find-generic-password -a "$USER" -s "com.blockerlab.coreveto.store-chrome" >/dev/null 2>&1 \
+     || security find-generic-password -a "$USER" -s "com.blockerlab.coreveto.store-edge" >/dev/null 2>&1 \
+     || security find-generic-password -a "$USER" -s "com.blockerlab.coreveto.store-firefox" >/dev/null 2>&1; then
+    echo ""
+    echo "Auto-publishing companion extension to configured browser stores..."
+    bash "${REPO_ROOT}/scripts/publish-companion-stores-local.sh" --notes "CoreVeto macOS ${TAG} companion update"
+  else
+    echo ""
+    echo "Tip: Run 'bash ./scripts/publish-companion-stores-local.sh --setup' once to auto-publish browser extensions on future releases."
+  fi
+fi
