@@ -31,4 +31,4 @@ jobs:
         run: bash ./scripts/audit-source.sh
 
       - name: Run Swift unit test suite
-        run: bash ./scripts/test.sh
+        run: bash ./scripts/test.sh --no-parallel
