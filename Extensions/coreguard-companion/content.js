@@ -297,6 +297,13 @@
     applyPolicy(response.policy, response.nowMs || Date.now());
   });
 
+  if (chrome.runtime && chrome.runtime.onMessage) {
+    chrome.runtime.onMessage.addListener((message) => {
+      if (!message || message.type !== "cg_policy_updated" || !message.policy) return;
+      applyPolicy(message.policy, message.nowMs || Date.now());
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
     if (activePolicy) checkFleeKeywords(activePolicy);
   });

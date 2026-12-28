@@ -1734,12 +1734,12 @@ public actor DaemonStateActor {
             return .noOp(snapshot: makeSnapshot(at: now))
 
         case .syncRemoteBlocklistsNow:
-            guard engine.configuration.remoteLists.enabled else {
-                return .error(message: "Enable GitLab Remote Blocklists first before syncing.")
+            guard engine.configuration.remoteLists.hasActiveRestrictions else {
+                return .error(message: "Enable GitLab Remote Blocklists or a Community DNS List first before syncing.")
             }
             scheduleAsyncReconcile(forceRemoteSync: true)
             return .actionApplied(
-                message: "Syncing remote filter lists from \(engine.configuration.remoteLists.baseURL)...",
+                message: "Syncing active remote filter & community DNS lists...",
                 snapshot: makeSnapshot(at: now)
             )
 
@@ -2066,7 +2066,7 @@ public actor DaemonStateActor {
         let watcher = self.fileTamperWatcher
         let guardContext = settingsGuardContext(at: Date())
         Task {
-            if config.remoteLists.enabled && !config.remoteLists.activeFeeds.isEmpty {
+            if config.remoteLists.hasActiveRestrictions {
                 let (_, status) = remoteSyncManager.currentBundleAndStatus(for: config.remoteLists)
                 let hasMissingFeed = config.remoteLists.activeFeeds.contains { status.count(for: $0) == 0 }
                 if forceRemoteSync || (hasMissingFeed && !remoteSyncManager.isRetryBackoffActive(at: Date())) {

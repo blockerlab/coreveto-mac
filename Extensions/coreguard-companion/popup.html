@@ -20,11 +20,49 @@
     </div>
 
     <nav class="tabs" role="tablist">
-      <button id="tab-status" class="tab active" role="tab" aria-selected="true">Status</button>
+      <button id="tab-site" class="tab active" role="tab" aria-selected="true">This Site</button>
+      <button id="tab-status" class="tab" role="tab" aria-selected="false">Status</button>
       <button id="tab-verdicts" class="tab" role="tab" aria-selected="false">Activity</button>
     </nav>
 
-    <section id="panel-status" class="panel">
+    <section id="panel-site" class="panel">
+      <div class="site-header">
+        <div class="site-host" id="site-host">—</div>
+        <span class="site-pill" id="site-pill">Clean</span>
+      </div>
+
+      <div id="site-unavailable" class="empty-card hidden">
+        Open a regular website (http/https) to pick elements or add quick site rules.
+      </div>
+
+      <div id="site-controls">
+        <button id="btn-pick-element" class="btn primary picker-btn">
+          🎯 Pick Element to Hide
+        </button>
+
+        <div class="quick-grid">
+          <button id="btn-block-images" class="quick-btn" data-action="blockImagesOnly">
+            Block Images
+          </button>
+          <button id="btn-block-video" class="quick-btn" data-action="blockVideoAndAudio">
+            Block Video/Audio
+          </button>
+          <button id="btn-block-media" class="quick-btn" data-action="blockMedia">
+            Block All Media
+          </button>
+          <button id="btn-block-site" class="quick-btn danger" data-kind="block-site">
+            Block This Site
+          </button>
+        </div>
+
+        <div class="section-title">Active Rules on This Site</div>
+        <div id="site-rules-list" class="site-rules-list">
+          <div class="empty small">No site-specific rules yet.</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-status" class="panel hidden">
       <div class="grid">
         <div class="stat">
           <div class="stat-label">Block Page</div>
@@ -44,7 +82,7 @@
         </div>
       </div>
       <p class="hint" id="sync-hint">
-        Managed rules are pushed locally on your device. No telemetry leaves this device.
+        Managed rules are pushed locally on your device. Local quick rules can be locked into CoreVeto anytime.
       </p>
       <button id="btn-resync" class="btn secondary">Resync Policy</button>
     </section>

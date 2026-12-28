@@ -17,10 +17,15 @@ public enum RemoteBlocklistFeed: String, Codable, Equatable, Hashable, Sendable,
     case anonViewerDomains = "anon_viewer_domains.txt"
     case anonViewerURLSubstrings = "anon_viewer_url_substrings.txt"
     case unmanagedProxyBrowsers = "unmanaged_proxy_browsers.txt"
+    case hageziMultiPro = "community_hagezi_multi_pro.txt"
+    case hageziGambling = "community_hagezi_gambling.txt"
+    case hageziThreatIntel = "community_hagezi_threat_intel.txt"
+    case oisdBig = "community_oisd_big.txt"
 
     public enum EntryKind: Equatable, Sendable {
         case domain
         case highPriorityDomain
+        case communityDNSDomain
         case keyword
         case urlSubstring
         case browserIdentifier
@@ -28,6 +33,41 @@ public enum RemoteBlocklistFeed: String, Codable, Equatable, Hashable, Sendable,
 
     public static let defaultBaseURL = "https://gitlab.com/blockerlab/coredpc/-/raw/main/lists"
     public static let defaultFallbackBaseURL = "https://raw.githubusercontent.com/blockerlab/coredpc/main/lists"
+    public static let communityDNSFeeds: [RemoteBlocklistFeed] = [
+        .hageziMultiPro,
+        .hageziGambling,
+        .hageziThreatIntel,
+        .oisdBig,
+    ]
+
+    public var isCommunityDNSFeed: Bool {
+        switch self {
+        case .hageziMultiPro, .hageziGambling, .hageziThreatIntel, .oisdBig:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var communityDisplayName: String {
+        switch self {
+        case .hageziMultiPro: return "HaGeZi Multi PRO"
+        case .hageziGambling: return "HaGeZi Gambling"
+        case .hageziThreatIntel: return "HaGeZi Threat Intelligence"
+        case .oisdBig: return "OISD Big"
+        default: return rawValue
+        }
+    }
+
+    public var communitySummary: String {
+        switch self {
+        case .hageziMultiPro: return "Ads, trackers, telemetry, phishing, and scams (runtime DNS list)"
+        case .hageziGambling: return "Online casinos, sportsbooks, and betting sites (medium runtime DNS list)"
+        case .hageziThreatIntel: return "Malware, phishing, scams, and C2 domains (medium runtime DNS list)"
+        case .oisdBig: return "Broad low-false-positive ads, trackers, and malicious domains (runtime DNS list)"
+        default: return ""
+        }
+    }
 
     public var fileName: String { rawValue }
 
@@ -37,6 +77,8 @@ public enum RemoteBlocklistFeed: String, Codable, Equatable, Hashable, Sendable,
             return .highPriorityDomain
         case .searchEnginesDomains, .adultDomains, .proxyDomains:
             return .domain
+        case .hageziMultiPro, .hageziGambling, .hageziThreatIntel, .oisdBig:
+            return .communityDNSDomain
         case .adultKeywords, .proxyKeywords, .aiNSFWKeywords:
             return .keyword
         case .adultURLSubstrings, .proxyURLSubstrings, .aiNSFWURLSubstrings, .anonViewerURLSubstrings:
@@ -47,8 +89,32 @@ public enum RemoteBlocklistFeed: String, Codable, Equatable, Hashable, Sendable,
     }
 
     /// Resolves candidate direct HTTPS URLs for fetching `self`, gracefully supporting
-    /// both `.../raw/main/lists` and `.../raw/main` base URLs.
+    /// both `.../raw/main/lists` and `.../raw/main` base URLs. Community DNS feeds always use
+    /// their pinned upstream HTTPS URLs.
     public func candidateURLs(baseURL: String) -> [URL] {
+        switch self {
+        case .hageziMultiPro:
+            return [
+                URL(string: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/pro-onlydomains.txt")!,
+                URL(string: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt")!,
+            ]
+        case .hageziGambling:
+            return [
+                URL(string: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/gambling.medium-onlydomains.txt")!,
+                URL(string: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/gambling.medium-onlydomains.txt")!,
+            ]
+        case .hageziThreatIntel:
+            return [
+                URL(string: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/tif.medium-onlydomains.txt")!,
+                URL(string: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.medium-onlydomains.txt")!,
+            ]
+        case .oisdBig:
+            return [
+                URL(string: "https://big.oisd.nl/domainswild2")!,
+            ]
+        default:
+            break
+        }
         var trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmed.hasSuffix("/") {
             trimmed.removeLast()
@@ -134,6 +200,8 @@ public struct RemoteBlocklistsPolicy: Codable, Equatable, Sendable {
     public var syncAnonViewerFeeds: Bool
     public var searchEngineFeedMode: RemoteSearchEngineFeedMode
     public var syncUnmanagedProxyBrowsers: Bool
+    /// Opt-in runtime-fetched community DNS blocklists (enforced via local DNS proxy only).
+    public var enabledCommunityFeeds: Set<RemoteBlocklistFeed>
 
     public init(
         enabled: Bool = false,
@@ -145,7 +213,8 @@ public struct RemoteBlocklistsPolicy: Codable, Equatable, Sendable {
         syncAINSFWFeeds: Bool = true,
         syncAnonViewerFeeds: Bool = true,
         searchEngineFeedMode: RemoteSearchEngineFeedMode = .highPriorityOnly,
-        syncUnmanagedProxyBrowsers: Bool = true
+        syncUnmanagedProxyBrowsers: Bool = true,
+        enabledCommunityFeeds: Set<RemoteBlocklistFeed> = []
     ) {
         self.enabled = enabled
         self.baseURL = Self.sanitizeBaseURL(baseURL)
@@ -157,6 +226,7 @@ public struct RemoteBlocklistsPolicy: Codable, Equatable, Sendable {
         self.syncAnonViewerFeeds = syncAnonViewerFeeds
         self.searchEngineFeedMode = searchEngineFeedMode
         self.syncUnmanagedProxyBrowsers = syncUnmanagedProxyBrowsers
+        self.enabledCommunityFeeds = enabledCommunityFeeds.filter(\.isCommunityDNSFeed)
     }
 
     public init(from decoder: Decoder) throws {
@@ -173,6 +243,8 @@ public struct RemoteBlocklistsPolicy: Codable, Equatable, Sendable {
         self.syncAnonViewerFeeds = try c.decodeIfPresent(Bool.self, forKey: .syncAnonViewerFeeds) ?? true
         self.searchEngineFeedMode = try c.decodeIfPresent(RemoteSearchEngineFeedMode.self, forKey: .searchEngineFeedMode) ?? .highPriorityOnly
         self.syncUnmanagedProxyBrowsers = try c.decodeIfPresent(Bool.self, forKey: .syncUnmanagedProxyBrowsers) ?? true
+        self.enabledCommunityFeeds = (try c.decodeIfPresent(Set<RemoteBlocklistFeed>.self, forKey: .enabledCommunityFeeds) ?? [])
+            .filter(\.isCommunityDNSFeed)
     }
 
     public func isGroupEnabled(_ group: RemoteFeedGroup) -> Bool {
@@ -196,36 +268,40 @@ public struct RemoteBlocklistsPolicy: Codable, Equatable, Sendable {
     }
 
     public var activeFeeds: [RemoteBlocklistFeed] {
-        guard enabled else { return [] }
         var feeds: [RemoteBlocklistFeed] = []
-        switch searchEngineFeedMode {
-        case .off:
-            break
-        case .highPriorityOnly:
-            feeds.append(.searchEnginesHighPriorityDomains)
-        case .allDomains:
-            feeds.append(contentsOf: [.searchEnginesHighPriorityDomains, .searchEnginesDomains])
+        if enabled {
+            switch searchEngineFeedMode {
+            case .off:
+                break
+            case .highPriorityOnly:
+                feeds.append(.searchEnginesHighPriorityDomains)
+            case .allDomains:
+                feeds.append(contentsOf: [.searchEnginesHighPriorityDomains, .searchEnginesDomains])
+            }
+            if syncAdultFeeds {
+                feeds.append(contentsOf: [.adultDomains, .adultKeywords, .adultURLSubstrings])
+            }
+            if syncProxyFeeds {
+                feeds.append(contentsOf: [.proxyDomains, .proxyKeywords, .proxyURLSubstrings])
+            }
+            if syncAINSFWFeeds {
+                feeds.append(contentsOf: [.aiNSFWDomains, .aiNSFWKeywords, .aiNSFWURLSubstrings])
+            }
+            if syncAnonViewerFeeds {
+                feeds.append(contentsOf: [.anonViewerDomains, .anonViewerURLSubstrings])
+            }
+            if syncUnmanagedProxyBrowsers {
+                feeds.append(.unmanagedProxyBrowsers)
+            }
         }
-        if syncAdultFeeds {
-            feeds.append(contentsOf: [.adultDomains, .adultKeywords, .adultURLSubstrings])
-        }
-        if syncProxyFeeds {
-            feeds.append(contentsOf: [.proxyDomains, .proxyKeywords, .proxyURLSubstrings])
-        }
-        if syncAINSFWFeeds {
-            feeds.append(contentsOf: [.aiNSFWDomains, .aiNSFWKeywords, .aiNSFWURLSubstrings])
-        }
-        if syncAnonViewerFeeds {
-            feeds.append(contentsOf: [.anonViewerDomains, .anonViewerURLSubstrings])
-        }
-        if syncUnmanagedProxyBrowsers {
-            feeds.append(.unmanagedProxyBrowsers)
+        for community in RemoteBlocklistFeed.communityDNSFeeds where enabledCommunityFeeds.contains(community) {
+            feeds.append(community)
         }
         return feeds
     }
 
     public var hasActiveRestrictions: Bool {
-        enabled && !activeFeeds.isEmpty
+        !activeFeeds.isEmpty
     }
 
     public static func sanitizeBaseURL(_ raw: String) -> String {
@@ -310,6 +386,7 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
     public let revisionID: String
     public let highPriorityDomains: [String]
     public let domains: [String]
+    public let communityDNSDomains: [String]
     public let keywords: [String]
     public let urlSubstrings: [String]
     public let unmanagedBrowserTokens: [String]
@@ -318,6 +395,7 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
         revisionID: "empty",
         highPriorityDomains: [],
         domains: [],
+        communityDNSDomains: [],
         keywords: [],
         urlSubstrings: [],
         unmanagedBrowserTokens: []
@@ -327,6 +405,7 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
         revisionID: String,
         highPriorityDomains: [String],
         domains: [String],
+        communityDNSDomains: [String] = [],
         keywords: [String],
         urlSubstrings: [String],
         unmanagedBrowserTokens: [String]
@@ -334,14 +413,27 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
         self.revisionID = revisionID
         self.highPriorityDomains = highPriorityDomains
         self.domains = domains
+        self.communityDNSDomains = communityDNSDomains
         self.keywords = keywords
         self.urlSubstrings = urlSubstrings
         self.unmanagedBrowserTokens = unmanagedBrowserTokens
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.revisionID = try c.decode(String.self, forKey: .revisionID)
+        self.highPriorityDomains = try c.decode([String].self, forKey: .highPriorityDomains)
+        self.domains = try c.decode([String].self, forKey: .domains)
+        self.communityDNSDomains = try c.decodeIfPresent([String].self, forKey: .communityDNSDomains) ?? []
+        self.keywords = try c.decode([String].self, forKey: .keywords)
+        self.urlSubstrings = try c.decode([String].self, forKey: .urlSubstrings)
+        self.unmanagedBrowserTokens = try c.decode([String].self, forKey: .unmanagedBrowserTokens)
+    }
+
     public var isEmpty: Bool {
         highPriorityDomains.isEmpty
             && domains.isEmpty
+            && communityDNSDomains.isEmpty
             && keywords.isEmpty
             && urlSubstrings.isEmpty
             && unmanagedBrowserTokens.isEmpty
@@ -352,17 +444,19 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
         policy: RemoteBlocklistsPolicy,
         entriesByFeed: [RemoteBlocklistFeed: [String]]
     ) -> RemoteBlocklistBundle {
-        guard policy.enabled else {
+        let active = policy.activeFeeds
+        guard !active.isEmpty else {
             return .empty
         }
 
         var highPrioritySet = Set<String>()
         var domainSet = Set<String>()
+        var communityDNSSet = Set<String>()
         var keywordSet = Set<String>()
         var substringSet = Set<String>()
         var browserRaw: [String] = []
 
-        for feed in policy.activeFeeds {
+        for feed in active {
             let entries = entriesByFeed[feed] ?? []
             switch feed.entryKind {
             case .highPriorityDomain:
@@ -370,6 +464,8 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
                 domainSet.formUnion(entries)
             case .domain:
                 domainSet.formUnion(entries)
+            case .communityDNSDomain:
+                communityDNSSet.formUnion(entries)
             case .keyword:
                 keywordSet.formUnion(entries)
             case .urlSubstring:
@@ -381,12 +477,13 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
 
         let sortedHighPriority = highPrioritySet.sorted()
         let sortedDomains = domainSet.sorted()
+        let sortedCommunityDNS = communityDNSSet.sorted()
         let sortedKeywords = keywordSet.sorted()
         let sortedSubstrings = substringSet.sorted()
         let browserTokens = UnmanagedBrowserPackageMapper.macOSTokens(from: browserRaw)
 
         var hasher = SHA256()
-        for group in [sortedHighPriority, sortedDomains, sortedKeywords, sortedSubstrings, browserTokens] {
+        for group in [sortedHighPriority, sortedDomains, sortedCommunityDNS, sortedKeywords, sortedSubstrings, browserTokens] {
             hasher.update(data: Data(group.joined(separator: "\n").utf8))
             hasher.update(data: Data([0x1E]))
         }
@@ -397,6 +494,7 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
             revisionID: revision,
             highPriorityDomains: sortedHighPriority,
             domains: sortedDomains,
+            communityDNSDomains: sortedCommunityDNS,
             keywords: sortedKeywords,
             urlSubstrings: sortedSubstrings,
             unmanagedBrowserTokens: browserTokens
@@ -429,7 +527,7 @@ public enum RemoteBlocklistParser {
                 continue
             }
 
-            if feed.entryKind == .domain || feed.entryKind == .highPriorityDomain {
+            if feed.entryKind == .domain || feed.entryKind == .highPriorityDomain || feed.entryKind == .communityDNSDomain {
                 // Support both pure domain lists and `0.0.0.0 domain` / `127.0.0.1 domain` lines.
                 let parts = line.split(whereSeparator: \.isWhitespace)
                 if parts.count >= 2 && (parts[0] == "0.0.0.0" || parts[0] == "127.0.0.1" || parts[0] == "::") {

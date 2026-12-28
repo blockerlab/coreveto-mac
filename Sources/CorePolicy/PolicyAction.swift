@@ -44,6 +44,9 @@ public enum PolicyAction: Equatable, Sendable {
     case setHostsProtectionEnabled(Bool)
     case setCategoryPack(BlocklistCategoryPack, enabled: Bool)
     case setMixedServiceBlock(MixedService, scope: MixedServiceScope?)
+    case setServiceBlock(serviceID: String, scope: MixedServiceScope?)
+    case setServiceCategory(category: ServiceCategory, enabled: Bool)
+    case setAllowedPatternKeywordScan(pattern: String, scanKeywords: Bool)
     case setKeywordScope(KeywordBlockingScope)
     case setScanTypedTextFields(Bool)
     case setNonBrowserKeywordAction(NonBrowserKeywordAction)
@@ -56,6 +59,7 @@ public enum PolicyAction: Equatable, Sendable {
     case setRemoteAutoSync(enabled: Bool, intervalHours: Int)
     case setRemoteFeedGroup(RemoteFeedGroup, enabled: Bool)
     case setRemoteSearchEngineFeedMode(RemoteSearchEngineFeedMode)
+    case setCommunityBlocklistFeed(RemoteBlocklistFeed, enabled: Bool)
 
     // Browser Hardening, Heuristic Detection & Media Controls
     case setBrowserProtectionLevel(BrowserProtectionLevel)
@@ -200,6 +204,9 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setHostsProtectionEnabled(Bool)
     case setCategoryPack(BlocklistCategoryPack, enabled: Bool)
     case setMixedServiceBlock(MixedService, scope: MixedServiceScope?)
+    case setServiceBlock(serviceID: String, scope: MixedServiceScope?)
+    case setServiceCategory(category: ServiceCategory, enabled: Bool)
+    case setAllowedPatternKeywordScan(pattern: String, scanKeywords: Bool)
     case setKeywordScope(KeywordBlockingScope)
     case setScanTypedTextFields(Bool)
     case setNonBrowserKeywordAction(NonBrowserKeywordAction)
@@ -212,6 +219,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setRemoteAutoSync(enabled: Bool, intervalHours: Int)
     case setRemoteFeedGroup(RemoteFeedGroup, enabled: Bool)
     case setRemoteSearchEngineFeedMode(RemoteSearchEngineFeedMode)
+    case setCommunityBlocklistFeed(RemoteBlocklistFeed, enabled: Bool)
 
     case setBrowserProtectionLevel(BrowserProtectionLevel, includesTextOnly: Bool)
     case setBlockUnmanagedBrowsersBundle(Bool)
@@ -354,6 +362,12 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "web.categoryPack:\(pack.rawValue)"
         case let .setMixedServiceBlock(service, _):
             return "web.mixedService:\(service.rawValue)"
+        case let .setServiceBlock(serviceID, _):
+            return "web.service:\(serviceID.lowercased())"
+        case let .setServiceCategory(category, _):
+            return "web.serviceCategory:\(category.rawValue)"
+        case let .setAllowedPatternKeywordScan(pattern, _):
+            return "web.allowedKeywordScan:\(KeywordMatcher.normalizeWebPattern(pattern))"
         case .setKeywordScope:
             return "web.keywordScope"
         case .setScanTypedTextFields:
@@ -374,6 +388,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "remoteLists.group:\(group.rawValue)"
         case .setRemoteSearchEngineFeedMode:
             return "remoteLists.searchEngineMode"
+        case let .setCommunityBlocklistFeed(feed, _):
+            return "remoteLists.community:\(feed.rawValue)"
         case .setBrowserProtectionLevel:
             return "browser.protectionLevel"
         case .setBlockUnmanagedBrowsersBundle:
@@ -592,6 +608,18 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
                 return "Block \(service.displayName) (\(scope.displayName))"
             }
             return "Unblock \(service.displayName)"
+        case let .setServiceBlock(serviceID, scope):
+            let name = ServiceCatalog.service(id: serviceID)?.name ?? serviceID
+            if let scope {
+                return "Block \(name) (\(scope.displayName))"
+            }
+            return "Unblock \(name)"
+        case let .setServiceCategory(category, enabled):
+            return enabled ? "Block all \(category.displayName) services" : "Unblock all \(category.displayName) services"
+        case let .setAllowedPatternKeywordScan(pattern, scanKeywords):
+            return scanKeywords
+                ? "Keep keyword scanning on allowed site '\(pattern)'"
+                : "Skip keyword scanning on allowed site '\(pattern)'"
         case let .setKeywordScope(scope):
             return "Set keyword scope to \(scope.displayName)"
         case let .setScanTypedTextFields(enabled):
@@ -612,6 +640,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return enabled ? "Enable remote feed: \(group.displayName)" : "Disable remote feed: \(group.displayName)"
         case let .setRemoteSearchEngineFeedMode(mode):
             return "Set remote search-engine feed to \(mode.displayName)"
+        case let .setCommunityBlocklistFeed(feed, enabled):
+            return enabled ? "Enable community DNS list: \(feed.communityDisplayName)" : "Disable community DNS list: \(feed.communityDisplayName)"
         case let .setBrowserProtectionLevel(level, includesTextOnly):
             switch level {
             case .strict:
@@ -938,6 +968,9 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
              .setHostsProtectionEnabled,
              .setCategoryPack,
              .setMixedServiceBlock,
+             .setServiceBlock,
+             .setServiceCategory,
+             .setAllowedPatternKeywordScan,
              .setKeywordScope,
              .setScanTypedTextFields,
              .setNonBrowserKeywordAction,
@@ -948,6 +981,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
              .setRemoteAutoSync,
              .setRemoteFeedGroup,
              .setRemoteSearchEngineFeedMode,
+             .setCommunityBlocklistFeed,
              .setYouTubeMode,
              .setDistractionRemovalPreset,
              .upsertBrowserMediaRule,
@@ -973,6 +1007,9 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
                  .setHostsProtectionEnabled,
                  .setCategoryPack,
                  .setMixedServiceBlock,
+                 .setServiceBlock,
+                 .setServiceCategory,
+                 .setAllowedPatternKeywordScan,
                  .setKeywordScope,
                  .setScanTypedTextFields,
                  .setNonBrowserKeywordAction,
@@ -983,6 +1020,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
                  .setRemoteAutoSync,
                  .setRemoteFeedGroup,
                  .setRemoteSearchEngineFeedMode,
+                 .setCommunityBlocklistFeed,
                  .setYouTubeMode,
                  .setDistractionRemovalPreset,
                  .upsertBrowserMediaRule,
@@ -1031,7 +1069,7 @@ public extension PolicyAction {
              .setDNSEnforcement, .setDNSProvider, .setPFPortBlock, .setCaptivePortalBypassAllowed,
              .setFirewallMode, .setBlockQUICAndDoHBypassIPs, .setAllowQUICCompatibilityOptOut,
              .setRemoteListsEnabled, .setRemoteListsBaseURL, .setRemoteAutoSync,
-             .setRemoteFeedGroup, .setRemoteSearchEngineFeedMode,
+             .setRemoteFeedGroup, .setRemoteSearchEngineFeedMode, .setCommunityBlocklistFeed,
              .setBrowserProtectionLevel, .setBlockUnmanagedBrowsersBundle,
              .setManagedBrowsersEnabled, .setDisableIncognito, .setDisableGuestAndProfileCreation,
              .setForceBrowserDoH, .setBrowserDoHMode, .setBlockUnmanagedBrowsers, .setAutoDetectHeuristicBrowsers,

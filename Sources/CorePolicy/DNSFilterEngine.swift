@@ -234,7 +234,7 @@ public struct DNSFilterEngine: Sendable {
                 blocked.insert(norm)
             }
         }
-        for raw in remoteBundle.highPriorityDomains + remoteBundle.domains {
+        for raw in remoteBundle.highPriorityDomains + remoteBundle.domains + remoteBundle.communityDNSDomains {
             let norm = Self.normalizeHost(raw)
             if !norm.isEmpty && norm != "*" {
                 blocked.insert(norm)

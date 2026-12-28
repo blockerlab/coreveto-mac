@@ -231,37 +231,92 @@ struct DashboardView: View {
                         .controlSize(.small)
                     }
 
-                    if viewModel.isCheckingForUpdates {
-                        HStack(spacing: 5) {
+                    let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.12.0"
+                    if let pendingVersion = viewModel.pendingAppRelaunchVersion {
+                        Button {
+                            viewModel.relaunchInstalledApp()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.clockwise.circle.fill")
+                                Text("Relaunch v\(pendingVersion)")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(Color.green, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    } else if viewModel.isCheckingForUpdates {
+                        HStack(spacing: 6) {
                             ProgressView()
                                 .controlSize(.small)
+                                .scaleEffect(0.75)
                             Text("Checking…")
-                                .font(.caption)
+                                .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
                         }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(Color.secondary.opacity(0.10), in: Capsule())
+                        .overlay(Capsule().stroke(Color.secondary.opacity(0.22), lineWidth: 1))
                     } else if viewModel.appUpdateStatus?.updateAvailable == true,
                               let latest = viewModel.appUpdateStatus?.latestVersion
                     {
                         Button {
                             Task { await viewModel.installVerifiedUpdate() }
                         } label: {
-                            Label("Update v\(latest)", systemImage: "arrow.down.circle.fill")
-                                .font(.caption.weight(.semibold))
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                Text("Update to v\(latest)")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(Color.accentColor, in: Capsule())
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(.plain)
                         .disabled(viewModel.isInstallingAppUpdate)
+                        .help("Download, verify Ed25519 signature, and install CoreVeto v\(latest)")
+                    } else if viewModel.appUpdateStatus?.updateAvailable == false {
+                        Button {
+                            Task { await viewModel.checkForUpdates() }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                                Text("Up to date · v\(currentVersion)")
+                                    .foregroundStyle(.primary)
+                            }
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(Color.green.opacity(0.10), in: Capsule())
+                            .overlay(Capsule().stroke(Color.green.opacity(0.28), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(viewModel.isInstallingAppUpdate)
+                        .help("Click to recheck GitHub & GitLab for signed updates")
                     } else {
                         Button {
                             Task { await viewModel.checkForUpdates() }
                         } label: {
-                            Label("Check for Updates", systemImage: "arrow.down.circle")
-                                .font(.caption)
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .foregroundStyle(.secondary)
+                                Text("Check Updates · v\(currentVersion)")
+                                    .foregroundStyle(.primary)
+                            }
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
+                            .overlay(Capsule().stroke(Color.secondary.opacity(0.26), lineWidth: 1))
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(.plain)
                         .disabled(viewModel.isInstallingAppUpdate)
-                        .help("Checks for newer Ed25519-signed CoreVeto releases")
+                        .help("Checks GitHub & GitLab for verified Ed25519-signed CoreVeto releases")
                     }
                 }
             } else {

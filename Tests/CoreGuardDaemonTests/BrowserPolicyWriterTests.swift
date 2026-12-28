@@ -751,4 +751,32 @@ struct BrowserPolicyWriterTests {
         #expect(proxyDict["Mode"] as? String == "none")
         #expect(proxyDict["Locked"] as? Bool == true)
     }
+
+    @Test("BrowserPolicyWriter emits Firefox Extensions.Install for firefox-amo slugs and ExtensionSettings for Gecko IDs")
+    func firefoxAMOInstallURLsWrittenToPoliciesJSON() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-ff-amo-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = EnforcementEnvironment.testing(rootURL: root)
+        var config = PolicyConfiguration.default
+        config.browserHardening.managedBrowsersEnabled = true
+        config.browserHardening.forceExtensions = [
+            "firefox-amo:privacy-badger17",
+            "custom-addon@example.org",
+        ]
+
+        try BrowserPolicyWriter().sync(config: config, in: env, writeFirefoxIfMissingBundle: true)
+
+        let ffData = try Data(contentsOf: env.firefoxPoliciesURL)
+        let ffJSON = try #require(JSONSerialization.jsonObject(with: ffData) as? [String: Any])
+        let policies = try #require(ffJSON["policies"] as? [String: Any])
+        let extensionsDict = try #require(policies["Extensions"] as? [String: Any])
+        let installList = try #require(extensionsDict["Install"] as? [String])
+        #expect(installList.contains("https://addons.mozilla.org/firefox/downloads/latest/privacy-badger17/latest.xpi"))
+
+        let settingsDict = try #require(policies["ExtensionSettings"] as? [String: Any])
+        #expect(settingsDict["custom-addon@example.org"] != nil)
+    }
 }

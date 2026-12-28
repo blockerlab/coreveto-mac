@@ -1438,6 +1438,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             guard !removals.isEmpty else { return .noOp }
             return .immediate(summary: "Removed website/path exceptions: \(removals.sorted().joined(separator: ", "))") {
                 $0.configuration.webFilter.allowedWebPatterns.subtract(removals)
+                $0.configuration.webFilter.keywordScannedAllowedPatterns.subtract(removals)
             }
 
         case let .addBlockedKeywords(rawKeywords):
@@ -1583,6 +1584,91 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             }
             return .loosening(tier: .standard, mutation: .setMixedServiceBlock(service, scope: scope))
 
+        case let .setServiceBlock(serviceID, scope):
+            let normalizedID = serviceID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let item = ServiceCatalog.service(id: normalizedID) else {
+                return .noOp
+            }
+            let effectiveScope = scope.map { requested in
+                item.supportsAppScope ? requested : .webOnly
+            }
+            let current = configuration.webFilter.effectiveServiceScope(for: item)
+            if current == effectiveScope {
+                return .noOp
+            }
+            let isTightening: Bool
+            switch (current, effectiveScope) {
+            case (.none, .some):
+                isTightening = true
+            case (.some, .none):
+                isTightening = false
+            case let (.some(old), .some(new)):
+                isTightening = new.covers(old)
+            case (.none, .none):
+                return .noOp
+            }
+            if isTightening, let effectiveScope {
+                return .immediate(summary: "Blocked \(item.name) (\(effectiveScope.displayName))") {
+                    $0.configuration.webFilter.serviceBlocks[item.id] = effectiveScope
+                    if let legacyMixed = item.legacyMixedService {
+                        $0.configuration.webFilter.setMixedServiceScope(effectiveScope, for: legacyMixed)
+                    }
+                    $0.cancelPendingChanges(matchingKey: "web.service:\(item.id)", at: now)
+                }
+            }
+            return .loosening(tier: .standard, mutation: .setServiceBlock(serviceID: item.id, scope: effectiveScope))
+
+        case let .setServiceCategory(category, enabled):
+            let items = ServiceCatalog.services(in: category)
+            guard !items.isEmpty else { return .noOp }
+            if enabled {
+                let needsChange = items.contains { item in
+                    let desired: MixedServiceScope = item.supportsAppScope ? .appAndWeb : .webOnly
+                    guard let current = configuration.webFilter.effectiveServiceScope(for: item) else { return true }
+                    return current != desired && desired.covers(current)
+                }
+                guard needsChange else { return .noOp }
+                return .immediate(summary: "Blocked all \(category.displayName) services") {
+                    for item in items {
+                        let desired: MixedServiceScope = item.supportsAppScope ? .appAndWeb : .webOnly
+                        let existing = $0.configuration.webFilter.effectiveServiceScope(for: item)
+                        if let existing, existing.covers(desired) {
+                            $0.configuration.webFilter.serviceBlocks[item.id] = existing
+                        } else {
+                            $0.configuration.webFilter.serviceBlocks[item.id] = desired
+                            if let legacyMixed = item.legacyMixedService {
+                                $0.configuration.webFilter.setMixedServiceScope(desired, for: legacyMixed)
+                            }
+                        }
+                    }
+                    $0.cancelPendingChanges(matchingKey: "web.serviceCategory:\(category.rawValue)", at: now)
+                }
+            }
+            let hasActive = items.contains { configuration.webFilter.effectiveServiceScope(for: $0) != nil }
+                || category.legacyPacks.contains { configuration.webFilter.enabledCategoryPacks.contains($0) }
+            guard hasActive else { return .noOp }
+            return .loosening(tier: .standard, mutation: .setServiceCategory(category: category, enabled: false))
+
+        case let .setAllowedPatternKeywordScan(pattern, scanKeywords):
+            let norm = KeywordMatcher.normalizeWebPattern(pattern)
+            guard !norm.isEmpty else { return .noOp }
+            let currentlyScanned = configuration.webFilter.isAllowedPatternKeywordScanned(norm)
+            if currentlyScanned == scanKeywords {
+                return .noOp
+            }
+            if scanKeywords {
+                return .immediate(summary: "Kept keyword scanning active on allowed site '\(norm)'") {
+                    $0.configuration.webFilter.keywordScannedAllowedPatterns.insert(norm)
+                    $0.cancelPendingChanges(matchingKey: "web.allowedKeywordScan:\(norm)", at: now)
+                }
+            }
+            if configuration.webFilter.allowlistExemptsKeywords && !configuration.webFilter.blockedKeywords.isEmpty {
+                return .loosening(tier: .standard, mutation: .setAllowedPatternKeywordScan(pattern: norm, scanKeywords: false))
+            }
+            return .immediate(summary: "Skipped keyword scanning on allowed site '\(norm)'") {
+                $0.configuration.webFilter.keywordScannedAllowedPatterns.remove(norm)
+            }
+
         case let .setKeywordScope(scope):
             let current = configuration.webFilter.keywordScope
             if current == scope {
@@ -1715,6 +1801,20 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 }
             }
             return .loosening(tier: .critical, mutation: .setRemoteSearchEngineFeedMode(mode))
+
+        case let .setCommunityBlocklistFeed(feed, enabled):
+            guard feed.isCommunityDNSFeed else { return .noOp }
+            let currentlyEnabled = configuration.remoteLists.enabledCommunityFeeds.contains(feed)
+            if currentlyEnabled == enabled {
+                return .noOp
+            }
+            if enabled {
+                return .immediate(summary: "Enabled community DNS list: \(feed.communityDisplayName)") {
+                    $0.configuration.remoteLists.enabledCommunityFeeds.insert(feed)
+                    $0.cancelPendingChanges(matchingKey: "remoteLists.community:\(feed.rawValue)", at: now)
+                }
+            }
+            return .loosening(tier: .standard, mutation: .setCommunityBlocklistFeed(feed, enabled: false))
 
         case let .setBrowserProtectionLevel(level):
             let bh = configuration.browserHardening
@@ -3526,6 +3626,17 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             }
         case let .setMixedServiceBlock(service, scope):
             configuration.webFilter.setMixedServiceScope(scope, for: service)
+        case let .setServiceBlock(serviceID, scope):
+            applyServiceBlockMutation(serviceID: serviceID, scope: scope)
+        case let .setServiceCategory(category, enabled):
+            applyServiceCategoryMutation(category: category, enabled: enabled)
+        case let .setAllowedPatternKeywordScan(pattern, scanKeywords):
+            let norm = KeywordMatcher.normalizeWebPattern(pattern)
+            if scanKeywords {
+                configuration.webFilter.keywordScannedAllowedPatterns.insert(norm)
+            } else {
+                configuration.webFilter.keywordScannedAllowedPatterns.remove(norm)
+            }
         case let .setKeywordScope(scope):
             configuration.webFilter.keywordScope = scope
         case let .setScanTypedTextFields(enabled):
@@ -3547,6 +3658,13 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.remoteLists.setGroup(group, enabled: enabled)
         case let .setRemoteSearchEngineFeedMode(mode):
             configuration.remoteLists.searchEngineFeedMode = mode
+        case let .setCommunityBlocklistFeed(feed, enabled):
+            guard feed.isCommunityDNSFeed else { return }
+            if enabled {
+                configuration.remoteLists.enabledCommunityFeeds.insert(feed)
+            } else {
+                configuration.remoteLists.enabledCommunityFeeds.remove(feed)
+            }
         case let .setBrowserProtectionLevel(level, _):
             applyBrowserProtectionLevel(level, at: now)
         case let .setBlockUnmanagedBrowsersBundle(blocked):
@@ -4458,5 +4576,88 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             let cleaned = KeywordMatcher.normalizeWebPattern(item)
             return cleaned.isEmpty ? nil : cleaned
         })
+    }
+
+    private mutating func applyServiceBlockMutation(serviceID: String, scope: MixedServiceScope?) {
+        let normalizedID = serviceID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let item = ServiceCatalog.service(id: normalizedID) else { return }
+        let effectiveScope = scope.map { item.supportsAppScope ? $0 : .webOnly }
+
+        // If loosening/narrowing a service that is currently covered by a legacy pack,
+        // expand the legacy pack into explicit per-service entries so remaining services stay blocked.
+        if let legacyPack = item.legacyPack,
+           configuration.webFilter.enabledCategoryPacks.contains(legacyPack)
+        {
+            let shouldExpand: Bool
+            if let effectiveScope {
+                let packScope: MixedServiceScope = item.supportsAppScope ? .appAndWeb : .webOnly
+                shouldExpand = !effectiveScope.covers(packScope)
+            } else {
+                shouldExpand = true
+            }
+            if shouldExpand {
+                configuration.webFilter.enabledCategoryPacks.remove(legacyPack)
+                for sibling in ServiceCatalog.services(forLegacyPack: legacyPack) where sibling.id != item.id {
+                    let siblingScope: MixedServiceScope = sibling.supportsAppScope ? .appAndWeb : .webOnly
+                    if configuration.webFilter.serviceBlocks[sibling.id] == nil {
+                        configuration.webFilter.serviceBlocks[sibling.id] = siblingScope
+                    }
+                    if let legacyMixed = sibling.legacyMixedService,
+                       configuration.webFilter.mixedServiceScope(for: legacyMixed) == nil
+                    {
+                        configuration.webFilter.setMixedServiceScope(siblingScope, for: legacyMixed)
+                    }
+                }
+            }
+        }
+
+        if let effectiveScope {
+            configuration.webFilter.serviceBlocks[item.id] = effectiveScope
+            if let legacyMixed = item.legacyMixedService {
+                configuration.webFilter.setMixedServiceScope(effectiveScope, for: legacyMixed)
+            }
+        } else {
+            configuration.webFilter.serviceBlocks.removeValue(forKey: item.id)
+            if let legacyMixed = item.legacyMixedService {
+                configuration.webFilter.setMixedServiceScope(nil, for: legacyMixed)
+            }
+        }
+    }
+
+    private mutating func applyServiceCategoryMutation(category: ServiceCategory, enabled: Bool) {
+        let items = ServiceCatalog.services(in: category)
+        if enabled {
+            for item in items {
+                let desired: MixedServiceScope = item.supportsAppScope ? .appAndWeb : .webOnly
+                configuration.webFilter.serviceBlocks[item.id] = desired
+                if let legacyMixed = item.legacyMixedService {
+                    configuration.webFilter.setMixedServiceScope(desired, for: legacyMixed)
+                }
+            }
+            return
+        }
+
+        let itemIDs = Set(items.map(\.id))
+        for pack in category.legacyPacks where configuration.webFilter.enabledCategoryPacks.contains(pack) {
+            configuration.webFilter.enabledCategoryPacks.remove(pack)
+            // Preserve siblings from other categories if a legacy pack spanned multiple categories (e.g. Discord in Gaming & Chat).
+            for sibling in ServiceCatalog.services(forLegacyPack: pack) where !itemIDs.contains(sibling.id) {
+                let siblingScope: MixedServiceScope = sibling.supportsAppScope ? .appAndWeb : .webOnly
+                if configuration.webFilter.serviceBlocks[sibling.id] == nil {
+                    configuration.webFilter.serviceBlocks[sibling.id] = siblingScope
+                }
+                if let legacyMixed = sibling.legacyMixedService,
+                   configuration.webFilter.mixedServiceScope(for: legacyMixed) == nil
+                {
+                    configuration.webFilter.setMixedServiceScope(siblingScope, for: legacyMixed)
+                }
+            }
+        }
+        for item in items {
+            configuration.webFilter.serviceBlocks.removeValue(forKey: item.id)
+            if let legacyMixed = item.legacyMixedService {
+                configuration.webFilter.setMixedServiceScope(nil, for: legacyMixed)
+            }
+        }
     }
 }

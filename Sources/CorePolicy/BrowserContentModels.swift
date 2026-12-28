@@ -176,6 +176,70 @@ public struct BrowserMediaRule: Codable, Equatable, Hashable, Identifiable, Send
             enabled: enabled
         )
     }
+
+    /// Parses uBlock Origin cosmetic filter syntax (`domain##selector`, `a.com,b.com##selector`, or `##selector`)
+    /// into grouped `.blotSelectors` rules. Ignores comments (`!`, `# `) and exception rules (`#@#`).
+    public static func parseCosmeticFilters(_ raw: String, expiresAt: Date? = nil) -> [BrowserMediaRule] {
+        var hostOrder: [String] = []
+        var selectorsByHost: [String: [String]] = [:]
+
+        for rawLine in raw.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if line.hasPrefix("!") || line.hasPrefix("# ") || line.contains("#@#") || line.contains("#?#") {
+                continue
+            }
+            guard let sepRange = line.range(of: "##") else { continue }
+            let selector = String(line[sepRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !selector.isEmpty else { continue }
+
+            let hostPart = String(line[..<sepRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let hosts: [String]
+            if hostPart.isEmpty {
+                hosts = ["*"]
+            } else {
+                let split = hostPart
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty && !$0.hasPrefix("~") }
+                hosts = split.isEmpty ? [] : split
+            }
+
+            for rawHost in hosts {
+                let normalizedHost: String
+                if rawHost == "*" {
+                    normalizedHost = "*"
+                } else {
+                    let extracted = WebFilterPolicy.extractHost(from: rawHost) ?? rawHost
+                    let dnsNorm = DNSFilterEngine.normalizeHost(extracted)
+                    if dnsNorm.hasPrefix("www."), dnsNorm.dropFirst(4).contains(".") {
+                        normalizedHost = String(dnsNorm.dropFirst(4))
+                    } else {
+                        normalizedHost = dnsNorm
+                    }
+                }
+                guard !normalizedHost.isEmpty else { continue }
+                if selectorsByHost[normalizedHost] == nil {
+                    hostOrder.append(normalizedHost)
+                    selectorsByHost[normalizedHost] = []
+                }
+                if !(selectorsByHost[normalizedHost]!.contains(selector)) {
+                    selectorsByHost[normalizedHost]!.append(selector)
+                }
+            }
+        }
+
+        return hostOrder.compactMap { host in
+            guard let selectors = selectorsByHost[host], !selectors.isEmpty else { return nil }
+            return BrowserMediaRule(
+                hostPattern: host,
+                action: .blotSelectors,
+                cssSelectors: selectors,
+                expiresAt: expiresAt,
+                enabled: true
+            )
+        }
+    }
 }
 
 /// Block page presentation style pushed to the CoreGuard Companion extension.

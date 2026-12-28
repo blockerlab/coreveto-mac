@@ -44,6 +44,7 @@ copy_extension_files() {
      "$EXT_DIR/managed_schema.json" \
      "$EXT_DIR/background.js" \
      "$EXT_DIR/content.js" \
+     "$EXT_DIR/picker.js" \
      "$EXT_DIR/popup.html" \
      "$EXT_DIR/popup.css" \
      "$EXT_DIR/popup.js" \

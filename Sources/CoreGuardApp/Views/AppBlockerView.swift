@@ -29,6 +29,7 @@ struct AppBlockerView: View {
     @State private var showRecentlyDismissed: Bool = false
     @State private var megaPublisherConfirmationEntry: BlockedOrQuarantinedAppEntry? = nil
     @State private var showAdvancedGuardOptions: Bool = false
+    @State private var showInstalledAppPicker: Bool = false
 
     private var quarantinedApps: [QuarantinedAppItem] {
         viewModel.quarantinedApps(from: discoveredApps)
@@ -70,8 +71,6 @@ struct AppBlockerView: View {
         let quarantinedByLowerID = Dictionary(
             uniqueKeysWithValues: currentQuarantined.map { ($0.bundleIdentifier.lowercased(), $0) }
         )
-        let matchingDiscoveredApps = filteredDiscoveredApps(quarantinedByLowerID: quarantinedByLowerID)
-        let visibleDiscoveredApps = Array(matchingDiscoveredApps.prefix(appSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && installedAppFilter == .all ? 15 : 40))
 
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -626,107 +625,20 @@ struct AppBlockerView: View {
 
                         Divider()
 
-                        Text("Installed Applications (Live Status, Allow & Block 24/7)")
-                            .font(.subheadline.weight(.semibold))
-                        HStack(spacing: 8) {
-                            TextField("Search installed Applications by name or bundle ID...", text: $appSearchText)
-                                .textFieldStyle(.roundedBorder)
-                            Picker("Filter", selection: $installedAppFilter) {
-                                ForEach(InstalledAppFilter.allCases) { filter in
-                                    Text(filter.rawValue).tag(filter)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .frame(maxWidth: 320)
-                            Button("Rescan") {
-                                loadInstalledApps()
-                            }
-                            .buttonStyle(.bordered)
-                        }
-
-                        if visibleDiscoveredApps.isEmpty {
-                            Text("No matching applications discovered.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(visibleDiscoveredApps) { app in
-                                let status = viewModel.installedAppStatus(
-                                    for: app,
-                                    quarantinedByLowerID: quarantinedByLowerID
-                                )
-                                let badgeColor = statusBadgeColor(for: status)
-                                HStack(spacing: 10) {
-                                    if FileManager.default.fileExists(atPath: app.bundlePath) {
-                                        Image(nsImage: NSWorkspace.shared.icon(forFile: app.bundlePath))
-                                            .resizable()
-                                            .frame(width: 24, height: 24)
-                                    } else {
-                                        Image(systemName: "app.fill")
-                                            .font(.title3)
-                                            .foregroundStyle(.secondary)
-                                            .frame(width: 24, height: 24)
-                                    }
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(app.name)
-                                                .font(.subheadline.weight(.medium))
-                                            Text(status.badgeLabel)
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(badgeColor)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(badgeColor.opacity(0.14), in: Capsule())
-                                        }
-                                        Text(app.bundleIdentifier)
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                        if let detail = status.detailText {
-                                            Text(detail)
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Spacer()
-                                    installedAppActionButtons(for: app, status: status)
-                                }
-                                .padding(.vertical, 2)
-                            }
-
-                            if matchingDiscoveredApps.count > visibleDiscoveredApps.count {
-                                Text("Showing \(visibleDiscoveredApps.count) of \(matchingDiscoveredApps.count) applications — type in search above to narrow results.")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-
-                GroupBox {
-                    HStack {
-                        Image(systemName: "timer")
-                            .font(.title3)
-                            .foregroundStyle(Color.accentColor)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Focus Sessions, Daily Schedules & Break Allowances")
-                                .font(.subheadline.weight(.semibold))
-                            Text("Configure time-boxed Focus blocks, recurring daily curfews, scheduled Internet Blackouts, and daily break budgets in Focus & Schedules.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Open Focus & Schedules →") {
-                            viewModel.selectedTab = .focusSchedules
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        installedAppsSummaryRow(quarantinedByLowerID: quarantinedByLowerID)
                     }
                     .padding(.vertical, 4)
                 }
             }
             .padding()
+        }
+        .sheet(isPresented: $showInstalledAppPicker) {
+            InstalledAppPickerSheet(
+                viewModel: viewModel,
+                installedApps: discoveredApps,
+                mode: .appBlocker(onBrowseBinary: chooseAppOrBinaryForAlwaysBlock),
+                onRescan: loadInstalledApps
+            )
         }
         .onAppear {
             loadInstalledApps()
@@ -750,6 +662,36 @@ struct AppBlockerView: View {
             }
         } message: { entry in
             Text("Team ID \(entry.teamIdentifier ?? "unknown") belongs to a major publisher whose certificate signs many different apps and tools. Prefer 'Allow App (Signed)' or 'Trust Folder' unless you want to trust every app from this publisher.")
+        }
+    }
+
+    private func installedAppsSummaryRow(quarantinedByLowerID: [String: QuarantinedAppItem]) -> some View {
+        let blockedCount = discoveredApps.filter { app in
+            if case .alwaysBlocked = viewModel.installedAppStatus(for: app, quarantinedByLowerID: quarantinedByLowerID) {
+                return true
+            }
+            return false
+        }.count
+        let quarantinedCount = quarantinedByLowerID.count
+        let approvedCount = viewModel.configuration.appBlocker.approvedAppIdentifiers.count
+
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Installed Applications & Binaries")
+                    .font(.subheadline.weight(.semibold))
+                Text("\(blockedCount) blocked · \(quarantinedCount) quarantined · \(approvedCount) approved · \(discoveredApps.count) discovered")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                showInstalledAppPicker = true
+            } label: {
+                Label("Select App or Binary…", systemImage: "macwindow.on.rectangle")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
         }
     }
 

@@ -375,6 +375,12 @@ public final class BrowserExtensionWatchdog: @unchecked Sendable {
             if kind == .firefox {
                 if let geckoID = BrowserExtensionParser.knownFirefoxExtensionID(for: raw) {
                     result.append(ExpectedExtension(rawToken: raw, displayName: raw, candidateIDs: [geckoID]))
+                } else if let parsed = BrowserExtensionParser.parse(raw),
+                          parsed.store == .firefoxAddons,
+                          let id = parsed.extensionID
+                {
+                    let label = BrowserExtensionParser.displayLabel(for: raw)
+                    result.append(ExpectedExtension(rawToken: raw, displayName: label, candidateIDs: [id]))
                 }
             } else {
                 // Plucky Lite and Edge Add-ons URLs are Edge-only on Chromium browsers.
@@ -475,7 +481,30 @@ public final class BrowserExtensionWatchdog: @unchecked Sendable {
         )
         var issues: [(ExpectedExtension, String)] = []
         for ext in expected {
-            let match = ext.candidateIDs.compactMap { addonsByID[$0.lowercased()] }.first
+            let match: [String: Any]? = ext.candidateIDs.compactMap { candidate -> [String: Any]? in
+                let lowerCandidate = candidate.lowercased()
+                if let byID = addonsByID[lowerCandidate] {
+                    return byID
+                }
+                if !lowerCandidate.contains("@") {
+                    let normalizedWords = lowerCandidate.replacingOccurrences(of: "-", with: " ")
+                    return addons.first { addon in
+                        if let sourceURI = (addon["sourceURI"] as? String)?.lowercased(),
+                           sourceURI.contains("/\(lowerCandidate)/")
+                        {
+                            return true
+                        }
+                        if let locale = addon["defaultLocale"] as? [String: Any],
+                           let name = (locale["name"] as? String)?.lowercased(),
+                           name == normalizedWords || name.contains(normalizedWords)
+                        {
+                            return true
+                        }
+                        return false
+                    }
+                }
+                return nil
+            }.first
             guard let addon = match else {
                 issues.append((ext, "Missing from Firefox profile '\(profileURL.lastPathComponent)'."))
                 continue

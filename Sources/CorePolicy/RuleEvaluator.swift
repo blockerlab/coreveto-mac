@@ -111,6 +111,8 @@ public enum RuleEvaluator {
                 blockingReasons.append("Remote Feed Domain (High Priority): matches '\(highPriorityMatch)'")
             } else if let remoteDomain = remoteBundle.domains.first(where: { host == $0 || host.hasSuffix(".\($0)") }) {
                 blockingReasons.append("Remote Feed Domain: matches '\(remoteDomain)'")
+            } else if let communityDomain = remoteBundle.communityDNSDomains.first(where: { host == $0 || host.hasSuffix(".\($0)") }) {
+                blockingReasons.append("Community DNS List: matches '\(communityDomain)'")
             } else if let subMatch = remoteBundle.urlSubstrings.first(where: { normalizedURL.contains($0) }) {
                 blockingReasons.append("Browser URLBlocklist (URL Substring Feed): matches '*://*/*\(subMatch)*'")
             }
@@ -126,11 +128,12 @@ public enum RuleEvaluator {
         }
 
         let combinedKeywords = configuration.webFilter.blockedKeywords.union(remoteBundle.keywords)
+        let keywordScanURL = cleaned.contains("://") ? cleaned : "https://" + normalizedURL
         if let kwHit = KeywordMatcher.findMatch(
-            in: [normalizedURL],
+            in: [keywordScanURL],
             blockedKeywords: combinedKeywords,
             ignoredKeywords: configuration.webFilter.ignoredKeywords,
-            allowedWebPatterns: configuration.webFilter.allowedWebPatterns,
+            allowedWebPatterns: configuration.webFilter.effectiveKeywordExemptAllowedPatterns,
             allowlistExemptsKeywords: configuration.webFilter.allowlistExemptsKeywords
         ) {
             blockingReasons.append("Keyword Matcher: matches word-boundary keyword '\(kwHit)'")

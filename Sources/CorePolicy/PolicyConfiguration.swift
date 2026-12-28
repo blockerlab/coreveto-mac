@@ -697,6 +697,10 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
     public var approvedSearchEngineIDs: Set<String>
     /// Per-service Telegram/Reddit/Discord/etc. switches. Empty by default (every service is OFF).
     public var mixedServiceBlocks: [MixedServiceBlock]
+    /// Unified per-service catalog blocks keyed by `ServiceCatalogItem.id`.
+    public var serviceBlocks: [String: MixedServiceScope]
+    /// Allowed website patterns where keyword scanning remains active even when `allowlistExemptsKeywords` is enabled.
+    public var keywordScannedAllowedPatterns: Set<String>
 
     public struct SafeAppleAppEntry: Identifiable, Hashable, Sendable {
         public let bundleIdentifier: String
@@ -849,7 +853,9 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         searchEngineMode: SearchEngineEnforcementMode = .unrestricted,
         approvedSearchEngineIDs: Set<String> = SearchEngineCatalog.defaultApprovedEngineIDs,
         mixedServiceBlocks: [MixedServiceBlock] = [],
-        autoTrustSafeAppleApps: Bool = true
+        autoTrustSafeAppleApps: Bool = true,
+        serviceBlocks: [String: MixedServiceScope] = [:],
+        keywordScannedAllowedPatterns: Set<String> = []
     ) {
         self.blockedDomains = blockedDomains
         self.allowedWebPatterns = allowedWebPatterns
@@ -867,6 +873,8 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         self.searchEngineMode = searchEngineMode
         self.approvedSearchEngineIDs = approvedSearchEngineIDs
         self.mixedServiceBlocks = mixedServiceBlocks
+        self.serviceBlocks = serviceBlocks
+        self.keywordScannedAllowedPatterns = keywordScannedAllowedPatterns
     }
 
     public init(from decoder: Decoder) throws {
@@ -887,6 +895,65 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         self.searchEngineMode = try c.decodeIfPresent(SearchEngineEnforcementMode.self, forKey: .searchEngineMode) ?? .unrestricted
         self.approvedSearchEngineIDs = try c.decodeIfPresent(Set<String>.self, forKey: .approvedSearchEngineIDs) ?? SearchEngineCatalog.defaultApprovedEngineIDs
         self.mixedServiceBlocks = try c.decodeIfPresent([MixedServiceBlock].self, forKey: .mixedServiceBlocks) ?? []
+        self.serviceBlocks = try c.decodeIfPresent([String: MixedServiceScope].self, forKey: .serviceBlocks) ?? [:]
+        self.keywordScannedAllowedPatterns = try c.decodeIfPresent(Set<String>.self, forKey: .keywordScannedAllowedPatterns) ?? []
+    }
+
+    /// Effective scope of a catalog service across `serviceBlocks`, legacy `mixedServiceBlocks`, and legacy `enabledCategoryPacks`.
+    public func effectiveServiceScope(for item: ServiceCatalogItem) -> MixedServiceScope? {
+        if let explicit = serviceBlocks[item.id] {
+            return explicit
+        }
+        if let legacyMixed = item.legacyMixedService, let mixedScope = mixedServiceScope(for: legacyMixed) {
+            return mixedScope
+        }
+        if let legacyPack = item.legacyPack, enabledCategoryPacks.contains(legacyPack) {
+            return item.supportsAppScope ? .appAndWeb : .webOnly
+        }
+        return nil
+    }
+
+    /// Number of effectively blocked services inside `category`.
+    public func activeServiceCount(in category: ServiceCategory) -> Int {
+        ServiceCatalog.services(in: category).reduce(0) { count, item in
+            count + (effectiveServiceScope(for: item) != nil ? 1 : 0)
+        }
+    }
+
+    /// Web domains contributed by `serviceBlocks` entries whose scope includes web blocking.
+    public var serviceBlockedDomains: Set<String> {
+        var result = Set<String>()
+        for (serviceID, scope) in serviceBlocks where scope.blocksWeb {
+            if let item = ServiceCatalog.service(id: serviceID) {
+                result.formUnion(item.domains)
+            }
+        }
+        return result
+    }
+
+    /// App names/bundle IDs contributed by `serviceBlocks` entries whose scope includes native app blocking.
+    public var serviceBlockedAppTokens: Set<String> {
+        var result = Set<String>()
+        for (serviceID, scope) in serviceBlocks where scope.blocksApp {
+            if let item = ServiceCatalog.service(id: serviceID) {
+                result.formUnion(item.appTokens)
+            }
+        }
+        return result
+    }
+
+    /// Allowed patterns that actually skip keyword scanning (honors per-site `keywordScannedAllowedPatterns` overrides).
+    public var effectiveKeywordExemptAllowedPatterns: Set<String> {
+        guard allowlistExemptsKeywords else { return [] }
+        let scanned = Set(keywordScannedAllowedPatterns.map(KeywordMatcher.normalizeWebPattern))
+        return Set(allowedWebPatterns.filter { !scanned.contains(KeywordMatcher.normalizeWebPattern($0)) })
+    }
+
+    /// Returns true if keyword scanning remains active for the given allowed pattern.
+    public func isAllowedPatternKeywordScanned(_ pattern: String) -> Bool {
+        let norm = KeywordMatcher.normalizeWebPattern(pattern)
+        guard !norm.isEmpty else { return false }
+        return keywordScannedAllowedPatterns.contains { KeywordMatcher.normalizeWebPattern($0) == norm }
     }
 
     /// Current scope of `service`, or `nil` when its switch is OFF.
@@ -912,14 +979,14 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         return result
     }
 
-    /// `/etc/hosts`-enforceable subset of `mixedServiceBlockedDomains` (honors website exceptions).
+    /// `/etc/hosts`-enforceable subset of `mixedServiceBlockedDomains` and `serviceBlockedDomains` (honors website exceptions).
     public var mixedServiceHostDomains: Set<String> {
-        hostEnforceable(mixedServiceBlockedDomains)
+        hostEnforceable(mixedServiceBlockedDomains.union(serviceBlockedDomains))
     }
 
     /// App names/bundle IDs of every enabled service whose scope includes the native app.
     public var mixedServiceBlockedAppTokens: Set<String> {
-        var result = Set<String>()
+        var result = serviceBlockedAppTokens
         for block in mixedServiceBlocks where block.scope.blocksApp {
             result.formUnion(block.service.appTokens)
         }
@@ -932,6 +999,7 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
             result.formUnion(pack.domains)
         }
         result.formUnion(mixedServiceBlockedDomains)
+        result.formUnion(serviceBlockedDomains)
         result.formUnion(
             SearchEngineCatalog.blockedSearchDomains(
                 mode: searchEngineMode,
@@ -981,6 +1049,7 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
             || !blockedKeywords.isEmpty
             || !enabledCategoryPacks.isEmpty
             || !mixedServiceBlocks.isEmpty
+            || !serviceBlocks.isEmpty
             || safeSearchEnforced
             || hostsProtectionEnabled
             || searchEngineMode != .unrestricted

@@ -120,12 +120,49 @@ public enum BrowserExtensionParser {
         return chromiumIDToCanonicalPreset[lower]
     }
 
+    public static let firefoxLatestXPIDownloadBase = "https://addons.mozilla.org/firefox/downloads/latest"
+
+    private static let firefoxAMOSlugToCanonicalPreset: [String: String] = [
+        "ublock-origin": "uBlock Origin",
+        "adguard-adblocker": "AdGuard AdBlocker",
+        "coreveto": "CoreVeto",
+        "coreveto-companion": "CoreVeto",
+    ]
+
+    public static func isValidFirefoxAMOSlug(_ candidate: String) -> Bool {
+        let lower = candidate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty, lower.count <= 128 else { return false }
+        guard let first = lower.unicodeScalars.first,
+              (first.value >= 97 && first.value <= 122) || (first.value >= 48 && first.value <= 57)
+        else { return false }
+        return lower.unicodeScalars.allSatisfy { s in
+            (s.value >= 97 && s.value <= 122)
+                || (s.value >= 48 && s.value <= 57)
+                || s == "-" || s == "_" || s == "."
+        }
+    }
+
+    public static func firefoxAMOInstallURL(forSlug slug: String) -> String {
+        "\(firefoxLatestXPIDownloadBase)/\(slug.lowercased())/latest.xpi"
+    }
+
+    /// Extracts `<slug>` if `rawRule` is a `firefox-amo:<slug>` token.
+    public static func firefoxAMOSlug(from rawRule: String) -> String? {
+        let trimmed = rawRule.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("firefox-amo:") else { return nil }
+        let slug = String(trimmed.dropFirst("firefox-amo:".count)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return isValidFirefoxAMOSlug(slug) ? slug : nil
+    }
+
     /// Returns a clean, human-readable label for a stored forced extension rule.
     public static func displayLabel(for rawRule: String) -> String {
         let trimmed = rawRule.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return rawRule }
         if let preset = builtInPresets[trimmed.lowercased()] {
             return preset
+        }
+        if let slug = firefoxAMOSlug(from: trimmed) {
+            return slug.replacingOccurrences(of: "-", with: " ").capitalized + " (Firefox)"
         }
         guard let parsed = parse(trimmed) else { return trimmed }
         if parsed.store == .builtInPreset, let name = parsed.friendlyName {
@@ -141,6 +178,9 @@ public enum BrowserExtensionParser {
             case .edgeAddons:
                 return parsed.friendlyName.map { "\($0) (Edge Add-on)" } ?? "Edge Add-on · \(short)"
             case .firefoxAddons:
+                if let name = parsed.friendlyName {
+                    return "\(name) (Firefox)"
+                }
                 return trimmed
             case .custom:
                 return isValidChromiumExtensionID(id) ? "Chromium ID · \(short)" : trimmed
@@ -198,14 +238,34 @@ public enum BrowserExtensionParser {
             )
         }
 
+        if let slug = firefoxAMOSlug(from: trimmed) {
+            if let canonical = firefoxAMOSlugToCanonicalPreset[slug] {
+                return ParsedBrowserExtension(
+                    normalizedRule: canonical,
+                    extensionID: builtInFirefoxExtensionIDs[canonical.lowercased()],
+                    updateURL: nil,
+                    store: .builtInPreset,
+                    friendlyName: canonical
+                )
+            }
+            return ParsedBrowserExtension(
+                normalizedRule: "firefox-amo:\(slug)",
+                extensionID: slug,
+                updateURL: firefoxAMOInstallURL(forSlug: slug),
+                store: .firefoxAddons,
+                friendlyName: slug.replacingOccurrences(of: "-", with: " ").capitalized
+            )
+        }
+
         if let semicolonIdx = trimmed.firstIndex(of: ";") {
-            let left = trimmed[..<semicolonIdx].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let left = trimmed[..<semicolonIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+            let leftLower = left.lowercased()
             let right = trimmed[trimmed.index(after: semicolonIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
-            if isValidChromiumExtensionID(left), !right.isEmpty {
-                if let canonical = canonicalPresetName(forExtensionID: left) {
+            if isValidChromiumExtensionID(leftLower), !right.isEmpty {
+                if let canonical = canonicalPresetName(forExtensionID: leftLower) {
                     return ParsedBrowserExtension(
                         normalizedRule: canonical,
-                        extensionID: left,
+                        extensionID: leftLower,
                         updateURL: nil,
                         store: .builtInPreset,
                         friendlyName: canonical
@@ -221,10 +281,22 @@ public enum BrowserExtensionParser {
                     store = .custom
                 }
                 return ParsedBrowserExtension(
+                    normalizedRule: "\(leftLower);\(right)",
+                    extensionID: leftLower,
+                    updateURL: right,
+                    store: store,
+                    friendlyName: nil
+                )
+            }
+            // Support `<gecko-id>;<https-xpi-url>` for strict Firefox force_installed entries.
+            if left.contains("@"), !left.contains("://"), !left.contains(" "),
+               right.lowercased().hasPrefix("https://")
+            {
+                return ParsedBrowserExtension(
                     normalizedRule: "\(left);\(right)",
                     extensionID: left,
                     updateURL: right,
-                    store: store,
+                    store: .firefoxAddons,
                     friendlyName: nil
                 )
             }
@@ -269,6 +341,31 @@ public enum BrowserExtensionParser {
                         store: .edgeAddons,
                         friendlyName: match.friendlyName
                     )
+                }
+            } else if host == "addons.mozilla.org" {
+                // Extract `<slug>` from `/.../firefox/addon/<slug>/...`
+                if let addonIdx = segments.firstIndex(where: { $0.lowercased() == "addon" }),
+                   addonIdx + 1 < segments.count
+                {
+                    let slug = segments[addonIdx + 1].lowercased()
+                    if isValidFirefoxAMOSlug(slug) {
+                        if let canonical = firefoxAMOSlugToCanonicalPreset[slug] {
+                            return ParsedBrowserExtension(
+                                normalizedRule: canonical,
+                                extensionID: builtInFirefoxExtensionIDs[canonical.lowercased()],
+                                updateURL: nil,
+                                store: .builtInPreset,
+                                friendlyName: canonical
+                            )
+                        }
+                        return ParsedBrowserExtension(
+                            normalizedRule: "firefox-amo:\(slug)",
+                            extensionID: slug,
+                            updateURL: firefoxAMOInstallURL(forSlug: slug),
+                            store: .firefoxAddons,
+                            friendlyName: slug.replacingOccurrences(of: "-", with: " ").capitalized
+                        )
+                    }
                 }
             }
         }

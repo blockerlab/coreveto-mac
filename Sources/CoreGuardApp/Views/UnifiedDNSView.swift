@@ -14,6 +14,10 @@ struct UnifiedDNSView: View {
 
     @State private var showDNSPopover: Bool = false
     @State private var hoveredPreset: DNSPreset? = nil
+    @State private var showYouTubePopover: Bool = false
+    @State private var hoveredYouTubeMode: YouTubeRestrictionMode? = nil
+    @State private var showDoHPopover: Bool = false
+    @State private var hoveredDoHMode: BrowserDoHPolicyMode? = nil
     @State private var showWhatItEnforces: Bool = false
     @State private var showAdvancedSection: Bool = false
     @State private var overrideTarget: PendingChange?
@@ -183,8 +187,7 @@ struct UnifiedDNSView: View {
                     }
 
                     providerSelectionCard(proxy: proxy)
-                    youtubeFilteringCard
-                    browserDoHModeCard
+                    dnsEnforcementOptionsCard
                     vpnProtectionCard
                     advancedAndCompatibilityCard
                 }
@@ -861,9 +864,9 @@ struct UnifiedDNSView: View {
         }
     }
 
-    // MARK: - Card 2: Universal YouTube Filtering
+    // MARK: - Card 2: Compact YouTube Filtering & Browser Secure DNS Dropdowns
 
-    private var youtubeFilteringCard: some View {
+    private var dnsEnforcementOptionsCard: some View {
         let dns = viewModel.configuration.dns
         let bh = viewModel.configuration.browserHardening
         let upstreamForcesYT = SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(dns.provider)
@@ -872,141 +875,308 @@ struct UnifiedDNSView: View {
             && upstreamForcesYT
             && bh.browserDoHMode == .localProxy
         let dohConflict = dns.enforcementEnabled && bh.browserDoHMode != .localProxy
+        let dohMode = bh.browserDoHMode
 
         return GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    PolicySectionHeader(
-                        "YouTube Filtering",
-                        systemImage: "play.rectangle.on.rectangle",
-                        help: PolicyHelpContent(
-                            title: "Universal YouTube Filtering",
-                            summary: "Sets YouTube Restricted Mode across Safari, Chrome, Edge, Brave, Firefox, and system apps via CoreVeto's local DNS proxy and managed browser policy.",
-                            howToUse: "Choose Normal (comments & all videos), Moderate (hides comments & mature videos), or Strict (Kids).",
-                            cooldownNote: "Lowering YouTube filtering strictness requires a Standard cooldown."
-                        )
-                    )
-                    Spacer()
-                    if splitDNSActive {
-                        Label("Split-DNS Active", systemImage: "arrow.triangle.branch")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.green)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.green.opacity(0.14), in: Capsule())
+            VStack(alignment: .leading, spacing: 12) {
+                // Row 1: YouTube Filtering
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "play.rectangle.on.rectangle")
+                                .foregroundStyle(.secondary)
+                            Text("YouTube Filtering")
+                                .font(.subheadline.weight(.semibold))
+                            if splitDNSActive {
+                                Text("Split-DNS")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.green)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.14), in: Capsule())
+                            }
+                        }
+
+                        Spacer()
+
+                        Button {
+                            hoveredYouTubeMode = bh.youtubeMode
+                            showYouTubePopover.toggle()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(youtubeModeLabel(bh.youtubeMode))
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.secondary.opacity(0.28), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .popover(isPresented: $showYouTubePopover, arrowEdge: .bottom) {
+                            youtubeModePopover
+                        }
+                    }
+
+                    if dohConflict {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Text(dohMode == .directProvider
+                                 ? "Direct Provider DoH can bypass local YouTube Split-DNS inside browsers."
+                                 : "Unlocked Browser DoH can override YouTube filtering if changed in browser settings.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Use Local Proxy") {
+                                Task { await viewModel.submit(.setBrowserDoHMode(.localProxy)) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.mini)
+                        }
+                        .padding(7)
+                        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
                     }
                 }
 
-                Picker(
-                    "YouTube Mode",
-                    selection: Binding(
-                        get: { bh.youtubeMode },
-                        set: { mode in Task { await viewModel.submit(.setYouTubeMode(mode)) } }
-                    )
-                ) {
-                    Text("Normal").tag(YouTubeRestrictionMode.unrestricted)
-                    Text("Moderate").tag(YouTubeRestrictionMode.moderate)
-                    Text("Strict (Kids)").tag(YouTubeRestrictionMode.strict)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+                Divider()
 
-                Text("Enforced via CoreVeto's local DNS proxy + browser policy. Note: YouTube filtering can be overridden if an upstream Family DNS enforces Moderate/Strict YouTube while Direct Browser DoH is used, or if Browser Secure DNS is Unlocked and changed inside the browser.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                if dohConflict {
+                // Row 2: Browser Secure DNS (DoH)
+                VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text(bh.browserDoHMode == .directProvider
-                             ? "Direct Provider DoH bypasses CoreVeto's local YouTube DNS & Split-DNS inside browsers. Upstream DNS may override this setting."
-                             : "Browser Secure DNS is Unlocked, so changing DoH inside a browser can override YouTube filtering.")
+                        HStack(spacing: 6) {
+                            Image(systemName: "network.badge.shield.half.filled")
+                                .foregroundStyle(.secondary)
+                            Text("Browser Secure DNS (DoH)")
+                                .font(.subheadline.weight(.semibold))
+                            if dns.enforcementEnabled {
+                                Text(dohMode == .unlocked ? "Weakened" : "Locked")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(dohMode == .unlocked ? .orange : .green)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background((dohMode == .unlocked ? Color.orange : Color.green).opacity(0.14), in: Capsule())
+                            }
+                        }
+
+                        Spacer()
+
+                        Button {
+                            hoveredDoHMode = dohMode
+                            showDoHPopover.toggle()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(dohModeShortLabel(dohMode))
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(dns.enforcementEnabled ? .primary : .secondary)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.secondary.opacity(0.28), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!dns.enforcementEnabled)
+                        .popover(isPresented: $showDoHPopover, arrowEdge: .bottom) {
+                            browserDoHModePopover
+                        }
+                    }
+
+                    if !dns.enforcementEnabled {
+                        Text("Turn on a Filtering DNS Provider above to enforce Browser Secure DNS policy.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Use Local Proxy") {
-                            Task { await viewModel.submit(.setBrowserDoHMode(.localProxy)) }
+                    } else if dohMode == .unlocked {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Text("Not recommended for anti-bypass: browser Secure DNS can be changed in browser settings. Public DoH bypass IPs stay blocked when Strict Anti-Bypass is on.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .controlSize(.small)
+                        .padding(7)
+                        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
                     }
-                    .padding(8)
-                    .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
                 }
             }
             .padding(.vertical, 4)
         }
     }
 
-    // MARK: - Card 3: Browser Secure DNS (DoH)
+    private func youtubeModeLabel(_ mode: YouTubeRestrictionMode) -> String {
+        switch mode {
+        case .unrestricted: return "Off (Normal)"
+        case .moderate: return "Moderate"
+        case .strict: return "Strict (Kids)"
+        }
+    }
 
-    private var browserDoHModeCard: some View {
-        let dns = viewModel.configuration.dns
-        let mode = viewModel.configuration.browserHardening.browserDoHMode
+    private func youtubeModeDescription(_ mode: YouTubeRestrictionMode) -> String {
+        switch mode {
+        case .unrestricted:
+            return "Allows all videos and comments. If your upstream Family DNS forces Restricted YouTube, CoreVeto uses local Split-DNS when Browser DoH is set to Local Proxy."
+        case .moderate:
+            return "Filters mature videos and hides comments via YouTube's mrestrict.youtube.com routing and managed browser policy."
+        case .strict:
+            return "Strongest filter (restrict.youtube.com). Best for strict accountability or younger users; hides comments and many educational or music videos."
+        }
+    }
 
-        return GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    PolicySectionHeader(
-                        "Browser Secure DNS (DoH)",
-                        systemImage: "network.badge.shield.half.filled",
-                        help: PolicyHelpContent(
-                            title: "Browser Secure DNS (DoH)",
-                            summary: "Controls how managed browsers (Chrome, Edge, Brave, Firefox) handle DNS-over-HTTPS when DNS Filtering is enabled.",
-                            howToUse: "Local Proxy (Recommended) locks browser DoH off so CoreVeto's encrypted local DoH proxy handles all filtering, custom blocks, and YouTube Split-DNS. Direct Provider locks browser DoH directly to your DNS provider. Unlocked leaves Secure DNS editable inside the browser.",
-                            cooldownNote: "Switching to Unlocked requires a Critical cooldown. Switching from Local Proxy to Direct Provider requires a Standard cooldown."
+    private var youtubeModePopover: some View {
+        let current = viewModel.configuration.browserHardening.youtubeMode
+        let inspected = hoveredYouTubeMode ?? current
+        return HStack(alignment: .top, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("YOUTUBE MODE")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 2)
+                ForEach(YouTubeRestrictionMode.allCases, id: \.self) { option in
+                    let isSelected = option == current
+                    let isHovered = hoveredYouTubeMode == option
+                    Button {
+                        Task { await viewModel.submit(.setYouTubeMode(option)) }
+                        showYouTubePopover = false
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.caption)
+                                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.45))
+                            Text(youtubeModeLabel(option))
+                                .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            (isHovered ? Color.accentColor.opacity(0.14) : (isSelected ? Color.accentColor.opacity(0.08) : Color.clear)),
+                            in: RoundedRectangle(cornerRadius: 6)
                         )
-                    )
-                    Spacer()
-                    if dns.enforcementEnabled {
-                        Text(mode == .unlocked ? "Anti-Bypass Weakened" : "Locked")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(mode == .unlocked ? .orange : .green)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background((mode == .unlocked ? Color.orange : Color.green).opacity(0.14), in: Capsule())
+                        .contentShape(Rectangle())
                     }
-                }
-
-                Picker(
-                    "Browser Secure DNS Mode",
-                    selection: Binding(
-                        get: { mode },
-                        set: { newMode in Task { await viewModel.submit(.setBrowserDoHMode(newMode)) } }
-                    )
-                ) {
-                    ForEach(BrowserDoHPolicyMode.allCases) { option in
-                        Text(option.displayName).tag(option)
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        if hovering { hoveredYouTubeMode = option }
                     }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .disabled(!dns.enforcementEnabled)
-
-                if !dns.enforcementEnabled {
-                    Text("Turn on a Filtering DNS Provider above to enforce Browser Secure DNS policy.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else if mode == .unlocked {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text("Not recommended for anti-bypass: browser Secure DNS can be changed inside the browser to bypass filtering. Known public DoH bypass IPs remain blocked by the firewall when Strict Anti-Bypass is on. Downgrading from a locked mode to Unlocked requires a Critical cooldown.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(8)
-                    .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
-                } else {
-                    Text(mode.shortSummary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
             }
-            .padding(.vertical, 4)
+            .padding(10)
+            .frame(width: 190)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(youtubeModeLabel(inspected))
+                    .font(.subheadline.weight(.semibold))
+                Text(youtubeModeDescription(inspected))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Divider()
+                Text("Lowering strictness requires your Cooldown Delay.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(12)
+            .frame(width: 245, alignment: .leading)
         }
+        .frame(width: 436)
+    }
+
+    private func dohModeShortLabel(_ mode: BrowserDoHPolicyMode) -> String {
+        switch mode {
+        case .localProxy: return "Local Proxy (Recommended)"
+        case .directProvider: return "Direct Provider DoH"
+        case .unlocked: return "Unlocked (Not Recommended)"
+        }
+    }
+
+    private var browserDoHModePopover: some View {
+        let current = viewModel.configuration.browserHardening.browserDoHMode
+        let inspected = hoveredDoHMode ?? current
+        return HStack(alignment: .top, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("BROWSER SECURE DNS")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 2)
+                ForEach(BrowserDoHPolicyMode.allCases) { option in
+                    let isSelected = option == current
+                    let isHovered = hoveredDoHMode == option
+                    Button {
+                        Task { await viewModel.submit(.setBrowserDoHMode(option)) }
+                        showDoHPopover = false
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.caption)
+                                .foregroundStyle(isSelected ? (option == .unlocked ? Color.orange : Color.green) : Color.secondary.opacity(0.45))
+                            Text(dohModeShortLabel(option))
+                                .font(.caption.weight(isSelected ? .semibold : .regular))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            (isHovered ? Color.accentColor.opacity(0.14) : (isSelected ? Color.accentColor.opacity(0.08) : Color.clear)),
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        if hovering { hoveredDoHMode = option }
+                    }
+                }
+            }
+            .padding(10)
+            .frame(width: 225)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text(inspected.displayName)
+                        .font(.subheadline.weight(.semibold))
+                    if inspected == .unlocked {
+                        Text("Weakens Lock")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
+                }
+                Text(inspected.shortSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Divider()
+                Text(inspected == .localProxy
+                     ? "Best for anti-bypass, custom domain blocks, community DNS lists, and YouTube Split-DNS."
+                     : (inspected == .directProvider
+                        ? "Browsers talk straight to your filtering DNS over HTTPS; may override YouTube Split-DNS."
+                        : "Switching to Unlocked requires a Cooldown Delay and lets browsers alter DoH manually."))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+            .frame(width: 245, alignment: .leading)
+        }
+        .frame(width: 471)
     }
 
     // MARK: - Subviews & Helpers

@@ -366,7 +366,7 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
     }
 
     public func isAutoSyncDue(for policy: RemoteBlocklistsPolicy, at now: Date = Date()) -> Bool {
-        guard policy.enabled, policy.autoSyncEnabled, !policy.activeFeeds.isEmpty else {
+        guard policy.hasActiveRestrictions, policy.autoSyncEnabled else {
             return false
         }
         lock.lock()
@@ -401,7 +401,7 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         at now: Date = Date()
     ) async -> (bundle: RemoteBlocklistBundle, status: RemoteBlocklistStatus) {
         let feedsToFetch = policy.activeFeeds
-        guard policy.enabled, !feedsToFetch.isEmpty else {
+        guard policy.hasActiveRestrictions, !feedsToFetch.isEmpty else {
             return currentBundleAndStatus(for: policy)
         }
 
@@ -717,7 +717,7 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
             lastError: manifest.lastError,
             isSyncing: isSyncing,
             entryCountsByFeed: counts,
-            activeDomainCount: bundle.domains.count,
+            activeDomainCount: bundle.domains.count + bundle.communityDNSDomains.count,
             activeKeywordCount: bundle.keywords.count,
             activeURLSubstringCount: bundle.urlSubstrings.count,
             activeUnmanagedBrowserCount: bundle.unmanagedBrowserTokens.count

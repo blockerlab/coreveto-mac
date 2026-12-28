@@ -11,6 +11,8 @@ struct BrowserHardeningView: View {
     @State private var showUnmanagedList: Bool = false
     @State private var showProtectionDetails: Bool = false
     @State private var showEmbeddedAppsPreview: Bool = false
+    @State private var showAddExtensionPopover: Bool = false
+    @State private var inspectedExtensionRule: String? = nil
 
     private static let recommendedPresets: [(rule: String, label: String)] = [
         ("CoreVeto", "CoreVeto"),
@@ -486,103 +488,76 @@ struct BrowserHardeningView: View {
 
                 Divider()
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        Text("Quick Add:")
+                if !sortedExtensions.isEmpty && !bh.disableIncognito {
+                    HStack(spacing: 8) {
+                        Image(systemName: "eye.slash.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text("Recommended: Block Incognito / Private Browsing so extensions cannot be bypassed in private windows.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        ForEach(Self.recommendedPresets, id: \.rule) { preset in
-                            let isAlreadyAdded = existingCanonical.contains(preset.rule.lowercased())
-                            Button("+ \(preset.label)") {
-                                Task { await viewModel.submit(.addForcedExtensions([preset.rule])) }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(isAlreadyAdded)
+                        Spacer(minLength: 8)
+                        Button("Block Incognito") {
+                            Task { await viewModel.submit(.setDisableIncognito(true)) }
                         }
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    TextField("Paste Chrome Web Store URL (Chrome/Brave/Edge), Firefox ID, or name…", text: $newExtension)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit(addExtension)
-                    Button("Add", action: addExtension)
                         .buttonStyle(.borderedProminent)
+                        .tint(.orange)
                         .controlSize(.small)
-                        .disabled(newExtension.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
                 }
 
-                if let parsed = BrowserExtensionParser.parse(newExtension),
-                   !newExtension.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                {
-                    let isWarning = parsed.store == .edgeAddons
-                    HStack(spacing: 6) {
-                        Image(systemName: isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                            .foregroundStyle(isWarning ? .orange : .green)
-                            .font(.caption)
-                        Text(extensionPreviewText(for: parsed))
-                            .font(.caption)
-                            .foregroundStyle(isWarning ? .orange : .secondary)
+                HStack(spacing: 10) {
+                    Text("Installed Rules (\(sortedExtensions.count))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        showAddExtensionPopover.toggle()
+                    } label: {
+                        Label("Add Extension…", systemImage: "plus.circle.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .popover(isPresented: $showAddExtensionPopover, arrowEdge: .bottom) {
+                        addExtensionPopover(existingCanonical: existingCanonical)
                     }
                 }
 
                 if sortedExtensions.isEmpty {
-                    Text("No enforced extensions configured.")
+                    Text("No enforced extensions configured yet. Click Add Extension to pick a preset or paste a store URL.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    VStack(spacing: 6) {
+                    FlowChipLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                         ForEach(sortedExtensions, id: \.self) { ext in
+                            let displayName = BrowserExtensionParser.displayLabel(for: ext)
                             let matchingStatuses = statuses
-                                .filter { $0.extensionName.caseInsensitiveCompare(ext) == .orderedSame }
+                                .filter {
+                                    $0.extensionName.caseInsensitiveCompare(ext) == .orderedSame
+                                        || $0.extensionName.caseInsensitiveCompare(displayName) == .orderedSame
+                                }
                                 .sorted { lhs, rhs in
                                     let li = Self.statusBrowserOrder.firstIndex(of: lhs.browser) ?? 99
                                     let ri = Self.statusBrowserOrder.firstIndex(of: rhs.browser) ?? 99
                                     return li < ri
                                 }
-                            HStack(alignment: .center, spacing: 8) {
-                                Text(BrowserExtensionParser.displayLabel(for: ext))
-                                    .font(.callout.weight(.medium))
-                                    .lineLimit(1)
-                                    .help(ext)
-
-                                if !matchingStatuses.isEmpty {
-                                    HStack(spacing: 4) {
-                                        ForEach(matchingStatuses) { status in
-                                            inlineStatusPill(status)
-                                        }
-                                    }
-                                }
-
-                                Spacer(minLength: 4)
-
-                                Button(role: .destructive) {
-                                    Task { await viewModel.submit(.removeForcedExtensions([ext])) }
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.borderless)
-                                .help("Remove \(BrowserExtensionParser.displayLabel(for: ext))")
-                            }
-                            .padding(.vertical, 3)
-                            if ext != sortedExtensions.last {
-                                Divider()
-                            }
+                            extensionChip(ext: ext, displayName: displayName, statuses: matchingStatuses)
                         }
                     }
 
                     if needsReload {
                         HStack(spacing: 10) {
-                            Image(systemName: "info.circle.fill")
+                            Image(systemName: "arrow.clockwise.circle.fill")
                                 .foregroundStyle(.orange)
-                            Text("Quit (⌘Q) & reopen affected browsers, then wait 15–60s for download.")
+                            Text("Quit (⌘Q) & reopen affected browsers so managed extensions install immediately (no Mac restart needed).")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer(minLength: 8)
                             if !restartKinds.isEmpty {
-                                Button("Restart Affected Browsers") {
+                                Button("Apply & Reload Affected Browsers Now") {
                                     Task { await viewModel.restartBrowsersForPolicyReload(restartKinds) }
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -591,11 +566,191 @@ struct BrowserHardeningView: View {
                             }
                         }
                         .padding(8)
-                        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
                     }
                 }
             }
             .padding(.vertical, 4)
+        }
+    }
+
+    private func addExtensionPopover(existingCanonical: Set<String>) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Add Enforced Extension")
+                .font(.subheadline.weight(.semibold))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("QUICK-ADD PRESETS")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                    ForEach(Self.recommendedPresets, id: \.rule) { preset in
+                        let isAlreadyAdded = existingCanonical.contains(preset.rule.lowercased())
+                        Button {
+                            Task { await viewModel.submit(.addForcedExtensions([preset.rule])) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: isAlreadyAdded ? "checkmark.circle.fill" : "plus")
+                                    .font(.caption2)
+                                Text(preset.label)
+                                    .font(.caption)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                (isAlreadyAdded ? Color.green : Color.secondary).opacity(isAlreadyAdded ? 0.12 : 0.10),
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isAlreadyAdded)
+                    }
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("PASTE STORE URL OR EXTENSION ID")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                HStack(spacing: 6) {
+                    TextField("Chrome, Edge, or Firefox AMO URL / ID…", text: $newExtension)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            addExtension()
+                            showAddExtensionPopover = false
+                        }
+                    Button("Add") {
+                        addExtension()
+                        showAddExtensionPopover = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(newExtension.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if let parsed = BrowserExtensionParser.parse(newExtension),
+                   !newExtension.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    let isWarning = parsed.store == .edgeAddons
+                    HStack(alignment: .top, spacing: 5) {
+                        Image(systemName: isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(isWarning ? .orange : .green)
+                            .font(.caption2)
+                        Text(extensionPreviewText(for: parsed))
+                            .font(.caption2)
+                            .foregroundStyle(isWarning ? .orange : .secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Text("Tip: Chrome Web Store URLs work on Chrome, Brave, AND Edge. Edge Add-ons URLs only install in Edge. Firefox accepts addons.mozilla.org URLs or Gecko IDs.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(width: 400)
+    }
+
+    private func extensionChip(ext: String, displayName: String, statuses: [ForcedExtensionBrowserStatus]) -> some View {
+        let isPopoverPresented = Binding<Bool>(
+            get: { inspectedExtensionRule == ext },
+            set: { newVal in
+                if newVal {
+                    inspectedExtensionRule = ext
+                } else if inspectedExtensionRule == ext {
+                    inspectedExtensionRule = nil
+                }
+            }
+        )
+        let worstColor: Color = {
+            if statuses.contains(where: { $0.state == .restartRequired }) { return .orange }
+            if statuses.contains(where: { $0.state == .installing }) { return .blue }
+            if !statuses.isEmpty && statuses.allSatisfy({ $0.state == .installed }) { return .green }
+            return .secondary
+        }()
+
+        return Button {
+            inspectedExtensionRule = (inspectedExtensionRule == ext) ? nil : ext
+        } label: {
+            HStack(spacing: 6) {
+                Text(displayName)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if !statuses.isEmpty {
+                    HStack(spacing: 3) {
+                        ForEach(statuses) { st in
+                            Circle()
+                                .fill(statusDotColor(st.state))
+                                .frame(width: 6, height: 6)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(worstColor.opacity(0.10), in: Capsule())
+            .overlay(Capsule().stroke(worstColor.opacity(0.28), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .help(statuses.isEmpty ? ext : statuses.map { "\($0.browser.displayName): \($0.state.displayLabel)" }.joined(separator: " • "))
+        .popover(isPresented: isPopoverPresented, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text(displayName)
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                }
+                Text(ext)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+
+                if !statuses.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(statuses) { status in
+                            HStack(alignment: .top, spacing: 8) {
+                                inlineStatusPill(status)
+                                Text(status.detail)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                HStack {
+                    Spacer()
+                    Button(role: .destructive) {
+                        inspectedExtensionRule = nil
+                        Task { await viewModel.submit(.removeForcedExtensions([ext])) }
+                    } label: {
+                        Label("Remove Extension", systemImage: "trash")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(12)
+            .frame(width: 310)
+        }
+    }
+
+    private func statusDotColor(_ state: ForcedExtensionInstallState) -> Color {
+        switch state {
+        case .installed: return .green
+        case .restartRequired: return .orange
+        case .installing: return .blue
+        case .notInstalled: return .secondary.opacity(0.6)
         }
     }
 

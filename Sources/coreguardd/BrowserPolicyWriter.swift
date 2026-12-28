@@ -538,6 +538,15 @@ public struct BrowserPolicyWriter: Sendable {
                 }
                 return dict
             }
+        var companionAllowedDomains = config.dns.allowedDomains
+        for pattern in config.webFilter.effectiveKeywordExemptAllowedPatterns {
+            let norm = KeywordMatcher.normalizeWebPattern(pattern)
+            if !norm.isEmpty && !norm.contains("/") {
+                if let host = WebFilterPolicy.extractHost(from: norm) {
+                    companionAllowedDomains.insert(host)
+                }
+            }
+        }
         return [
             "schemaVersion": 1,
             "blockPageStyle": config.browserHardening.blockPageStyle.rawValue,
@@ -545,7 +554,7 @@ public struct BrowserPolicyWriter: Sendable {
             "mediaRules": activeMediaRules,
             "fleeKeywords": Array(config.webFilter.blockedKeywords.sorted().prefix(250)),
             "ignoredKeywords": Array(config.webFilter.ignoredKeywords.sorted().prefix(250)),
-            "allowedDomains": Array(config.dns.allowedDomains.sorted().prefix(250)),
+            "allowedDomains": Array(companionAllowedDomains.sorted().prefix(250)),
             "requireIncognitoNotice": !config.browserHardening.disableIncognito,
             "commitmentNote": config.accountability.commitmentNote,
         ]
@@ -589,9 +598,9 @@ public struct BrowserPolicyWriter: Sendable {
             appendUnique(SearchEngineCatalog.safeSearchBypassURLPatterns, into: &blocks, seen: &seen)
         }
         appendUnique(Self.sharedHostDoHBypassURLPatterns(for: config), into: &blocks, seen: &seen)
-        // Telegram/Reddit/Discord/etc. web switches stay in the browser policy even when /etc/hosts also
-        // blocks them: browser host rules cover every subdomain (e.g. blog.tumblr.com) while hosts cannot.
-        appendUnique(config.webFilter.mixedServiceBlockedDomains.sorted(), into: &blocks, seen: &seen)
+        // Telegram/Reddit/Discord/etc. & catalog service web switches stay in the browser policy even when
+        // /etc/hosts also blocks them: browser host rules cover every subdomain while hosts cannot.
+        appendUnique(config.webFilter.mixedServiceBlockedDomains.union(config.webFilter.serviceBlockedDomains).sorted(), into: &blocks, seen: &seen)
 
         let userDomainsToInclude = reclaimHostsDomains
             ? config.webFilter.blockedDomains.sorted().filter { !Self.isPureHostCoveredByHosts($0, exceptionHosts: exceptionHosts) }
@@ -728,6 +737,7 @@ public struct BrowserPolicyWriter: Sendable {
             }
 
             var extensionSettings = resolveFirefoxExtensionSettings(extensions: config.browserHardening.forceExtensions)
+            let amoInstallURLs = resolveFirefoxAMOInstallURLs(extensions: config.browserHardening.forceExtensions)
             if config.browserHardening.blockUnapprovedExtensions {
                 extensionSettings["*"] = ["installation_mode": "blocked"]
                 for geckoID in companionGeckoIDs.sorted() where extensionSettings[geckoID] == nil {
@@ -736,6 +746,9 @@ public struct BrowserPolicyWriter: Sendable {
             }
             if !extensionSettings.isEmpty {
                 policies["ExtensionSettings"] = extensionSettings
+            }
+            if !amoInstallURLs.isEmpty {
+                policies["Extensions"] = ["Install": amoInstallURLs]
             }
             if !companionGeckoIDs.isEmpty {
                 let companionPayload = Self.buildCompanionManagedPolicy(for: config)
@@ -800,7 +813,7 @@ public struct BrowserPolicyWriter: Sendable {
         )
         // `*.domain` match patterns cover the domain itself plus every subdomain in Firefox.
         appendUnique(
-            config.webFilter.mixedServiceBlockedDomains.sorted().map { "*://*.\($0)/*" },
+            config.webFilter.mixedServiceBlockedDomains.union(config.webFilter.serviceBlockedDomains).sorted().map { "*://*.\($0)/*" },
             into: &patterns,
             seen: &seen
         )
@@ -940,16 +953,42 @@ public struct BrowserPolicyWriter: Sendable {
                       parsed.store == .firefoxAddons,
                       let geckoID = parsed.extensionID
             {
-                settings[geckoID] = [
-                    "installation_mode": "force_installed",
-                ]
-            } else if trimmed.contains("@") {
+                if geckoID.contains("@") {
+                    var entry: [String: Any] = ["installation_mode": "force_installed"]
+                    if let installURL = parsed.updateURL, installURL.lowercased().hasPrefix("https://") {
+                        entry["install_url"] = installURL
+                    }
+                    settings[geckoID] = entry
+                }
+            } else if trimmed.contains("@"), !trimmed.contains("://") {
                 settings[trimmed] = [
                     "installation_mode": "force_installed",
                 ]
             }
         }
         return settings
+    }
+
+    /// Returns deduplicated `https://addons.mozilla.org/firefox/downloads/latest/<slug>/latest.xpi` URLs
+    /// for pasted AMO addon URLs that do not specify an explicit Gecko ID (`id@domain`).
+    private func resolveFirefoxAMOInstallURLs(extensions: Set<String>) -> [String] {
+        var urls: [String] = []
+        var seen = Set<String>()
+        for raw in extensions.sorted() {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if Self.knownExtensions[trimmed.lowercased()] != nil { continue }
+            guard let parsed = BrowserExtensionParser.parse(trimmed),
+                  parsed.store == .firefoxAddons,
+                  let id = parsed.extensionID,
+                  !id.contains("@"),
+                  let installURL = parsed.updateURL,
+                  installURL.lowercased().hasPrefix("https://")
+            else { continue }
+            if seen.insert(installURL).inserted {
+                urls.append(installURL)
+            }
+        }
+        return urls
     }
 
     @discardableResult

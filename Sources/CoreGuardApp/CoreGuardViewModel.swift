@@ -269,6 +269,7 @@ public final class CoreGuardViewModel {
     public private(set) var forcedExtensionStatuses: [ForcedExtensionBrowserStatus] = []
     public var highlightedInboxGroupKey: String? = nil
     public var revealedProfilePasscodes: RevealedProfilePasscodes?
+    public var pendingExtensionDeepLink: ExtensionDeepLinkRequest? = nil
     public var showUninstallProfileHandoff: Bool = false
     public private(set) var auditLog: [AuditEntry] = []
     public private(set) var now: Date = Date()
@@ -2031,7 +2032,7 @@ public final class CoreGuardViewModel {
 
     public func fetchRemoteBlocklistBundleIfNeeded() async {
         guard isConnectedToDaemon, !isFetchingRemoteBundle else { return }
-        guard configuration.remoteLists.enabled else {
+        guard configuration.remoteLists.hasActiveRestrictions else {
             cachedRemoteBundle = .empty
             return
         }
@@ -2177,6 +2178,33 @@ public final class CoreGuardViewModel {
         } catch {
             errorBannerMessage = error.localizedDescription
             appUpdateMessage = error.localizedDescription
+        }
+    }
+
+    public func handleIncomingDeepLink(_ url: URL) {
+        guard let request = ExtensionDeepLinkParser.parse(url) else {
+            return
+        }
+        selectedTab = .webFilter
+        pendingExtensionDeepLink = request
+    }
+
+    public func confirmPendingExtensionDeepLink() async {
+        guard let request = pendingExtensionDeepLink else { return }
+        pendingExtensionDeepLink = nil
+        switch request {
+        case let .cosmeticRule(host, selector):
+            let rule = ExtensionDeepLinkParser.mergedCosmeticRule(
+                host: host,
+                selector: selector,
+                existingRules: configuration.browserHardening.mediaRules
+            )
+            await submit(.upsertBrowserMediaRule(rule))
+        case let .mediaRule(host, action):
+            let rule = BrowserMediaRule(hostPattern: host, action: action).normalized()
+            await submit(.upsertBrowserMediaRule(rule))
+        case let .blockSite(host):
+            await submit(.addBlockedDomains([host]))
         }
     }
 
@@ -2837,7 +2865,7 @@ public final class CoreGuardViewModel {
         syncExtensionTamperHUD(serverTimestamp: snapshot.serverTimestamp)
         handleBlockedEventNotifications(events: snapshot.stats.recentBlockedEvents)
 
-        if !configuration.remoteLists.enabled || remoteListsStatus.revisionID == "empty" {
+        if !configuration.remoteLists.hasActiveRestrictions || remoteListsStatus.revisionID == "empty" {
             cachedRemoteBundle = .empty
         } else if remoteListsStatus.revisionID != cachedRemoteBundle.revisionID {
             Task { [weak self] in
@@ -2980,9 +3008,10 @@ public final class CoreGuardViewModel {
     }
 
     private func activeWindowKeywordMatcher() -> CompiledKeywordMatcher {
+        let exemptAllowed = configuration.webFilter.effectiveKeywordExemptAllowedPatterns
         let localKey = configuration.webFilter.blockedKeywords.sorted().joined(separator: "\u{1F}")
         let ignoredKey = configuration.webFilter.ignoredKeywords.sorted().joined(separator: "\u{1F}")
-        let allowedKey = configuration.webFilter.allowedWebPatterns.sorted().joined(separator: "\u{1F}")
+        let allowedKey = exemptAllowed.sorted().joined(separator: "\u{1F}")
         let sig = "\(cachedRemoteBundle.revisionID)|\(configuration.webFilter.allowlistExemptsKeywords)|\(localKey)|\(ignoredKey)|\(allowedKey)"
         if sig == cachedWindowMatcherSignature, let cachedWindowMatcher {
             return cachedWindowMatcher
@@ -2992,7 +3021,7 @@ public final class CoreGuardViewModel {
         let built = CompiledKeywordMatcher(
             blockedKeywords: combined,
             ignoredKeywords: configuration.webFilter.ignoredKeywords,
-            allowedWebPatterns: configuration.webFilter.allowedWebPatterns,
+            allowedWebPatterns: exemptAllowed,
             allowlistExemptsKeywords: configuration.webFilter.allowlistExemptsKeywords
         )
         cachedWindowMatcherSignature = sig

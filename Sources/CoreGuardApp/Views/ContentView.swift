@@ -96,6 +96,23 @@ struct ContentView: View {
         .sheet(isPresented: $viewModel.showQuickSetupSheet) {
             QuickSetupSheetView(viewModel: viewModel)
         }
+        .alert(
+            viewModel.pendingExtensionDeepLink?.title ?? "Lock Rule from Browser Extension?",
+            isPresented: Binding(
+                get: { viewModel.pendingExtensionDeepLink != nil },
+                set: { if !$0 { viewModel.pendingExtensionDeepLink = nil } }
+            ),
+            presenting: viewModel.pendingExtensionDeepLink
+        ) { _ in
+            Button("Lock Rule") {
+                Task { await viewModel.confirmPendingExtensionDeepLink() }
+            }
+            Button("Cancel", role: .cancel) {
+                viewModel.pendingExtensionDeepLink = nil
+            }
+        } message: { req in
+            Text("\(req.detailSummary)\n\nRule: \(req.rawRulePreview)\n\nOnce locked in CoreVeto, removing or loosening this rule requires your Cooldown Delay.")
+        }
         .overlay(alignment: .topTrailing) {
             if let event = viewModel.latestTriggeredBlockNotification {
                 blockNotificationToast(event)

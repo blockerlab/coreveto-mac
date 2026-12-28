@@ -7,6 +7,7 @@ import UserNotifications
 enum SingleInstanceGuard {
     static let activateMainWindowNotification = Notification.Name("com.blockerlab.coreguard.app.activateMainWindow")
     static let replaceStaleInstanceNotification = Notification.Name("com.blockerlab.coreguard.app.replaceStaleInstance")
+    static let openDeepLinkURLNotification = Notification.Name("com.blockerlab.coreguard.openDeepLinkURL")
 
     struct RunningAppDescriptor: Equatable, Sendable {
         let pid: pid_t
@@ -152,6 +153,19 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate, UNUserNotific
     var openMainWindowHandler: (() -> Void)?
     var selectTabFromNotificationHandler: ((String) -> Void)?
     var shouldBlockUserQuitHandler: (() -> Bool)?
+    var openURLHandler: ((URL) -> Void)? {
+        didSet {
+            guard let handler = openURLHandler, !pendingLaunchURLs.isEmpty else { return }
+            let queued = pendingLaunchURLs
+            pendingLaunchURLs.removeAll()
+            for url in queued {
+                showMainWindow()
+                handler(url)
+            }
+        }
+    }
+    private var pendingLaunchURLs: [URL] = []
+    private var openURLObserver: NSObjectProtocol?
     let launchedAsBackgroundAgent = CommandLine.arguments.contains("--background-agent")
     var didSuppressInitialBackgroundWindow = false
     private var isSystemShuttingDown = false
@@ -179,6 +193,21 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate, UNUserNotific
         NSApplication.shared.setActivationPolicy(.accessory)
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            dispatchIncomingURL(url)
+        }
+    }
+
+    private func dispatchIncomingURL(_ url: URL) {
+        if let openURLHandler {
+            showMainWindow()
+            openURLHandler(url)
+        } else {
+            pendingLaunchURLs.append(url)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         if Bundle.main.bundleURL.pathExtension == "app",
            Bundle.main.bundleIdentifier != nil
@@ -199,6 +228,19 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate, UNUserNotific
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.showMainWindow()
+            }
+        }
+
+        openURLObserver = DistributedNotificationCenter.default().addObserver(
+            forName: SingleInstanceGuard.openDeepLinkURLNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let raw = note.userInfo?["url"] as? String,
+                  let url = URL(string: raw)
+            else { return }
+            Task { @MainActor [weak self] in
+                self?.dispatchIncomingURL(url)
             }
         }
 
@@ -371,6 +413,9 @@ struct CoreGuardApp: App {
                     appDelegate.shouldBlockUserQuitHandler = { [viewModel] in
                         viewModel.shouldBlockUserQuit
                     }
+                    appDelegate.openURLHandler = { [viewModel] url in
+                        viewModel.handleIncomingDeepLink(url)
+                    }
                     if appDelegate.launchedAsBackgroundAgent && !appDelegate.didSuppressInitialBackgroundWindow {
                         for window in NSApplication.shared.windows where window.title == "CoreVeto" {
                             window.close()
@@ -435,6 +480,11 @@ struct CoreGuardApp: App {
                     if appDelegate.shouldBlockUserQuitHandler == nil {
                         appDelegate.shouldBlockUserQuitHandler = { [viewModel] in
                             viewModel.shouldBlockUserQuit
+                        }
+                    }
+                    if appDelegate.openURLHandler == nil {
+                        appDelegate.openURLHandler = { [viewModel] url in
+                            viewModel.handleIncomingDeepLink(url)
                         }
                     }
                 }

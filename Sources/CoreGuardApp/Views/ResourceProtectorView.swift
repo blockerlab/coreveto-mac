@@ -9,6 +9,7 @@ struct ResourceProtectorView: View {
     @State private var appSearchText: String = ""
     @State private var lockSelectedBundleImmutable: Bool = true
     @State private var selectedFolderMode: FolderProtectionMode = .preventFolderDeleteAllowAppWrites
+    @State private var showInstalledAppPicker: Bool = false
 
     private var filteredApps: [InstalledApplicationInfo] {
         let query = appSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -118,54 +119,37 @@ struct ResourceProtectorView: View {
 
                         Divider()
 
-                        Text("Quick-Protect Installed Application")
-                            .font(.subheadline.weight(.semibold))
-
-                        HStack {
-                            TextField("Search installed applications...", text: $appSearchText)
-                                .textFieldStyle(.roundedBorder)
-                            Button("Rescan") {
-                                loadInstalledApps()
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Add Installed Application")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Browse \(installedApps.count) installed apps with active protections pinned at the top.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
-                            .buttonStyle(.bordered)
-                        }
-
-                        ForEach(filteredApps.prefix(10)) { app in
-                            let alreadyProtected = viewModel.configuration.resourceProtection.protectedApps.contains {
-                                $0.bundleIdentifier.lowercased() == app.bundleIdentifier.lowercased()
+                            Spacer()
+                            Button {
+                                showInstalledAppPicker = true
+                            } label: {
+                                Label("Select Installed App…", systemImage: "macwindow.on.rectangle")
+                                    .font(.caption.weight(.semibold))
                             }
-                            let isCoreGuardSelf = PolicyConfiguration.coreProtectedSystemAndSelfTokens.contains(app.bundleIdentifier.lowercased())
-                            HStack {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(app.name)
-                                        .font(.subheadline)
-                                    Text(app.bundleIdentifier)
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if isCoreGuardSelf {
-                                    Text("Built-In Guard")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    Button(alreadyProtected ? "Protected" : "Protect App") {
-                                        let entry = ProtectedAppEntry(
-                                            bundleIdentifier: app.bundleIdentifier,
-                                            displayName: app.name,
-                                            bundlePath: app.bundlePath,
-                                            protectBundleImmutable: lockSelectedBundleImmutable
-                                        )
-                                        Task { await viewModel.submit(.protectApp(entry)) }
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                    .disabled(alreadyProtected)
-                                }
-                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                         }
                     }
                     .padding(.vertical, 4)
+                }
+                .sheet(isPresented: $showInstalledAppPicker) {
+                    InstalledAppPickerSheet(
+                        viewModel: viewModel,
+                        installedApps: installedApps,
+                        mode: .resourceProtector(
+                            lockImmutable: lockSelectedBundleImmutable,
+                            onBrowseApp: chooseAppBundle
+                        ),
+                        onRescan: loadInstalledApps
+                    )
                 }
 
                 GroupBox {
@@ -497,8 +481,9 @@ struct ResourceProtectorView: View {
     @MainActor
     private func chooseAppBundle() {
         let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
         panel.canChooseFiles = true
-        panel.canChooseDirectories = true
+        panel.canChooseDirectories = false
         panel.treatsFilePackagesAsDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.applicationBundle]
@@ -513,6 +498,7 @@ struct ResourceProtectorView: View {
     @MainActor
     private func chooseFolder() {
         let panel = NSOpenPanel()
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
