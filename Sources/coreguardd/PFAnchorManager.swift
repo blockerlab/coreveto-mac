@@ -149,6 +149,17 @@ public struct PFAnchorManager: Sendable {
                     lines.append("pass out quick proto tcp from any to <coreguard_yt_override_dns> port 443 user _mdnsresponder")
                 }
             }
+            if !dnsPolicy.isEmergencyLockdownActive
+                && !scheduleActiveBlackout
+                && dnsPolicy.firewallMode != .internetBlackout
+            {
+                // Permit local macOS vmnet guest VMs (UTM / Virtualization.framework on bridge100..bridge103,
+                // excluding Thunderbolt bridge0) to reach ONLY the configured filtered <coreguard_allowed_dns>
+                // over DoH (TCP/443). Tagging inbound on the vmnet bridge survives NAT on en0 while keeping
+                // host macOS user processes (UID 501) and all unfiltered DoH IPs strictly blocked.
+                lines.append("pass in quick on { bridge100, bridge101, bridge102, bridge103 } proto tcp from any to <coreguard_allowed_dns> port 443 tag COREGUARD_VMNET")
+                lines.append("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443 tagged COREGUARD_VMNET")
+            }
             let allowedCanonical = Set(
                 (cleaned + youtubeOverrideDNSIPs).compactMap { Self.canonicalIPAddress($0) }
             )

@@ -544,9 +544,28 @@ struct PFAndNetworkEnforcementTests {
 
         #expect(rules.contains("185.228.168.9"))
         #expect(rules.contains("185.228.168.10"))
+        #expect(rules.contains("pass in quick on { bridge100, bridge101, bridge102, bridge103 } proto tcp from any to <coreguard_allowed_dns> port 443 tag COREGUARD_VMNET"))
+        #expect(rules.contains("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443 tagged COREGUARD_VMNET"))
+        #expect(!rules.contains("bridge0"))
         #expect(rules.contains("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443 user root"))
         #expect(rules.contains("pass out quick proto tcp from any to <coreguard_allowed_dns> port 443 user _mdnsresponder"))
         #expect(rules.contains("block return out quick proto { tcp, udp } from any to <coreguard_allowed_dns> port 443"))
+
+        let blackoutRules = try manager.generateAnchorRules(
+            dnsPolicy: policy,
+            scheduleActiveBlackout: true,
+            scopeActiveDoHToSystemResolver: true
+        )
+        #expect(!blackoutRules.contains("COREGUARD_VMNET"))
+
+        var internetBlackoutPolicy = policy
+        internetBlackoutPolicy.firewallMode = .internetBlackout
+        let internetBlackoutRules = try manager.generateAnchorRules(
+            dnsPolicy: internetBlackoutPolicy,
+            scheduleActiveBlackout: false,
+            scopeActiveDoHToSystemResolver: true
+        )
+        #expect(!internetBlackoutRules.contains("COREGUARD_VMNET"))
 
         if FileManager.default.isExecutableFile(atPath: "/sbin/pfctl") {
             let tmp = FileManager.default.temporaryDirectory
