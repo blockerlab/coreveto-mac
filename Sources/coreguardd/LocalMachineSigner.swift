@@ -332,6 +332,20 @@ public struct LocalMachineSigner: Sendable {
             )
         }
 
+        let nativeHostBinaryURL = appBundleURL.appendingPathComponent("Contents/Helpers/coreguard-native-host", isDirectory: false)
+        if FileManager.default.isExecutableFile(atPath: nativeHostBinaryURL.path) {
+            try runChecked(
+                executable: Self.codesignExecutable,
+                arguments: [
+                    "--force", "--options", "runtime",
+                    "--identifier", "com.blockerlab.coreguard.native-host",
+                    "--keychain", keychainURL.path,
+                    "--sign", resolvedSignTarget,
+                    nativeHostBinaryURL.path,
+                ]
+            )
+        }
+
         try runChecked(
             executable: Self.codesignExecutable,
             arguments: [

@@ -34,6 +34,8 @@ public final class FileTamperWatcher: @unchecked Sendable {
     public func beginInternalWrite() {
         lock.withLock {
             suppressionDepth += 1
+            debounceWorkItem?.cancel()
+            debounceWorkItem = nil
         }
     }
 
@@ -41,7 +43,9 @@ public final class FileTamperWatcher: @unchecked Sendable {
         lock.withLock {
             suppressionDepth = max(0, suppressionDepth - 1)
             if suppressionDepth == 0 {
-                suppressUntil = Date().addingTimeInterval(coolOffSeconds)
+                debounceWorkItem?.cancel()
+                debounceWorkItem = nil
+                suppressUntil = max(suppressUntil, Date().addingTimeInterval(coolOffSeconds))
             }
         }
     }

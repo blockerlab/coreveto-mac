@@ -124,8 +124,6 @@ enum SettingsRuleDisplayHelpers {
             SettingsBadgePill(text: "Cooling Down", color: .orange)
         case .readyToConfirm:
             SettingsBadgePill(text: "Ready to Confirm", color: .green)
-        case .expired:
-            EmptyView()
         }
     }
 }
@@ -188,8 +186,6 @@ struct SettingsRuleActionControls: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
                 .controlSize(.small)
-            case .expired:
-                lockedActionButtons(configuredCustomDelay: configuredCustomDelay)
             }
         } else {
             lockedActionButtons(configuredCustomDelay: configuredCustomDelay)

@@ -1,0 +1,9 @@
+{
+  "name": "com.blockerlab.coreguard",
+  "description": "CoreVeto / CoreGuard Native Messaging Host (Firefox)",
+  "path": "/Library/Application Support/BlockerLab/CoreGuard/coreguard-native-host",
+  "type": "stdio",
+  "allowed_extensions": [
+    "coreveto@blockerlab.com"
+  ]
+}

@@ -66,14 +66,14 @@ public actor BootHealthCircuitBreaker {
     /// located at canonical OS paths (`/System/...`, `/sbin/...`, etc.). SSV system binaries
     /// may carry `hardlinkCount >= 1` (e.g. firmlinks/hardlinks on the Sealed System Volume).
     public nonisolated static func isProtectedCriticalDesktopProcess(_ proc: RunningProcessInfo) -> Bool {
-        let isSystemApple = proc.trustOrigin == .applePlatform && AppBundleInspector.isSystemLocation(proc.executablePath)
-        guard proc.codeSignatureStatus == .validTrusted,
-              isSystemApple,
-              proc.hardlinkCount >= 1
+        guard proc.trustOrigin == .applePlatform,
+              proc.codeSignatureStatus == .validTrusted,
+              proc.hardlinkCount >= 1,
+              criticalRoleKey(for: proc) != nil
         else {
             return false
         }
-        return criticalRoleKey(for: proc) != nil
+        return AppBundleInspector.isSystemLocation(proc.executablePath)
     }
 
     public nonisolated static func criticalRoleKey(for proc: RunningProcessInfo) -> String? {
@@ -86,7 +86,13 @@ public actor BootHealthCircuitBreaker {
         if criticalDesktopSigningOrProcessTokens.contains(procLower) {
             return procLower
         }
-        let exeBase = URL(fileURLWithPath: proc.executablePath).lastPathComponent.lowercased()
+        let path = proc.executablePath
+        let exeBase: String
+        if let slashIdx = path.lastIndex(of: "/") {
+            exeBase = String(path[path.index(after: slashIdx)...]).lowercased()
+        } else {
+            exeBase = path.lowercased()
+        }
         if criticalDesktopSigningOrProcessTokens.contains(exeBase) {
             return exeBase
         }

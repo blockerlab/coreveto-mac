@@ -103,15 +103,19 @@ struct ContentView: View {
                 set: { if !$0 { viewModel.pendingExtensionDeepLink = nil } }
             ),
             presenting: viewModel.pendingExtensionDeepLink
-        ) { _ in
-            Button("Lock Rule") {
+        ) { req in
+            Button(req.isLooseningRequest ? "Request Exception" : "Lock Rule") {
                 Task { await viewModel.confirmPendingExtensionDeepLink() }
             }
             Button("Cancel", role: .cancel) {
                 viewModel.pendingExtensionDeepLink = nil
             }
         } message: { req in
-            Text("\(req.detailSummary)\n\nRule: \(req.rawRulePreview)\n\nOnce locked in CoreVeto, removing or loosening this rule requires your Cooldown Delay.")
+            if req.isLooseningRequest {
+                Text("\(req.detailSummary)\n\nRule: \(req.rawRulePreview)\n\nIf protections are active, this exception will queue behind your Cooldown Delay (no bypass).")
+            } else {
+                Text("\(req.detailSummary)\n\nRule: \(req.rawRulePreview)\n\nOnce locked in CoreVeto, removing or loosening this rule requires your Cooldown Delay.")
+            }
         }
         .overlay(alignment: .topTrailing) {
             if let event = viewModel.latestTriggeredBlockNotification {
@@ -218,11 +222,6 @@ struct ContentView: View {
 
     private func advancedTabBadge(for tab: SidebarTab) -> Int {
         switch tab {
-        case .screenTimeLocks:
-            return (viewModel.configuration.shields.protectSensitiveSettingsPanesWhenLocked
-                && !viewModel.configuration.shields.blockedSettingsItems.isEmpty) ? 1 : 0
-        case .systemProfiles:
-            return viewModel.hasInstalledCoreGuardProfiles ? 1 : 0
         case .protector:
             return viewModel.configuration.resourceProtection.protectedApps.count
                 + viewModel.configuration.resourceProtection.protectedFolders.count
@@ -283,6 +282,17 @@ struct ContentView: View {
             }
         }()
 
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? CoreGuardPaths.daemonVersion
+        let helpText: String = {
+            if case let .connected(daemonVer, _, _) = viewModel.connectionMode {
+                if daemonVer != appVersion {
+                    return "Connected to CoreVeto (App v\(appVersion), service v\(daemonVer)). Press ⌘R to refresh."
+                }
+                return "Connected to CoreVeto background service (v\(appVersion)). Press ⌘R to refresh."
+            }
+            return "Disconnected — click to retry connecting to CoreVeto."
+        }()
+
         VStack(spacing: 0) {
             Divider()
             Button {
@@ -294,7 +304,7 @@ struct ContentView: View {
                     Circle()
                         .fill(dotColor)
                         .frame(width: 7, height: 7)
-                    Text("v\(CoreGuardPaths.daemonVersion)")
+                    Text("v\(appVersion)")
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -304,9 +314,7 @@ struct ContentView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(viewModel.isConnectedToDaemon
-                  ? "Connected to CoreVeto background service (v\(CoreGuardPaths.daemonVersion)). Press ⌘R to refresh."
-                  : "Disconnected — click to retry connecting to CoreVeto.")
+            .help(helpText)
         }
         .background(.bar)
     }

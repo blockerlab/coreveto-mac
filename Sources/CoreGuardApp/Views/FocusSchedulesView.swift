@@ -5,7 +5,11 @@ struct FocusSchedulesView: View {
     @Bindable var viewModel: CoreGuardViewModel
     @State private var newAppIdentifier: String = ""
     @State private var discoveredApps: [InstalledApplicationInfo] = []
-    @State private var appSearchText: String = ""
+    @State private var showFocusAppPicker: Bool = false
+    @State private var showBlockSetsSection: Bool = false
+    @State private var showFrozenSection: Bool = false
+    @State private var showScheduleSection: Bool = false
+    @State private var showAllowanceSection: Bool = false
 
     @State private var scheduleEnabled: Bool = false
     @State private var startHour: Int = 22
@@ -34,15 +38,6 @@ struct FocusSchedulesView: View {
         ("+12h", 12 * 3600),
         ("+24h", 24 * 3600),
     ]
-
-    private var filteredDiscoveredApps: [InstalledApplicationInfo] {
-        let query = appSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return discoveredApps }
-        return discoveredApps.filter {
-            $0.name.localizedCaseInsensitiveContains(query)
-                || $0.bundleIdentifier.localizedCaseInsensitiveContains(query)
-        }
-    }
 
     var body: some View {
         ScrollView {
@@ -160,83 +155,62 @@ struct FocusSchedulesView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
-                            ForEach(viewModel.configuration.appBlocker.blockedAppIdentifiers.sorted(), id: \.self) { app in
-                                HStack {
-                                    Text(app)
-                                        .font(.body.monospaced())
-                                    Spacer()
-                                    Button("Unblock", role: .destructive) {
-                                        Task { await viewModel.submit(.removeBlockedApps([app])) }
+                            FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                                ForEach(viewModel.configuration.appBlocker.blockedAppIdentifiers.sorted(), id: \.self) { app in
+                                    HStack(spacing: 5) {
+                                        Text(app)
+                                            .font(.caption.monospaced())
+                                            .lineLimit(1)
+                                        Button {
+                                            Task { await viewModel.submit(.removeBlockedApps([app])) }
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Remove from Focus list")
                                     }
-                                    .buttonStyle(.borderless)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.purple.opacity(0.11), in: Capsule())
                                 }
                             }
                         }
 
                         Divider()
 
-                        Text("Add from Installed Applications")
-                            .font(.subheadline.weight(.semibold))
-                        HStack {
-                            TextField("Search installed Applications...", text: $appSearchText)
-                                .textFieldStyle(.roundedBorder)
-                            Button("Rescan") {
-                                loadInstalledApps()
-                            }
-                            .buttonStyle(.bordered)
-                        }
-
-                        if filteredDiscoveredApps.isEmpty {
-                            Text("No matching applications discovered.")
+                        HStack(spacing: 10) {
+                            Text("\(discoveredApps.count) installed apps available")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(filteredDiscoveredApps.prefix(12)) { app in
-                                let focusBlocked = viewModel.configuration.appBlocker.blockedAppIdentifiers.contains(app.bundleIdentifier)
-                                let isProtectedApp = viewModel.configuration.isProtectedFromBlocking(app.bundleIdentifier)
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(app.name)
-                                            .font(.subheadline.weight(.medium))
-                                        Text(app.bundleIdentifier)
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if isProtectedApp {
-                                        Text("Protected")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.green)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(.green.opacity(0.14), in: Capsule())
-                                    } else {
-                                        Button(focusBlocked ? "Added to Focus" : "Block During Focus") {
-                                            Task { await viewModel.submit(.addBlockedApps([app.bundleIdentifier])) }
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
-                                        .disabled(focusBlocked)
-                                    }
-                                }
+                            Spacer()
+                            Button {
+                                showFocusAppPicker = true
+                            } label: {
+                                Label("Select Focus Apps…", systemImage: "macwindow.on.rectangle")
+                                    .font(.caption.weight(.semibold))
                             }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                         }
                     }
                     .padding(.vertical, 4)
                 }
 
                 GroupBox {
-                    VStack(alignment: .leading, spacing: 10) {
-                        PolicySectionHeader(
-                            "Recurring Daily Schedule & Scheduled Internet Blackout",
-                            systemImage: "moon.stars.fill",
-                            help: PolicyHelpContent(
-                                title: "Recurring Daily Schedule",
-                                summary: "Automatically activates Focus app/pack blocks, optional full Internet Blackout, and optional Sleep Curfew during a daily time window (supports overnight schedules like 22:00 -> 06:30).",
-                                howToUse: "Toggle 'Enable Daily Schedule Window', pick Start and End times, choose what gets enforced during the window, and click 'Save Daily Schedule'.",
-                                cooldownNote: "Narrowing or disabling an active schedule waits out Standard Delay."
+                    ClickableDisclosureGroup("Recurring Daily Schedule & Scheduled Internet Blackout", isExpanded: $showScheduleSection) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            PolicySectionHeader(
+                                "Recurring Daily Schedule",
+                                systemImage: "moon.stars.fill",
+                                help: PolicyHelpContent(
+                                    title: "Recurring Daily Schedule",
+                                    summary: "Automatically activates Focus app/pack blocks, optional full Internet Blackout, and optional Sleep Curfew during a daily time window (supports overnight schedules like 22:00 -> 06:30).",
+                                    howToUse: "Toggle 'Enable Daily Schedule Window', pick Start and End times, choose what gets enforced during the window, and click 'Save Daily Schedule'.",
+                                    cooldownNote: "Narrowing or disabling an active schedule waits out Standard Delay."
+                                )
                             )
-                        )
                         HStack {
                             Toggle("Enable Daily Schedule Window", isOn: $scheduleEnabled)
                             PolicyHelpButton(
@@ -359,21 +333,24 @@ struct FocusSchedulesView: View {
                             .buttonStyle(.borderedProminent)
                         }
                     }
+                    .padding(.top, 6)
+                    }
                     .padding(.vertical, 4)
                 }
 
                 GroupBox {
-                    VStack(alignment: .leading, spacing: 10) {
-                        PolicySectionHeader(
-                            "Daily Break Allowances (Server-Tracked Budget)",
-                            systemImage: "cup.and.saucer.fill",
-                            help: PolicyHelpContent(
-                                title: "Daily Break Allowances",
-                                summary: "Lets you budget a fixed daily number of minutes for explicitly chosen distracting apps without weakening permanent blocks. Quotas reset daily and cannot be used during a Timed Commitment Lock.",
-                                howToUse: "1) Enable and pick a daily budget (e.g. 15m/day).\n2) Add eligible apps below and save (waits Cooldown).\n3) Click 'Take 5m Break' when you want controlled downtime; the app re-locks automatically when the timer expires.",
-                                cooldownNote: "Expanding budget or eligible apps waits out Standard Delay; shrinking or disabling is immediate."
+                    ClickableDisclosureGroup("Daily Break Allowances (Server-Tracked Budget)", isExpanded: $showAllowanceSection) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            PolicySectionHeader(
+                                "Daily Break Allowances",
+                                systemImage: "cup.and.saucer.fill",
+                                help: PolicyHelpContent(
+                                    title: "Daily Break Allowances",
+                                    summary: "Lets you budget a fixed daily number of minutes for explicitly chosen distracting apps without weakening permanent blocks. Quotas reset daily and cannot be used during a Timed Commitment Lock.",
+                                    howToUse: "1) Enable and pick a daily budget (e.g. 15m/day).\n2) Add eligible apps below and save (waits Cooldown).\n3) Click 'Take 5m Break' when you want controlled downtime; the app re-locks automatically when the timer expires.",
+                                    cooldownNote: "Expanding budget or eligible apps waits out Standard Delay; shrinking or disabling is immediate."
+                                )
                             )
-                        )
 
                         PolicyToggleRow(
                             title: "Enable Daily Allowance Budget",
@@ -462,6 +439,8 @@ struct FocusSchedulesView: View {
                                 }
                             }
                         }
+                        }
+                        .padding(.top, 6)
                     }
                     .padding(.vertical, 4)
                 }
@@ -470,9 +449,21 @@ struct FocusSchedulesView: View {
         }
         .onAppear {
             syncScheduleState()
+            showScheduleSection = viewModel.configuration.appBlocker.dailySchedule.enabled
+            showAllowanceSection = viewModel.configuration.appBlocker.dailyAllowance.enabled
+            showBlockSetsSection = !viewModel.configuration.appBlocker.blockSets.isEmpty
+            showFrozenSection = viewModel.frozenScreen.isActive
             if discoveredApps.isEmpty {
                 loadInstalledApps()
             }
+        }
+        .sheet(isPresented: $showFocusAppPicker) {
+            InstalledAppPickerSheet(
+                viewModel: viewModel,
+                installedApps: discoveredApps,
+                mode: .focusApps,
+                onRescan: loadInstalledApps
+            )
         }
         .onChange(of: viewModel.configuration.appBlocker.dailySchedule) { _, _ in
             syncScheduleState()
@@ -494,18 +485,19 @@ struct FocusSchedulesView: View {
     private var blockSetsSection: some View {
         let sets = viewModel.configuration.appBlocker.blockSets
         GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    PolicySectionHeader(
-                        "Independent Block Sets & Rolling Budgets (\(sets.count))",
-                        systemImage: "square.stack.3d.up.fill",
-                        help: PolicyHelpContent(
-                            title: "Block Sets & Rolling Budgets",
-                            summary: "Create separate groups of websites/apps with their own schedule, cooldown tier, and rolling allowance (e.g. '10 min per hour'). Usage only counts while active and frontmost using monotonic clocks.",
-                            howToUse: "Click '+ New Block Set' to add Work, Social, or Late-Night shields. Loosening or removing a set respects its configured cooldown tier.",
-                            cooldownNote: "Critical-tier sets require the Critical Shield cooldown floor to relax."
+            ClickableDisclosureGroup("Independent Block Sets & Rolling Budgets (\(sets.count))", isExpanded: $showBlockSetsSection) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        PolicySectionHeader(
+                            "Block Sets & Rolling Budgets",
+                            systemImage: "square.stack.3d.up.fill",
+                            help: PolicyHelpContent(
+                                title: "Block Sets & Rolling Budgets",
+                                summary: "Create separate groups of websites/apps with their own schedule, cooldown tier, and rolling allowance (e.g. '10 min per hour'). Usage only counts while active and frontmost using monotonic clocks.",
+                                howToUse: "Click '+ New Block Set' to add Work, Social, or Late-Night shields. Loosening or removing a set respects its configured cooldown tier.",
+                                cooldownNote: "Critical-tier sets require the Critical Shield cooldown floor to relax."
+                            )
                         )
-                    )
                     Spacer()
                     Button {
                         editingBlockSet = nil
@@ -604,6 +596,8 @@ struct FocusSchedulesView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                 }
+                }
+                .padding(.top, 6)
             }
             .padding(.vertical, 4)
         }
@@ -612,17 +606,18 @@ struct FocusSchedulesView: View {
     @ViewBuilder
     private var frozenScreenSection: some View {
         GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                PolicySectionHeader(
-                    "Frozen Screen Lock (Bedtime / Deep Work)",
-                    systemImage: "moon.stars.fill",
-                    help: PolicyHelpContent(
-                        title: "Multi-Monitor Frozen Screen Lock",
-                        summary: "Covers every connected display with a calm lock screen showing your countdown, Sleep/Restart buttons, and optional Emergency Passcode unlock.",
-                        howToUse: "Start a quick timed lock below, or enable the Frozen Screen toggle inside your Recurring Daily Schedule. Protected by a 90s boot-health grace window.",
-                        cooldownNote: "Can only be ended early using your Emergency Override Passcode (if set)."
+            ClickableDisclosureGroup("Frozen Screen Lock (Bedtime / Deep Work)", isExpanded: $showFrozenSection) {
+                VStack(alignment: .leading, spacing: 10) {
+                    PolicySectionHeader(
+                        "Frozen Screen Lock",
+                        systemImage: "moon.stars.fill",
+                        help: PolicyHelpContent(
+                            title: "Multi-Monitor Frozen Screen Lock",
+                            summary: "Covers every connected display with a calm lock screen showing your countdown, Sleep/Restart buttons, and optional Emergency Passcode unlock.",
+                            howToUse: "Start a quick timed lock below, or enable the Frozen Screen toggle inside your Recurring Daily Schedule. Protected by a 90s boot-health grace window.",
+                            cooldownNote: "Can only be ended early using your Emergency Override Passcode (if set)."
+                        )
                     )
-                )
 
                 if viewModel.frozenScreen.isActive {
                     Label(viewModel.frozenScreen.reasonText ?? "Frozen Screen active", systemImage: "lock.fill")
@@ -648,6 +643,8 @@ struct FocusSchedulesView: View {
                         .controlSize(.small)
                     }
                 }
+                }
+                .padding(.top, 6)
             }
             .padding(.vertical, 4)
         }

@@ -109,11 +109,10 @@ struct PasscodeOverrideTests {
             return
         }
 
-        let pastExpiration = baseTime.addingTimeInterval(300 + 1_801)
-        #expect(throws: PolicyError.confirmationWindowExpired) {
-            _ = try engine.overridePendingChange(id: change2.id, passcode: "secret", at: pastExpiration)
-        }
-        #expect(engine.configuration.dns.enforcementEnabled == true)
+        let longAfterReady = baseTime.addingTimeInterval(300 + 86_400)
+        let overridden = try engine.overridePendingChange(id: change2.id, passcode: "secret", at: longAfterReady)
+        #expect(overridden.kind == .overriddenWithPasscode)
+        #expect(engine.configuration.dns.enforcementEnabled == false)
     }
 
     @Test("Adding an override passcode while shields are already active requires critical cooldown")

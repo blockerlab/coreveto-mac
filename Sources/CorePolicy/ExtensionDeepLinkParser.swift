@@ -1,10 +1,21 @@
 import Foundation
 
-/// A validated, strictly tightening rule request sent from the CoreVeto browser extension via `coreveto://add-rule`.
+/// A validated rule or cooldown-gated exception request sent from the CoreVeto browser extension via `coreveto://`.
 public enum ExtensionDeepLinkRequest: Equatable, Hashable, Sendable {
     case cosmeticRule(host: String, selector: String)
     case mediaRule(host: String, action: BrowserMediaAction)
     case blockSite(host: String)
+    case requestAllowSite(host: String)
+    case requestAllowMedia(host: String)
+
+    public var isLooseningRequest: Bool {
+        switch self {
+        case .requestAllowSite, .requestAllowMedia:
+            return true
+        case .cosmeticRule, .mediaRule, .blockSite:
+            return false
+        }
+    }
 
     public var title: String {
         switch self {
@@ -14,6 +25,10 @@ public enum ExtensionDeepLinkRequest: Equatable, Hashable, Sendable {
             return "Lock Media Blocking Rule?"
         case .blockSite:
             return "Lock Website Block?"
+        case .requestAllowSite:
+            return "Request Website Exception?"
+        case .requestAllowMedia:
+            return "Request Media Exception?"
         }
     }
 
@@ -25,6 +40,10 @@ public enum ExtensionDeepLinkRequest: Equatable, Hashable, Sendable {
             return "\(action.displayName) on \(host)."
         case let .blockSite(host):
             return "Block \(host) system-wide and in managed browsers."
+        case let .requestAllowSite(host):
+            return "Add \(host) to Allowed Websites & Subpages."
+        case let .requestAllowMedia(host):
+            return "Allow images, video, and audio on \(host)."
         }
     }
 
@@ -36,15 +55,20 @@ public enum ExtensionDeepLinkRequest: Equatable, Hashable, Sendable {
             return "\(host) [\(action.rawValue)]"
         case let .blockSite(host):
             return host
+        case let .requestAllowSite(host):
+            return "allow: \(host)"
+        case let .requestAllowMedia(host):
+            return "allowMedia: \(host)"
         }
     }
 }
 
-/// Strictly validates incoming `coreveto://add-rule` URLs from the companion browser extension.
-/// Only tightening (blocking/hiding) rules are ever accepted; allowlist or loosening requests are rejected.
+/// Strictly validates incoming `coreveto://add-rule` and `coreveto://request-allow` URLs from the companion extension.
+/// `add-rule` accepts strictly tightening (blocking/hiding) rules; `request-allow` routes strictly through Cooldown Delay.
 public enum ExtensionDeepLinkParser {
     public static let urlScheme = "coreveto"
     public static let addRuleHost = "add-rule"
+    public static let requestAllowHost = "request-allow"
 
     private static let maxSelectorLength = 500
     private static let forbiddenSelectors: Set<String> = [
@@ -53,7 +77,7 @@ public enum ExtensionDeepLinkParser {
 
     public static func parse(_ url: URL) -> ExtensionDeepLinkRequest? {
         guard url.scheme?.lowercased() == urlScheme,
-              url.host?.lowercased() == addRuleHost,
+              let route = url.host?.lowercased(),
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         else {
             return nil
@@ -71,6 +95,21 @@ public enum ExtensionDeepLinkParser {
               let rawHost = items["host"],
               let host = normalizeConcreteHost(rawHost)
         else {
+            return nil
+        }
+
+        if route == requestAllowHost {
+            switch kind {
+            case "site":
+                return .requestAllowSite(host: host)
+            case "media":
+                return .requestAllowMedia(host: host)
+            default:
+                return nil
+            }
+        }
+
+        guard route == addRuleHost else {
             return nil
         }
 
@@ -96,7 +135,7 @@ public enum ExtensionDeepLinkParser {
             case BrowserMediaAction.blockVideoAndAudio.rawValue:
                 action = .blockVideoAndAudio
             default:
-                // Never accept allowMedia or arbitrary actions via deep link.
+                // Never accept allowMedia or arbitrary actions via add-rule.
                 return nil
             }
             return .mediaRule(host: host, action: action)

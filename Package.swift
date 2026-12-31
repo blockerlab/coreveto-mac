@@ -17,6 +17,10 @@ let package = Package(
             targets: ["coreguardd"]
         ),
         .executable(
+            name: "coreguard-native-host",
+            targets: ["coreguard-native-host"]
+        ),
+        .executable(
             name: "CoreGuardApp",
             targets: ["CoreGuardApp"]
         ),
@@ -27,6 +31,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "coreguardd",
+            dependencies: ["CorePolicy"]
+        ),
+        .executableTarget(
+            name: "coreguard-native-host",
             dependencies: ["CorePolicy"]
         ),
         .executableTarget(

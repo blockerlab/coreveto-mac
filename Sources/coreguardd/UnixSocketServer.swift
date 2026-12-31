@@ -23,6 +23,7 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
     private static let allowedSigningIdentifiers: Set<String> = [
         "com.blockerlab.coreguard",
         "com.blockerlab.coreguard.app",
+        "com.blockerlab.coreguard.native-host",
     ]
 
     private struct AuthCacheKey: Hashable, Sendable {
@@ -221,28 +222,37 @@ public struct DarwinSocketClientAuthorizer: SocketClientAuthorizing {
         {
             let recordedPath = rawRecorded.trimmingCharacters(in: .whitespacesAndNewlines)
             if !recordedPath.isEmpty {
-                let pathMatches = peerPath == recordedPath
-                if FileManager.default.isExecutableFile(atPath: recordedPath) {
+                let isNativeHost = signingID == "com.blockerlab.coreguard.native-host"
+                let expectedNativeHostPath = recordedPath.hasSuffix("/Contents/MacOS/CoreGuardApp")
+                    ? String(recordedPath.dropLast("/Contents/MacOS/CoreGuardApp".count)) + "/Contents/Helpers/coreguard-native-host"
+                    : CoreGuardPaths.nativeHostBinaryPath
+                let expectedPath = isNativeHost ? expectedNativeHostPath : recordedPath
+                let pathMatches = peerPath == expectedPath
+                if FileManager.default.isExecutableFile(atPath: expectedPath) {
                     let recordedSig = AppBundleInspector.inspectCodeSignature(
-                        at: URL(fileURLWithPath: recordedPath),
+                        at: URL(fileURLWithPath: expectedPath),
                         pinnedLocalCertSHA256: daemonLeafCertSHA256
                     )
                     let cdHashMatches = recordedSig.isValid
                         && recordedSig.cdHashHex != nil
                         && recordedSig.cdHashHex == effectiveCDHashHex
                     guard pathMatches && cdHashMatches else {
-                        return .denied("Client executable '\(peerPath)' does not match installed CoreGuardApp.")
+                        return .denied("Client executable '\(peerPath)' does not match installed CoreGuard binary.")
                     }
                 } else if !pathMatches {
-                    return .denied("Installed CoreGuardApp missing at '\(recordedPath)'; refusing alternate executable '\(peerPath)'.")
+                    return .denied("Installed CoreGuard binary missing at '\(expectedPath)'; refusing alternate executable '\(peerPath)'.")
                 }
             } else {
-                guard peerPath.hasSuffix("/CoreGuardApp.app/Contents/MacOS/CoreGuardApp") else {
+                guard peerPath.hasSuffix("/CoreGuardApp.app/Contents/MacOS/CoreGuardApp")
+                    || peerPath.hasSuffix("/CoreGuardApp.app/Contents/Helpers/coreguard-native-host")
+                else {
                     return .denied("Client path '\(peerPath)' is not CoreGuardApp.app.")
                 }
             }
         } else {
-            guard peerPath.hasSuffix("/CoreGuardApp.app/Contents/MacOS/CoreGuardApp") else {
+            guard peerPath.hasSuffix("/CoreGuardApp.app/Contents/MacOS/CoreGuardApp")
+                || peerPath.hasSuffix("/CoreGuardApp.app/Contents/Helpers/coreguard-native-host")
+            else {
                 return .denied("Client path '\(peerPath)' is not CoreGuardApp.app.")
             }
         }

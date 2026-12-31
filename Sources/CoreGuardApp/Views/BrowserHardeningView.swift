@@ -13,6 +13,9 @@ struct BrowserHardeningView: View {
     @State private var showEmbeddedAppsPreview: Bool = false
     @State private var showAddExtensionPopover: Bool = false
     @State private var inspectedExtensionRule: String? = nil
+    @State private var hoveredPresetRule: String? = nil
+    @State private var hoveredChipSummary: String? = nil
+    @State private var lastAddedExtensionLabel: String? = nil
 
     private static let recommendedPresets: [(rule: String, label: String)] = [
         ("CoreVeto", "CoreVeto"),
@@ -548,17 +551,28 @@ struct BrowserHardeningView: View {
                         }
                     }
 
-                    if needsReload {
+                    if let hoverText = hoveredChipSummary {
+                        Text(hoverText)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 2)
+                            .transition(.opacity)
+                    }
+
+                    if needsReload || lastAddedExtensionLabel != nil {
                         HStack(spacing: 10) {
                             Image(systemName: "arrow.clockwise.circle.fill")
                                 .foregroundStyle(.orange)
-                            Text("Quit (⌘Q) & reopen affected browsers so managed extensions install immediately (no Mac restart needed).")
+                            Text(lastAddedExtensionLabel.map { "Added \($0) — quit (⌘Q) & reopen affected browsers so it installs in seconds." }
+                                 ?? "Quit (⌘Q) & reopen affected browsers so managed extensions install immediately (no Mac restart needed).")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer(minLength: 8)
-                            if !restartKinds.isEmpty {
+                            let targetKinds = restartKinds.isEmpty ? Array(viewModel.configuration.browserHardening.allowedManagedBrowsers) : restartKinds
+                            if !targetKinds.isEmpty {
                                 Button("Apply & Reload Affected Browsers Now") {
-                                    Task { await viewModel.restartBrowsersForPolicyReload(restartKinds) }
+                                    lastAddedExtensionLabel = nil
+                                    Task { await viewModel.restartBrowsersForPolicyReload(targetKinds) }
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(.orange)
@@ -575,47 +589,74 @@ struct BrowserHardeningView: View {
     }
 
     private func addExtensionPopover(existingCanonical: Set<String>) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Add Enforced Extension")
-                .font(.subheadline.weight(.semibold))
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("QUICK-ADD PRESETS")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+        let inspectedPresetRule = hoveredPresetRule ?? Self.recommendedPresets.first?.rule ?? "CoreVeto"
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 0) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("PRESETS")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 6)
+                        .padding(.bottom, 2)
                     ForEach(Self.recommendedPresets, id: \.rule) { preset in
-                        let isAlreadyAdded = existingCanonical.contains(preset.rule.lowercased())
+                        let isAdded = existingCanonical.contains(preset.rule.lowercased())
+                        let isHovered = hoveredPresetRule == preset.rule
                         Button {
+                            lastAddedExtensionLabel = preset.label
                             Task { await viewModel.submit(.addForcedExtensions([preset.rule])) }
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: isAlreadyAdded ? "checkmark.circle.fill" : "plus")
+                            HStack(spacing: 6) {
+                                Image(systemName: isAdded ? "checkmark.circle.fill" : "plus.circle")
                                     .font(.caption2)
+                                    .foregroundStyle(isAdded ? Color.green : Color.accentColor)
                                 Text(preset.label)
-                                    .font(.caption)
+                                    .font(.caption.weight(isHovered ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                                Spacer()
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 5)
                             .background(
-                                (isAlreadyAdded ? Color.green : Color.secondary).opacity(isAlreadyAdded ? 0.12 : 0.10),
-                                in: Capsule()
+                                (isHovered ? Color.accentColor.opacity(0.14) : Color.clear),
+                                in: RoundedRectangle(cornerRadius: 6)
                             )
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .disabled(isAlreadyAdded)
+                        .disabled(isAdded)
+                        .onHover { hovering in
+                            if hovering { hoveredPresetRule = preset.rule }
+                        }
                     }
                 }
+                .frame(width: 175)
+                .padding(.trailing, 8)
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(inspectedPresetRule)
+                        .font(.subheadline.weight(.semibold))
+                    Text(presetInspectorDescription(for: inspectedPresetRule))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Text("Store Tip: Chrome Web Store URLs cover Chrome, Brave & Edge. Edge Add-ons URLs work only in Edge. Firefox accepts addons.mozilla.org URLs or Gecko IDs.")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.leading, 10)
+                .frame(width: 245, alignment: .topLeading)
+                .frame(minHeight: 168, alignment: .topLeading)
             }
 
             Divider()
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("PASTE STORE URL OR EXTENSION ID")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
                 HStack(spacing: 6) {
-                    TextField("Chrome, Edge, or Firefox AMO URL / ID…", text: $newExtension)
+                    TextField("Paste Chrome, Edge, or Firefox AMO URL / ID…", text: $newExtension)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit {
                             addExtension()
@@ -644,15 +685,31 @@ struct BrowserHardeningView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-
-                Text("Tip: Chrome Web Store URLs work on Chrome, Brave, AND Edge. Edge Add-ons URLs only install in Edge. Firefox accepts addons.mozilla.org URLs or Gecko IDs.")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(14)
-        .frame(width: 400)
+        .padding(12)
+        .frame(width: 454)
+    }
+
+    private func presetInspectorDescription(for rule: String) -> String {
+        switch rule.lowercased() {
+        case "coreveto":
+            return "Official CoreVeto companion: visual element picker, zap mode, timed media blocking, distraction presets, and coreveto:// lock-in. Chrome · Brave · Edge · Firefox."
+        case "ublock origin lite":
+            return "Lightweight MV3 ad & tracker blocker designed for Chrome, Brave, and Edge."
+        case "ublock origin":
+            return "Full content & cosmetic element blocker. Chrome · Brave · Edge · Firefox."
+        case "adguard adblocker":
+            return "Cross-browser ad & privacy shield with broad filter lists. Chrome · Brave · Edge · Firefox."
+        case "blocksi ai web filter":
+            return "AI-assisted web filtering extension for Chromium browsers."
+        case "blocksite":
+            return "Simple site & keyword blocker add-on for Chromium browsers."
+        case "plucky lite":
+            return "Media/element filter extension for Microsoft Edge."
+        default:
+            return "Auto-maps store IDs per browser when supported."
+        }
     }
 
     private func extensionChip(ext: String, displayName: String, statuses: [ForcedExtensionBrowserStatus]) -> some View {
@@ -697,6 +754,18 @@ struct BrowserHardeningView: View {
             .overlay(Capsule().stroke(worstColor.opacity(0.28), lineWidth: 1))
         }
         .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering {
+                if statuses.isEmpty {
+                    hoveredChipSummary = "\(displayName) — click to manage or remove"
+                } else {
+                    let details = statuses.map { "\($0.browser.displayName): \($0.state.displayLabel)" }.joined(separator: " · ")
+                    hoveredChipSummary = "\(displayName) — \(details) (click to manage)"
+                }
+            } else if hoveredChipSummary?.hasPrefix(displayName) == true {
+                hoveredChipSummary = nil
+            }
+        }
         .help(statuses.isEmpty ? ext : statuses.map { "\($0.browser.displayName): \($0.state.displayLabel)" }.joined(separator: " • "))
         .popover(isPresented: isPopoverPresented, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 10) {
@@ -1081,6 +1150,7 @@ struct BrowserHardeningView: View {
         let ext = newExtension.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ext.isEmpty else { return }
         let normalized = BrowserExtensionParser.parse(ext)?.normalizedRule ?? ext
+        lastAddedExtensionLabel = BrowserExtensionParser.displayLabel(for: normalized)
         newExtension = ""
         Task { await viewModel.submit(.addForcedExtensions([normalized])) }
     }

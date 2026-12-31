@@ -385,7 +385,7 @@ struct UnifiedDNSView: View {
                                     .tint(.green)
                                     .controlSize(.small)
                                 }
-                                if viewModel.hasPasscodeConfigured, status != .expired {
+                                if viewModel.hasPasscodeConfigured {
                                     Button("Override...") {
                                         overridePasscode = ""
                                         overrideTarget = change
@@ -406,15 +406,10 @@ struct UnifiedDNSView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
-                            case let .readyToConfirm(expiresIn):
-                                Text("Ready to confirm — window expires in \(CoreGuardFormatters.formatCountdown(expiresIn))")
+                            case .readyToConfirm:
+                                Text("Ready to confirm — confirm or cancel whenever ready")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.green)
-                                    .monospacedDigit()
-                            case .expired:
-                                Text("Confirmation window expired")
-                                    .font(.caption)
-                                    .foregroundStyle(.red)
                             }
                         }
                         .padding(8)
@@ -687,23 +682,46 @@ struct UnifiedDNSView: View {
 
     private var vpnProtectionCard: some View {
         GroupBox {
-            PolicyToggleRow(
-                title: "Block Third-Party VPN & Proxy Apps",
-                subtitle: "Stops third-party VPN apps and tunnel ports from bypassing your DNS filter.",
-                isOn: Binding(
-                    get: { viewModel.configuration.shields.blockVPNAndProxyAppsWhenLocked },
-                    set: { value in
-                        Task { await viewModel.submit(.setBlockVPNAndProxyApps(value)) }
-                    }
-                ),
-                help: PolicyHelpContent(
+            VStack(spacing: 0) {
+                PolicyToggleRow(
                     title: "Block Third-Party VPN & Proxy Apps",
-                    summary: "Prevents VPN apps and proxy tunnels from routing around CoreVeto's DNS and domain filters.",
-                    howToUse: "Recommended whenever DNS Filtering is ON.",
-                    cooldownNote: "Terminates VPN/proxy apps, blocks pf ports 500/1194/1701/1723/4500/51820, and sets ProxyMode=direct in managed browsers. Disabling requires a Critical cooldown."
+                    subtitle: "Stops third-party VPN apps and tunnel ports from bypassing your DNS filter.",
+                    isOn: Binding(
+                        get: { viewModel.configuration.shields.blockVPNAndProxyAppsWhenLocked },
+                        set: { value in
+                            Task { await viewModel.submit(.setBlockVPNAndProxyApps(value)) }
+                        }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Block Third-Party VPN & Proxy Apps",
+                        summary: "Prevents VPN apps and proxy tunnels from routing around CoreVeto's DNS and domain filters.",
+                        howToUse: "Recommended whenever DNS Filtering is ON.",
+                        cooldownNote: "Terminates VPN/proxy apps, blocks pf ports 500/1194/1701/1723/4500/51820, and sets ProxyMode=direct in managed browsers. Disabling requires a Critical cooldown."
+                    )
                 )
-            )
-            .padding(.vertical, 4)
+                .padding(.vertical, 4)
+
+                Divider()
+                    .padding(.vertical, 4)
+
+                PolicyToggleRow(
+                    title: "Block Commercial VPN & Datacenter IP Ranges (PF)",
+                    subtitle: "Blocks unknown or custom OpenVPN/WireGuard tunnels using compiled IP/CIDR tables. LAN, loopback, and Apple services remain exempted.",
+                    isOn: Binding(
+                        get: { viewModel.configuration.dns.blockVPNDatacenterIPRanges },
+                        set: { value in
+                            Task { await viewModel.submit(.setBlockVPNDatacenterIPRanges(value)) }
+                        }
+                    ),
+                    help: PolicyHelpContent(
+                        title: "Block Commercial VPN & Datacenter IP Ranges (PF)",
+                        summary: "Syncs validated IPv4/IPv6 CIDR blocks from first-party compiled feeds into the macOS PF firewall table <coreguard_vpn_ip_ranges>.",
+                        howToUse: "Enable for stronger protection against custom VPN configs that aren't in the process kill-list.",
+                        cooldownNote: "Disabling requires a Critical cooldown."
+                    )
+                )
+                .padding(.vertical, 4)
+            }
         }
     }
 

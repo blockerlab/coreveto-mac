@@ -27,6 +27,8 @@ enum DashboardActivityItem: Identifiable, Equatable {
 
 struct DashboardView: View {
     @Bindable var viewModel: CoreGuardViewModel
+    @State private var showHealthCheckSheet: Bool = false
+    @State private var showUpdateOptionsPopover: Bool = false
 
     var body: some View {
         ScrollView {
@@ -42,6 +44,9 @@ struct DashboardView: View {
             .padding(24)
             .frame(maxWidth: 980, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .top)
+        }
+        .sheet(isPresented: $showHealthCheckSheet) {
+            ProtectionHealthCheckSheet(viewModel: viewModel)
         }
     }
 
@@ -231,7 +236,32 @@ struct DashboardView: View {
                         .controlSize(.small)
                     }
 
-                    let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.12.0"
+                    Button {
+                        showHealthCheckSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.shield")
+                                .foregroundStyle(.secondary)
+                            Text("Verify")
+                                .foregroundStyle(.primary)
+                        }
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
+                        .overlay(Capsule().stroke(Color.secondary.opacity(0.24), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Run a live 6-pillar protection health check")
+
+                    let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? CoreGuardPaths.daemonVersion
+                    let isStrictlyNewer: Bool = {
+                        guard let latest = viewModel.appUpdateStatus?.latestVersion,
+                              let latestSemver = SemanticVersion(latest),
+                              let currentSemver = SemanticVersion(currentVersion)
+                        else { return false }
+                        return latestSemver > currentSemver
+                    }()
                     if let pendingVersion = viewModel.pendingAppRelaunchVersion {
                         Button {
                             viewModel.relaunchInstalledApp()
@@ -261,6 +291,8 @@ struct DashboardView: View {
                         .background(Color.secondary.opacity(0.10), in: Capsule())
                         .overlay(Capsule().stroke(Color.secondary.opacity(0.22), lineWidth: 1))
                     } else if viewModel.appUpdateStatus?.updateAvailable == true,
+                              isStrictlyNewer,
+                              !shouldShowUpdateCard,
                               let latest = viewModel.appUpdateStatus?.latestVersion
                     {
                         Button {
@@ -279,7 +311,9 @@ struct DashboardView: View {
                         .buttonStyle(.plain)
                         .disabled(viewModel.isInstallingAppUpdate)
                         .help("Download, verify Ed25519 signature, and install CoreVeto v\(latest)")
-                    } else if viewModel.appUpdateStatus?.updateAvailable == false {
+                    } else if viewModel.appUpdateStatus?.updateAvailable == false
+                        || (viewModel.appUpdateStatus?.latestVersion != nil && !isStrictlyNewer && viewModel.appUpdateStatus?.errorMessage == nil)
+                    {
                         Button {
                             Task { await viewModel.checkForUpdates() }
                         } label: {
@@ -317,6 +351,55 @@ struct DashboardView: View {
                         .buttonStyle(.plain)
                         .disabled(viewModel.isInstallingAppUpdate)
                         .help("Checks GitHub & GitLab for verified Ed25519-signed CoreVeto releases")
+                    }
+
+                    Button {
+                        showUpdateOptionsPopover.toggle()
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .background(Color(nsColor: .controlBackgroundColor), in: Circle())
+                            .overlay(Circle().stroke(Color.secondary.opacity(0.24), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Update settings & auto-install")
+                    .popover(isPresented: $showUpdateOptionsPopover, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Updates · v\(currentVersion)")
+                                .font(.subheadline.weight(.semibold))
+                            Text("CoreVeto checks GitLab & GitHub automatically every 24 hours.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Divider()
+                            Toggle(
+                                "Auto-Install Verified Updates",
+                                isOn: Binding(
+                                    get: { viewModel.configuration.shields.autoInstallVerifiedUpdates },
+                                    set: { enabled in Task { await viewModel.submit(.setAutoInstallVerifiedUpdates(enabled)) } }
+                                )
+                            )
+                            .font(.caption)
+                            Text("Silently installs Ed25519-verified releases when your Mac is idle. Defers to manual install if Accessibility would reset.")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Divider()
+                            Button {
+                                showUpdateOptionsPopover = false
+                                Task { await viewModel.checkForUpdates() }
+                            } label: {
+                                Label("Check for Updates Now", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(.caption)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(viewModel.isCheckingForUpdates || viewModel.isInstallingAppUpdate)
+                        }
+                        .padding(12)
+                        .frame(width: 270)
                     }
                 }
             } else {

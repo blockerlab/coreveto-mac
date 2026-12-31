@@ -1,4 +1,5 @@
 import CorePolicy
+import CryptoKit
 import Darwin
 import Foundation
 import OSLog
@@ -66,14 +67,25 @@ public extension RemoteURLFetching {
 }
 
 private final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let blockPrivateHosts: Bool
+
+    init(blockPrivateHosts: Bool = false) {
+        self.blockPrivateHosts = blockPrivateHosts
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest
     ) async -> URLRequest? {
-        guard request.url?.scheme?.lowercased() == "https" else {
+        guard let url = request.url, url.scheme?.lowercased() == "https" else {
             return nil
+        }
+        if blockPrivateHosts {
+            guard let host = url.host, !IPCIDRValidator.isPrivateOrReservedHost(host) else {
+                return nil
+            }
         }
         return request
     }
@@ -113,15 +125,25 @@ private final class DownloadWatchdogBox: @unchecked Sendable {
 
 /// Default ephemeral `URLSession` fetcher requiring valid HTTPS responses.
 public struct URLSessionRemoteFetcher: RemoteURLFetching {
-    private let session: URLSession
-    private let redirectDelegate = HTTPSOnlyRedirectDelegate()
+    public static let defaultMaxResponseBytes = 16 * 1024 * 1024
 
-    public init(timeoutSeconds: TimeInterval = 20) {
+    private let session: URLSession
+    private let redirectDelegate: HTTPSOnlyRedirectDelegate
+    private let maxResponseBytes: Int
+
+    public init(
+        timeoutSeconds: TimeInterval = 20,
+        blockPrivateHosts: Bool = false,
+        maxResponseBytes: Int = URLSessionRemoteFetcher.defaultMaxResponseBytes
+    ) {
+        let delegate = HTTPSOnlyRedirectDelegate(blockPrivateHosts: blockPrivateHosts)
+        self.redirectDelegate = delegate
+        self.maxResponseBytes = max(1024, maxResponseBytes)
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeoutSeconds
         config.timeoutIntervalForResource = max(30, timeoutSeconds * 2)
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.session = URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
+        self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
 
     public func fetch(url: URL) async throws -> (data: Data, statusCode: Int) {
@@ -143,6 +165,9 @@ public struct URLSessionRemoteFetcher: RemoteURLFetching {
             request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
         }
         let (data, response) = try await session.data(for: request)
+        if response.expectedContentLength > Int64(maxResponseBytes) || data.count > maxResponseBytes {
+            throw PolicyError.invalidRemoteFeedURL("Response exceeded maximum allowed size (\(maxResponseBytes) bytes).")
+        }
         let http = response as? HTTPURLResponse
         let code = http?.statusCode ?? 0
         return ConditionalFetchResponse(
@@ -274,6 +299,10 @@ public struct URLSessionRemoteFetcher: RemoteURLFetching {
 public final class RemoteBlocklistSyncManager: @unchecked Sendable {
     private static let logger = Logger(subsystem: "com.blockerlab.coreguard", category: "remote-lists")
 
+    public static let maxResponseBytes = URLSessionRemoteFetcher.defaultMaxResponseBytes
+    private static let suddenDropPreviousThreshold = 500
+    private static let suddenDropMinimumAllowed = 50
+
     private struct Manifest: Codable {
         var lastAttemptAt: Date?
         var lastSucceededAt: Date?
@@ -282,6 +311,10 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         var nextRetryAfter: Date?
         var etagByFeed: [String: String]?
         var lastModifiedByFeed: [String: String]?
+        var etagByCustomID: [String: String]?
+        var lastModifiedByCustomID: [String: String]?
+        var errorByCustomID: [String: String]?
+        var compiledManifestETag: String?
     }
 
     private enum FeedFetchOutcome {
@@ -300,9 +333,12 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
     private let listsDirectoryURL: URL
     private let manifestURL: URL
     private let fetcher: any RemoteURLFetching
+    private let customFetcher: any RemoteURLFetching
     private let lock = NSLock()
 
     private var entriesByFeed: [RemoteBlocklistFeed: [String]] = [:]
+    private var customEntriesByID: [String: [String]] = [:]
+    private var compiledManifest: RemoteFeedManifest?
     private var manifest = Manifest()
     private var isSyncing = false
     private var cacheGeneration: UInt64 = 0
@@ -312,11 +348,13 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
 
     public init(
         stateDirectoryURL: URL,
-        fetcher: any RemoteURLFetching = URLSessionRemoteFetcher()
+        fetcher: any RemoteURLFetching = URLSessionRemoteFetcher(),
+        customFetcher: (any RemoteURLFetching)? = nil
     ) {
         self.listsDirectoryURL = stateDirectoryURL.appendingPathComponent("remote-lists", isDirectory: true)
         self.manifestURL = listsDirectoryURL.appendingPathComponent("manifest.json", isDirectory: false)
         self.fetcher = fetcher
+        self.customFetcher = customFetcher ?? fetcher
 
         try? FileManager.default.createDirectory(
             at: listsDirectoryURL,
@@ -336,6 +374,7 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
             return hit
         }
         let snapshotEntries = entriesByFeed
+        let snapshotCustom = customEntriesByID
         let currentManifest = manifest
         let syncing = isSyncing
         let generation = cacheGeneration
@@ -344,6 +383,7 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         let computed = Self.computeBundleAndStatus(
             policy: policy,
             entriesByFeed: snapshotEntries,
+            customEntriesByID: snapshotCustom,
             manifest: currentManifest,
             isSyncing: syncing
         )
@@ -393,7 +433,8 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         return now.timeIntervalSince(lastSuccess) >= intervalSeconds
     }
 
-    /// Downloads all active feeds from `policy.baseURL`, validates non-empty/non-HTML payloads,
+    /// Downloads all active feeds and custom external subscriptions, validates non-empty/non-HTML payloads,
+    /// response size limits, optional `manifest.json` SHA-256 digests, and sudden-drop sanity checks,
     /// writes each updated feed atomically into root-owned `remote-lists/`, and returns the rebuilt bundle & status.
     @discardableResult
     public func syncNow(
@@ -401,7 +442,8 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         at now: Date = Date()
     ) async -> (bundle: RemoteBlocklistBundle, status: RemoteBlocklistStatus) {
         let feedsToFetch = policy.activeFeeds
-        guard policy.hasActiveRestrictions, !feedsToFetch.isEmpty else {
+        let customToFetch = policy.customSubscriptions.filter(\.enabled)
+        guard policy.hasActiveRestrictions, (!feedsToFetch.isEmpty || !customToFetch.isEmpty) else {
             return currentBundleAndStatus(for: policy)
         }
 
@@ -410,19 +452,42 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         }
 
         let baseURL = policy.baseURL
-        let conditionalHeadersByFeed: [RemoteBlocklistFeed: (etag: String?, lastModified: String?)] = lock.withLock {
-            var map: [RemoteBlocklistFeed: (String?, String?)] = [:]
+
+        var activeCompiledManifest: RemoteFeedManifest? = lock.withLock { compiledManifest }
+        if feedsToFetch.contains(where: \.isCommunityDNSFeed) {
+            if let refreshed = await fetchCompiledManifestIfAvailable() {
+                activeCompiledManifest = refreshed
+            }
+        }
+
+        let (conditionalHeadersByFeed, previousCountByFeed, conditionalHeadersByCustom, previousCountByCustom) = lock.withLock {
+            var feedCond: [RemoteBlocklistFeed: (String?, String?)] = [:]
+            var feedPrev: [RemoteBlocklistFeed: Int] = [:]
             for feed in feedsToFetch {
-                let hasCachedEntries = !(entriesByFeed[feed]?.isEmpty ?? true)
-                if hasCachedEntries {
-                    map[feed] = (
+                let count = entriesByFeed[feed]?.count ?? 0
+                feedPrev[feed] = count
+                if count > 0 {
+                    feedCond[feed] = (
                         manifest.etagByFeed?[feed.fileName],
                         manifest.lastModifiedByFeed?[feed.fileName]
                     )
                 }
             }
-            return map
+            var customCond: [String: (String?, String?)] = [:]
+            var customPrev: [String: Int] = [:]
+            for sub in customToFetch {
+                let count = customEntriesByID[sub.id]?.count ?? 0
+                customPrev[sub.id] = count
+                if count > 0 {
+                    customCond[sub.id] = (
+                        manifest.etagByCustomID?[sub.id],
+                        manifest.lastModifiedByCustomID?[sub.id]
+                    )
+                }
+            }
+            return (feedCond, feedPrev, customCond, customPrev)
         }
+
         var fetchedResults: [RemoteBlocklistFeed: Result<FeedFetchOutcome, Error>] = [:]
         var hitRateLimit = false
 
@@ -432,8 +497,10 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
                 let outcome = try await self.fetchFeedEntries(
                     feed,
                     baseURL: baseURL,
-                    etag: conditional?.etag,
-                    lastModified: conditional?.lastModified
+                    etag: conditional?.0,
+                    lastModified: conditional?.1,
+                    previousCount: previousCountByFeed[feed] ?? 0,
+                    compiledManifest: activeCompiledManifest
                 )
                 fetchedResults[feed] = .success(outcome)
             } catch let rateLimit as RateLimitedError {
@@ -442,6 +509,22 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
                 break
             } catch {
                 fetchedResults[feed] = .failure(error)
+            }
+        }
+
+        var fetchedCustomResults: [String: Result<FeedFetchOutcome, Error>] = [:]
+        for sub in customToFetch {
+            do {
+                let conditional = conditionalHeadersByCustom[sub.id]
+                let outcome = try await self.fetchCustomSubscriptionEntries(
+                    sub,
+                    etag: conditional?.0,
+                    lastModified: conditional?.1,
+                    previousCount: previousCountByCustom[sub.id] ?? 0
+                )
+                fetchedCustomResults[sub.id] = .success(outcome)
+            } catch {
+                fetchedCustomResults[sub.id] = .failure(error)
             }
         }
 
@@ -455,6 +538,8 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
             policy: policy,
             feedsToFetch: feedsToFetch,
             fetchedResults: fetchedResults,
+            customToFetch: customToFetch,
+            fetchedCustomResults: fetchedCustomResults,
             hitRateLimit: hitRateLimit,
             baseURL: baseURL,
             at: now
@@ -467,7 +552,13 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
     ) -> (bundle: RemoteBlocklistBundle, status: RemoteBlocklistStatus)? {
         lock.withLock {
             if isSyncing {
-                return Self.computeBundleAndStatus(policy: policy, entriesByFeed: entriesByFeed, manifest: manifest, isSyncing: true)
+                return Self.computeBundleAndStatus(
+                    policy: policy,
+                    entriesByFeed: entriesByFeed,
+                    customEntriesByID: customEntriesByID,
+                    manifest: manifest,
+                    isSyncing: true
+                )
             }
             isSyncing = true
             manifest.lastAttemptAt = now
@@ -477,11 +568,14 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
     }
 
     private func applySyncResultsLocked(
+        policy: RemoteBlocklistsPolicy,
         feedsToFetch: [RemoteBlocklistFeed],
         fetchedResults: [RemoteBlocklistFeed: Result<FeedFetchOutcome, Error>],
+        customToFetch: [CustomBlocklistSubscription],
+        fetchedCustomResults: [String: Result<FeedFetchOutcome, Error>],
         hitRateLimit: Bool,
         at now: Date
-    ) -> (entries: [RemoteBlocklistFeed: [String]], manifest: Manifest, generation: UInt64, errors: [String], succeededCount: Int) {
+    ) -> (entries: [RemoteBlocklistFeed: [String]], customEntries: [String: [String]], manifest: Manifest, generation: UInt64, errors: [String], succeededCount: Int) {
         var errors: [String] = []
         var succeededCount = 0
 
@@ -527,6 +621,69 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
             }
         }
 
+        var customErrors = manifest.errorByCustomID ?? [:]
+        let configuredCustomIDs = Set(policy.customSubscriptions.map(\.id))
+        customErrors = customErrors.filter { configuredCustomIDs.contains($0.key) }
+
+        for sub in customToFetch {
+            switch fetchedCustomResults[sub.id] {
+            case let .success(outcome):
+                succeededCount += 1
+                customErrors.removeValue(forKey: sub.id)
+                switch outcome {
+                case let .updated(entries, etag, lastModified):
+                    customEntriesByID[sub.id] = entries
+                    let fileURL = customCacheFileURL(forID: sub.id)
+                    let joined = entries.joined(separator: "\n") + "\n"
+                    if (try? String(contentsOf: fileURL, encoding: .utf8)) != joined {
+                        try? Data(joined.utf8).write(to: fileURL, options: [.atomic])
+                        _ = Darwin.chmod(fileURL.path, 0o600)
+                    }
+                    if let etag, !etag.isEmpty {
+                        var map = manifest.etagByCustomID ?? [:]
+                        map[sub.id] = etag
+                        manifest.etagByCustomID = map
+                    }
+                    if let lastModified, !lastModified.isEmpty {
+                        var map = manifest.lastModifiedByCustomID ?? [:]
+                        map[sub.id] = lastModified
+                        manifest.lastModifiedByCustomID = map
+                    }
+                case let .notModified(etag, lastModified):
+                    if let etag, !etag.isEmpty {
+                        var map = manifest.etagByCustomID ?? [:]
+                        map[sub.id] = etag
+                        manifest.etagByCustomID = map
+                    }
+                    if let lastModified, !lastModified.isEmpty {
+                        var map = manifest.lastModifiedByCustomID ?? [:]
+                        map[sub.id] = lastModified
+                        manifest.lastModifiedByCustomID = map
+                    }
+                }
+            case let .failure(error):
+                customErrors[sub.id] = error.localizedDescription
+                errors.append("\(sub.name): \(error.localizedDescription)")
+            case .none:
+                break
+            }
+        }
+        manifest.errorByCustomID = customErrors.isEmpty ? nil : customErrors
+
+        // Prune orphaned custom cache files and metadata for removed subscriptions.
+        let validCustomFileNames = Set(configuredCustomIDs.map { Self.customCacheFileName(forID: $0) })
+        let orphanedIDs = customEntriesByID.keys.filter { !configuredCustomIDs.contains($0) }
+        for orphan in orphanedIDs {
+            customEntriesByID.removeValue(forKey: orphan)
+            manifest.etagByCustomID?.removeValue(forKey: orphan)
+            manifest.lastModifiedByCustomID?.removeValue(forKey: orphan)
+        }
+        if let dirItems = try? FileManager.default.contentsOfDirectory(atPath: listsDirectoryURL.path) {
+            for item in dirItems where item.hasPrefix("custom_") && item.hasSuffix(".txt") && !validCustomFileNames.contains(item) {
+                try? FileManager.default.removeItem(at: listsDirectoryURL.appendingPathComponent(item))
+            }
+        }
+
         if errors.isEmpty {
             manifest.lastSucceededAt = now
             manifest.lastError = nil
@@ -561,26 +718,32 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
             try? encodedManifest.write(to: manifestURL, options: [.atomic])
             _ = Darwin.chmod(manifestURL.path, 0o600)
         }
-        return (entriesByFeed, manifest, finishedGeneration, errors, succeededCount)
+        return (entriesByFeed, customEntriesByID, manifest, finishedGeneration, errors, succeededCount)
     }
 
     private func finishSync(
         policy: RemoteBlocklistsPolicy,
         feedsToFetch: [RemoteBlocklistFeed],
         fetchedResults: [RemoteBlocklistFeed: Result<FeedFetchOutcome, Error>],
+        customToFetch: [CustomBlocklistSubscription],
+        fetchedCustomResults: [String: Result<FeedFetchOutcome, Error>],
         hitRateLimit: Bool,
         baseURL: String,
         at now: Date
     ) -> (bundle: RemoteBlocklistBundle, status: RemoteBlocklistStatus) {
         let locked = lock.withLock {
             applySyncResultsLocked(
+                policy: policy,
                 feedsToFetch: feedsToFetch,
                 fetchedResults: fetchedResults,
+                customToFetch: customToFetch,
+                fetchedCustomResults: fetchedCustomResults,
                 hitRateLimit: hitRateLimit,
                 at: now
             )
         }
         let finalEntries = locked.entries
+        let finalCustom = locked.customEntries
         let finalManifest = locked.manifest
         let finishedGeneration = locked.generation
         let errors = locked.errors
@@ -598,6 +761,7 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         let computed = Self.computeBundleAndStatus(
             policy: policy,
             entriesByFeed: finalEntries,
+            customEntriesByID: finalCustom,
             manifest: finalManifest,
             isSyncing: false
         )
@@ -611,11 +775,52 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
         return computed
     }
 
+    private func fetchCompiledManifestIfAvailable() async -> RemoteFeedManifest? {
+        let baseCandidates = [
+            RemoteBlocklistFeed.defaultCompiledListsBaseURL,
+            RemoteBlocklistFeed.defaultCompiledListsFallbackBaseURL,
+        ]
+        let existingETag = lock.withLock { manifest.compiledManifestETag }
+        for (idx, base) in baseCandidates.enumerated() {
+            guard let url = URL(string: base)?.appendingPathComponent("manifest.json", isDirectory: false) else {
+                continue
+            }
+            do {
+                let response = try await fetcher.fetchConditional(
+                    url: url,
+                    etag: idx == 0 ? existingETag : nil,
+                    lastModified: nil
+                )
+                if response.statusCode == 304 {
+                    return lock.withLock { compiledManifest }
+                }
+                guard (200 ... 299).contains(response.statusCode),
+                      response.data.count <= 1024 * 1024,
+                      let decoded = try? JSONDecoder().decode(RemoteFeedManifest.self, from: response.data)
+                else {
+                    continue
+                }
+                lock.withLock {
+                    compiledManifest = decoded
+                    if let etag = response.etag, !etag.isEmpty {
+                        manifest.compiledManifestETag = etag
+                    }
+                }
+                return decoded
+            } catch {
+                continue
+            }
+        }
+        return lock.withLock { compiledManifest }
+    }
+
     private func fetchFeedEntries(
         _ feed: RemoteBlocklistFeed,
         baseURL: String,
         etag: String?,
-        lastModified: String?
+        lastModified: String?,
+        previousCount: Int,
+        compiledManifest: RemoteFeedManifest?
     ) async throws -> FeedFetchOutcome {
         let candidates = feed.candidateURLs(baseURL: baseURL)
         guard !candidates.isEmpty else {
@@ -651,14 +856,41 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
                     continue
                 }
                 let data = response.data
+                guard data.count <= Self.maxResponseBytes else {
+                    lastFailure = PolicyError.invalidRemoteFeedURL("Feed exceeds maximum allowed size for \(feed.fileName)")
+                    continue
+                }
                 let headPrefix = String(decoding: data.prefix(256), as: UTF8.self).lowercased()
                 guard !headPrefix.contains("<!doctype html"), !headPrefix.contains("<html") else {
                     lastFailure = PolicyError.invalidRemoteFeedURL("Received HTML page instead of plain-text list for \(feed.fileName)")
                     continue
                 }
+
+                // Verify SHA-256 against compiled manifest.json when fetching from blockerlab/lists.
+                let isFirstPartyCompiledURL = url.absoluteString.hasPrefix(RemoteBlocklistFeed.defaultCompiledListsBaseURL)
+                    || url.absoluteString.hasPrefix(RemoteBlocklistFeed.defaultCompiledListsFallbackBaseURL)
+                var manifestVerified = false
+                if isFirstPartyCompiledURL, let expected = compiledManifest?.feeds[feed.fileName] {
+                    let actualDigest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                    guard actualDigest.caseInsensitiveCompare(expected.sha256) == .orderedSame else {
+                        lastFailure = PolicyError.invalidRemoteFeedURL("SHA-256 integrity mismatch for \(feed.fileName)")
+                        continue
+                    }
+                    manifestVerified = true
+                }
+
                 let entries = RemoteBlocklistParser.parseEntries(from: data, feed: feed)
                 guard !entries.isEmpty else {
                     lastFailure = PolicyError.invalidRemoteFeedURL("Empty feed payload rejected for \(feed.fileName)")
+                    continue
+                }
+                if !manifestVerified,
+                   previousCount >= Self.suddenDropPreviousThreshold,
+                   entries.count < Self.suddenDropMinimumAllowed
+                {
+                    lastFailure = PolicyError.invalidRemoteFeedURL(
+                        "Sanity check refused sudden drop from \(previousCount) to \(entries.count) entries for \(feed.fileName)"
+                    )
                     continue
                 }
                 return .updated(entries: entries, etag: response.etag, lastModified: response.lastModified)
@@ -672,6 +904,87 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
             throw rl
         }
         throw lastFailure
+    }
+
+    private func fetchCustomSubscriptionEntries(
+        _ sub: CustomBlocklistSubscription,
+        etag: String?,
+        lastModified: String?,
+        previousCount: Int
+    ) async throws -> FeedFetchOutcome {
+        let validatedString = try RemoteBlocklistsPolicy.validateCustomSubscriptionURL(sub.url)
+        guard let url = URL(string: validatedString) else {
+            throw PolicyError.invalidRemoteFeedURL("Invalid custom subscription URL for \(sub.name)")
+        }
+        let response = try await customFetcher.fetchConditional(url: url, etag: etag, lastModified: lastModified)
+        if response.statusCode == 304 {
+            return .notModified(etag: response.etag, lastModified: response.lastModified)
+        }
+        if response.statusCode == 429 {
+            throw RateLimitedError(fileName: sub.name)
+        }
+        guard (200 ... 299).contains(response.statusCode) else {
+            throw PolicyError.invalidRemoteFeedURL("HTTP \(response.statusCode) for \(sub.name)")
+        }
+        let data = response.data
+        guard data.count <= Self.maxResponseBytes else {
+            throw PolicyError.invalidRemoteFeedURL("Custom subscription exceeds maximum allowed size (\(Self.maxResponseBytes) bytes)")
+        }
+        let headPrefix = String(decoding: data.prefix(256), as: UTF8.self).lowercased()
+        guard !headPrefix.contains("<!doctype html"), !headPrefix.contains("<html") else {
+            throw PolicyError.invalidRemoteFeedURL("Received HTML page instead of plain-text list for \(sub.name)")
+        }
+        let entries: [String]
+        switch sub.kind {
+        case .domains:
+            entries = RemoteBlocklistParser.parseCustomDomainEntries(from: data)
+        case .ipRanges:
+            entries = RemoteBlocklistParser.parseSafeIPOrCIDREntries(from: data)
+        }
+        guard !entries.isEmpty else {
+            throw PolicyError.invalidRemoteFeedURL("Empty or invalid payload rejected for \(sub.name)")
+        }
+        if previousCount >= Self.suddenDropPreviousThreshold && entries.count < Self.suddenDropMinimumAllowed {
+            throw PolicyError.invalidRemoteFeedURL(
+                "Sanity check refused sudden drop from \(previousCount) to \(entries.count) entries for \(sub.name)"
+            )
+        }
+        return .updated(entries: entries, etag: response.etag, lastModified: response.lastModified)
+    }
+
+    public static func customCacheFileName(forID id: String) -> String {
+        let digest = SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "custom_\(digest.prefix(16)).txt"
+    }
+
+    private func customCacheFileURL(forID id: String) -> URL {
+        listsDirectoryURL.appendingPathComponent(Self.customCacheFileName(forID: id), isDirectory: false)
+    }
+
+    /// Loads cached custom subscription entries matching `policy.customSubscriptions` into memory.
+    public func ensureCustomCachesLoaded(for policy: RemoteBlocklistsPolicy) {
+        lock.withLock {
+            var loaded = false
+            for sub in policy.customSubscriptions {
+                guard customEntriesByID[sub.id] == nil else { continue }
+                let fileURL = customCacheFileURL(forID: sub.id)
+                guard let data = try? Data(contentsOf: fileURL) else { continue }
+                let parsed: [String]
+                switch sub.kind {
+                case .domains:
+                    parsed = RemoteBlocklistParser.parseCustomDomainEntries(from: data)
+                case .ipRanges:
+                    parsed = RemoteBlocklistParser.parseSafeIPOrCIDREntries(from: data)
+                }
+                if !parsed.isEmpty {
+                    customEntriesByID[sub.id] = parsed
+                    loaded = true
+                }
+            }
+            if loaded {
+                cacheGeneration &+= 1
+            }
+        }
     }
 
     private func loadCachedFeedsFromDisk() {
@@ -699,14 +1012,25 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
     private static func computeBundleAndStatus(
         policy: RemoteBlocklistsPolicy,
         entriesByFeed: [RemoteBlocklistFeed: [String]],
+        customEntriesByID: [String: [String]],
         manifest: Manifest,
         isSyncing: Bool
     ) -> (bundle: RemoteBlocklistBundle, status: RemoteBlocklistStatus) {
-        let bundle = RemoteBlocklistBundle.build(policy: policy, entriesByFeed: entriesByFeed)
+        let bundle = RemoteBlocklistBundle.build(
+            policy: policy,
+            entriesByFeed: entriesByFeed,
+            customEntriesByID: customEntriesByID
+        )
         var counts: [String: Int] = [:]
         for feed in RemoteBlocklistFeed.allCases {
             if let count = entriesByFeed[feed]?.count, count > 0 {
                 counts[feed.rawValue] = count
+            }
+        }
+        var customCounts: [String: Int] = [:]
+        for sub in policy.customSubscriptions {
+            if let count = customEntriesByID[sub.id]?.count, count > 0 {
+                customCounts[sub.id] = count
             }
         }
 
@@ -717,7 +1041,9 @@ public final class RemoteBlocklistSyncManager: @unchecked Sendable {
             lastError: manifest.lastError,
             isSyncing: isSyncing,
             entryCountsByFeed: counts,
-            activeDomainCount: bundle.domains.count + bundle.communityDNSDomains.count,
+            entryCountsByCustomID: customCounts,
+            errorsByCustomID: manifest.errorByCustomID ?? [:],
+            activeDomainCount: bundle.domains.count + bundle.communityDNSDomains.count + bundle.customSubscriptionDomains.count,
             activeKeywordCount: bundle.keywords.count,
             activeURLSubstringCount: bundle.urlSubstrings.count,
             activeUnmanagedBrowserCount: bundle.unmanagedBrowserTokens.count

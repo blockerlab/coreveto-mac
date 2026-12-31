@@ -74,6 +74,8 @@ public actor DaemonStateActor {
     private let enableDoHBypassAutoSync: Bool
     private nonisolated let fileTamperWatcher: FileTamperWatcher?
     private var lastAXHeartbeatAt: Date?
+    private var lastExtensionHeartbeatByID: [String: Date] = [:]
+    private var lastExtensionHeartbeatMetaByID: [String: (version: String, dnrRuleCount: Int, incognitoAllowed: Bool, digest: String)] = [:]
     private var lastConsoleUserIdleSeconds: Double?
     private var lastPeriodicUpdateCheckAt: Date?
     private var lastAutoInstallAttemptVersion: String?
@@ -122,6 +124,9 @@ public actor DaemonStateActor {
     private let isProductionRoot: Bool
     private let runningExecutableCDHashHex: String?
     private var lastAutoRepairCheckAt: Date?
+    private var lastRestartRequestedDiskCDHash: String?
+    private var lastTamperHandledAtByPath: [String: Date] = [:]
+    private var lastProtectorForceReapplyAt: Date?
     private var needsPostUpgradeForceReapply: Bool = false
     private var latestForegroundActivity: ForegroundActivityState?
     private var lastUsageTickAt: Date?
@@ -163,9 +168,13 @@ public actor DaemonStateActor {
         self.stateFileURL = localStateFileURL
         self.stateBackupFileURL = localStateBackupFileURL
         self.profileInspector = profileInspector
+        let resolvedCustomFetcher: any RemoteURLFetching = (remoteURLFetcher is URLSessionRemoteFetcher)
+            ? URLSessionRemoteFetcher(blockPrivateHosts: true)
+            : remoteURLFetcher
         self.remoteSyncManager = RemoteBlocklistSyncManager(
             stateDirectoryURL: stateDirURL,
-            fetcher: remoteURLFetcher
+            fetcher: remoteURLFetcher,
+            customFetcher: resolvedCustomFetcher
         )
         self.dohBypassSyncManager = DoHBypassIPSyncManager(
             stateDirectoryURL: stateDirURL,
@@ -283,7 +292,8 @@ public actor DaemonStateActor {
 
         if !loadedEngine.isUninstallAuthorized && isProductionRoot {
             let startupNow = Date()
-            let isIntentionalRestart = loadedEngine.consumeIntentionalRestartIfRecent(at: startupNow)
+            let markerConsumed = Self.consumeIntentionalRestartMarker(in: stateDirURL, at: startupNow)
+            let isIntentionalRestart = loadedEngine.consumeIntentionalRestartIfRecent(at: startupNow) || markerConsumed
             if !isIntentionalRestart {
                 loadedEngine.recordDaemonBootStart(at: startupNow)
                 if !loadedEngine.bootCircuitBreaker.isTripped,
@@ -336,15 +346,31 @@ public actor DaemonStateActor {
                 }
             }
             let lockImmutable = loadedEngine.configuration.shields.daemonProtectionEnabled
-            try? Self.persist(
-                engine: loadedEngine,
-                to: localStateFileURL,
-                backupURL: localStateBackupFileURL,
-                fileFlags: resolvedFileFlags,
-                lockImmutable: lockImmutable
-            )
+            do {
+                try Self.persist(
+                    engine: loadedEngine,
+                    to: localStateFileURL,
+                    backupURL: localStateBackupFileURL,
+                    fileFlags: resolvedFileFlags,
+                    lockImmutable: lockImmutable
+                )
+            } catch {
+                Self.logger.error("Startup state persist failed: \(error.localizedDescription, privacy: .public); retrying once.")
+                do {
+                    try Self.persist(
+                        engine: loadedEngine,
+                        to: localStateFileURL,
+                        backupURL: localStateBackupFileURL,
+                        fileFlags: resolvedFileFlags,
+                        lockImmutable: lockImmutable
+                    )
+                } catch {
+                    Self.logger.fault("Startup state persist retry FAILED: \(error.localizedDescription, privacy: .public)")
+                }
+            }
         }
         self.engine = loadedEngine
+        self.remoteSyncManager.ensureCustomCachesLoaded(for: loadedEngine.configuration.remoteLists)
         let loadedVault = self.recoveryLockVault.load()
         self.localMDMHandler = LocalMDMProtocolHandler(state: loadedEngine.localSelfMDM, vaultData: loadedVault)
         if isProductionRoot {
@@ -391,12 +417,16 @@ public actor DaemonStateActor {
             _ = await remoteSyncManager.syncNow(for: engine.configuration.remoteLists, at: now)
         }
         let needsDoHBypassList = engine.configuration.dns.blockQUICAndDoHBypassIPs || engine.configuration.dns.firewallMode != .standard
-        if enableDoHBypassAutoSync && needsDoHBypassList && dohBypassSyncManager.isSyncDue(at: now) {
-            _ = await dohBypassSyncManager.syncNow(at: now)
+        let needsVPNIPRanges = engine.configuration.dns.blockVPNDatacenterIPRanges
+        if enableDoHBypassAutoSync && (needsDoHBypassList || needsVPNIPRanges) && dohBypassSyncManager.isSyncDue(at: now) {
+            _ = await dohBypassSyncManager.syncNow(includeVPNIPRanges: needsVPNIPRanges, at: now)
         }
         let dynamicDoHIPs = needsDoHBypassList ? dohBypassSyncManager.currentIPs() : []
         let dynamicDoHDomains = needsDoHBypassList ? dohBypassSyncManager.currentBypassDomains() : []
         let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
+        let combinedVPNIPRanges = Array(
+            Set((needsVPNIPRanges ? dohBypassSyncManager.currentVPNIPRanges() : []) + remoteBundle.customBlockedIPRanges)
+        ).sorted()
         fileTamperWatcher?.beginInternalWrite()
         let installedProfiles = currentInstalledProfilesFailClosed(force: true)
         let guardContext = settingsGuardContext(at: now, installedProfiles: installedProfiles)
@@ -416,9 +446,9 @@ public actor DaemonStateActor {
         )
         if let reason = preBreaker.newlyTrippedReason {
             engine.tripBootCircuitBreaker(reason: reason, at: now)
-            try? persistCurrentState()
+            persistCircuitBreakerTransition(context: "reconcileNow.preBreaker")
         } else if preBreaker.healthyBootConfirmed && engine.confirmHealthyBoot() {
-            try? persistCurrentState()
+            persistCircuitBreakerTransition(context: "reconcileNow.confirmHealthyBoot")
         }
         let shouldForceProtector = forceProtectorReapply || needsPostUpgradeForceReapply
         if needsPostUpgradeForceReapply {
@@ -429,6 +459,7 @@ public actor DaemonStateActor {
             remoteBundle: remoteBundle,
             dynamicDoHBypassIPs: dynamicDoHIPs,
             dynamicDoHBypassDomains: dynamicDoHDomains,
+            dynamicVPNIPRanges: combinedVPNIPRanges,
             uninstallAuthorized: engine.isUninstallAuthorized,
             dnsRemovalPasscode: lockbox.passcode(for: .dns),
             browserRemovalPasscode: lockbox.passcode(for: .browsers),
@@ -438,6 +469,7 @@ public actor DaemonStateActor {
             installedProfilesOverride: installedProfiles,
             forceProtectorReapply: shouldForceProtector,
             demoteTier6ToAudit: preBreaker.demoteTier6ToAudit || engine.bootCircuitBreaker.isTripped,
+            runningProcesses: runningSnapshot,
             at: now
         )
         let activeBlockSetDomains = engine.activeEnforcingBlockSetDomains(at: now)
@@ -448,15 +480,17 @@ public actor DaemonStateActor {
         if isProductionRoot && (lastAutoRepairCheckAt.map { now.timeIntervalSince($0) >= 60 } ?? true) {
             _ = await checkAndAutoRepairDaemonIfNeeded(at: now, forceCheck: false)
         }
-        let postBreaker = await bootCircuitBreaker.evaluate(
-            runningProcesses: runningSnapshot,
-            processOutcome: report.processOutcome,
-            persistedState: engine.bootCircuitBreaker,
-            at: now
-        )
-        if let reason = postBreaker.newlyTrippedReason {
-            engine.tripBootCircuitBreaker(reason: reason, at: now)
-            try? persistCurrentState()
+        if !report.processOutcome.terminatedEvents.isEmpty {
+            let postBreaker = await bootCircuitBreaker.evaluate(
+                runningProcesses: runningSnapshot,
+                processOutcome: report.processOutcome,
+                persistedState: engine.bootCircuitBreaker,
+                at: now
+            )
+            if let reason = postBreaker.newlyTrippedReason {
+                engine.tripBootCircuitBreaker(reason: reason, at: now)
+                persistCircuitBreakerTransition(context: "reconcileNow.postBreaker")
+            }
         }
         applyAdminPrivilegeSyncReport(report.adminPrivilegeSync, at: now)
         applyResourceProtectorSyncReport(report.resourceProtectorSync, at: now)
@@ -704,6 +738,13 @@ public actor DaemonStateActor {
             return
         }
         let now = Date()
+        if let prev = lastTamperHandledAtByPath[path], now.timeIntervalSince(prev) < 3.0 {
+            return
+        }
+        if lastTamperHandledAtByPath.count > 64 {
+            lastTamperHandledAtByPath = lastTamperHandledAtByPath.filter { now.timeIntervalSince($0.value) < 60.0 }
+        }
+        lastTamperHandledAtByPath[path] = now
         let fileName = URL(fileURLWithPath: path).lastPathComponent
         engine.recordEnforcementEvent(
             summary: "kqueue restored protected file after external modification (\(fileName))",
@@ -719,7 +760,17 @@ public actor DaemonStateActor {
         )
         try? persistCurrentState()
         dispatchWitnessEvent(.tamperDetected, summary: "Protected file modified externally (\(fileName))", at: now)
-        await reconcileNow(forceProtectorReapply: true)
+        let isProtectedResourcePath = engine.configuration.resourceProtection.protectedApps.contains {
+            path == $0.bundlePath || path.hasPrefix($0.bundlePath + "/")
+        } || engine.configuration.resourceProtection.protectedFolders.contains {
+            path == $0.path || path.hasPrefix($0.path + "/")
+        }
+        let shouldForceProtector = isProtectedResourcePath
+            && (lastProtectorForceReapplyAt.map { now.timeIntervalSince($0) >= 15.0 } ?? true)
+        if shouldForceProtector {
+            lastProtectorForceReapplyAt = now
+        }
+        await reconcileNow(forceProtectorReapply: shouldForceProtector)
     }
 
     public func checkLaunchAgentWatchdogIfNeeded(at now: Date = Date()) {
@@ -793,17 +844,22 @@ public actor DaemonStateActor {
         let now = checkClockTamperAndPrune()
         let result = await remoteSyncManager.syncNow(for: engine.configuration.remoteLists, at: now)
         let needsDoHBypassList = engine.configuration.dns.blockQUICAndDoHBypassIPs || engine.configuration.dns.firewallMode != .standard
-        if enableDoHBypassAutoSync && needsDoHBypassList {
-            _ = await dohBypassSyncManager.syncNow(at: now)
+        let needsVPNIPRanges = engine.configuration.dns.blockVPNDatacenterIPRanges
+        if enableDoHBypassAutoSync && (needsDoHBypassList || needsVPNIPRanges) {
+            _ = await dohBypassSyncManager.syncNow(includeVPNIPRanges: needsVPNIPRanges, at: now)
         }
         let dynamicDoHIPs = needsDoHBypassList ? dohBypassSyncManager.currentIPs() : []
         let dynamicDoHDomains = needsDoHBypassList ? dohBypassSyncManager.currentBypassDomains() : []
+        let combinedVPNIPRanges = Array(
+            Set((needsVPNIPRanges ? dohBypassSyncManager.currentVPNIPRanges() : []) + result.bundle.customBlockedIPRanges)
+        ).sorted()
         let guardContext = settingsGuardContext(at: now)
         let report = await coordinator.reconcile(
             with: engine.configuration,
             remoteBundle: result.bundle,
             dynamicDoHBypassIPs: dynamicDoHIPs,
             dynamicDoHBypassDomains: dynamicDoHDomains,
+            dynamicVPNIPRanges: combinedVPNIPRanges,
             uninstallAuthorized: engine.isUninstallAuthorized,
             dnsRemovalPasscode: lockbox.passcode(for: .dns),
             browserRemovalPasscode: lockbox.passcode(for: .browsers),
@@ -920,9 +976,9 @@ public actor DaemonStateActor {
         )
         if let reason = preBreaker.newlyTrippedReason {
             engine.tripBootCircuitBreaker(reason: reason, at: now)
-            try? persistCurrentState()
+            persistCircuitBreakerTransition(context: "enforceProcessesNow.preBreaker")
         } else if preBreaker.healthyBootConfirmed && engine.confirmHealthyBoot() {
-            try? persistCurrentState()
+            persistCircuitBreakerTransition(context: "enforceProcessesNow.confirmHealthyBoot")
         }
         let outcome = await coordinator.enforceProcesses(
             with: engine.configuration,
@@ -932,17 +988,20 @@ public actor DaemonStateActor {
             demoteTier6ToAudit: preBreaker.demoteTier6ToAudit || engine.bootCircuitBreaker.isTripped,
             extraBlockedApps: blockSetApps.apps,
             extraBlockedAppReasons: blockSetApps.reasons,
-            at: now
-        )
-        let postBreaker = await bootCircuitBreaker.evaluate(
             runningProcesses: runningSnapshot,
-            processOutcome: outcome,
-            persistedState: engine.bootCircuitBreaker,
             at: now
         )
-        if let reason = postBreaker.newlyTrippedReason {
-            engine.tripBootCircuitBreaker(reason: reason, at: now)
-            try? persistCurrentState()
+        if !outcome.terminatedEvents.isEmpty {
+            let postBreaker = await bootCircuitBreaker.evaluate(
+                runningProcesses: runningSnapshot,
+                processOutcome: outcome,
+                persistedState: engine.bootCircuitBreaker,
+                at: now
+            )
+            if let reason = postBreaker.newlyTrippedReason {
+                engine.tripBootCircuitBreaker(reason: reason, at: now)
+                persistCircuitBreakerTransition(context: "enforceProcessesNow.postBreaker")
+            }
         }
         recordProcessEnforcementOutcome(outcome, at: now)
         await evaluateExtensionTamperWatchdogIfNeeded(runningSnapshot: runningSnapshot, at: now)
@@ -1027,11 +1086,19 @@ public actor DaemonStateActor {
         } else {
             overrideHandler = nil
         }
+        let watcher = fileTamperWatcher
         let started = updateManager.startAsyncVerifiedUpdateInstall(
             lifecycle: manager,
             currentVersion: Self.version,
             abortIfTCCResetRequired: true,
             overrideHandler: overrideHandler,
+            onInstallLifecycle: { active in
+                if active {
+                    watcher?.beginInternalWrite()
+                } else {
+                    watcher?.endInternalWrite(coolOffSeconds: 2.0)
+                }
+            },
             onInstalled: { manifest in
                 await self.recordVerifiedUpdateInstalled(version: manifest.version)
             }
@@ -1269,11 +1336,16 @@ public actor DaemonStateActor {
                 lastInstalledProfilesCheckUptime = nil
                 lastForcedExtensionStatusCheckAt = nil
                 try persistCurrentState()
-                let isRemoteURLChange: Bool
-                if case .setRemoteListsBaseURL = action {
-                    isRemoteURLChange = true
-                } else {
-                    isRemoteURLChange = false
+                let needsImmediateRemoteSync: Bool
+                switch (outcome, action) {
+                case (.appliedImmediately, .setRemoteListsBaseURL),
+                     (.appliedImmediately, .addCustomBlocklistSubscription),
+                     (.appliedImmediately, .setCustomBlocklistSubscriptionEnabled(_, enabled: true)),
+                     (.appliedImmediately, .setCommunityBlocklistFeed(_, enabled: true)),
+                     (.appliedImmediately, .setBlockVPNDatacenterIPRanges(true)):
+                    needsImmediateRemoteSync = true
+                default:
+                    needsImmediateRemoteSync = false
                 }
                 let isImmediateResourceAction: Bool
                 switch (outcome, action) {
@@ -1290,7 +1362,7 @@ public actor DaemonStateActor {
                 if isImmediateResourceAction {
                     await syncResourceProtectorImmediately(forceReapply: true, at: now)
                 }
-                scheduleAsyncReconcile(forceRemoteSync: isRemoteURLChange)
+                scheduleAsyncReconcile(forceRemoteSync: needsImmediateRemoteSync)
 
                 switch outcome {
                 case let .appliedImmediately(entry):
@@ -1729,6 +1801,67 @@ public actor DaemonStateActor {
             }
             return .noOp(snapshot: makeSnapshot(at: now))
 
+        case let .reportExtensionHeartbeat(extensionID, extensionVersion, dnrRuleCount, incognitoAllowed, policyDigest):
+            let cleanID = extensionID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanID.isEmpty {
+                lastExtensionHeartbeatByID[cleanID] = now
+                lastExtensionHeartbeatMetaByID[cleanID] = (
+                    version: extensionVersion,
+                    dnrRuleCount: dnrRuleCount,
+                    incognitoAllowed: incognitoAllowed,
+                    digest: policyDigest
+                )
+            }
+            return .pong(version: CoreGuardPaths.daemonVersion)
+
+        case let .addExtensionCosmeticSelector(host, selector):
+            let cleanHost = DNSFilterEngine.normalizeHost(host)
+            let cleanSelector = selector.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanHost.isEmpty, cleanHost != "*", !cleanHost.contains("*"), cleanHost.contains(".") else {
+                return .error(message: "Invalid concrete host for cosmetic selector: \(host)")
+            }
+            let lowerSel = cleanSelector.lowercased()
+            guard !cleanSelector.isEmpty,
+                  cleanSelector.count <= 500,
+                  !cleanSelector.contains("{"),
+                  !cleanSelector.contains("}"),
+                  !cleanSelector.contains(";"),
+                  !["*", "html", "body", "head", ":root"].contains(lowerSel)
+            else {
+                return .error(message: "Invalid CSS selector rejected by CoreGuard.")
+            }
+            let existingRule = engine.configuration.browserHardening.mediaRules.first {
+                $0.action == .blotSelectors && DNSFilterEngine.normalizeHost($0.hostPattern) == cleanHost
+            }
+            var selectors = existingRule?.cssSelectors ?? []
+            if !selectors.contains(cleanSelector) {
+                selectors.append(cleanSelector)
+            }
+            let updatedRule = BrowserMediaRule(
+                id: existingRule?.id ?? UUID(),
+                hostPattern: cleanHost,
+                action: .blotSelectors,
+                cssSelectors: selectors,
+                expiresAt: existingRule?.expiresAt
+            )
+            let action: PolicyAction = .upsertBrowserMediaRule(updatedRule)
+            do {
+                let outcome = try engine.submit(action, at: now)
+                switch outcome {
+                case let .appliedImmediately(entry):
+                    try? persistCurrentState()
+                    scheduleAsyncReconcile()
+                    return .actionApplied(message: entry.summary, snapshot: makeSnapshot(at: now))
+                case let .queuedPending(pending):
+                    try? persistCurrentState()
+                    return .actionQueued(pending, snapshot: makeSnapshot(at: now))
+                case .noOp:
+                    return .noOp(snapshot: makeSnapshot(at: now))
+                }
+            } catch {
+                return .error(message: error.localizedDescription)
+            }
+
         case .reportProcessLaunchCheck:
             await enforceProcessesNow()
             return .noOp(snapshot: makeSnapshot(at: now))
@@ -1840,10 +1973,18 @@ public actor DaemonStateActor {
             } else {
                 overrideHandler = nil
             }
+            let watcher = fileTamperWatcher
             let status = updateManager.startAsyncVerifiedUpdateInstall(
                 lifecycle: manager,
                 currentVersion: Self.version,
                 overrideHandler: overrideHandler,
+                onInstallLifecycle: { active in
+                    if active {
+                        watcher?.beginInternalWrite()
+                    } else {
+                        watcher?.endInternalWrite(coolOffSeconds: 2.0)
+                    }
+                },
                 onInstalled: { manifest in
                     await self.recordVerifiedUpdateInstalled(version: manifest.version)
                 }
@@ -2074,12 +2215,16 @@ public actor DaemonStateActor {
                 }
             }
             let needsDoHBypassList = config.dns.blockQUICAndDoHBypassIPs || config.dns.firewallMode != .standard
-            if enableDoHBypassAutoSync && needsDoHBypassList && dohBypassSyncManager.isSyncDue(at: Date()) {
-                _ = await dohBypassSyncManager.syncNow(at: Date())
+            let needsVPNIPRanges = config.dns.blockVPNDatacenterIPRanges
+            if enableDoHBypassAutoSync && (needsDoHBypassList || needsVPNIPRanges) && (forceRemoteSync || dohBypassSyncManager.isSyncDue(at: Date())) {
+                _ = await dohBypassSyncManager.syncNow(includeVPNIPRanges: needsVPNIPRanges, at: Date())
             }
             let dynamicDoHIPs = needsDoHBypassList ? dohBypassSyncManager.currentIPs() : []
             let dynamicDoHDomains = needsDoHBypassList ? dohBypassSyncManager.currentBypassDomains() : []
             let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: config.remoteLists)
+            let combinedVPNIPRanges = Array(
+                Set((needsVPNIPRanges ? dohBypassSyncManager.currentVPNIPRanges() : []) + remoteBundle.customBlockedIPRanges)
+            ).sorted()
             watcher?.beginInternalWrite()
             let reconcileAt = Date()
             let report = await coordinator.reconcile(
@@ -2087,6 +2232,7 @@ public actor DaemonStateActor {
                 remoteBundle: remoteBundle,
                 dynamicDoHBypassIPs: dynamicDoHIPs,
                 dynamicDoHBypassDomains: dynamicDoHDomains,
+                dynamicVPNIPRanges: combinedVPNIPRanges,
                 uninstallAuthorized: uninstallAuthorized,
                 dnsRemovalPasscode: dnsPasscode,
                 browserRemovalPasscode: browserPasscode,
@@ -2267,6 +2413,29 @@ public actor DaemonStateActor {
         )
     }
 
+    /// Returns `true` only when the bundled daemon differs from the installed binary AND has a strictly newer semantic version.
+    /// Prevents infinite self-repair restart loops when `Info.plist` and compiled `CoreGuardPaths.daemonVersion` ever drift apart.
+    public static func shouldAutoRepairDaemonBinary(
+        installedSHA256: String?,
+        bundledSHA256: String?,
+        currentVersion: String,
+        bundledVersion: String?
+    ) -> Bool {
+        if let inst = installedSHA256?.lowercased(), !inst.isEmpty,
+           let bund = bundledSHA256?.lowercased(), !bund.isEmpty,
+           inst == bund
+        {
+            return false
+        }
+        guard let targetVerStr = bundledVersion,
+              let targetVer = SemanticVersion(targetVerStr),
+              let currentVer = SemanticVersion(currentVersion)
+        else {
+            return false
+        }
+        return targetVer > currentVer
+    }
+
     /// Root-daemon self-healing for upgrades: restarts cleanly when the on-disk binary changed,
     /// or syncs a verified newer bundled `coreguardd` from `/Applications/CoreGuardApp.app` without Touch ID.
     /// Strictly refuses unverified/ad-hoc overwrites while anti-tamper shields are locked.
@@ -2291,6 +2460,11 @@ public actor DaemonStateActor {
            runningCD != diskCD,
            !onDiskDetails.isAdHocSignature
         {
+            guard lastRestartRequestedDiskCDHash != diskCD else {
+                return (false, "Restart already queued for upgraded background service binary.")
+            }
+            lastRestartRequestedDiskCDHash = diskCD
+            fileTamperWatcher?.stopAll()
             markIntentionalRestartAndTrigger(
                 summary: "Auto-repaired background service: restarting to load upgraded daemon binary.",
                 at: now
@@ -2313,10 +2487,15 @@ public actor DaemonStateActor {
             return dict["CFBundleShortVersionString"] as? String
         }()
 
+        let installedSHA = try? ReleaseSignatureVerifier.sha256Hex(ofFileAt: installedDaemonURL)
+        let bundledSHA = try? ReleaseSignatureVerifier.sha256Hex(ofFileAt: bundledDaemonURL)
         guard let targetVerStr = bundledVersion,
-              let targetVer = SemanticVersion(targetVerStr),
-              let currentVer = SemanticVersion(Self.version),
-              targetVer > currentVer
+              Self.shouldAutoRepairDaemonBinary(
+                  installedSHA256: installedSHA,
+                  bundledSHA256: bundledSHA,
+                  currentVersion: Self.version,
+                  bundledVersion: targetVerStr
+              )
         else {
             return (false, "Background service (\(Self.version)) is already up to date.")
         }
@@ -2338,7 +2517,10 @@ public actor DaemonStateActor {
 
         do {
             let manager = DaemonLifecycleManager(environment: .production)
+            fileTamperWatcher?.beginInternalWrite()
+            defer { fileTamperWatcher?.endInternalWrite(coolOffSeconds: 2.0) }
             try manager.install(from: bundledDaemonURL, skipSelfBootout: true)
+            fileTamperWatcher?.stopAll()
             markIntentionalRestartAndTrigger(
                 summary: "Auto-repaired background service to v\(targetVerStr) matching CoreGuardApp.",
                 at: now
@@ -2429,6 +2611,40 @@ public actor DaemonStateActor {
             forcedExtensionStatuses: latestForcedExtensionStatuses,
             recentlyDismissedInboxApps: engine.recentlyDismissedInboxApps
         )
+    }
+
+    /// Reads and immediately deletes the root-owned intentional-restart marker written by `DaemonLifecycleManager`.
+    /// Returns `true` when the marker timestamp is within `windowSeconds` of `now`.
+    public static func consumeIntentionalRestartMarker(
+        in stateDirURL: URL,
+        at now: Date = Date(),
+        windowSeconds: TimeInterval = 90
+    ) -> Bool {
+        let markerURL = stateDirURL.appendingPathComponent(DaemonLifecycleManager.intentionalRestartMarkerFilename, isDirectory: false)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: markerURL.path) else { return false }
+        let raw = try? String(contentsOf: markerURL, encoding: .utf8)
+        try? fm.removeItem(at: markerURL)
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let ts = TimeInterval(trimmed)
+        else {
+            return false
+        }
+        let delta = now.timeIntervalSince1970 - ts
+        return delta >= -5 && delta <= windowSeconds
+    }
+
+    private func persistCircuitBreakerTransition(context: String) {
+        do {
+            try persistCurrentState()
+        } catch {
+            Self.logger.error("Circuit breaker persist failed (\(context, privacy: .public)): \(error.localizedDescription, privacy: .public); retrying once.")
+            do {
+                try persistCurrentState()
+            } catch {
+                Self.logger.fault("Circuit breaker persist retry FAILED (\(context, privacy: .public)): \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 
     private func persistCurrentState() throws {

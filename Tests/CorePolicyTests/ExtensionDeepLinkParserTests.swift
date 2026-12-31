@@ -99,4 +99,20 @@ struct ExtensionDeepLinkParserTests {
         #expect(fresh.hostPattern == "reddit.com")
         #expect(fresh.cssSelectors == [".promotedlink"])
     }
+
+    @Test("Parses cooldown-gated coreveto://request-allow URLs and rejects invalid targets")
+    func requestAllowDeepLinks() throws {
+        let allowSite = try #require(URL(string: "coreveto://request-allow?kind=site&host=www.reddit.com"))
+        let parsedSite = ExtensionDeepLinkParser.parse(allowSite)
+        #expect(parsedSite == .requestAllowSite(host: "reddit.com"))
+        #expect(parsedSite?.isLooseningRequest == true)
+
+        let allowMedia = try #require(URL(string: "coreveto://request-allow?kind=media&host=github.com"))
+        let parsedMedia = ExtensionDeepLinkParser.parse(allowMedia)
+        #expect(parsedMedia == .requestAllowMedia(host: "github.com"))
+        #expect(parsedMedia?.isLooseningRequest == true)
+
+        let invalid = try #require(URL(string: "coreveto://request-allow?kind=site&host=*"))
+        #expect(ExtensionDeepLinkParser.parse(invalid) == nil)
+    }
 }

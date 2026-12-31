@@ -80,24 +80,7 @@ public struct PFAnchorManager: Sendable {
 
     /// Returns a canonical IPv4/IPv6 representation (`inet_pton` + `inet_ntop`) for exact comparison.
     public static func canonicalIPAddress(_ address: String) -> String? {
-        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        var ipv4 = in_addr()
-        if trimmed.withCString({ inet_pton(AF_INET, $0, &ipv4) }) == 1 {
-            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            if inet_ntop(AF_INET, &ipv4, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil {
-                let bytes = buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
-                return String(decoding: bytes, as: UTF8.self)
-            }
-        }
-        var ipv6 = in6_addr()
-        if trimmed.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 {
-            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-            if inet_ntop(AF_INET6, &ipv6, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil {
-                let bytes = buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
-                return String(decoding: bytes, as: UTF8.self).lowercased()
-            }
-        }
-        return nil
+        IPCIDRValidator.canonicalIP(address)
     }
 
     /// Builds the baseline pf anchor ruleset allowing port 53/853 only to loopback and `allowedIPs`.
@@ -117,6 +100,7 @@ public struct PFAnchorManager: Sendable {
         dnsPolicy: DNSPolicy,
         scheduleActiveBlackout: Bool = false,
         dohBypassTableFilePath: String? = nil,
+        vpnIPRangesTableFilePath: String? = nil,
         scopeActiveDoHToSystemResolver: Bool = false,
         blockVPNTunnelPorts: Bool = false,
         youtubeOverrideDNSIPs: [String] = [],
@@ -141,6 +125,15 @@ public struct PFAnchorManager: Sendable {
         ]
         if blockVPNTunnelPorts {
             lines.append("block return out quick proto { tcp, udp } from any to any port { 500, 1194, 1701, 1723, 4500, 51820 }")
+        }
+        if let vpnPath = vpnIPRangesTableFilePath,
+           !vpnPath.isEmpty,
+           !vpnPath.contains("\""),
+           !vpnPath.contains("\n"),
+           !vpnPath.contains("\r")
+        {
+            lines.append("table <coreguard_vpn_ip_ranges> persist file \"\(vpnPath)\"")
+            lines.append("block return out quick proto { tcp, udp } from any to <coreguard_vpn_ip_ranges>")
         }
 
         let antiBypassActive = dnsPolicy.blockQUICAndDoHBypassIPs || dnsPolicy.firewallMode != .standard
@@ -252,6 +245,7 @@ public struct PFAnchorManager: Sendable {
         dnsPolicy: DNSPolicy,
         scheduleActiveBlackout: Bool = false,
         dynamicDoHBypassIPs: [String] = [],
+        dynamicVPNIPRanges: [String] = [],
         lockImmutable: Bool = false,
         scopeActiveDoHToSystemResolver: Bool = false,
         blockVPNTunnelPorts: Bool = false,
@@ -267,13 +261,13 @@ public struct PFAnchorManager: Sendable {
                 driftDetected = true
             }
 
+            let allowedCanonical = Set(
+                (dnsPolicy.provider.serverAddresses + youtubeOverrideDNSIPs).compactMap { Self.canonicalIPAddress($0) }
+            )
             let antiBypassActive = dnsPolicy.blockQUICAndDoHBypassIPs || dnsPolicy.firewallMode != .standard
             var resolvedTablePath: String?
             var dohTableChanged = false
             if antiBypassActive && !dynamicDoHBypassIPs.isEmpty {
-                let allowedCanonical = Set(
-                    (dnsPolicy.provider.serverAddresses + youtubeOverrideDNSIPs).compactMap { Self.canonicalIPAddress($0) }
-                )
                 let mergedIPs = Array(
                     Set((Self.knownUnfilteredDoHIPs + dynamicDoHBypassIPs).compactMap { Self.canonicalIPAddress($0) })
                         .filter { !allowedCanonical.contains($0) }
@@ -293,10 +287,35 @@ public struct PFAnchorManager: Sendable {
                 }
             }
 
+            var resolvedVPNTablePath: String?
+            var vpnTableChanged = false
+            let sanitizedVPNRanges = Array(
+                Set(dynamicVPNIPRanges.compactMap { IPCIDRValidator.canonicalSafeBlockableEntry($0) })
+                    .filter { !allowedCanonical.contains($0) }
+            ).sorted()
+            if !sanitizedVPNRanges.isEmpty {
+                let tableDir = env.vpnIPRangesTableFileURL.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: tableDir, withIntermediateDirectories: true)
+                let desiredVPNTable = sanitizedVPNRanges.joined(separator: "\n") + "\n"
+                let existingVPNTable = try? String(contentsOf: env.vpnIPRangesTableFileURL, encoding: .utf8)
+                if existingVPNTable != desiredVPNTable {
+                    vpnTableChanged = true
+                    try? fileFlags.setSystemImmutable(false, at: env.vpnIPRangesTableFileURL)
+                    try Data(desiredVPNTable.utf8).write(to: env.vpnIPRangesTableFileURL, options: [.atomic])
+                    _ = Darwin.chmod(env.vpnIPRangesTableFileURL.path, 0o644)
+                }
+                resolvedVPNTablePath = env.vpnIPRangesTableFileURL.path
+            } else if FileManager.default.fileExists(atPath: env.vpnIPRangesTableFileURL.path) {
+                try? fileFlags.setSystemImmutable(false, at: env.vpnIPRangesTableFileURL)
+                try? FileManager.default.removeItem(at: env.vpnIPRangesTableFileURL)
+                vpnTableChanged = true
+            }
+
             let rules = try generateAnchorRules(
                 dnsPolicy: dnsPolicy,
                 scheduleActiveBlackout: scheduleActiveBlackout,
                 dohBypassTableFilePath: resolvedTablePath,
+                vpnIPRangesTableFilePath: resolvedVPNTablePath,
                 scopeActiveDoHToSystemResolver: scopeActiveDoHToSystemResolver,
                 blockVPNTunnelPorts: blockVPNTunnelPorts,
                 youtubeOverrideDNSIPs: youtubeOverrideDNSIPs,
@@ -329,17 +348,21 @@ public struct PFAnchorManager: Sendable {
             )
 
             let pfInfoEnabled = info?.stdout.localizedCaseInsensitiveContains("Status: Enabled") == true
-            if skipReloadIfUnchangedAndEnabled && pfInfoEnabled && !driftDetected && !rulesChanged && !pfConfChanged && !dohTableChanged {
+            if skipReloadIfUnchangedAndEnabled && pfInfoEnabled && !driftDetected && !rulesChanged && !pfConfChanged && !dohTableChanged && !vpnTableChanged {
                 if lockImmutable {
                     try? fileFlags.setSystemImmutable(true, at: env.pfAnchorURL)
                     try? fileFlags.setSystemImmutable(true, at: env.pfConfURL)
                     if resolvedTablePath != nil {
                         try? fileFlags.setSystemImmutable(true, at: env.dohBypassTableFileURL)
                     }
+                    if resolvedVPNTablePath != nil {
+                        try? fileFlags.setSystemImmutable(true, at: env.vpnIPRangesTableFileURL)
+                    }
                 } else {
                     try? fileFlags.setSystemImmutable(false, at: env.pfAnchorURL)
                     try? fileFlags.setSystemImmutable(false, at: env.pfConfURL)
                     try? fileFlags.setSystemImmutable(false, at: env.dohBypassTableFileURL)
+                    try? fileFlags.setSystemImmutable(false, at: env.vpnIPRangesTableFileURL)
                 }
                 return false
             }
@@ -377,7 +400,7 @@ public struct PFAnchorManager: Sendable {
                 )
             }
 
-            if rulesChanged || pfConfChanged || dohTableChanged {
+            if rulesChanged || pfConfChanged || dohTableChanged || vpnTableChanged {
                 _ = try? runner.run(executable: Self.pfctlExecutable, arguments: ["-F", "states"])
             }
 
@@ -389,10 +412,14 @@ public struct PFAnchorManager: Sendable {
                 if resolvedTablePath != nil {
                     try? fileFlags.setSystemImmutable(true, at: env.dohBypassTableFileURL)
                 }
+                if resolvedVPNTablePath != nil {
+                    try? fileFlags.setSystemImmutable(true, at: env.vpnIPRangesTableFileURL)
+                }
             } else {
                 try? fileFlags.setSystemImmutable(false, at: env.pfAnchorURL)
                 try? fileFlags.setSystemImmutable(false, at: env.pfConfURL)
                 try? fileFlags.setSystemImmutable(false, at: env.dohBypassTableFileURL)
+                try? fileFlags.setSystemImmutable(false, at: env.vpnIPRangesTableFileURL)
             }
 
             return driftDetected
@@ -400,6 +427,7 @@ public struct PFAnchorManager: Sendable {
             try? fileFlags.setSystemImmutable(false, at: env.pfAnchorURL)
             try? fileFlags.setSystemImmutable(false, at: env.pfConfURL)
             try? fileFlags.setSystemImmutable(false, at: env.dohBypassTableFileURL)
+            try? fileFlags.setSystemImmutable(false, at: env.vpnIPRangesTableFileURL)
             _ = try? runner.run(
                 executable: Self.pfctlExecutable,
                 arguments: ["-a", env.pfAnchorName, "-F", "all"]
@@ -423,6 +451,7 @@ public struct PFAnchorManager: Sendable {
         try? fileFlags.setSystemImmutable(false, at: env.pfAnchorURL)
         try? fileFlags.setSystemImmutable(false, at: env.pfConfURL)
         try? fileFlags.setSystemImmutable(false, at: env.dohBypassTableFileURL)
+        try? fileFlags.setSystemImmutable(false, at: env.vpnIPRangesTableFileURL)
         _ = try? runner.run(
             executable: Self.pfctlExecutable,
             arguments: ["-a", env.pfAnchorName, "-F", "all"]
@@ -432,6 +461,9 @@ public struct PFAnchorManager: Sendable {
         }
         if FileManager.default.fileExists(atPath: env.dohBypassTableFileURL.path) {
             try FileManager.default.removeItem(at: env.dohBypassTableFileURL)
+        }
+        if FileManager.default.fileExists(atPath: env.vpnIPRangesTableFileURL.path) {
+            try FileManager.default.removeItem(at: env.vpnIPRangesTableFileURL)
         }
         if FileManager.default.fileExists(atPath: env.pfConfURL.path) {
             _ = try ManagedMarkerFile.upsert(

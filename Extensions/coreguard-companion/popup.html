@@ -12,7 +12,7 @@
         <span class="dot" id="status-dot"></span>
         <span>CoreVeto</span>
       </div>
-      <span class="badge" id="managed-badge">Unmanaged</span>
+      <span class="badge" id="managed-badge">Standalone</span>
     </header>
 
     <div id="incognito-banner" class="banner hidden">
@@ -36,9 +36,11 @@
       </div>
 
       <div id="site-controls">
-        <button id="btn-pick-element" class="btn primary picker-btn">
-          🎯 Pick Element to Hide
-        </button>
+        <div class="tool-row single">
+          <button id="btn-pick-element" class="btn primary">
+            Pick Element to Hide
+          </button>
+        </div>
 
         <div class="quick-grid">
           <button id="btn-block-images" class="quick-btn" data-action="blockImagesOnly">
@@ -55,36 +57,110 @@
           </button>
         </div>
 
+        <div id="telegram-safe-card" class="tg-card hidden">
+          <div class="tg-head">
+            <span class="section-title" style="margin:0;">Telegram Safe Chats</span>
+            <span id="tg-lock-pill" class="site-pill">Unlocked</span>
+          </div>
+          <div class="tg-toggles">
+            <label class="tg-check"><input id="tg-hide-global" type="checkbox" /> Hide Global Search</label>
+            <label class="tg-check"><input id="tg-block-forwards" type="checkbox" /> Block Forwarded Media</label>
+            <label class="tg-check"><input id="tg-block-video" type="checkbox" /> Block Video Playback</label>
+          </div>
+          <div class="tg-actions">
+            <button id="btn-tg-scan" class="btn secondary small-btn" type="button">Scan My Chats</button>
+            <button id="btn-tg-lock" class="btn primary small-btn" type="button">Lock to Selected</button>
+          </div>
+          <div id="tg-chats-groups" class="tg-groups hidden"></div>
+          <div id="tg-status" class="filters-status"></div>
+        </div>
+
         <div class="section-title">Active Rules on This Site</div>
         <div id="site-rules-list" class="site-rules-list">
           <div class="empty small">No site-specific rules yet.</div>
+        </div>
+
+        <div id="pending-cooldown-box" class="cooldown-box hidden">
+          <div class="section-title">Pending Cooldown (<span id="pending-cooldown-count">0</span>)</div>
+          <div id="pending-cooldown-list" class="cooldown-list"></div>
+        </div>
+
+        <div id="exception-bar" class="exception-bar hidden">
+          <span class="exception-label">False positive?</span>
+          <button id="btn-request-allow-site" class="link-btn">Allow Site</button>
+          <span class="sep">·</span>
+          <button id="btn-request-allow-media" class="link-btn">Allow Media</button>
         </div>
       </div>
     </section>
 
     <section id="panel-status" class="panel hidden">
-      <div class="grid">
+      <div class="grid three-col">
         <div class="stat">
-          <div class="stat-label">Block Page</div>
-          <div class="stat-value" id="stat-style">-</div>
+          <div class="stat-label">Blocked Sites</div>
+          <div class="stat-value" id="stat-blocked-sites">0</div>
         </div>
         <div class="stat">
-          <div class="stat-label">Presets</div>
-          <div class="stat-value" id="stat-presets">0</div>
+          <div class="stat-label">Keywords</div>
+          <div class="stat-value" id="stat-blocked-keywords">0</div>
         </div>
         <div class="stat">
-          <div class="stat-label">Media Rules</div>
-          <div class="stat-value" id="stat-media">0</div>
-        </div>
-        <div class="stat">
-          <div class="stat-label">DNR Rules</div>
-          <div class="stat-value" id="stat-dnr">0</div>
+          <div class="stat-label">Site Rules</div>
+          <div class="stat-value" id="stat-site-rules">0</div>
         </div>
       </div>
       <p class="hint" id="sync-hint">
-        Managed rules are pushed locally on your device. Local quick rules can be locked into CoreVeto anytime.
+        Local rules run on this device. Open Settings to manage mixed-site shields, Telegram guard, and backups.
       </p>
       <button id="btn-resync" class="btn secondary">Resync Policy</button>
+      <button id="btn-open-options" class="btn secondary" style="margin-top:6px;">Settings &amp; Rules →</button>
+
+      <details class="filters-box" id="guard-controls-box">
+        <summary id="guard-controls-summary">Visual Shield &amp; Controls</summary>
+        <div class="filters-body">
+          <div id="managed-controls-note" class="filters-status hidden">
+            Cooldown delay, SafeSearch, and YouTube controls are managed by CoreVeto App.
+          </div>
+          <div id="standalone-only-controls">
+            <div class="guard-row">
+              <label for="toggle-safesearch">Enforce SafeSearch</label>
+              <input id="toggle-safesearch" type="checkbox" />
+            </div>
+            <div class="guard-row">
+              <label for="select-yt-restrict">YouTube Restricted Mode</label>
+              <select id="select-yt-restrict" class="duration-select">
+                <option value="off">Off</option>
+                <option value="moderate">Moderate</option>
+                <option value="strict">Strict</option>
+              </select>
+            </div>
+            <div class="guard-row">
+              <label for="select-cooldown-delay">Cooldown on loosening</label>
+              <select id="select-cooldown-delay" class="duration-select">
+                <option value="0">Off (immediate)</option>
+                <option value="300">5 minutes</option>
+                <option value="900">15 minutes</option>
+                <option value="3600">1 hour</option>
+                <option value="14400">4 hours</option>
+              </select>
+            </div>
+            <div class="guard-presets" id="guard-presets"></div>
+          </div>
+          <div class="guard-row">
+            <label for="toggle-visual-shield">Local Visual Shield (opt-in)</label>
+            <input id="toggle-visual-shield" type="checkbox" />
+          </div>
+          <div class="guard-row hidden" id="visual-mode-row">
+            <label for="select-visual-mode">Scan Mode</label>
+            <select id="select-visual-mode" class="duration-select">
+              <option value="blur">Fast Scan (blur flagged)</option>
+              <option value="strict">Strict (strip flagged src)</option>
+            </select>
+          </div>
+          <div id="visual-status-text" class="filters-status">Visual Shield off</div>
+          <div id="guard-status" class="filters-status"></div>
+        </div>
+      </details>
     </section>
 
     <section id="panel-verdicts" class="panel hidden">

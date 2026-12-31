@@ -1,9 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLT_FRAMEWORKS="/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
 CLT_LIB="/Library/Developer/CommandLineTools/Library/Developer/usr/lib"
 CLT_HELPER="/Library/Developer/CommandLineTools/usr/libexec/swift/pm/swiftpm-testing-helper"
+JSC_BIN="/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+EXT_TESTS="${REPO_ROOT}/Extensions/coreguard-companion/tests/run-tests.mjs"
+
+run_extension_tests() {
+    if [[ ! -f "${EXT_TESTS}" ]]; then
+        return 0
+    fi
+    echo ""
+    if command -v node >/dev/null 2>&1; then
+        node "${EXT_TESTS}"
+    elif [[ -x "${JSC_BIN}" ]]; then
+        "${JSC_BIN}" -m "${EXT_TESTS}"
+    else
+        echo "WARNING: Neither node nor jsc found; skipping CoreVeto JS unit tests." >&2
+    fi
+}
 
 if [[ ! -d "/Applications/Xcode.app" && -d "${CLT_FRAMEWORKS}/Testing.framework" ]]; then
     BUILD_FLAGS=(
@@ -18,11 +35,15 @@ if [[ ! -d "/Applications/Xcode.app" && -d "${CLT_FRAMEWORKS}/Testing.framework"
         BIN_PATH="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path)"
         TEST_BIN="${BIN_PATH}/CoreGuardPackageTests.xctest/Contents/MacOS/CoreGuardPackageTests"
         if [[ -f "${TEST_BIN}" ]]; then
-            exec env -u DYLD_LIBRARY_PATH -u DYLD_FRAMEWORK_PATH -u DYLD_INSERT_LIBRARIES \
+            env -u DYLD_LIBRARY_PATH -u DYLD_FRAMEWORK_PATH -u DYLD_INSERT_LIBRARIES \
                 "${CLT_HELPER}" --test-bundle-path "${TEST_BIN}" --testing-library swift-testing "$@"
+            run_extension_tests
+            exit 0
         fi
     fi
-    exec swift test "${BUILD_FLAGS[@]}" "$@"
+    swift test "${BUILD_FLAGS[@]}" "$@"
+    run_extension_tests
 else
-    exec swift test --disable-sandbox "$@"
+    swift test --disable-sandbox "$@"
+    run_extension_tests
 fi

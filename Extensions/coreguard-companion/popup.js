@@ -2,7 +2,6 @@
 "use strict";
 
 let currentTabId = null;
-let currentTabURL = "";
 let currentHost = "";
 let allVerdicts = [];
 let latestState = null;
@@ -75,6 +74,24 @@ function buildDeepLinkURL(kind, host, extra) {
   return `coreveto://add-rule?${params.toString()}`;
 }
 
+function buildRequestAllowURL(kind, host) {
+  const params = new URLSearchParams();
+  params.set("kind", kind);
+  params.set("host", host);
+  return `coreveto://request-allow?${params.toString()}`;
+}
+
+function formatExpiryBadge(expiresAtEpochMs) {
+  if (typeof expiresAtEpochMs !== "number" || !Number.isFinite(expiresAtEpochMs)) return "";
+  const mins = Math.max(1, Math.ceil((expiresAtEpochMs - Date.now()) / 60_000));
+  if (mins >= 60) {
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return m > 0 ? `${h}h ${m}m left` : `${h}h left`;
+  }
+  return `${mins}m left`;
+}
+
 function openDeepLink(url) {
   if (chrome.tabs && chrome.tabs.create) {
     chrome.tabs.create({ url });
@@ -115,20 +132,26 @@ function renderSiteTab() {
   unavailEl.classList.add("hidden");
   controlsEl.classList.remove("hidden");
 
-  const managed = (latestState && latestState.managedPolicy) || { mediaRules: [] };
+  const managed = (latestState && latestState.managedPolicy) || { mediaRules: [], blockedDomains: [] };
   const local = (latestState && latestState.localRules) || { blockedHosts: [], mediaRules: [] };
 
   const managedMatching = (managed.mediaRules || []).filter((r) =>
     hostMatches(r.hostPattern, currentHost)
+  );
+  const managedBlockedSite = (managed.blockedDomains || []).some((d) =>
+    hostMatches(d, currentHost)
   );
   const localMediaMatching = (local.mediaRules || []).filter((r) =>
     hostMatches(r.hostPattern, currentHost)
   );
   const localBlocked = (local.blockedHosts || []).includes(currentHost);
 
-  const hasManaged = managedMatching.length > 0;
+  const hasManaged = managedBlockedSite || managedMatching.length > 0;
   const hasLocal = localBlocked || localMediaMatching.length > 0;
-  if (hasManaged) {
+  if (managedBlockedSite) {
+    pillEl.textContent = "Managed (Blocked)";
+    pillEl.className = "site-pill managed";
+  } else if (hasManaged) {
     pillEl.textContent = "Managed";
     pillEl.className = "site-pill managed";
   } else if (hasLocal) {
@@ -156,8 +179,15 @@ function renderSiteTab() {
   }
 
   const blockSiteBtn = document.getElementById("btn-block-site");
-  blockSiteBtn.classList.toggle("active", localBlocked);
-  blockSiteBtn.textContent = localBlocked ? "Site Blocked (Local)" : "Block This Site";
+  blockSiteBtn.classList.toggle("active", localBlocked && !managedBlockedSite);
+  blockSiteBtn.classList.toggle("active-managed", managedBlockedSite);
+  blockSiteBtn.disabled = managedBlockedSite;
+  blockSiteBtn.textContent = managedBlockedSite
+    ? "Blocked (Managed)"
+    : (localBlocked ? "Site Blocked (Local)" : "Block This Site");
+  blockSiteBtn.title = managedBlockedSite ? "Locked by CoreVeto App" : "";
+
+  renderTelegramSafeCard();
 
   // Render active rules list
   const listEl = document.getElementById("site-rules-list");
@@ -210,10 +240,13 @@ function renderSiteTab() {
         });
       }
     } else {
+      const expiryBadge = formatExpiryBadge(rule.expiresAtEpochMs);
       entries.push({
         source: "local",
         kind: "media",
-        label: actionDisplayName(rule.action),
+        label: expiryBadge
+          ? `${actionDisplayName(rule.action)} · ${expiryBadge}`
+          : actionDisplayName(rule.action),
         sub: rule.hostPattern,
         copyText: `${rule.hostPattern} [${rule.action}]`,
         deepLink: buildDeepLinkURL("media", rule.hostPattern, { action: rule.action }),
@@ -264,12 +297,14 @@ function renderSiteTab() {
       lockTag.title = "Enforced by CoreVeto App";
       actions.appendChild(lockTag);
     } else {
-      const lockBtn = document.createElement("button");
-      lockBtn.className = "mini-btn lock";
-      lockBtn.textContent = "Lock";
-      lockBtn.title = "Lock permanently in CoreVeto App";
-      lockBtn.addEventListener("click", () => openDeepLink(entry.deepLink));
-      actions.appendChild(lockBtn);
+      if (!latestState?.platform?.isMobile) {
+        const lockBtn = document.createElement("button");
+        lockBtn.className = "mini-btn lock";
+        lockBtn.textContent = "Lock";
+        lockBtn.title = "Lock permanently in CoreVeto App";
+        lockBtn.addEventListener("click", () => openDeepLink(entry.deepLink));
+        actions.appendChild(lockBtn);
+      }
 
       const delBtn = document.createElement("button");
       delBtn.className = "mini-btn del";
@@ -348,12 +383,17 @@ function applyPopupState(res) {
   if (meta && meta.managed) {
     dot.classList.add("ok");
     badge.classList.add("managed");
-    badge.textContent = "Managed";
+    badge.textContent = res.platform?.isMobile ? "Managed (CoreDPC)" : "Managed";
   } else {
     dot.classList.remove("ok");
     badge.classList.remove("managed");
-    badge.textContent = "Preview";
+    badge.textContent = res.platform?.isMobile ? "Android" : "Preview";
   }
+
+  // Show "False positive? Allow Site / Allow Media" only when Managed on desktop.
+  const isMobile = Boolean(res.platform?.isMobile);
+  const excBar = document.getElementById("exception-bar");
+  if (excBar) excBar.classList.toggle("hidden", !meta?.managed || isMobile);
 
   if (meta && meta.requireIncognitoNotice && !meta.incognitoAllowed) {
     banner.classList.remove("hidden");
@@ -361,21 +401,360 @@ function applyPopupState(res) {
     banner.classList.add("hidden");
   }
 
-  document.getElementById("stat-style").textContent = meta
-    ? meta.blockPageStyle
-    : "standard";
-  document.getElementById("stat-presets").textContent = meta
-    ? String(meta.distractionPresetCount || 0)
-    : "0";
-  document.getElementById("stat-media").textContent = meta
-    ? String(meta.activeMediaRuleCount || 0)
-    : "0";
-  document.getElementById("stat-dnr").textContent = meta
-    ? String(meta.dnrRuleCount || 0)
-    : "0";
+  const blockedSites = meta
+    ? Number(meta.blockedSiteCount ?? ((meta.managedBlockedDomainCount || 0) + (meta.localBlockedHostCount || 0)))
+    : 0;
+  const blockedKeywords = meta
+    ? Number(meta.blockedKeywordCount ?? (meta.fleeKeywordCount || 0))
+    : 0;
+  const siteRules = meta
+    ? Number((meta.activeMediaRuleCount || 0) + (meta.distractionPresetCount || 0))
+    : 0;
+  document.getElementById("stat-blocked-sites").textContent = blockedSites.toLocaleString();
+  document.getElementById("stat-blocked-keywords").textContent = blockedKeywords.toLocaleString();
+  document.getElementById("stat-site-rules").textContent = String(siteRules);
 
   renderSiteTab();
+  renderPendingCooldown(res.pendingChanges || []);
+  renderGuardControls(res);
   renderVerdicts();
+}
+
+const STANDALONE_PRESET_LABELS = [
+  ["youtubeHomeFeed", "YouTube Home Feed"],
+  ["youtubeShorts", "YouTube Shorts"],
+  ["youtubeSidebarAndEndScreens", "YouTube Sidebar"],
+  ["youtubeComments", "YouTube Comments"],
+  ["xTwitterHomeFeed", "X Feed (Keep Search & DMs)"],
+  ["redditHomeFeed", "Reddit Feed (Keep Search & DMs)"],
+  ["instagramReelsAndExplore", "Instagram Reels (Keep DMs)"],
+  ["facebookFeedAndReels", "Facebook Feed (Keep Search/DMs)"],
+  ["linkedInFeed", "LinkedIn Feed (Keep Search/DMs)"]
+];
+
+function formatCountdownSec(sec) {
+  const s = Math.max(0, Math.ceil(sec));
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  if (s >= 60) {
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return r > 0 ? `${m}m ${r}s` : `${m}m`;
+  }
+  return `${s}s`;
+}
+
+function describePendingChange(c) {
+  if (c.operation === "remove_local_block" && c.payload?.localRule) {
+    const lr = c.payload.localRule;
+    return `Remove ${lr.kind}: ${lr.host || ""}`;
+  }
+  if (c.operation === "set_safe_search") return `SafeSearch → ${c.payload?.enabled ? "On" : "Off"}`;
+  if (c.operation === "set_youtube_restricted") return `YouTube Restricted → ${c.payload?.mode || "off"}`;
+  if (c.operation === "set_default_delay") return `Cooldown delay → ${formatCountdownSec(c.payload?.delaySec || 0)}`;
+  if (c.operation === "set_preset") return `${c.payload?.enabled ? "Enable" : "Disable"} ${c.payload?.presetId}`;
+  if (c.operation === "set_visual_shield") {
+    if (c.payload?.enabled === false) return "Visual Shield → Off";
+    if (c.payload?.mode) return `Visual Shield mode → ${c.payload.mode}`;
+    return "Update Visual Shield";
+  }
+  if (c.operation === "set_mixed_site_nsfw") return "Loosen Mixed-Site NSFW Shield";
+  if (c.operation === "add_brain_strict_topics") return `Add ${(c.payload?.topics || []).length} strict brain topic(s)`;
+  if (c.operation === "remove_brain_strict_topics") return `Remove ${(c.payload?.topics || []).length} strict brain topic(s)`;
+  if (c.operation === "add_brain_context_notes") return `Add ${(c.payload?.notes || []).length} brain context note(s)`;
+  if (c.operation === "remove_brain_context_notes") return `Remove ${(c.payload?.notes || []).length} brain context note(s)`;
+  if (c.operation === "set_telegram_guard") return "Loosen Telegram Guard";
+  if (c.operation === "set_telegram_allowlist") return c.payload?.enabled ? "Update Telegram Safe Chats" : "Unlock Telegram Safe Chats";
+  if (c.operation === "add_telegram_allowed_chats") return `Allow ${(c.payload?.chats || []).length} new Telegram chat(s)`;
+  if (c.operation === "remove_telegram_allowed_chats") return `Remove ${(c.payload?.peerIds || []).length} Telegram chat(s)`;
+  return c.operation;
+}
+
+let cooldownTickTimer = null;
+
+function formatPendingMetaText(c, now) {
+  if (c.status === "cooling_down") {
+    return `Cooling down: ${formatCountdownSec((c.readyAt - now) / 1000)} left`;
+  }
+  return "Ready to confirm — confirm or abort whenever ready";
+}
+
+function updatePendingCooldownTimersOnly(pending) {
+  const listEl = document.getElementById("pending-cooldown-list");
+  if (!listEl) return;
+  const now = Date.now();
+  let needsFullRebuild = false;
+  for (const c of pending) {
+    const meta = listEl.querySelector(`[data-change-id="${c.changeId}"] .cooldown-meta`);
+    if (!meta) {
+      needsFullRebuild = true;
+      break;
+    }
+    meta.textContent = formatPendingMetaText(c, now);
+    const parent = meta.closest(".cooldown-item");
+    if (parent && parent.classList.contains("ready") !== (c.status === "ready_to_confirm")) {
+      needsFullRebuild = true;
+      break;
+    }
+  }
+  if (needsFullRebuild) renderPendingCooldown(pending);
+}
+
+function renderPendingCooldown(pending) {
+  const box = document.getElementById("pending-cooldown-box");
+  const countEl = document.getElementById("pending-cooldown-count");
+  const listEl = document.getElementById("pending-cooldown-list");
+  if (!box || !countEl || !listEl) return;
+
+  if (!pending || pending.length === 0) {
+    box.classList.add("hidden");
+    listEl.textContent = "";
+    if (cooldownTickTimer) {
+      clearInterval(cooldownTickTimer);
+      cooldownTickTimer = null;
+    }
+    return;
+  }
+
+  box.classList.remove("hidden");
+  countEl.textContent = String(pending.length);
+  listEl.textContent = "";
+  const now = Date.now();
+
+  for (const c of pending) {
+    const item = document.createElement("div");
+    item.className = `cooldown-item${c.status === "ready_to_confirm" ? " ready" : ""}`;
+    item.dataset.changeId = c.changeId;
+
+    const lbl = document.createElement("div");
+    lbl.style.fontWeight = "600";
+    lbl.textContent = describePendingChange(c);
+    item.appendChild(lbl);
+
+    const meta = document.createElement("div");
+    meta.className = "cooldown-meta";
+    meta.textContent = formatPendingMetaText(c, now);
+    item.appendChild(meta);
+
+    const actions = document.createElement("div");
+    actions.className = "cooldown-actions";
+    if (c.status === "ready_to_confirm") {
+      const okBtn = document.createElement("button");
+      okBtn.className = "mini-btn lock";
+      okBtn.textContent = "Confirm Now";
+      okBtn.addEventListener("click", () => {
+        chrome.runtime.sendMessage({ type: "cg_confirm_guard_change", changeId: c.changeId }, (res) => {
+          if (res && res.state) applyPopupState(res.state);
+          else refresh();
+        });
+      });
+      actions.appendChild(okBtn);
+    }
+    const abortBtn = document.createElement("button");
+    abortBtn.className = "mini-btn del";
+    abortBtn.textContent = "Abort";
+    abortBtn.addEventListener("click", () => {
+      chrome.runtime.sendMessage({ type: "cg_abort_guard_change", changeId: c.changeId }, (res) => {
+        if (res && res.state) applyPopupState(res.state);
+        else refresh();
+      });
+    });
+    actions.appendChild(abortBtn);
+    item.appendChild(actions);
+    listEl.appendChild(item);
+  }
+
+  if (!cooldownTickTimer) {
+    cooldownTickTimer = setInterval(() => updatePendingCooldownTimersOnly(latestState?.pendingChanges || []), 1000);
+  }
+}
+
+function setGuardStatus(text) {
+  const el = document.getElementById("guard-status");
+  if (el) el.textContent = text;
+}
+
+function proposeGuardChange(mutation) {
+  chrome.runtime.sendMessage({ type: "cg_propose_guard_change", mutation }, (res) => {
+    if (chrome.runtime.lastError || !res) return;
+    if (!res.ok) {
+      setGuardStatus(res.error || "Change rejected.");
+      return;
+    }
+    if (res.outcome?.status === "cooling_down") {
+      setGuardStatus(`Queued: waits ${formatCountdownSec(res.outcome.delayAppliedSec)}.`);
+    } else {
+      setGuardStatus("Applied.");
+    }
+    if (res.state) applyPopupState(res.state);
+  });
+}
+
+function renderGuardControls(res) {
+  const gs = res.guardState || {};
+  const policy = res.policy || {};
+  const ssEl = document.getElementById("toggle-safesearch");
+  const ytEl = document.getElementById("select-yt-restrict");
+  const delayEl = document.getElementById("select-cooldown-delay");
+  const presetsEl = document.getElementById("guard-presets");
+
+  const standaloneWrap = document.getElementById("standalone-only-controls");
+  const managedNote = document.getElementById("managed-controls-note");
+  const guardSummary = document.getElementById("guard-controls-summary");
+  const isManaged = Boolean(res.meta && res.meta.managed);
+  if (standaloneWrap) standaloneWrap.classList.toggle("hidden", isManaged);
+  if (managedNote) {
+    managedNote.classList.toggle("hidden", !isManaged);
+    managedNote.textContent = res.platform?.isMobile
+      ? "Cooldown delay, SafeSearch, and YouTube controls are managed by CoreDPC."
+      : "Cooldown delay, SafeSearch, and YouTube controls are managed by CoreVeto App.";
+  }
+  if (guardSummary) {
+    guardSummary.textContent = isManaged
+      ? "Visual Shield"
+      : "Visual Shield & Standalone Controls";
+  }
+
+  if (ssEl) ssEl.checked = Boolean(policy.safeSearch);
+  if (ytEl) ytEl.value = policy.youtubeRestrictedMode || "off";
+  if (delayEl) {
+    const val = String(gs.defaultDelaySec ?? 0);
+    if (!Array.from(delayEl.options).some((o) => o.value === val)) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = formatCountdownSec(Number(val));
+      delayEl.appendChild(opt);
+    }
+    delayEl.value = val;
+  }
+
+  if (presetsEl) {
+    presetsEl.textContent = "";
+    const activeSet = new Set(gs.standalonePresets || []);
+    const managedSet = new Set((res.managedPolicy?.distractionPresets) || []);
+    for (const [id, label] of STANDALONE_PRESET_LABELS) {
+      const row = document.createElement("label");
+      row.className = "guard-preset-item";
+      const span = document.createElement("span");
+      span.textContent = managedSet.has(id) ? `${label} (Managed)` : label;
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = managedSet.has(id) || activeSet.has(id);
+      cb.disabled = managedSet.has(id);
+      cb.addEventListener("change", () => proposeGuardChange({ operation: "set_preset", presetId: id, enabled: cb.checked }));
+      row.appendChild(span);
+      row.appendChild(cb);
+      presetsEl.appendChild(row);
+    }
+  }
+
+  const visToggle = document.getElementById("toggle-visual-shield");
+  const visModeRow = document.getElementById("visual-mode-row");
+  const visMode = document.getElementById("select-visual-mode");
+  const visText = document.getElementById("visual-status-text");
+  const vs = policy.visualShield || { enabled: false, mode: "blur" };
+  const vStat = res.visualStatus || {};
+  if (visToggle) visToggle.checked = Boolean(vs.enabled);
+  if (visMode) visMode.value = vs.mode === "strict" ? "strict" : "blur";
+  if (visModeRow) visModeRow.classList.toggle("hidden", !vs.enabled);
+  if (visText) {
+    if (!vs.enabled) {
+      visText.textContent = vStat.ready
+        ? "Visual Shield off — ready on this device."
+        : "Visual Shield off.";
+    } else if (vStat.ready) {
+      visText.textContent = vs.mode === "strict"
+        ? "Active — Brain-Gated Strict (pre-blur + strip src)."
+        : "Active — Brain-Gated (blur flagged, asleep on normal sites).";
+    } else {
+      visText.textContent = "Enabled — local model not bundled.";
+    }
+  }
+}
+
+const OFFICIAL_TG_HOSTS = [
+  "web.telegram.org",
+  "webk.telegram.org",
+  "webz.telegram.org",
+  "weba.telegram.org"
+];
+let scannedTgChats = [];
+
+function renderTelegramSafeCard() {
+  const card = document.getElementById("telegram-safe-card");
+  if (!card) return;
+  const isTg = OFFICIAL_TG_HOSTS.includes(currentHost);
+  card.classList.toggle("hidden", !isTg);
+  if (!isTg || !latestState) return;
+
+  const tg = latestState.policy?.telegramGuard || {};
+  const lockPill = document.getElementById("tg-lock-pill");
+  const lockBtn = document.getElementById("btn-tg-lock");
+  const locked = Boolean(tg.allowlistEnabled);
+  if (lockPill) {
+    lockPill.textContent = locked ? `Locked (${(tg.allowedChats || []).length})` : "Unlocked";
+    lockPill.className = `site-pill${locked ? " managed" : ""}`;
+  }
+  if (lockBtn) {
+    lockBtn.textContent = locked ? "Update Safe Chats" : "Lock to Selected";
+  }
+  const hg = document.getElementById("tg-hide-global");
+  const bf = document.getElementById("tg-block-forwards");
+  const bv = document.getElementById("tg-block-video");
+  if (hg) hg.checked = Boolean(tg.hideGlobalSearch);
+  if (bf) bf.checked = Boolean(tg.blockForwardedMedia);
+  if (bv) bv.checked = Boolean(tg.blockVideoPlayback);
+}
+
+function renderScannedTgChats(chats) {
+  scannedTgChats = Array.isArray(chats) ? chats : [];
+  const wrap = document.getElementById("tg-chats-groups");
+  const status = document.getElementById("tg-status");
+  if (!wrap) return;
+  if (scannedTgChats.length === 0) {
+    wrap.classList.add("hidden");
+    if (status) status.textContent = "No chats visible yet — scroll your Telegram sidebar and retry.";
+    return;
+  }
+  const allowedIds = new Set((latestState?.policy?.telegramGuard?.allowedChats || []).map((c) => c.id));
+  const groups = {
+    dm: { label: "DMs & Saved", items: [] },
+    group: { label: "Groups", items: [] },
+    channel: { label: "Channels", items: [] },
+    bot: { label: "Bots", items: [] }
+  };
+  for (const c of scannedTgChats) {
+    const key = groups[c.category] ? c.category : "dm";
+    groups[key].items.push(c);
+  }
+  wrap.textContent = "";
+  for (const [key, g] of Object.entries(groups)) {
+    if (g.items.length === 0) continue;
+    const h = document.createElement("div");
+    h.className = "tg-group-title";
+    h.textContent = `${g.label} (${g.items.length})`;
+    wrap.appendChild(h);
+    for (const c of g.items) {
+      const row = document.createElement("label");
+      row.className = "tg-chat-row";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.dataset.peerId = c.id;
+      cb.dataset.peerTitle = c.title;
+      cb.dataset.peerCat = key;
+      cb.checked = allowedIds.size > 0 ? allowedIds.has(c.id) : (key === "dm");
+      const span = document.createElement("span");
+      span.textContent = c.title;
+      row.appendChild(cb);
+      row.appendChild(span);
+      wrap.appendChild(row);
+    }
+  }
+  wrap.classList.remove("hidden");
+  if (status) status.textContent = `Found ${scannedTgChats.length} chat(s). Uncheck any you want blocked.`;
 }
 
 function refresh() {
@@ -408,7 +787,7 @@ function toggleLocalMediaAction(action) {
   );
   const type = exists ? "cg_remove_local_rule" : "cg_add_local_rule";
   chrome.runtime.sendMessage(
-    { type, rule: { kind: "media", host: currentHost, action } },
+    { type, rule: { kind: "media", host: currentHost, action, durationMinutes: 0 } },
     (res) => {
       if (res && res.state) applyPopupState(res.state);
       else refresh();
@@ -426,6 +805,73 @@ document.getElementById("btn-pick-element").addEventListener("click", () => {
     void chrome.runtime.lastError;
     window.close();
   });
+});
+
+document.getElementById("btn-request-allow-site").addEventListener("click", () => {
+  if (!currentHost) return;
+  openDeepLink(buildRequestAllowURL("site", currentHost));
+});
+
+document.getElementById("btn-request-allow-media").addEventListener("click", () => {
+  if (!currentHost) return;
+  openDeepLink(buildRequestAllowURL("media", currentHost));
+});
+
+document.getElementById("tg-hide-global")?.addEventListener("change", (e) => {
+  proposeGuardChange({ operation: "set_telegram_guard", patch: { hideGlobalSearch: e.target.checked } });
+});
+document.getElementById("tg-block-forwards")?.addEventListener("change", (e) => {
+  proposeGuardChange({ operation: "set_telegram_guard", patch: { blockForwardedMedia: e.target.checked } });
+});
+document.getElementById("tg-block-video")?.addEventListener("change", (e) => {
+  proposeGuardChange({ operation: "set_telegram_guard", patch: { blockVideoPlayback: e.target.checked } });
+});
+document.getElementById("btn-tg-scan")?.addEventListener("click", () => {
+  if (!currentTabId) return;
+  chrome.tabs.sendMessage(currentTabId, { type: "cg_scan_telegram_chats" }, (res) => {
+    if (chrome.runtime.lastError || !res?.ok) {
+      const s = document.getElementById("tg-status");
+      if (s) s.textContent = "Reload the Telegram tab once to enable chat scanning.";
+      return;
+    }
+    renderScannedTgChats(res.chats || []);
+  });
+});
+document.getElementById("btn-tg-lock")?.addEventListener("click", () => {
+  const s = document.getElementById("tg-status");
+  if (scannedTgChats.length === 0) {
+    if (s) s.textContent = "Click Scan My Chats first so you don't lock out all your chats.";
+    return;
+  }
+  const wrap = document.getElementById("tg-chats-groups");
+  const checked = wrap ? Array.from(wrap.querySelectorAll('input[type="checkbox"]:checked')) : [];
+  const allowedChats = checked.map((cb) => ({
+    id: cb.dataset.peerId,
+    title: cb.dataset.peerTitle,
+    category: cb.dataset.peerCat
+  }));
+  if (allowedChats.length === 0) {
+    if (s) s.textContent = "Select at least 1 chat before locking.";
+    return;
+  }
+  chrome.runtime.sendMessage(
+    {
+      type: "cg_propose_guard_change",
+      mutation: { operation: "set_telegram_allowlist", enabled: true, allowedChats }
+    },
+    (res) => {
+      if (chrome.runtime.lastError || !res?.ok) {
+        if (s) s.textContent = res?.error || "Could not update Telegram Safe Chats.";
+        return;
+      }
+      if (res.state) applyPopupState(res.state);
+      if (s) {
+        s.textContent = res.outcome?.status === "cooling_down"
+          ? `Added chats queued in cooldown (${formatCountdownSec(res.outcome.delayAppliedSec || 0)}).`
+          : `Saved ${allowedChats.length} allowed chat(s). Adding new chats respects cooldown.`;
+      }
+    }
+  );
 });
 
 document.getElementById("btn-block-images").addEventListener("click", () => toggleLocalMediaAction("blockImagesOnly"));
@@ -454,14 +900,46 @@ document.getElementById("btn-clear").addEventListener("click", () => {
   });
 });
 document.getElementById("btn-resync").addEventListener("click", () => {
+  const isStandaloneDesktop = !latestState?.meta?.managed && !latestState?.platform?.isMobile;
+  if (isStandaloneDesktop && chrome.permissions?.request && !latestState?.nativeStatus?.connected) {
+    chrome.permissions.request({ permissions: ["nativeMessaging"] }, (granted) => {
+      if (granted) {
+        chrome.runtime.sendMessage({ type: "cg_connect_native" }, () => {
+          chrome.runtime.sendMessage({ type: "cg_resync" }, () => refresh());
+        });
+      } else {
+        chrome.runtime.sendMessage({ type: "cg_resync" }, () => refresh());
+      }
+    });
+    return;
+  }
   chrome.runtime.sendMessage({ type: "cg_resync" }, () => refresh());
 });
+document.getElementById("btn-open-options").addEventListener("click", () => {
+  if (chrome.runtime && chrome.runtime.openOptionsPage) {
+    chrome.runtime.openOptionsPage();
+  }
+});
 
+document.getElementById("toggle-safesearch").addEventListener("change", (e) => {
+  proposeGuardChange({ operation: "set_safe_search", enabled: e.target.checked });
+});
+document.getElementById("select-yt-restrict").addEventListener("change", (e) => {
+  proposeGuardChange({ operation: "set_youtube_restricted", mode: e.target.value });
+});
+document.getElementById("select-cooldown-delay").addEventListener("change", (e) => {
+  proposeGuardChange({ operation: "set_default_delay", delaySec: Number(e.target.value) || 0 });
+});
+document.getElementById("toggle-visual-shield").addEventListener("change", (e) => {
+  proposeGuardChange({ operation: "set_visual_shield", enabled: e.target.checked });
+});
+document.getElementById("select-visual-mode").addEventListener("change", (e) => {
+  proposeGuardChange({ operation: "set_visual_shield", mode: e.target.value });
+});
 chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
   if (tabs && tabs[0]) {
     currentTabId = tabs[0].id;
-    currentTabURL = tabs[0].url || "";
-    currentHost = extractHost(currentTabURL);
+    currentHost = extractHost(tabs[0].url || "");
   }
   refresh();
 });

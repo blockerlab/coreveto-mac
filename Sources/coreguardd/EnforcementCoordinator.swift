@@ -115,6 +115,7 @@ public actor EnforcementCoordinator {
         let dnsPolicy: DNSPolicy
         let scheduleActiveBlackout: Bool
         let dynamicDoHBypassIPs: [String]
+        let dynamicVPNIPRanges: [String]
         let lockImmutable: Bool
         let scopeActiveDoHToSystemResolver: Bool
         let blockVPNTunnelPorts: Bool
@@ -131,6 +132,8 @@ public actor EnforcementCoordinator {
         let browserHardening: BrowserHardeningPolicy
         let webFilter: WebFilterPolicy
         let dns: DNSPolicy
+        let blockSets: [IndependentBlockSet]
+        let commitmentNote: String
         let remoteBundle: RemoteBlocklistBundle
         let writeFirefoxIfMissingBundle: Bool
         let chromiumScope: BrowserPolicyWriter.ChromiumPolicyScope
@@ -165,6 +168,7 @@ public actor EnforcementCoordinator {
     private var lastPFAnchorStamp: FileStatStamp?
     private var lastPFConfStamp: FileStatStamp?
     private var lastDoHTableStamp: FileStatStamp?
+    private var lastVPNTableStamp: FileStatStamp?
 
     private var lastNetworkSetupCacheKey: NetworkSetupCacheKey?
     private var lastNetworkSetupSyncUptime: TimeInterval?
@@ -201,6 +205,7 @@ public actor EnforcementCoordinator {
         lastPFAnchorStamp = nil
         lastPFConfStamp = nil
         lastDoHTableStamp = nil
+        lastVPNTableStamp = nil
         lastNetworkSetupCacheKey = nil
         lastNetworkSetupSyncUptime = nil
         lastNetworkInterfaceFingerprint = nil
@@ -264,6 +269,7 @@ public actor EnforcementCoordinator {
         remoteBundle: RemoteBlocklistBundle = .empty,
         dynamicDoHBypassIPs: [String] = [],
         dynamicDoHBypassDomains: Set<String> = [],
+        dynamicVPNIPRanges: [String] = [],
         uninstallAuthorized: Bool,
         dnsRemovalPasscode: String? = nil,
         browserRemovalPasscode: String? = nil,
@@ -273,6 +279,7 @@ public actor EnforcementCoordinator {
         installedProfilesOverride: Set<String>? = nil,
         forceProtectorReapply: Bool = false,
         demoteTier6ToAudit: Bool = false,
+        runningProcesses: [RunningProcessInfo]? = nil,
         at now: Date = Date()
     ) async -> EnforcementReport {
         let hasPrivileges = !environment.requiresRootForSystemPaths || effectiveUIDProvider() == 0
@@ -397,8 +404,13 @@ public actor EnforcementCoordinator {
         let lockImmutableFiles = config.shields.lockEnforcementFilesImmutable && config.hasActiveRestrictions
         let scheduleBlackout = config.appBlocker.dailySchedule.isActive(at: now)
             && config.appBlocker.dailySchedule.enforcesInternetBlackout
-        let pfShouldEnforce = (config.dns.pfPortBlockEnabled || config.dns.firewallMode != .standard || scheduleBlackout)
-            && !inCaptiveGrace
+        let pfShouldEnforce = (
+            config.dns.pfPortBlockEnabled
+            || config.dns.firewallMode != .standard
+            || config.dns.blockVPNDatacenterIPRanges
+            || !dynamicVPNIPRanges.isEmpty
+            || scheduleBlackout
+        ) && !inCaptiveGrace
         let scopeActiveDoH = config.dns.enforcementEnabled && config.browserHardening.browserDoHMode == .localProxy
         let blockVPNPorts = config.shields.blockVPNAndProxyAppsWhenLocked && config.hasActiveRestrictions
         let youtubeOverrideDNSIPs: [String]
@@ -417,6 +429,7 @@ public actor EnforcementCoordinator {
             dnsPolicy: config.dns,
             scheduleActiveBlackout: scheduleBlackout,
             dynamicDoHBypassIPs: dynamicDoHBypassIPs,
+            dynamicVPNIPRanges: dynamicVPNIPRanges,
             lockImmutable: lockImmutableFiles,
             scopeActiveDoHToSystemResolver: scopeActiveDoH,
             blockVPNTunnelPorts: blockVPNPorts,
@@ -426,9 +439,11 @@ public actor EnforcementCoordinator {
         let currentPFAnchorStamp = Self.fileStatStamp(at: environment.pfAnchorURL)
         let currentPFConfStamp = Self.fileStatStamp(at: environment.pfConfURL)
         let currentDoHTableStamp = Self.fileStatStamp(at: environment.dohBypassTableFileURL)
+        let currentVPNTableStamp = Self.fileStatStamp(at: environment.vpnIPRangesTableFileURL)
         let pfStampsMatch = currentPFAnchorStamp == lastPFAnchorStamp
             && currentPFConfStamp == lastPFConfStamp
             && currentDoHTableStamp == lastDoHTableStamp
+            && currentVPNTableStamp == lastVPNTableStamp
 
         var pfDriftSelfHealed = false
         let canSkipInactivePF = !pfShouldEnforce
@@ -448,6 +463,7 @@ public actor EnforcementCoordinator {
                     dnsPolicy: config.dns,
                     scheduleActiveBlackout: scheduleBlackout,
                     dynamicDoHBypassIPs: dynamicDoHBypassIPs,
+                    dynamicVPNIPRanges: dynamicVPNIPRanges,
                     lockImmutable: lockImmutableFiles,
                     scopeActiveDoHToSystemResolver: scopeActiveDoH,
                     blockVPNTunnelPorts: blockVPNPorts,
@@ -461,6 +477,7 @@ public actor EnforcementCoordinator {
                 lastPFAnchorStamp = Self.fileStatStamp(at: environment.pfAnchorURL)
                 lastPFConfStamp = Self.fileStatStamp(at: environment.pfConfURL)
                 lastDoHTableStamp = Self.fileStatStamp(at: environment.dohBypassTableFileURL)
+                lastVPNTableStamp = Self.fileStatStamp(at: environment.vpnIPRangesTableFileURL)
                 if pfDriftSelfHealed {
                     lastPFVerifiedUptime = nil
                 } else if !skipReloadIfUnchangedAndEnabled {
@@ -483,6 +500,7 @@ public actor EnforcementCoordinator {
                     configuration: config,
                     remoteBundle: remoteBundle,
                     dynamicDoHBypassDomains: dynamicDoHBypassDomains,
+                    extraBlockedDomains: nil,
                     captivePortalGraceActive: inCaptiveGrace,
                     scheduleActiveBlackout: scheduleBlackout,
                     onAllowlistIPsResolved: { ips in
@@ -552,6 +570,8 @@ public actor EnforcementCoordinator {
             browserHardening: config.browserHardening,
             webFilter: config.webFilter,
             dns: config.dns,
+            blockSets: config.appBlocker.blockSets,
+            commitmentNote: config.accountability.commitmentNote,
             remoteBundle: remoteBundle,
             writeFirefoxIfMissingBundle: writeFirefoxIfMissingBundle,
             chromiumScope: chromiumScope,
@@ -573,6 +593,8 @@ public actor EnforcementCoordinator {
                     browserHardening: config.browserHardening,
                     webFilter: config.webFilter,
                     dns: config.dns,
+                    blockSets: config.appBlocker.blockSets,
+                    commitmentNote: config.accountability.commitmentNote,
                     remoteBundle: remoteBundle,
                     writeFirefoxIfMissingBundle: writeFirefoxIfMissingBundle,
                     chromiumScope: chromiumScope,
@@ -743,6 +765,7 @@ public actor EnforcementCoordinator {
             remoteBundle: remoteBundle,
             settingsGuardContext: settingsGuardContext,
             demoteTier6ToAudit: demoteTier6ToAudit,
+            runningProcesses: runningProcesses,
             at: now
         )
 
@@ -767,11 +790,18 @@ public actor EnforcementCoordinator {
 
     public func watchedSystemFileURLs(for config: PolicyConfiguration, at now: Date = Date()) -> [URL] {
         var urls: [URL] = []
-        if config.dns.pfPortBlockEnabled || config.dns.firewallMode != .standard || config.appBlocker.dailySchedule.enforcesInternetBlackout {
+        if config.dns.pfPortBlockEnabled
+            || config.dns.firewallMode != .standard
+            || config.dns.blockVPNDatacenterIPRanges
+            || config.appBlocker.dailySchedule.enforcesInternetBlackout
+        {
             urls.append(environment.pfAnchorURL)
             urls.append(environment.pfConfURL)
             if FileManager.default.fileExists(atPath: environment.dohBypassTableFileURL.path) {
                 urls.append(environment.dohBypassTableFileURL)
+            }
+            if FileManager.default.fileExists(atPath: environment.vpnIPRangesTableFileURL.path) {
+                urls.append(environment.vpnIPRangesTableFileURL)
             }
         }
         if config.webFilter.hostsProtectionEnabled
@@ -861,6 +891,7 @@ public actor EnforcementCoordinator {
         demoteTier6ToAudit: Bool = false,
         extraBlockedApps: Set<String> = [],
         extraBlockedAppReasons: [String: String] = [:],
+        runningProcesses: [RunningProcessInfo]? = nil,
         at now: Date = Date()
     ) -> ProcessEnforcementOutcome {
         guard !uninstallAuthorized else {
@@ -877,6 +908,7 @@ public actor EnforcementCoordinator {
             demoteTier6ToAudit: demoteTier6ToAudit,
             extraBlockedApps: extraBlockedApps,
             extraBlockedAppReasons: extraBlockedAppReasons,
+            runningProcesses: runningProcesses,
             at: now
         )
     }

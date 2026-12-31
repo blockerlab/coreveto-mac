@@ -196,13 +196,27 @@ struct BatchV15DaemonTests {
         #expect(reloaded.currentIPs() == ["45.90.28.0"])
         #expect(reloaded.currentBypassDomains() == ["doh.bad.example"])
 
-        // HTTP 429 on primary IP feed must NOT hit fallback mirror
+        // HTTP 429 on primary IP feed falls back to a distinct mirror host, while aborting if all hosts return 429
         let rateFetcher = V15MockRemoteFetcher()
         rateFetcher.set(DoHBypassIPSyncManager.defaultFeedURL, data: Data(), status: 429)
         rateFetcher.set(DoHBypassIPSyncManager.fallbackIPFeedURL, data: Data("8.8.4.4\n".utf8), status: 200)
         let rateManager = DoHBypassIPSyncManager(stateDirectoryURL: root, fetcher: rateFetcher)
-        _ = await rateManager.syncNow(at: Date().addingTimeInterval(90_000))
-        #expect(!rateFetcher.requestedURLs.contains(DoHBypassIPSyncManager.fallbackIPFeedURL.absoluteString))
+        let fallbackIPs = await rateManager.syncNow(at: Date().addingTimeInterval(90_000))
+        #expect(fallbackIPs == ["8.8.4.4"])
+        #expect(rateFetcher.requestedURLs.contains(DoHBypassIPSyncManager.fallbackIPFeedURL.absoluteString))
+
+        let allRateFetcher = V15MockRemoteFetcher()
+        allRateFetcher.set(DoHBypassIPSyncManager.defaultFeedURL, data: Data(), status: 429)
+        allRateFetcher.set(DoHBypassIPSyncManager.fallbackIPFeedURL, data: Data(), status: 429)
+        allRateFetcher.set(DoHBypassIPSyncManager.legacyHaGeZiIPFeedURL, data: Data(), status: 429)
+        allRateFetcher.set(DoHBypassIPSyncManager.legacyHaGeZiFallbackIPFeedURL, data: Data(), status: 429)
+        let allRateManager = DoHBypassIPSyncManager(
+            stateDirectoryURL: root.appendingPathComponent("all429", isDirectory: true),
+            fetcher: allRateFetcher
+        )
+        let tAll = Date().addingTimeInterval(180_000)
+        _ = await allRateManager.syncNow(at: tAll)
+        #expect(allRateManager.isSyncDue(at: tAll.addingTimeInterval(30 * 60)) == false)
     }
 
     @Test("PFAnchorManager excludes YouTube override IPs from bypass table and flushes states on dohTableChanged")

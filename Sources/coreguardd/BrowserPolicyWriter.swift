@@ -198,6 +198,15 @@ public struct BrowserPolicyWriter: Sendable {
 
         try SafeFileOps.ensureDirectoryNoFollow(path: env.managedPreferencesDirectory.path, mode: 0o755)
 
+        let activeCompanionIDs = Self.companionExtensionIDs(for: config)
+        let writePerExtensionDomains = shouldEnforceChromium && (chromiumScope == .all || chromiumScope == .dynamicLiveRules)
+        let sharedCompanionPayload: [String: Any]? = (writePerExtensionDomains && !activeCompanionIDs.isEmpty)
+            ? Self.buildCompanionManagedPolicy(for: config, remoteBundle: remoteBundle)
+            : nil
+        let sharedCompanionData: Data? = try sharedCompanionPayload.map {
+            try PropertyListSerialization.data(fromPropertyList: $0, format: .xml, options: 0)
+        }
+
         var anyChromiumChanged = false
         for target in Self.chromiumTargets {
             let plistURL = env.managedPreferencesDirectory.appendingPathComponent(target.plistFileName, isDirectory: false)
@@ -230,6 +239,38 @@ public struct BrowserPolicyWriter: Sendable {
                 if FileManager.default.fileExists(atPath: plistURL.path) {
                     try? fileFlags.setSystemImmutable(false, at: plistURL)
                     if try removeIfExists(plistURL) {
+                        anyChromiumChanged = true
+                    }
+                }
+            }
+
+            // macOS Chromium/Edge/Brave read `chrome.storage.managed` from dedicated
+            // `<bundleID>.extensions.<extensionID>.plist` domains with flat root keys.
+            let extDomainPrefix = "\(target.domainIdentifier).extensions."
+            let keepIDs = (writePerExtensionDomains && sharedCompanionData != nil) ? Set(activeCompanionIDs) : []
+            if let data = sharedCompanionData {
+                for extID in activeCompanionIDs {
+                    let extPlistURL = env.managedPreferencesDirectory
+                        .appendingPathComponent("\(extDomainPrefix)\(extID).plist", isDirectory: false)
+                    if try writeIfChanged(data: data, to: extPlistURL, permissions: 0o644, unlockImmutable: true) {
+                        anyChromiumChanged = true
+                    }
+                    if lockImmutable {
+                        try? fileFlags.setSystemImmutable(true, at: extPlistURL)
+                    } else {
+                        try? fileFlags.setSystemImmutable(false, at: extPlistURL)
+                    }
+                }
+            }
+            if let entries = try? FileManager.default.contentsOfDirectory(atPath: env.managedPreferencesDirectory.path) {
+                for name in entries where name.hasPrefix(extDomainPrefix) && name.hasSuffix(".plist") {
+                    let start = name.index(name.startIndex, offsetBy: extDomainPrefix.count)
+                    let end = name.index(name.endIndex, offsetBy: -".plist".count)
+                    let foundID = String(name[start..<end])
+                    guard !keepIDs.contains(foundID) else { continue }
+                    let staleURL = env.managedPreferencesDirectory.appendingPathComponent(name, isDirectory: false)
+                    try? fileFlags.setSystemImmutable(false, at: staleURL)
+                    if (try? removeIfExists(staleURL)) == true {
                         anyChromiumChanged = true
                     }
                 }
@@ -271,6 +312,60 @@ public struct BrowserPolicyWriter: Sendable {
                 try removeIfExists(env.firefoxPoliciesURL)
             }
         }
+
+        // Write WebExtensions Native Messaging host manifests (`com.blockerlab.coreguard.json`)
+        let shouldWriteNativeHosts = Self.shouldProvisionBuiltInCoreVetoPolicy(for: config)
+            || !config.browserHardening.companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        for target in env.nativeMessagingManifestTargets {
+            let dir = target.url.deletingLastPathComponent()
+            if shouldWriteNativeHosts {
+                let manifestObj = Self.buildNativeMessagingManifestJSON(
+                    isFirefox: target.isFirefox,
+                    hostBinaryPath: CoreGuardPaths.nativeHostBinaryPath,
+                    config: config
+                )
+                let data = try JSONSerialization.data(
+                    withJSONObject: manifestObj,
+                    options: [.prettyPrinted, .sortedKeys]
+                )
+                try SafeFileOps.ensureDirectoryNoFollow(path: dir.path, mode: 0o755)
+                try writeIfChanged(data: data, to: target.url, permissions: 0o644, unlockImmutable: true)
+            } else if FileManager.default.fileExists(atPath: target.url.path) {
+                _ = try? removeIfExists(target.url)
+            }
+        }
+    }
+
+    /// Builds a Chromium or Firefox Native Messaging host manifest pinning CoreVeto extension IDs.
+    public static func buildNativeMessagingManifestJSON(
+        isFirefox: Bool,
+        hostBinaryPath: String,
+        config: PolicyConfiguration
+    ) -> [String: Any] {
+        var obj: [String: Any] = [
+            "name": CoreGuardPaths.nativeHostName,
+            "description": "CoreVeto / CoreGuard Native Messaging Host",
+            "path": hostBinaryPath,
+            "type": "stdio",
+        ]
+        let customID = config.browserHardening.companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isFirefox {
+            var allowed = Set<String>([BrowserExtensionParser.coreVetoFirefoxExtensionID])
+            if !customID.isEmpty && customID.contains("@") {
+                allowed.insert(customID)
+            }
+            obj["allowed_extensions"] = allowed.sorted()
+        } else {
+            var origins = Set<String>([
+                "chrome-extension://\(BrowserExtensionParser.coreVetoChromeExtensionID)/",
+                "chrome-extension://\(BrowserExtensionParser.coreVetoEdgeExtensionID)/",
+            ])
+            if BrowserExtensionParser.isValidChromiumExtensionID(customID.lowercased()) {
+                origins.insert("chrome-extension://\(customID.lowercased())/")
+            }
+            obj["allowed_origins"] = origins.sorted()
+        }
+        return obj
     }
 
     /// Removes all browser policy files managed by CoreGuard.
@@ -282,6 +377,16 @@ public struct BrowserPolicyWriter: Sendable {
             if try removeIfExists(plistURL) {
                 anyChromiumRemoved = true
             }
+            let extDomainPrefix = "\(target.domainIdentifier).extensions."
+            if let entries = try? FileManager.default.contentsOfDirectory(atPath: env.managedPreferencesDirectory.path) {
+                for name in entries where name.hasPrefix(extDomainPrefix) && name.hasSuffix(".plist") {
+                    let extPlistURL = env.managedPreferencesDirectory.appendingPathComponent(name, isDirectory: false)
+                    try? fileFlags.setSystemImmutable(false, at: extPlistURL)
+                    if try removeIfExists(extPlistURL) {
+                        anyChromiumRemoved = true
+                    }
+                }
+            }
         }
         if anyChromiumRemoved && (notifyPreferencesDaemon || env.requiresRootForSystemPaths) {
             _ = try? runner.run(executable: "/usr/bin/killall", arguments: ["-HUP", "cfprefsd"])
@@ -290,6 +395,10 @@ public struct BrowserPolicyWriter: Sendable {
         try? fileFlags.setSystemImmutable(false, at: distributionDir)
         try? fileFlags.setSystemImmutable(false, at: env.firefoxPoliciesURL)
         try removeIfExists(env.firefoxPoliciesURL)
+        for target in env.nativeMessagingManifestTargets {
+            try? fileFlags.setSystemImmutable(false, at: target.url)
+            _ = try? removeIfExists(target.url)
+        }
     }
 
     private func buildChromiumPolicyDictionary(
@@ -396,18 +505,10 @@ public struct BrowserPolicyWriter: Sendable {
                 policy["ExtensionInstallForcelist"] = forceList
             }
 
-            var companionIDs = Set<String>()
-            let companionID = config.browserHardening.companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if BrowserExtensionParser.isValidChromiumExtensionID(companionID) {
-                companionIDs.insert(companionID)
-            }
-            if Self.shouldProvisionBuiltInCoreVetoPolicy(for: config) {
-                companionIDs.insert(BrowserExtensionParser.coreVetoChromeExtensionID)
-                companionIDs.insert(BrowserExtensionParser.coreVetoEdgeExtensionID)
-            }
+            let companionIDs = Self.companionExtensionIDs(for: config)
             if !companionIDs.isEmpty {
-                let companionPayload = Self.buildCompanionManagedPolicy(for: config)
-                let extensionsMap = Dictionary(uniqueKeysWithValues: companionIDs.sorted().map { ($0, companionPayload) })
+                let companionPayload = Self.buildCompanionManagedPolicy(for: config, remoteBundle: remoteBundle)
+                let extensionsMap = Dictionary(uniqueKeysWithValues: companionIDs.map { ($0, companionPayload) })
                 policy["3rdparty"] = [
                     "extensions": extensionsMap,
                 ]
@@ -517,47 +618,51 @@ public struct BrowserPolicyWriter: Sendable {
         }
     }
 
+    /// Returns sorted valid Chromium extension IDs receiving managed `chrome.storage.managed` policy.
+    public static func companionExtensionIDs(for config: PolicyConfiguration) -> [String] {
+        var companionIDs = Set<String>()
+        let companionID = config.browserHardening.companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if BrowserExtensionParser.isValidChromiumExtensionID(companionID) {
+            companionIDs.insert(companionID)
+        }
+        if Self.shouldProvisionBuiltInCoreVetoPolicy(for: config) {
+            companionIDs.insert(BrowserExtensionParser.coreVetoChromeExtensionID)
+            companionIDs.insert(BrowserExtensionParser.coreVetoEdgeExtensionID)
+        }
+        return companionIDs.sorted()
+    }
+
     /// Builds the plist- and JSON-serializable managed storage dictionary pushed to the
-    /// Apache-2.0 CoreVeto MV3 extension via Chromium/Firefox `3rdparty` policy.
+    /// Apache-2.0 CoreVeto MV3 extension via Chromium/Firefox `3rdparty` policy and macOS extension domains.
     public static func buildCompanionManagedPolicy(
         for config: PolicyConfiguration,
+        remoteBundle: RemoteBlocklistBundle = .empty,
         at now: Date = Date()
     ) -> [String: Any] {
-        let activeMediaRules: [[String: Any]] = config.browserHardening.mediaRules
-            .filter { $0.isActive(at: now) }
-            .map { rule in
-                let norm = rule.normalized()
-                var dict: [String: Any] = [
-                    "id": norm.id.uuidString,
-                    "hostPattern": norm.hostPattern,
-                    "action": norm.action.rawValue,
-                    "cssSelectors": norm.cssSelectors,
-                ]
-                if let expiresAt = norm.expiresAt {
-                    dict["expiresAtEpochMs"] = Int64(expiresAt.timeIntervalSince1970 * 1000.0)
+        CompanionManagedPolicyBuilder.build(
+            for: config,
+            remoteBundle: remoteBundle,
+            at: now
+        )
+    }
+
+    /// Returns single-token keywords safe for Chromium `URLBlocklist` / Firefox `WebsiteFilter.Block`
+    /// (`*://*/*<kw>*`). Filters out short `< 6`-char words (e.g. `ass`, `sex`, `vpn`), multi-word phrases,
+    /// and anything matching `ignoredKeywords` so benign URLs (`assets`, `passkey`, `openvpn.net`) aren't broken.
+    public static func urlBlocklistSafeKeywords(for webFilter: WebFilterPolicy) -> [String] {
+        let ignored = webFilter.ignoredKeywords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        return webFilter.blockedKeywords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { kw in
+                guard kw.count >= 6, !kw.contains(" ") else { return false }
+                if ignored.contains(where: { $0 == kw || $0.contains(kw) || kw.contains($0) }) {
+                    return false
                 }
-                return dict
+                return true
             }
-        var companionAllowedDomains = config.dns.allowedDomains
-        for pattern in config.webFilter.effectiveKeywordExemptAllowedPatterns {
-            let norm = KeywordMatcher.normalizeWebPattern(pattern)
-            if !norm.isEmpty && !norm.contains("/") {
-                if let host = WebFilterPolicy.extractHost(from: norm) {
-                    companionAllowedDomains.insert(host)
-                }
-            }
-        }
-        return [
-            "schemaVersion": 1,
-            "blockPageStyle": config.browserHardening.blockPageStyle.rawValue,
-            "distractionPresets": config.browserHardening.distractionRemovalPresets.map(\.rawValue).sorted(),
-            "mediaRules": activeMediaRules,
-            "fleeKeywords": Array(config.webFilter.blockedKeywords.sorted().prefix(250)),
-            "ignoredKeywords": Array(config.webFilter.ignoredKeywords.sorted().prefix(250)),
-            "allowedDomains": Array(companionAllowedDomains.sorted().prefix(250)),
-            "requireIncognitoNotice": !config.browserHardening.disableIncognito,
-            "commitmentNote": config.accountability.commitmentNote,
-        ]
+            .sorted()
     }
 
     private func buildChromiumURLBlocklist(
@@ -600,13 +705,13 @@ public struct BrowserPolicyWriter: Sendable {
         appendUnique(Self.sharedHostDoHBypassURLPatterns(for: config), into: &blocks, seen: &seen)
         // Telegram/Reddit/Discord/etc. & catalog service web switches stay in the browser policy even when
         // /etc/hosts also blocks them: browser host rules cover every subdomain while hosts cannot.
-        appendUnique(config.webFilter.mixedServiceBlockedDomains.union(config.webFilter.serviceBlockedDomains).sorted(), into: &blocks, seen: &seen)
+        appendUnique(config.webFilter.mixedServiceBlockedDomains.union(config.webFilter.serviceBlockedDomains).union(config.webFilter.effectiveMirrorBlockedDomains).sorted(), into: &blocks, seen: &seen)
 
         let userDomainsToInclude = reclaimHostsDomains
             ? config.webFilter.blockedDomains.sorted().filter { !Self.isPureHostCoveredByHosts($0, exceptionHosts: exceptionHosts) }
             : config.webFilter.blockedDomains.sorted()
         appendUnique(userDomainsToInclude, into: &blocks, seen: &seen)
-        appendUnique(config.webFilter.blockedKeywords.sorted().map { "*://*/*\($0)*" }, into: &blocks, seen: &seen)
+        appendUnique(Self.urlBlocklistSafeKeywords(for: config.webFilter).map { "*://*/*\($0)*" }, into: &blocks, seen: &seen)
         appendUnique(remoteBundle.urlSubstrings.map { "*://*/*\($0)*" }, into: &blocks, seen: &seen)
 
         var packDomains = Set<String>()
@@ -751,7 +856,7 @@ public struct BrowserPolicyWriter: Sendable {
                 policies["Extensions"] = ["Install": amoInstallURLs]
             }
             if !companionGeckoIDs.isEmpty {
-                let companionPayload = Self.buildCompanionManagedPolicy(for: config)
+                let companionPayload = Self.buildCompanionManagedPolicy(for: config, remoteBundle: remoteBundle)
                 let extensionsMap = Dictionary(uniqueKeysWithValues: companionGeckoIDs.sorted().map { ($0, companionPayload) })
                 policies["3rdparty"] = [
                     "Extensions": extensionsMap,
@@ -813,7 +918,7 @@ public struct BrowserPolicyWriter: Sendable {
         )
         // `*.domain` match patterns cover the domain itself plus every subdomain in Firefox.
         appendUnique(
-            config.webFilter.mixedServiceBlockedDomains.union(config.webFilter.serviceBlockedDomains).sorted().map { "*://*.\($0)/*" },
+            config.webFilter.mixedServiceBlockedDomains.union(config.webFilter.serviceBlockedDomains).union(config.webFilter.effectiveMirrorBlockedDomains).sorted().map { "*://*.\($0)/*" },
             into: &patterns,
             seen: &seen
         )
@@ -821,7 +926,7 @@ public struct BrowserPolicyWriter: Sendable {
             ? config.webFilter.blockedDomains.sorted().filter { !Self.isPureHostCoveredByHosts($0, exceptionHosts: exceptionHosts) }
             : config.webFilter.blockedDomains.sorted()
         appendFirefoxDomains(userDomainsToInclude)
-        appendUnique(config.webFilter.blockedKeywords.sorted().map { "*://*/*\($0)*" }, into: &patterns, seen: &seen)
+        appendUnique(Self.urlBlocklistSafeKeywords(for: config.webFilter).map { "*://*/*\($0)*" }, into: &patterns, seen: &seen)
         appendUnique(remoteBundle.urlSubstrings.map { "*://*/*\($0)*" }, into: &patterns, seen: &seen)
 
         var packDomains = Set<String>()

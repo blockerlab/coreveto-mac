@@ -6,19 +6,9 @@ struct ResourceProtectorView: View {
     @Bindable var viewModel: CoreGuardViewModel
 
     @State private var installedApps: [InstalledApplicationInfo] = []
-    @State private var appSearchText: String = ""
     @State private var lockSelectedBundleImmutable: Bool = true
     @State private var selectedFolderMode: FolderProtectionMode = .preventFolderDeleteAllowAppWrites
     @State private var showInstalledAppPicker: Bool = false
-
-    private var filteredApps: [InstalledApplicationInfo] {
-        let query = appSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return installedApps }
-        return installedApps.filter {
-            $0.name.localizedCaseInsensitiveContains(query)
-                || $0.bundleIdentifier.localizedCaseInsensitiveContains(query)
-        }
-    }
 
     var body: some View {
         ScrollView {
@@ -45,9 +35,9 @@ struct ResourceProtectorView: View {
                                     Text("Full Bundle Lock").tag(true)
                                     Text("Update-Friendly").tag(false)
                                 }
-                                .pickerStyle(.segmented)
+                                .pickerStyle(.menu)
                                 .labelsHidden()
-                                .frame(maxWidth: 300)
+                                .frame(width: 165)
                                 Spacer()
                                 if viewModel.isConnectedToDaemon && (!viewModel.configuration.resourceProtection.protectedApps.isEmpty || !viewModel.configuration.resourceProtection.protectedFolders.isEmpty) {
                                     Button("Re-Verify Locks") {

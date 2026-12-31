@@ -99,4 +99,33 @@ struct PortableWebRulesTests {
         #expect(customCandidates.count == 1)
         #expect(customCandidates[0].host == "mirror.example")
     }
+
+    @Test func roundTripsContextBrainFieldsAndDefaultsGracefullyOnLegacyV1() throws {
+        var config = PolicyConfiguration.default
+        config.webFilter.contextBrainEnabled = false
+        config.webFilter.brainStrictTopics = ["nsfw cosplay", "erotic audio"]
+        config.webFilter.brainAllowedContextNotes = ["radiology study"]
+
+        let exported = PortableWebRulesPayload.export(from: config)
+        let data = try exported.encodedPrettyData()
+        let decoded = try PortableWebRulesPayload.decode(data)
+        #expect(decoded.contextBrainEnabled == false)
+        #expect(decoded.brainStrictTopics == ["erotic audio", "nsfw cosplay"])
+        #expect(decoded.brainAllowedContextNotes == ["radiology study"])
+
+        let merged = decoded.applying(onto: PolicyConfiguration.default)
+        #expect(merged.webFilter.contextBrainEnabled == false)
+        #expect(merged.webFilter.brainStrictTopics == Set(["erotic audio", "nsfw cosplay"]))
+        #expect(merged.webFilter.brainAllowedContextNotes == Set(["radiology study"]))
+
+        let legacyJSON = Data(#"{"format":"coreveto-web-rules","schemaVersion":1,"exportedAt":"2026-12-30T00:00:00Z"}"#.utf8)
+        let legacyDecoded = try PortableWebRulesPayload.decode(legacyJSON)
+        #expect(legacyDecoded.contextBrainEnabled == nil)
+        var baseline = PolicyConfiguration.default
+        baseline.webFilter.contextBrainEnabled = true
+        baseline.webFilter.brainStrictTopics = ["keep-me"]
+        let legacyMerged = legacyDecoded.applying(onto: baseline)
+        #expect(legacyMerged.webFilter.contextBrainEnabled == true)
+        #expect(legacyMerged.webFilter.brainStrictTopics == ["keep-me"])
+    }
 }

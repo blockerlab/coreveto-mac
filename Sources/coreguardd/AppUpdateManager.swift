@@ -9,6 +9,7 @@ public enum AppUpdateError: Error, LocalizedError, Equatable, Sendable {
     case checksumMismatch(expected: String, actual: String)
     case extractionFailed(String)
     case missingExtractedArtifact(String)
+    case alreadyUpToDate(version: String)
 
     public var errorDescription: String? {
         switch self {
@@ -25,6 +26,8 @@ public enum AppUpdateError: Error, LocalizedError, Equatable, Sendable {
             return "Could not extract verified release archive: \(reason)"
         case let .missingExtractedArtifact(name):
             return "Release archive is missing required \(name)."
+        case let .alreadyUpToDate(version):
+            return "CoreVeto v\(version) is already installed and up to date."
         }
     }
 }
@@ -133,6 +136,20 @@ public struct AppUpdateManager: Sendable {
                         statusMessage = status.latestVersion.map { "Up to date (v\($0))." }
                     }
                 }
+            }
+        }
+
+        func completeUpToDate(version: String) {
+            lock.withLock {
+                isBusy = false
+                latestVersion = version
+                updateAvailable = false
+                errorMessage = nil
+                downloadedBytes = nil
+                totalBytes = nil
+                checkedAt = Date()
+                state = "UpToDate"
+                statusMessage = "CoreVeto v\(version) is already up to date."
             }
         }
 
@@ -426,12 +443,15 @@ public struct AppUpdateManager: Sendable {
         inactivityTimeoutSeconds: TimeInterval = 30,
         abortIfTCCResetRequired: Bool = false,
         overrideHandler: (@Sendable () async throws -> ReleaseManifest)? = nil,
+        onInstallLifecycle: (@Sendable (Bool) -> Void)? = nil,
         onInstalled: (@Sendable (ReleaseManifest) async -> Void)? = nil
     ) -> AppUpdateStatus {
         guard installProgress.tryBeginInstall() else {
             return installProgress.snapshot(currentVersion: currentVersion)
         }
         Task {
+            onInstallLifecycle?(true)
+            defer { onInstallLifecycle?(false) }
             do {
                 let manifest: ReleaseManifest
                 if let overrideHandler {
@@ -450,6 +470,8 @@ public struct AppUpdateManager: Sendable {
                 if let onInstalled {
                     await onInstalled(manifest)
                 }
+            } catch let AppUpdateError.alreadyUpToDate(version) {
+                self.installProgress.completeUpToDate(version: version)
             } catch DaemonLifecycleError.tccResetRequiredForAutoUpdate {
                 // downloadAndInstallVerifiedUpdate already sets ManualApprovalRequired when caught there,
                 // keep this fallback for override handlers or unexpected propagation.
@@ -471,7 +493,8 @@ public struct AppUpdateManager: Sendable {
         targetAppBundleURL: URL = URL(fileURLWithPath: "/Applications/CoreGuardApp.app"),
         publicKeyBase64: String = ReleaseSignatureVerifier.officialPublicKeyBase64,
         inactivityTimeoutSeconds: TimeInterval = 30,
-        abortIfTCCResetRequired: Bool = false
+        abortIfTCCResetRequired: Bool = false,
+        allowReinstallSameVersion: Bool = false
     ) async throws -> ReleaseManifest {
         installProgress.markActiveIfIdle()
         do {
@@ -498,6 +521,13 @@ public struct AppUpdateManager: Sendable {
                     minimumVersion: currentVersion,
                     publicKeyBase64: publicKeyBase64
                 )
+                if !allowReinstallSameVersion,
+                   let cur = SemanticVersion(currentVersion),
+                   let inc = SemanticVersion(previewManifest.version),
+                   inc <= cur
+                {
+                    throw AppUpdateError.alreadyUpToDate(version: previewManifest.version)
+                }
                 let tagName = "v" + previewManifest.version
                 let pinnedGitLab = Self.defaultGitLabTagReleasePrefixURL
                     .appendingPathComponent(tagName)
@@ -630,6 +660,22 @@ public struct AppUpdateManager: Sendable {
                 throw AppUpdateError.missingExtractedArtifact("ReleaseSignature.json")
             }
 
+            if !allowReinstallSameVersion,
+               let sigBytes = try? Data(contentsOf: extractedSigURL)
+            {
+                let extractedManifest = try ReleaseSignatureVerifier.verifyEnvelopeData(
+                    sigBytes,
+                    minimumVersion: currentVersion,
+                    publicKeyBase64: publicKeyBase64
+                )
+                if let cur = SemanticVersion(currentVersion),
+                   let inc = SemanticVersion(extractedManifest.version),
+                   inc <= cur
+                {
+                    throw AppUpdateError.alreadyUpToDate(version: extractedManifest.version)
+                }
+            }
+
             installProgress.updateProgress(
                 state: "Installing",
                 message: "Installing verified CoreVeto bundle...",
@@ -648,6 +694,9 @@ public struct AppUpdateManager: Sendable {
             installProgress.completeSuccess(manifest: manifest)
             Self.logger.notice("Installed verified CoreGuard update v\(manifest.version, privacy: .public)")
             return manifest
+        } catch let AppUpdateError.alreadyUpToDate(version) {
+            installProgress.completeUpToDate(version: version)
+            throw AppUpdateError.alreadyUpToDate(version: version)
         } catch DaemonLifecycleError.tccResetRequiredForAutoUpdate {
             installProgress.completeManualApprovalRequired(version: installProgress.snapshot(currentVersion: currentVersion).latestVersion)
             throw DaemonLifecycleError.tccResetRequiredForAutoUpdate

@@ -48,16 +48,28 @@ copy_extension_files() {
      "$EXT_DIR/popup.html" \
      "$EXT_DIR/popup.css" \
      "$EXT_DIR/popup.js" \
+     "$EXT_DIR/options.html" \
+     "$EXT_DIR/options.css" \
+     "$EXT_DIR/options.js" \
      "$EXT_DIR/blocked.html" \
      "$EXT_DIR/blocked.js" \
      "$dest/"
   cp -R "$EXT_DIR/icons" "$dest/icons"
+  cp -R "$EXT_DIR/src" "$dest/src"
+  if [[ ! -f "$EXT_DIR/ort/ort.wasm.min.mjs" || ! -f "$EXT_DIR/ort/ort-wasm-simd-threaded.mjs" || ! -f "$EXT_DIR/ort/ort-wasm-simd-threaded.wasm" || ! -f "$EXT_DIR/models/nsfw_vit_tiny_384_int8.onnx" ]]; then
+    echo "Bundled visual assets missing; running scripts/fetch-visual-assets.sh..."
+    bash "$REPO_ROOT/scripts/fetch-visual-assets.sh"
+  fi
+  mkdir -p "$dest/ort" "$dest/models"
+  cp "$EXT_DIR/ort/ort.wasm.min.mjs" "$EXT_DIR/ort/ort-wasm-simd-threaded.mjs" "$EXT_DIR/ort/ort-wasm-simd-threaded.wasm" "$dest/ort/"
+  find "$EXT_DIR/models" -maxdepth 1 -name '*.onnx' -exec cp {} "$dest/models/" \;
   find "$dest" -name '.DS_Store' -delete
 }
 
 # 1. Chromium package (Microsoft Edge Add-ons + Chrome Web Store)
 CHROME_STAGE="$STAGE_ROOT/chromium"
 copy_extension_files "$CHROME_STAGE"
+cp "$EXT_DIR/offscreen.html" "$EXT_DIR/offscreen.js" "$CHROME_STAGE/"
 "$PYTHON_BIN" - "$CHROME_STAGE/manifest.json" << 'PYEOF'
 import json, sys
 path = sys.argv[1]
@@ -65,7 +77,7 @@ with open(path, "r", encoding="utf-8") as fh:
     m = json.load(fh)
 m.pop("browser_specific_settings", None)
 m.pop("key", None)
-m["background"] = {"service_worker": "background.js"}
+m["background"] = {"service_worker": "background.js", "type": "module"}
 with open(path, "w", encoding="utf-8") as fh:
     json.dump(m, fh, indent=2)
     fh.write("\n")
@@ -84,7 +96,8 @@ with open(path, "r", encoding="utf-8") as fh:
     m = json.load(fh)
 m.pop("key", None)
 m.pop("storage", None)
-m["background"] = {"scripts": ["background.js"]}
+m["permissions"] = [p for p in m.get("permissions", []) if p != "offscreen"]
+m["background"] = {"scripts": ["background.js"], "type": "module"}
 bss = m.setdefault("browser_specific_settings", {})
 gecko = bss.setdefault("gecko", {})
 gecko["id"] = "coreveto@blockerlab.com"
@@ -368,6 +381,33 @@ for label, zpath, expect_bg_key in [
         assert "declarativeNetRequestFeedback" not in perms, f"{label}: forbidden declarativeNetRequestFeedback present"
         bg = manifest.get("background", {})
         assert expect_bg_key in bg, f"{label}: missing background.{expect_bg_key}"
+        assert bg.get("type") == "module", f"{label}: background.type must be 'module'"
+        csp = manifest.get("content_security_policy", {}).get("extension_pages", "")
+        assert "'wasm-unsafe-eval'" in csp, f"{label}: CSP missing 'wasm-unsafe-eval'"
+        assert not any(n.startswith("tests/") for n in names), f"{label}: tests/ must not be packaged"
+        for req_mod in [
+            "src/rule-compiler.js",
+            "src/cooldown-queue.js",
+            "src/native-bridge.js",
+            "src/url-utils.js",
+            "src/schedule-engine.js",
+            "src/keyword-matcher.js",
+            "src/platform.js",
+            "options.html",
+            "options.css",
+            "options.js",
+            "src/visual/trusted-domains.js",
+            "src/visual/lru-cache.js",
+            "src/visual/inference-queue.js",
+            "src/visual/cascade-engine.js",
+            "src/visual/onnx-runtime-adapter.js",
+            "src/visual/inference-host.js",
+            "ort/ort.wasm.min.mjs",
+            "ort/ort-wasm-simd-threaded.mjs",
+            "ort/ort-wasm-simd-threaded.wasm",
+            "models/nsfw_vit_tiny_384_int8.onnx",
+        ]:
+            assert req_mod in names, f"{label}: missing module {req_mod}"
         for size, rel in manifest.get("icons", {}).items():
             assert rel in names, f"{label}: icon {size} ({rel}) missing in ZIP"
         for size, rel in manifest.get("action", {}).get("default_icon", {}).items():
@@ -375,6 +415,9 @@ for label, zpath, expect_bg_key in [
         if label == "Firefox":
             assert "storage" not in manifest, "Firefox: storage.managed_schema should be stripped"
             assert "managed_schema.json" not in names, "Firefox: managed_schema.json should be excluded"
+            assert "offscreen" not in perms, "Firefox: offscreen permission must be stripped"
+            assert "offscreen.html" not in names, "Firefox: offscreen.html must be excluded"
+            assert "offscreen.js" not in names, "Firefox: offscreen.js must be excluded"
             gecko = manifest["browser_specific_settings"]["gecko"]
             assert gecko["strict_min_version"] == "140.0", "Firefox: gecko strict_min_version must be 140.0"
             assert manifest["browser_specific_settings"]["gecko_android"]["strict_min_version"] == "142.0", "Firefox: gecko_android strict_min_version must be 142.0"
@@ -382,6 +425,9 @@ for label, zpath, expect_bg_key in [
             assert "gecko_android" in manifest["browser_specific_settings"], "Firefox: missing gecko_android"
         else:
             assert "browser_specific_settings" not in manifest, "Chromium: browser_specific_settings should be stripped"
+            assert "offscreen" in perms, "Chromium: offscreen permission required"
+            assert "offscreen.html" in names, "Chromium: offscreen.html required"
+            assert "offscreen.js" in names, "Chromium: offscreen.js required"
         print(f"  [PASS] {label} ZIP verified: {zpath} ({len(names)} files)")
 PYEOF
 

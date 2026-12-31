@@ -1,3 +1,4 @@
+import CorePolicy
 import Darwin
 import Foundation
 
@@ -186,37 +187,54 @@ public struct EnforcementEnvironment: Sendable {
     public let pfAnchorURL: URL
     public let pfConfURL: URL
     public let dohBypassTableFileURL: URL
+    public let vpnIPRangesTableFileURL: URL
     public let hostsURL: URL
     public let sudoersDropInURL: URL
     public let managedPreferencesDirectory: URL
     public let firefoxAppBundleURL: URL
     public let firefoxPoliciesURL: URL
+    public let nativeMessagingManifestTargets: [NativeMessagingManifestTarget]
     public let mobileConfigDirectory: URL
     public let requiresRootForSystemPaths: Bool
+
+    public struct NativeMessagingManifestTarget: Equatable, Sendable {
+        public let url: URL
+        public let isFirefox: Bool
+        public init(url: URL, isFirefox: Bool) {
+            self.url = url
+            self.isFirefox = isFirefox
+        }
+    }
 
     public init(
         pfAnchorName: String,
         pfAnchorURL: URL,
         pfConfURL: URL,
         dohBypassTableFileURL: URL? = nil,
+        vpnIPRangesTableFileURL: URL? = nil,
         hostsURL: URL,
         sudoersDropInURL: URL,
         managedPreferencesDirectory: URL,
         firefoxAppBundleURL: URL,
         firefoxPoliciesURL: URL,
+        nativeMessagingManifestTargets: [NativeMessagingManifestTarget] = [],
         mobileConfigDirectory: URL,
         requiresRootForSystemPaths: Bool
     ) {
         self.pfAnchorName = pfAnchorName
         self.pfAnchorURL = pfAnchorURL
         self.pfConfURL = pfConfURL
-        self.dohBypassTableFileURL = dohBypassTableFileURL
+        let resolvedDoHTable = dohBypassTableFileURL
             ?? mobileConfigDirectory.deletingLastPathComponent().appendingPathComponent("doh_bypass_ips.pf.txt", isDirectory: false)
+        self.dohBypassTableFileURL = resolvedDoHTable
+        self.vpnIPRangesTableFileURL = vpnIPRangesTableFileURL
+            ?? resolvedDoHTable.deletingLastPathComponent().appendingPathComponent("vpn_ip_ranges.pf.txt", isDirectory: false)
         self.hostsURL = hostsURL
         self.sudoersDropInURL = sudoersDropInURL
         self.managedPreferencesDirectory = managedPreferencesDirectory
         self.firefoxAppBundleURL = firefoxAppBundleURL
         self.firefoxPoliciesURL = firefoxPoliciesURL
+        self.nativeMessagingManifestTargets = nativeMessagingManifestTargets
         self.mobileConfigDirectory = mobileConfigDirectory
         self.requiresRootForSystemPaths = requiresRootForSystemPaths
     }
@@ -227,11 +245,18 @@ public struct EnforcementEnvironment: Sendable {
             pfAnchorURL: URL(fileURLWithPath: "/etc/pf.anchors/coreguard"),
             pfConfURL: URL(fileURLWithPath: "/etc/pf.conf"),
             dohBypassTableFileURL: stateDirectoryURL.appendingPathComponent("doh_bypass_ips.pf.txt", isDirectory: false),
+            vpnIPRangesTableFileURL: stateDirectoryURL.appendingPathComponent("vpn_ip_ranges.pf.txt", isDirectory: false),
             hostsURL: URL(fileURLWithPath: "/etc/hosts"),
             sudoersDropInURL: URL(fileURLWithPath: "/etc/sudoers.d/coreguard"),
             managedPreferencesDirectory: URL(fileURLWithPath: "/Library/Managed Preferences", isDirectory: true),
             firefoxAppBundleURL: URL(fileURLWithPath: "/Applications/Firefox.app", isDirectory: true),
             firefoxPoliciesURL: URL(fileURLWithPath: "/Applications/Firefox.app/Contents/Resources/distribution/policies.json"),
+            nativeMessagingManifestTargets: [
+                NativeMessagingManifestTarget(url: URL(fileURLWithPath: "/Library/Google/Chrome/NativeMessagingHosts/\(CoreGuardPaths.nativeHostName).json"), isFirefox: false),
+                NativeMessagingManifestTarget(url: URL(fileURLWithPath: "/Library/Microsoft/Edge/NativeMessagingHosts/\(CoreGuardPaths.nativeHostName).json"), isFirefox: false),
+                NativeMessagingManifestTarget(url: URL(fileURLWithPath: "/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts/\(CoreGuardPaths.nativeHostName).json"), isFirefox: false),
+                NativeMessagingManifestTarget(url: URL(fileURLWithPath: "/Library/Application Support/Mozilla/NativeMessagingHosts/\(CoreGuardPaths.nativeHostName).json"), isFirefox: true),
+            ],
             mobileConfigDirectory: stateDirectoryURL.appendingPathComponent("profiles", isDirectory: true),
             requiresRootForSystemPaths: true
         )
@@ -244,11 +269,17 @@ public struct EnforcementEnvironment: Sendable {
             pfAnchorURL: rootURL.appendingPathComponent("etc/pf.anchors/coreguard"),
             pfConfURL: rootURL.appendingPathComponent("etc/pf.conf"),
             dohBypassTableFileURL: rootURL.appendingPathComponent("state/doh_bypass_ips.pf.txt", isDirectory: false),
+            vpnIPRangesTableFileURL: rootURL.appendingPathComponent("state/vpn_ip_ranges.pf.txt", isDirectory: false),
             hostsURL: rootURL.appendingPathComponent("etc/hosts"),
             sudoersDropInURL: rootURL.appendingPathComponent("etc/sudoers.d/coreguard"),
             managedPreferencesDirectory: rootURL.appendingPathComponent("Library/Managed Preferences", isDirectory: true),
             firefoxAppBundleURL: firefoxBundle,
             firefoxPoliciesURL: firefoxBundle.appendingPathComponent("Contents/Resources/distribution/policies.json"),
+            nativeMessagingManifestTargets: [
+                NativeMessagingManifestTarget(url: rootURL.appendingPathComponent("Library/Google/Chrome/NativeMessagingHosts/\(CoreGuardPaths.nativeHostName).json"), isFirefox: false),
+                NativeMessagingManifestTarget(url: rootURL.appendingPathComponent("Library/Microsoft/Edge/NativeMessagingHosts/\(CoreGuardPaths.nativeHostName).json"), isFirefox: false),
+                NativeMessagingManifestTarget(url: rootURL.appendingPathComponent("Library/Application Support/Mozilla/NativeMessagingHosts/\(CoreGuardPaths.nativeHostName).json"), isFirefox: true),
+            ],
             mobileConfigDirectory: rootURL.appendingPathComponent("state/profiles", isDirectory: true),
             requiresRootForSystemPaths: false
         )

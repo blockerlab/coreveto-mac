@@ -80,6 +80,7 @@ public struct ServiceCatalogItem: Codable, Equatable, Hashable, Sendable, Identi
     public let category: ServiceCategory
     public let summary: String
     public let domains: [String]
+    public let mirrorDomains: [String]
     public let appTokens: [String]
     public let legacyMixedService: MixedService?
     public let legacyPack: BlocklistCategoryPack?
@@ -94,6 +95,7 @@ public struct ServiceCatalogItem: Codable, Equatable, Hashable, Sendable, Identi
         category: ServiceCategory,
         summary: String,
         domains: [String],
+        mirrorDomains: [String] = [],
         appTokens: [String] = [],
         legacyMixedService: MixedService? = nil,
         legacyPack: BlocklistCategoryPack? = nil
@@ -103,6 +105,7 @@ public struct ServiceCatalogItem: Codable, Equatable, Hashable, Sendable, Identi
         self.category = category
         self.summary = summary
         self.domains = domains
+        self.mirrorDomains = mirrorDomains
         self.appTokens = appTokens
         self.legacyMixedService = legacyMixedService
         self.legacyPack = legacyPack
@@ -119,6 +122,7 @@ public enum ServiceCatalog {
             category: .socialMedia,
             summary: "Photos, Reels, Stories, and the Instagram iOS app on Apple Silicon",
             domains: Array(MixedService.instagram.domains).sorted(),
+            mirrorDomains: ["imginn.com", "picuki.com", "dumpoir.com", "storiesig.info"],
             appTokens: Array(MixedService.instagram.appTokens).sorted(),
             legacyMixedService: .instagram,
             legacyPack: .socialMedia
@@ -129,6 +133,7 @@ public enum ServiceCatalog {
             category: .socialMedia,
             summary: "Short-form video feed, web client, and TikTok app",
             domains: Array(MixedService.tiktok.domains).sorted(),
+            mirrorDomains: ["urlebird.com", "proxitok.pabloferreiro.es", "vxtiktok.com"],
             appTokens: Array(MixedService.tiktok.appTokens).sorted(),
             legacyMixedService: .tiktok,
             legacyPack: .socialMedia
@@ -139,6 +144,7 @@ public enum ServiceCatalog {
             category: .socialMedia,
             summary: "x.com, twitter.com, t.co links, media CDN, and X/Twitter Mac app",
             domains: Array(MixedService.xTwitter.domains).sorted(),
+            mirrorDomains: ["nitter.net", "xcancel.com", "nitter.poast.org", "nitter.privacydev.net"],
             appTokens: Array(MixedService.xTwitter.appTokens).sorted(),
             legacyMixedService: .xTwitter,
             legacyPack: .socialMedia
@@ -166,6 +172,7 @@ public enum ServiceCatalog {
             category: .socialMedia,
             summary: "reddit.com, old.reddit.com, CDNs, and Reddit app",
             domains: Array(MixedService.reddit.domains).sorted(),
+            mirrorDomains: ["redlib.catsarch.com", "libreddit.tiekoetter.com", "safereddit.com", "troddit.com"],
             appTokens: Array(MixedService.reddit.appTokens).sorted(),
             legacyMixedService: .reddit,
             legacyPack: .socialMedia
@@ -224,6 +231,7 @@ public enum ServiceCatalog {
             category: .videoStreaming,
             summary: "youtube.com, youtu.be, m.youtube.com, and embedded player",
             domains: ["youtube.com", "youtu.be", "m.youtube.com", "youtube-nocookie.com"],
+            mirrorDomains: ["yewtu.be", "inv.nadeko.net", "invidious.nerdvpn.de", "invidious.jing.rocks", "piped.video", "piped.kavin.rocks", "piped.adminforge.de"],
             legacyPack: .videoStreaming
         ),
         ServiceCatalogItem(

@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import CorePolicy
 
-@Suite("30-Minute Confirmation Window & Uninstall Lifecycle")
+@Suite("Pending Confirmation Lifecycle (Never Auto-Expires)")
 struct ConfirmationWindowTests {
     private let baseTime = Date(timeIntervalSince1970: 1_700_000_000)
 
@@ -25,7 +25,7 @@ struct ConfirmationWindowTests {
         #expect(engine.configuration.webFilter.safeSearchEnforced == true)
     }
 
-    @Test("Succeeds at exact cooldown end and up to exact 30-minute window boundary")
+    @Test("Succeeds at exact cooldown end and stays ready indefinitely")
     func succeedsWithinConfirmationWindow() throws {
         let cooldown = try CooldownSettings(standardDelay: 600, criticalMinimumDelay: 3_600)
         var engine = PolicyEngine(configuration: .recommendedHardened, cooldown: cooldown)
@@ -35,16 +35,16 @@ struct ConfirmationWindowTests {
             return
         }
 
-        let upperBoundary = baseTime.addingTimeInterval(600 + 1_800)
-        #expect(engine.pendingStatus(for: change.id, at: upperBoundary) == .readyToConfirm(expiresIn: 0))
+        let readyBoundary = baseTime.addingTimeInterval(600 + 1_800)
+        #expect(engine.pendingStatus(for: change.id, at: readyBoundary) == .readyToConfirm)
 
-        let entry = try engine.confirmPendingChange(id: change.id, at: upperBoundary)
+        let entry = try engine.confirmPendingChange(id: change.id, at: readyBoundary)
         #expect(entry.kind == .confirmedPending)
         #expect(engine.configuration.webFilter.safeSearchEnforced == false)
         #expect(engine.pendingChanges.isEmpty)
     }
 
-    @Test("Expires after 30-minute confirmation window and refuses confirmation")
+    @Test("Never auto-expires or auto-applies even days after cooldown completes")
     func expiresPastConfirmationWindow() throws {
         let cooldown = try CooldownSettings(standardDelay: 600, criticalMinimumDelay: 3_600)
         var engine = PolicyEngine(configuration: .recommendedHardened, cooldown: cooldown)
@@ -54,17 +54,17 @@ struct ConfirmationWindowTests {
             return
         }
 
-        let expiredTime = baseTime.addingTimeInterval(600 + 1_801)
-        #expect(engine.pendingStatus(for: change.id, at: expiredTime) == .expired)
-        #expect(throws: PolicyError.confirmationWindowExpired) {
-            _ = try engine.confirmPendingChange(id: change.id, at: expiredTime)
-        }
+        let daysLater = baseTime.addingTimeInterval(600 + 3 * 86_400)
+        #expect(engine.pruneExpiredPendingChanges(at: daysLater).isEmpty)
+        #expect(engine.pendingStatus(for: change.id, at: daysLater) == .readyToConfirm)
         #expect(engine.configuration.webFilter.safeSearchEnforced == true)
+        let entry = try engine.confirmPendingChange(id: change.id, at: daysLater)
+        #expect(entry.kind == .confirmedPending)
+        #expect(engine.configuration.webFilter.safeSearchEnforced == false)
         #expect(engine.pendingChanges.isEmpty)
-        #expect(engine.auditLog.last?.kind == .expiredPending)
     }
 
-    @Test("Requesting uninstall enforces critical tier delay and 30-minute confirmation")
+    @Test("Requesting uninstall enforces critical tier delay and stays ready until confirmed")
     func uninstallLifecycle() throws {
         let cooldown = try CooldownSettings(standardDelay: 300, criticalMinimumDelay: 14_400)
         var engine = PolicyEngine(configuration: .recommendedHardened, cooldown: cooldown)

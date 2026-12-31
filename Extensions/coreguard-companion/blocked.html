@@ -55,6 +55,36 @@
         color: #1e3a8a;
         white-space: pre-wrap;
       }
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 18px;
+      }
+      .actions button {
+        border: 1px solid #d1d5db;
+        background: #ffffff;
+        color: #111827;
+        border-radius: 8px;
+        padding: 8px 14px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .actions button.primary {
+        background: #2563eb;
+        border-color: #2563eb;
+        color: #ffffff;
+      }
+      .actions button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      .countdown-note {
+        margin-top: 10px;
+        font-size: 12px;
+        color: #6b7280;
+      }
       body.simple {
         background: #ffffff;
         align-items: flex-start;
@@ -80,6 +110,12 @@
       <p id="message">This page matches an active CoreVeto rule.</p>
       <blockquote class="commitment-note" id="commitment-note" hidden></blockquote>
       <div class="detail" id="detail"></div>
+      <div class="countdown-note" id="countdown-note" hidden></div>
+      <div class="actions" id="actions" hidden>
+        <button id="btn-back" class="primary" type="button">Go Back</button>
+        <button id="btn-close" type="button">Close Tab</button>
+        <button id="btn-continue" type="button" hidden disabled>Continue Anyway</button>
+      </div>
     </main>
     <script src="blocked.js"></script>
   </body>

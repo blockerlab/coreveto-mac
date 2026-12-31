@@ -182,7 +182,7 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate, UNUserNotific
         if let openMainWindowHandler {
             openMainWindowHandler()
         } else {
-            NSApplication.shared.windows.first(where: { $0.title == "CoreGuard" })?.makeKeyAndOrderFront(nil)
+            NSApplication.shared.windows.first(where: { $0.title == "CoreVeto" || $0.title == "CoreGuard" || $0.identifier?.rawValue == "main" })?.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -277,7 +277,7 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate, UNUserNotific
                 guard let self,
                       let closingWindowID,
                       let closingWindow = NSApplication.shared.windows.first(where: { ObjectIdentifier($0) == closingWindowID }),
-                      closingWindow.title == "CoreGuard",
+                      (closingWindow.title == "CoreVeto" || closingWindow.title == "CoreGuard" || closingWindow.identifier?.rawValue == "main"),
                       self.shouldBlockUserQuitHandler?() == true
                 else {
                     return
@@ -295,7 +295,7 @@ final class CoreGuardAppDelegate: NSObject, NSApplicationDelegate, UNUserNotific
         if launchedAsBackgroundAgent {
             NSApplication.shared.setActivationPolicy(.accessory)
             if !didSuppressInitialBackgroundWindow {
-                let initialWindows = NSApplication.shared.windows.filter { $0.title == "CoreGuard" }
+                let initialWindows = NSApplication.shared.windows.filter { $0.title == "CoreVeto" || $0.title == "CoreGuard" || $0.identifier?.rawValue == "main" }
                 if !initialWindows.isEmpty {
                     for window in initialWindows {
                         window.close()

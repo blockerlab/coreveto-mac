@@ -249,4 +249,42 @@ struct Phase1UXAndCatalogTests {
         }
         #expect(disable.tier == .standard)
     }
+
+    @Test("blockAlternativeMirrors blocks mirrors only for blocked services and respects cooldown")
+    func alternativeMirrorsShieldingAndCooldown() throws {
+        var config = PolicyConfiguration.default
+        config.webFilter.serviceBlocks["youtube"] = .webOnly
+        #expect(!config.webFilter.blockAlternativeMirrors)
+        #expect(!config.webFilter.effectiveBlockedDomains.contains("yewtu.be"))
+
+        let cooldown = try CooldownSettings(standardDelay: 600, criticalMinimumDelay: 14_400)
+        var engine = PolicyEngine(configuration: config, cooldown: cooldown)
+
+        guard case .appliedImmediately = try engine.submit(.setBlockAlternativeMirrors(true), at: baseTime) else {
+            Issue.record("Expected immediate apply when enabling mirror shielding")
+            return
+        }
+        #expect(engine.configuration.webFilter.effectiveBlockedDomains.contains("yewtu.be"))
+        #expect(engine.configuration.webFilter.effectiveBlockedDomains.contains("piped.video"))
+        #expect(!engine.configuration.webFilter.effectiveBlockedDomains.contains("nitter.net"))
+
+        guard case let .queuedPending(disable) = try engine.submit(.setBlockAlternativeMirrors(false), at: baseTime) else {
+            Issue.record("Expected cooldown when disabling mirror shielding")
+            return
+        }
+        #expect(disable.tier == .standard)
+    }
+
+    @Test("CoreGuardPaths.daemonVersion stays in lockstep with Packaging/CoreGuardApp-Info.plist")
+    func daemonVersionMatchesInfoPlist() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let plistURL = repoRoot.appendingPathComponent("Packaging/CoreGuardApp-Info.plist")
+        let data = try Data(contentsOf: plistURL)
+        let dict = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        let plistVersion = dict?["CFBundleShortVersionString"] as? String
+        #expect(plistVersion == CoreGuardPaths.daemonVersion)
+    }
 }

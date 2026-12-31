@@ -336,7 +336,20 @@ def get_chrome_access_token(creds: dict) -> str:
     return data["access_token"]
 
 
-def publish_chrome(zip_path: Path, creds: dict, dry_run: bool) -> None:
+def is_chrome_in_review_error(status: int, body: str) -> bool:
+    if status != 400:
+        return False
+    lower = body.lower()
+    return "not_updateable" in lower or "in review" in lower
+
+
+def is_firefox_duplicate_version_error(status: int, body: str) -> bool:
+    if status != 409:
+        return False
+    return "already exists" in body.lower()
+
+
+def publish_chrome(zip_path: Path, creds: dict, dry_run: bool, strict: bool = False) -> None:
     urls = chrome_endpoints(creds["publisher_id"], creds["extension_id"])
     print(f"[chrome] Target: publisher={creds['publisher_id']} item={creds['extension_id']} auth={creds['auth_mode']}")
     print(f"[chrome] Package: {zip_path}")
@@ -354,6 +367,9 @@ def publish_chrome(zip_path: Path, creds: dict, dry_run: bool) -> None:
         timeout=180,
     )
     data = parse_json_or_empty(body)
+    if is_chrome_in_review_error(status, body) and not strict:
+        print("SKIP: [chrome] Item is already submitted / in review — skipping duplicate upload.")
+        return
     if status < 200 or status >= 300:
         raise RuntimeError(f"Chrome upload failed (HTTP {status}): {body[:500]}")
 
@@ -441,7 +457,7 @@ def publish_edge(zip_path: Path, creds: dict, notes: str, dry_run: bool) -> None
     print(f"[edge] Submission accepted (HTTP {p_status}" + (f", operation={pub_op}" if pub_op else "") + ").")
 
 
-def publish_firefox(zip_path: Path, creds: dict, notes: str, dry_run: bool) -> None:
+def publish_firefox(zip_path: Path, creds: dict, notes: str, dry_run: bool, strict: bool = False) -> None:
     urls = amo_endpoints(addon_id=creds["addon_id"])
     print(f"[firefox] Target: addon={creds['addon_id']}")
     print(f"[firefox] Package: {zip_path}")
@@ -494,6 +510,9 @@ def publish_firefox(zip_path: Path, creds: dict, notes: str, dry_run: bool) -> N
         json_body=payload,
         timeout=60,
     )
+    if is_firefox_duplicate_version_error(v_status, v_body) and not strict:
+        print("SKIP: [firefox] Version already exists on AMO — skipping duplicate submission.")
+        return
     if v_status < 200 or v_status >= 300:
         raise RuntimeError(f"Firefox AMO version creation failed (HTTP {v_status}): {v_body[:600]}")
     v_data = parse_json_or_empty(v_body)
@@ -639,6 +658,13 @@ def run_self_tests() -> int:
         "service_account": {"client_email": "x@y.iam.gserviceaccount.com", "private_key": "PEM"},
     }) == []
 
+    # 6. Idempotent duplicate/in-review skip helpers
+    assert is_chrome_in_review_error(400, '{"error":{"details":[{"reason":"NOT_UPDATEABLE"}]}}')
+    assert is_chrome_in_review_error(400, "You may not edit or publish an item that is in review.")
+    assert not is_chrome_in_review_error(403, "PERMISSION_DENIED")
+    assert is_firefox_duplicate_version_error(409, '{"version":["Version 1.8.0 already exists."]}')
+    assert not is_firefox_duplicate_version_error(400, "already exists")
+
     print("SELF_TEST_OK: All JWT, endpoint, header, and credential validation checks passed.")
     return 0
 
@@ -708,11 +734,11 @@ def main() -> int:
 
         try:
             if store == "chrome":
-                publish_chrome(zip_path, creds, args.dry_run)
+                publish_chrome(zip_path, creds, args.dry_run, strict=args.strict)
             elif store == "edge":
                 publish_edge(zip_path, creds, notes, args.dry_run)
             elif store == "firefox":
-                publish_firefox(zip_path, creds, notes, args.dry_run)
+                publish_firefox(zip_path, creds, notes, args.dry_run, strict=args.strict)
             published += 1
         except Exception as exc:
             print(f"[{store}] ERROR: {exc}", file=sys.stderr)

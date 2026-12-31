@@ -1,0 +1,20 @@
+CoreVeto Local Visual Shield — Bundled Open-Source Assets Provenance
+===================================================================
+
+1. ONNX Runtime Web
+   Package: onnxruntime-web@1.21.0
+   License: MIT (see ../ort/ORT_LICENSE.txt)
+   Source:  https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.21.0.tgz
+   Files:   ort/ort.wasm.min.mjs, ort/ort-wasm-simd-threaded.mjs, ort/ort-wasm-simd-threaded.wasm
+
+2. Visual Classification Model
+   Base Model:       Marqo/nsfw-image-detection-384 (timm vit_tiny_patch16_384)
+   Source Revision:  0c26ec22111b83f106d72a55f611ec35962bcb65
+   Quantized Mirror: kasimtmc/nsfw-image-detection-384-onnx (dynamic QInt8, opset 17)
+   License:          Apache-2.0
+   Source URL:       https://huggingface.co/kasimtmc/nsfw-image-detection-384-onnx/resolve/main/nsfw_vit_tiny_384_int8.onnx
+   File:             models/nsfw_vit_tiny_384_int8.onnx
+   Bytes:            6661897
+   SHA-256:          20cc99a8986320972273253325975203f2a647ca0010a1ac9c869a0dbb9eb77d
+   Input Tensor:     pixel_values float32 [1, 3, 384, 384], RGB NCHW, (x/255 - 0.5) / 0.5
+   Output Tensor:    logits float32 [1, 2], order [NSFW, SFW], softmax index 0 = NSFW probability

@@ -418,7 +418,7 @@ int cv_policy_request_change(
             snprintf(p->pending[i].value, sizeof(p->pending[i].value), "%s", value);
             p->pending[i].severity = sev;
             p->pending[i].ready_at_mono_ms = ready;
-            p->pending[i].expires_at_mono_ms = ready + CV_CONFIRM_WINDOW_MS;
+            p->pending[i].expires_at_mono_ms = 0; /* Requested rules never auto-expire */
             return 2;
         }
     }
@@ -426,11 +426,9 @@ int cv_policy_request_change(
 }
 
 void cv_policy_prune_expired(cv_policy_t *p, uint64_t now_mono_ms) {
-    for (int i = 0; i < CV_MAX_PENDING_CHANGES; i++) {
-        if (p->pending[i].active && now_mono_ms > p->pending[i].expires_at_mono_ms) {
-            p->pending[i].active = 0;
-        }
-    }
+    /* Requested changes never expire automatically; kept as no-op for API compatibility. */
+    (void)p;
+    (void)now_mono_ms;
 }
 
 int cv_policy_confirm_change(cv_policy_t *p, uint32_t change_id, uint64_t now_mono_ms) {

@@ -59,6 +59,35 @@ struct ServiceCatalogSheet: View {
                 detailPane
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Also Block Alternative Front-Ends & Mirrors")
+                        .font(.caption.weight(.semibold))
+                    Text("Automatically blocks Invidious/Piped for YouTube, Redlib for Reddit, Nitter/xcancel for X, Imginn/Picuki for Instagram, and Urlebird/ProxiTok for TikTok when those services are blocked.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle(
+                    isOn: Binding(
+                        get: { viewModel.configuration.webFilter.blockAlternativeMirrors },
+                        set: { enabled in Task { await viewModel.submit(.setBlockAlternativeMirrors(enabled)) } }
+                    )
+                ) {
+                    EmptyView()
+                }
+                .toggleStyle(.switch)
+                .labelsHidden()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 9)
+            .background(Color.secondary.opacity(0.04))
         }
         .frame(minWidth: 760, minHeight: 540)
     }
@@ -339,9 +368,9 @@ struct ServiceCatalogSheet: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .top, spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Community DNS Blocklists (Opt-In)")
+                        Text("Compiled Switches & Community DNS Lists")
                             .font(.headline)
-                        Text("Fetched at runtime directly from upstream HTTPS mirrors and enforced strictly inside CoreVeto's Local DNS Proxy—never bundled in source and never bloating /etc/hosts or browser policy limits.")
+                        Text("Synced at runtime from first-party compiled feeds with mirror fallback and enforced strictly inside CoreVeto's Local DNS Proxy—never bloating /etc/hosts or browser policy limits.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -366,56 +395,87 @@ struct ServiceCatalogSheet: View {
                     .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
                 }
 
-                VStack(spacing: 0) {
-                    ForEach(RemoteBlocklistFeed.communityDNSFeeds, id: \.self) { feed in
-                        let isOn = rl.enabledCommunityFeeds.contains(feed)
-                        let count = viewModel.remoteListsStatus.count(for: feed)
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(feed.communityDisplayName)
-                                        .font(.subheadline.weight(.medium))
-                                    if count > 0 {
-                                        Text("\(count.formatted()) domains cached")
-                                            .font(.caption2)
-                                            .foregroundStyle(.green)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background(Color.green.opacity(0.12), in: Capsule())
-                                    }
-                                }
-                                Text(feed.communitySummary)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Toggle(
-                                isOn: Binding(
-                                    get: { isOn },
-                                    set: { enabled in
-                                        Task { await viewModel.submit(.setCommunityBlocklistFeed(feed, enabled: enabled)) }
-                                    }
-                                )
-                            ) {
-                                EmptyView()
-                            }
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                        }
-                        .padding(12)
-                        if feed != RemoteBlocklistFeed.communityDNSFeeds.last {
-                            Divider()
-                        }
-                    }
-                }
-                .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.16), lineWidth: 1))
+                communityFeedSection(
+                    title: "1-Click Compiled Switches",
+                    feeds: RemoteBlocklistFeed.compiledSwitchFeeds,
+                    rl: rl
+                )
+
+                communityFeedSection(
+                    title: "Curated Open-Source Categories",
+                    feeds: RemoteBlocklistFeed.communityCategoryFeeds,
+                    rl: rl
+                )
 
                 Text("Note: Turning a list OFF respects your Cooldown Delay.")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
             .padding(16)
+        }
+    }
+
+    @ViewBuilder
+    private func communityFeedSection(
+        title: String,
+        feeds: [RemoteBlocklistFeed],
+        rl: RemoteBlocklistsPolicy
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            VStack(spacing: 0) {
+                ForEach(feeds, id: \.self) { feed in
+                    let isOn = rl.enabledCommunityFeeds.contains(feed)
+                    let count = viewModel.remoteListsStatus.count(for: feed)
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(feed.communityDisplayName)
+                                    .font(.subheadline.weight(.medium))
+                                if count > 0 {
+                                    Text("\(count.formatted()) domains cached")
+                                        .font(.caption2)
+                                        .foregroundStyle(.green)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(Color.green.opacity(0.12), in: Capsule())
+                                } else if isOn && !feed.builtInBaselineDomains.isEmpty {
+                                    Text("Built-in baseline (\(feed.builtInBaselineDomains.count))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(Color.orange.opacity(0.12), in: Capsule())
+                                }
+                            }
+                            Text(feed.communitySummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle(
+                            isOn: Binding(
+                                get: { isOn },
+                                set: { enabled in
+                                    Task { await viewModel.submit(.setCommunityBlocklistFeed(feed, enabled: enabled)) }
+                                }
+                            )
+                        ) {
+                            EmptyView()
+                        }
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                    }
+                    .padding(12)
+                    if feed != feeds.last {
+                        Divider()
+                    }
+                }
+            }
+            .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.16), lineWidth: 1))
         }
     }
 }

@@ -1259,14 +1259,46 @@ public enum AppBundleInspector {
         return finalRevoked
     }
 
+    private struct CanonicalPathCacheEntry: Sendable {
+        let resolved: String
+        let expiresAt: TimeInterval
+    }
+
+    private static let canonicalPathCache = OSAllocatedUnfairLock<[String: CanonicalPathCacheEntry]>(initialState: [:])
+    private static let canonicalPathCacheTTLSeconds: TimeInterval = 30.0
+    private static let canonicalPathCacheMaxEntries: Int = 1024
+
     /// Resolves symlinks via Darwin `realpath(3)` when the target exists on disk, falling back to lexical normalization.
+    /// Uses a short-TTL bounded cache to avoid thousands of redundant `realpath` syscalls per second during steady-state monitoring.
     public static func canonicalResolvedPath(_ path: String) -> String {
         guard !path.isEmpty else { return "" }
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        if let cached = canonicalPathCache.withLock({ cache -> String? in
+            guard let entry = cache[path], entry.expiresAt > uptimeNow else { return nil }
+            return entry.resolved
+        }) {
+            return cached
+        }
+        let resolved: String
         if let cResolved = Darwin.realpath(path, nil) {
             defer { Darwin.free(cResolved) }
-            return String(cString: cResolved)
+            resolved = String(cString: cResolved)
+        } else {
+            resolved = normalizeLexicalPath(path)
         }
-        return normalizeLexicalPath(path)
+        canonicalPathCache.withLock { cache in
+            if cache.count >= canonicalPathCacheMaxEntries {
+                cache = cache.filter { $0.value.expiresAt > uptimeNow }
+                if cache.count >= canonicalPathCacheMaxEntries {
+                    cache.removeAll(keepingCapacity: true)
+                }
+            }
+            cache[path] = CanonicalPathCacheEntry(
+                resolved: resolved,
+                expiresAt: uptimeNow + canonicalPathCacheTTLSeconds
+            )
+        }
+        return resolved
     }
 
     public static func fileHardlinkCount(atPath path: String) -> UInt32 {
@@ -1287,32 +1319,38 @@ public enum AppBundleInspector {
         AppGroupKeyBuilder.normalizeLexicalPath(path)
     }
 
-    public static func isTransientDownloadLocation(_ executablePath: String) -> Bool {
-        let candidates = [
-            normalizeLexicalPath(executablePath.lowercased()),
-            canonicalResolvedPath(executablePath).lowercased(),
-        ]
-        for lower in candidates {
-            if lower.contains("/apptranslocation/")
-                || lower.contains("/volumes/")
-                || lower.hasPrefix("/tmp/")
-                || lower.hasPrefix("/private/tmp/")
-                || lower.hasPrefix("/var/tmp/")
-                || lower.hasPrefix("/private/var/tmp/")
-            {
-                return true
-            }
-            // Only treat real user Downloads directories (`/Users/<user>/Downloads/...` or top-level `/Downloads/...`)
-            // as transient downloads—never developer package caches like `~/Library/Caches/bazelisk/downloads/...`.
-            let parts = lower.split(separator: "/")
-            if parts.count >= 3 && parts[0] == "users" && parts[2] == "downloads" {
-                return true
-            }
-            if parts.count >= 1 && parts[0] == "downloads" {
-                return true
-            }
+    private static func isTransientLowercasePath(_ lower: String) -> Bool {
+        if lower.contains("/apptranslocation/")
+            || lower.contains("/volumes/")
+            || lower.hasPrefix("/tmp/")
+            || lower.hasPrefix("/private/tmp/")
+            || lower.hasPrefix("/var/tmp/")
+            || lower.hasPrefix("/private/var/tmp/")
+        {
+            return true
+        }
+        // Only treat real user Downloads directories (`/Users/<user>/Downloads/...` or top-level `/Downloads/...`)
+        // as transient downloads—never developer package caches like `~/Library/Caches/bazelisk/downloads/...`.
+        let parts = lower.split(separator: "/")
+        if parts.count >= 3 && parts[0] == "users" && parts[2] == "downloads" {
+            return true
+        }
+        if parts.count >= 1 && parts[0] == "downloads" {
+            return true
         }
         return false
+    }
+
+    public static func isTransientDownloadLocation(_ executablePath: String) -> Bool {
+        let lexicalLower = normalizeLexicalPath(executablePath.lowercased())
+        if isTransientLowercasePath(lexicalLower) {
+            return true
+        }
+        let resolvedLower = canonicalResolvedPath(executablePath).lowercased()
+        if resolvedLower == lexicalLower {
+            return false
+        }
+        return isTransientLowercasePath(resolvedLower)
     }
 
     /// Checks whether the binary or its enclosing `.app` bundle carries macOS Gatekeeper's

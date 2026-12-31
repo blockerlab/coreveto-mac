@@ -1,5 +1,6 @@
 import CorePolicy
 import Foundation
+import os
 
 public struct BrowserExtensionWatchdogOutcome: Equatable, Sendable {
     public let activeAlerts: [BrowserExtensionTamperAlert]
@@ -219,13 +220,9 @@ public final class BrowserExtensionWatchdog: @unchecked Sendable {
                 continue
             }
 
-            for ext in expected {
-                let idKey = "\(kind.rawValue):\(ext.rawToken.lowercased())"
-                let addedAt = config.browserHardening.forcedExtensionAddedAt[ext.rawToken]
-                let withinInstallGrace = addedAt.map { now.timeIntervalSince($0) < extensionInstallGraceSeconds } ?? false
-                let browserJustStarted = runningStartedAt.map { now.timeIntervalSince($0) < launchGraceSeconds } ?? false
-
-                if profileURLs.isEmpty {
+            if profileURLs.isEmpty {
+                for ext in expected {
+                    let idKey = "\(kind.rawValue):\(ext.rawToken.lowercased())"
                     let state: ForcedExtensionInstallState = (runningStartedAt != nil) ? .restartRequired : .notInstalled
                     let detail = (runningStartedAt != nil)
                         ? "Open or restart \(kind.displayName) to apply forced extension policy."
@@ -237,19 +234,32 @@ public final class BrowserExtensionWatchdog: @unchecked Sendable {
                         state: state,
                         detail: detail
                     ))
-                    continue
                 }
+                continue
+            }
 
-                let missingIssues: [String] = profileURLs.compactMap { profileURL in
-                    let issues: [(ext: ExpectedExtension, detail: String)]
-                    switch kind {
-                    case .chrome, .edge, .brave:
-                        issues = Self.inspectChromiumProfile(at: profileURL, expected: [ext])
-                    case .firefox:
-                        issues = Self.inspectFirefoxProfile(at: profileURL, expected: [ext])
-                    }
-                    return issues.first?.detail
+            // Inspect each profile ONCE for all expected extensions (instead of expected.count × profileURLs.count parses).
+            var missingIssuesByToken: [String: [String]] = [:]
+            for profileURL in profileURLs {
+                let issues: [(ext: ExpectedExtension, detail: String)]
+                switch kind {
+                case .chrome, .edge, .brave:
+                    issues = Self.inspectChromiumProfile(at: profileURL, expected: expected)
+                case .firefox:
+                    issues = Self.inspectFirefoxProfile(at: profileURL, expected: expected)
                 }
+                for (ext, detail) in issues {
+                    missingIssuesByToken[ext.rawToken.lowercased(), default: []].append(detail)
+                }
+            }
+
+            for ext in expected {
+                let tokenKey = ext.rawToken.lowercased()
+                let idKey = "\(kind.rawValue):\(tokenKey)"
+                let addedAt = config.browserHardening.forcedExtensionAddedAt[ext.rawToken]
+                let withinInstallGrace = addedAt.map { now.timeIntervalSince($0) < extensionInstallGraceSeconds } ?? false
+                let browserJustStarted = runningStartedAt.map { now.timeIntervalSince($0) < launchGraceSeconds } ?? false
+                let missingIssues = missingIssuesByToken[tokenKey] ?? []
 
                 if missingIssues.isEmpty {
                     results.append(ForcedExtensionBrowserStatus(
@@ -441,36 +451,92 @@ public final class BrowserExtensionWatchdog: @unchecked Sendable {
         return issues
     }
 
+    private final class SendableSettingsBox: @unchecked Sendable {
+        let settings: [String: [String: Any]]
+        init(_ settings: [String: [String: Any]]) {
+            self.settings = settings
+        }
+    }
+
+    private struct CachedJSONSettingsEntry: Sendable {
+        let mtimeSeconds: TimeInterval
+        let fileSize: UInt64
+        let box: SendableSettingsBox
+    }
+
+    private static let jsonSettingsCache = OSAllocatedUnfairLock<[String: CachedJSONSettingsEntry]>(initialState: [:])
+    private static let jsonSettingsCacheMaxEntries = 64
+
+    private static func fileStamp(for url: URL) -> (mtime: TimeInterval, size: UInt64)? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        return (mtime, size)
+    }
+
+    private static func cachedChromiumSettingsFile(at url: URL) -> [String: [String: Any]]? {
+        guard let stamp = fileStamp(for: url) else { return nil }
+        let pathKey = "chr:\(url.path)"
+        if let hit = jsonSettingsCache.withLock({ cache -> SendableSettingsBox? in
+            guard let entry = cache[pathKey], entry.mtimeSeconds == stamp.mtime, entry.fileSize == stamp.size else {
+                return nil
+            }
+            return entry.box
+        }) {
+            return hit.settings
+        }
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let extensions = root["extensions"] as? [String: Any],
+              let settings = extensions["settings"] as? [String: Any]
+        else {
+            return nil
+        }
+        var lowercased: [String: [String: Any]] = [:]
+        lowercased.reserveCapacity(settings.count)
+        for (extID, rawEntry) in settings {
+            if let entryDict = rawEntry as? [String: Any] {
+                lowercased[extID.lowercased()] = entryDict
+            }
+        }
+        let box = SendableSettingsBox(lowercased)
+        jsonSettingsCache.withLock { cache in
+            if cache.count >= jsonSettingsCacheMaxEntries {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[pathKey] = CachedJSONSettingsEntry(mtimeSeconds: stamp.mtime, fileSize: stamp.size, box: box)
+        }
+        return box.settings
+    }
+
     private static func loadMergedChromiumExtensionSettings(at profileURL: URL) -> [String: [String: Any]] {
         var merged: [String: [String: Any]] = [:]
         for filename in ["Preferences", "Secure Preferences"] {
             let url = profileURL.appendingPathComponent(filename, isDirectory: false)
-            guard let data = try? Data(contentsOf: url),
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let extensions = root["extensions"] as? [String: Any],
-                  let settings = extensions["settings"] as? [String: Any]
-            else {
-                continue
-            }
-            for (extID, rawEntry) in settings {
-                if let entryDict = rawEntry as? [String: Any] {
-                    merged[extID.lowercased()] = entryDict
-                }
+            guard let settings = cachedChromiumSettingsFile(at: url) else { continue }
+            for (extID, entryDict) in settings {
+                merged[extID] = entryDict
             }
         }
         return merged
     }
 
-    private static func inspectFirefoxProfile(
-        at profileURL: URL,
-        expected: [ExpectedExtension]
-    ) -> [(ext: ExpectedExtension, detail: String)] {
-        let extensionsJSONURL = profileURL.appendingPathComponent("extensions.json", isDirectory: false)
+    private static func cachedFirefoxAddonsByID(at extensionsJSONURL: URL) -> [String: [String: Any]]? {
+        guard let stamp = fileStamp(for: extensionsJSONURL) else { return nil }
+        let pathKey = "ff:\(extensionsJSONURL.path)"
+        if let hit = jsonSettingsCache.withLock({ cache -> SendableSettingsBox? in
+            guard let entry = cache[pathKey], entry.mtimeSeconds == stamp.mtime, entry.fileSize == stamp.size else {
+                return nil
+            }
+            return entry.box
+        }) {
+            return hit.settings
+        }
         guard let data = try? Data(contentsOf: extensionsJSONURL),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let addons = root["addons"] as? [[String: Any]]
         else {
-            return expected.map { ($0, "Could not verify Firefox extensions.json in '\(profileURL.lastPathComponent)'.") }
+            return nil
         }
         let addonsByID = Dictionary(
             addons.compactMap { addon -> (String, [String: Any])? in
@@ -479,6 +545,25 @@ public final class BrowserExtensionWatchdog: @unchecked Sendable {
             },
             uniquingKeysWith: { first, _ in first }
         )
+        let box = SendableSettingsBox(addonsByID)
+        jsonSettingsCache.withLock { cache in
+            if cache.count >= jsonSettingsCacheMaxEntries {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[pathKey] = CachedJSONSettingsEntry(mtimeSeconds: stamp.mtime, fileSize: stamp.size, box: box)
+        }
+        return box.settings
+    }
+
+    private static func inspectFirefoxProfile(
+        at profileURL: URL,
+        expected: [ExpectedExtension]
+    ) -> [(ext: ExpectedExtension, detail: String)] {
+        let extensionsJSONURL = profileURL.appendingPathComponent("extensions.json", isDirectory: false)
+        guard let addonsByID = cachedFirefoxAddonsByID(at: extensionsJSONURL) else {
+            return expected.map { ($0, "Could not verify Firefox extensions.json in '\(profileURL.lastPathComponent)'.") }
+        }
+        let addons = Array(addonsByID.values)
         var issues: [(ExpectedExtension, String)] = []
         for ext in expected {
             let match: [String: Any]? = ext.candidateIDs.compactMap { candidate -> [String: Any]? in

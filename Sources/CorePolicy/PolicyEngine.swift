@@ -728,6 +728,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .setPFPortBlock(target.dns.pfPortBlockEnabled),
             .setCaptivePortalBypassAllowed(target.dns.captivePortalBypassAllowed),
             .setBlockQUICAndDoHBypassIPs(target.dns.blockQUICAndDoHBypassIPs),
+            .setBlockVPNDatacenterIPRanges(target.dns.blockVPNDatacenterIPRanges),
             .setAllowQUICCompatibilityOptOut(target.dns.allowQUICCompatibilityOptOut),
             .setFirewallMode(target.dns.firewallMode),
             .addAllowedDomains(Array(target.dns.allowedDomains.subtracting(configuration.dns.allowedDomains))),
@@ -740,6 +741,11 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .removeBlockedKeywords(Array(configuration.webFilter.blockedKeywords.subtracting(target.webFilter.blockedKeywords))),
             .addIgnoredKeywords(Array(target.webFilter.ignoredKeywords.subtracting(configuration.webFilter.ignoredKeywords))),
             .removeIgnoredKeywords(Array(configuration.webFilter.ignoredKeywords.subtracting(target.webFilter.ignoredKeywords))),
+            .setContextBrainEnabled(target.webFilter.contextBrainEnabled),
+            .addBrainStrictTopics(Array(target.webFilter.brainStrictTopics.subtracting(configuration.webFilter.brainStrictTopics))),
+            .removeBrainStrictTopics(Array(configuration.webFilter.brainStrictTopics.subtracting(target.webFilter.brainStrictTopics))),
+            .addBrainAllowedContextNotes(Array(target.webFilter.brainAllowedContextNotes.subtracting(configuration.webFilter.brainAllowedContextNotes))),
+            .removeBrainAllowedContextNotes(Array(configuration.webFilter.brainAllowedContextNotes.subtracting(target.webFilter.brainAllowedContextNotes))),
             .setAllowlistExemptsKeywords(target.webFilter.allowlistExemptsKeywords),
             .setAutoTrustSafeAppleApps(target.webFilter.autoTrustSafeAppleApps),
             .addTrustedScannerApps(Array(target.webFilter.trustedScannerAppBundleIdentifiers.subtracting(configuration.webFilter.trustedScannerAppBundleIdentifiers))),
@@ -849,6 +855,20 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         for group in RemoteFeedGroup.allCases {
             allActions.append(.setRemoteFeedGroup(group, enabled: target.remoteLists.isGroupEnabled(group)))
         }
+        for feed in RemoteBlocklistFeed.communityDNSFeeds {
+            allActions.append(.setCommunityBlocklistFeed(feed, enabled: target.remoteLists.enabledCommunityFeeds.contains(feed)))
+        }
+        for sub in target.remoteLists.customSubscriptions {
+            if let existing = configuration.remoteLists.customSubscriptions.first(where: {
+                $0.id == sub.id || $0.url.caseInsensitiveCompare(sub.url) == .orderedSame
+            }) {
+                if existing.enabled != sub.enabled {
+                    allActions.append(.setCustomBlocklistSubscriptionEnabled(id: existing.id, enabled: sub.enabled))
+                }
+            } else {
+                allActions.append(.addCustomBlocklistSubscription(sub))
+            }
+        }
         for var appEntry in target.resourceProtection.protectedApps {
             appEntry.updateWindowUntil = nil
             allActions.append(.protectApp(appEntry))
@@ -927,16 +947,6 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         case let .coolingDown(remaining):
             throw PolicyError.cooldownNotElapsed(remaining: remaining)
 
-        case .expired:
-            pendingChanges.remove(at: index)
-            recordAudit(
-                kind: .expiredPending,
-                tier: change.tier,
-                summary: "Expired confirmation window: \(change.mutation.summary)",
-                at: now
-            )
-            throw PolicyError.confirmationWindowExpired
-
         case .readyToConfirm:
             pendingChanges.remove(at: index)
             applyQueuedMutation(change.mutation, at: now)
@@ -961,17 +971,6 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             throw PolicyError.pendingChangeNotFound(id)
         }
         let change = pendingChanges[index]
-
-        if change.status(at: now) == .expired {
-            pendingChanges.remove(at: index)
-            recordAudit(
-                kind: .expiredPending,
-                tier: change.tier,
-                summary: "Expired before override: \(change.mutation.summary)",
-                at: now
-            )
-            throw PolicyError.confirmationWindowExpired
-        }
 
         guard let digest = passcodeDigest else {
             throw PolicyError.noPasscodeConfigured
@@ -1009,17 +1008,6 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             throw PolicyError.pendingChangeNotFound(id)
         }
         let change = pendingChanges[index]
-
-        if change.status(at: now) == .expired {
-            pendingChanges.remove(at: index)
-            recordAudit(
-                kind: .expiredPending,
-                tier: change.tier,
-                summary: "Expired before custodian unlock: \(change.mutation.summary)",
-                at: now
-            )
-            throw PolicyError.confirmationWindowExpired
-        }
 
         guard let pubKey = configuration.accountability.custodianPublicKeyBase64,
               CustodianCrypto.validatePublicKeyBase64(pubKey) != nil
@@ -1090,27 +1078,10 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         )
     }
 
-    /// Removes any pending changes whose 30-minute confirmation window has expired at `now`.
+    /// Pending changes never expire automatically; retained as a no-op for API compatibility.
     @discardableResult
     public mutating func pruneExpiredPendingChanges(at now: Date = Date()) -> [PendingChange] {
-        let evalNow = effectiveVerificationNow(from: now)
-        var expired: [PendingChange] = []
-        pendingChanges.removeAll { change in
-            if change.status(at: evalNow) == .expired {
-                expired.append(change)
-                return true
-            }
-            return false
-        }
-        for change in expired {
-            recordAudit(
-                kind: .expiredPending,
-                tier: change.tier,
-                summary: "Expired confirmation window: \(change.mutation.summary)",
-                at: now
-            )
-        }
-        return expired
+        []
     }
 
     // MARK: - Classification & Application Helpers
@@ -1373,6 +1344,19 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 $0.cancelPendingChanges(matchingKey: "dns.blockQUICAndDoH", at: now)
             }
 
+        case let .setBlockVPNDatacenterIPRanges(enabled):
+            return evaluateBooleanShield(
+                current: configuration.dns.blockVPNDatacenterIPRanges,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .critical,
+                immediateSummary: "Enabled commercial VPN & datacenter IP-range blocking (PF)",
+                mutation: .setBlockVPNDatacenterIPRanges(enabled)
+            ) {
+                $0.configuration.dns.blockVPNDatacenterIPRanges = enabled
+                $0.cancelPendingChanges(matchingKey: "dns.blockVPNDatacenterIPRanges", at: now)
+            }
+
         case let .setAllowQUICCompatibilityOptOut(allowed):
             return evaluateBooleanShield(
                 current: configuration.dns.allowQUICCompatibilityOptOut,
@@ -1442,7 +1426,7 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             }
 
         case let .addBlockedKeywords(rawKeywords):
-            let tokens = Self.normalizeLowercaseTokens(rawKeywords)
+            let tokens = Self.normalizeLowercaseTokens(rawKeywords).filter { $0.count >= 3 }
             let additions = tokens.subtracting(configuration.webFilter.blockedKeywords)
             guard !additions.isEmpty else { return .noOp }
             return .immediate(summary: "Blocked keywords: \(additions.sorted().joined(separator: ", "))") {
@@ -1472,6 +1456,59 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             guard !removals.isEmpty else { return .noOp }
             return .immediate(summary: "Removed ignored keywords: \(removals.sorted().joined(separator: ", "))") {
                 $0.configuration.webFilter.ignoredKeywords.subtract(removals)
+            }
+
+        case let .setContextBrainEnabled(enabled):
+            return evaluateBooleanShield(
+                current: configuration.webFilter.contextBrainEnabled,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .standard,
+                immediateSummary: "Enabled local Context Brain",
+                mutation: .setContextBrainEnabled(enabled)
+            ) { $0.configuration.webFilter.contextBrainEnabled = enabled }
+
+        case let .addBrainStrictTopics(rawTopics):
+            let cleaned = Self.normalizeBrainEntries(rawTopics, maxLen: 80, maxCount: 30)
+            let additions = cleaned.subtracting(configuration.webFilter.brainStrictTopics).sorted()
+            guard !additions.isEmpty else { return .noOp }
+            return .immediate(summary: "Added strict brain topic(s): \(additions.joined(separator: ", "))") {
+                let merged = Self.normalizeBrainEntries(
+                    Array($0.configuration.webFilter.brainStrictTopics) + additions,
+                    maxLen: 80,
+                    maxCount: 30
+                )
+                $0.configuration.webFilter.brainStrictTopics = merged
+            }
+
+        case let .removeBrainStrictTopics(rawTopics):
+            let cleaned = Self.normalizeBrainEntries(rawTopics, maxLen: 80, maxCount: 30)
+            let removals = cleaned.intersection(configuration.webFilter.brainStrictTopics).sorted()
+            guard !removals.isEmpty else { return .noOp }
+            return .loosening(tier: .standard, mutation: .removeBrainStrictTopics(removals))
+
+        case let .addBrainAllowedContextNotes(rawNotes):
+            let cleaned = Self.normalizeBrainEntries(rawNotes, maxLen: 100, maxCount: 20)
+            let additions = cleaned.subtracting(configuration.webFilter.brainAllowedContextNotes).sorted()
+            guard !additions.isEmpty else { return .noOp }
+            if !configuration.webFilter.blockedKeywords.isEmpty || configuration.remoteLists.hasActiveRestrictions {
+                return .loosening(tier: .standard, mutation: .addBrainAllowedContextNotes(additions))
+            }
+            return .immediate(summary: "Added brain context note(s): \(additions.joined(separator: ", "))") {
+                let merged = Self.normalizeBrainEntries(
+                    Array($0.configuration.webFilter.brainAllowedContextNotes) + additions,
+                    maxLen: 100,
+                    maxCount: 20
+                )
+                $0.configuration.webFilter.brainAllowedContextNotes = merged
+            }
+
+        case let .removeBrainAllowedContextNotes(rawNotes):
+            let cleaned = Self.normalizeBrainEntries(rawNotes, maxLen: 100, maxCount: 20)
+            let removals = cleaned.intersection(configuration.webFilter.brainAllowedContextNotes).sorted()
+            guard !removals.isEmpty else { return .noOp }
+            return .immediate(summary: "Removed brain context note(s): \(removals.joined(separator: ", "))") {
+                $0.configuration.webFilter.brainAllowedContextNotes.subtract(removals)
             }
 
         case let .setAllowlistExemptsKeywords(exempts):
@@ -1649,6 +1686,16 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             guard hasActive else { return .noOp }
             return .loosening(tier: .standard, mutation: .setServiceCategory(category: category, enabled: false))
 
+        case let .setBlockAlternativeMirrors(enabled):
+            return evaluateBooleanShield(
+                current: configuration.webFilter.blockAlternativeMirrors,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .standard,
+                immediateSummary: "Enabled alternative front-end mirror blocking",
+                mutation: .setBlockAlternativeMirrors(enabled)
+            ) { $0.configuration.webFilter.blockAlternativeMirrors = enabled }
+
         case let .setAllowedPatternKeywordScan(pattern, scanKeywords):
             let norm = KeywordMatcher.normalizeWebPattern(pattern)
             guard !norm.isEmpty else { return .noOp }
@@ -1815,6 +1862,75 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 }
             }
             return .loosening(tier: .standard, mutation: .setCommunityBlocklistFeed(feed, enabled: false))
+
+        case let .addCustomBlocklistSubscription(sub):
+            let validatedURL = try RemoteBlocklistsPolicy.validateCustomSubscriptionURL(sub.url)
+            let trimmedName = String(sub.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+            guard !trimmedName.isEmpty else {
+                throw PolicyError.invalidRemoteFeedURL("Custom blocklist subscription requires a non-empty name.")
+            }
+            if let existingIndex = configuration.remoteLists.customSubscriptions.firstIndex(where: {
+                $0.url.caseInsensitiveCompare(validatedURL) == .orderedSame
+            }) {
+                let existing = configuration.remoteLists.customSubscriptions[existingIndex]
+                if !existing.enabled && sub.enabled {
+                    return .immediate(summary: "Enabled custom blocklist: \(existing.name)") {
+                        if let idx = $0.configuration.remoteLists.customSubscriptions.firstIndex(where: { $0.id == existing.id }) {
+                            $0.configuration.remoteLists.customSubscriptions[idx].enabled = true
+                        }
+                        $0.cancelPendingChanges(matchingKey: "remoteLists.custom.enabled:\(existing.id)", at: now)
+                        $0.cancelPendingChanges(matchingKey: "remoteLists.custom.remove:\(existing.id)", at: now)
+                    }
+                }
+                return .noOp
+            }
+            guard configuration.remoteLists.customSubscriptions.count < RemoteBlocklistsPolicy.maxCustomSubscriptions else {
+                throw PolicyError.invalidRemoteFeedURL("Maximum of \(RemoteBlocklistsPolicy.maxCustomSubscriptions) custom blocklist subscriptions reached.")
+            }
+            let sanitized = CustomBlocklistSubscription(
+                id: sub.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? UUID().uuidString.lowercased() : sub.id,
+                name: trimmedName,
+                url: validatedURL,
+                kind: sub.kind,
+                enabled: sub.enabled,
+                addedAt: sub.addedAt
+            )
+            return .immediate(summary: "Added custom blocklist: \(sanitized.name)") {
+                $0.configuration.remoteLists.customSubscriptions.append(sanitized)
+                $0.cancelPendingChanges(matchingKey: "remoteLists.custom.enabled:\(sanitized.id)", at: now)
+                $0.cancelPendingChanges(matchingKey: "remoteLists.custom.remove:\(sanitized.id)", at: now)
+            }
+
+        case let .setCustomBlocklistSubscriptionEnabled(id, enabled):
+            guard let sub = configuration.remoteLists.customSubscriptions.first(where: { $0.id == id }) else {
+                return .noOp
+            }
+            if sub.enabled == enabled {
+                return .noOp
+            }
+            if enabled {
+                return .immediate(summary: "Enabled custom blocklist: \(sub.name)") {
+                    if let idx = $0.configuration.remoteLists.customSubscriptions.firstIndex(where: { $0.id == id }) {
+                        $0.configuration.remoteLists.customSubscriptions[idx].enabled = true
+                    }
+                    $0.cancelPendingChanges(matchingKey: "remoteLists.custom.enabled:\(id)", at: now)
+                    $0.cancelPendingChanges(matchingKey: "remoteLists.custom.remove:\(id)", at: now)
+                }
+            }
+            return .loosening(tier: .critical, mutation: .setCustomBlocklistSubscriptionEnabled(id: id, enabled: false))
+
+        case let .removeCustomBlocklistSubscription(id):
+            guard let sub = configuration.remoteLists.customSubscriptions.first(where: { $0.id == id }) else {
+                return .noOp
+            }
+            if !sub.enabled {
+                return .immediate(summary: "Removed disabled custom blocklist: \(sub.name)") {
+                    $0.configuration.remoteLists.customSubscriptions.removeAll { $0.id == id }
+                    $0.cancelPendingChanges(matchingKey: "remoteLists.custom.enabled:\(id)", at: now)
+                    $0.cancelPendingChanges(matchingKey: "remoteLists.custom.remove:\(id)", at: now)
+                }
+            }
+            return .loosening(tier: .critical, mutation: .removeCustomBlocklistSubscription(id: id))
 
         case let .setBrowserProtectionLevel(level):
             let bh = configuration.browserHardening
@@ -3596,6 +3712,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.dns.firewallMode = mode
         case let .setBlockQUICAndDoHBypassIPs(enabled):
             configuration.dns.blockQUICAndDoHBypassIPs = enabled
+        case let .setBlockVPNDatacenterIPRanges(enabled):
+            configuration.dns.blockVPNDatacenterIPRanges = enabled
         case let .setAllowQUICCompatibilityOptOut(allowed):
             configuration.dns.allowQUICCompatibilityOptOut = allowed
         case let .addAllowedDomains(domains):
@@ -3608,6 +3726,16 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.webFilter.blockedKeywords.subtract(keywords)
         case let .addIgnoredKeywords(keywords):
             configuration.webFilter.ignoredKeywords.formUnion(keywords)
+        case let .setContextBrainEnabled(enabled):
+            configuration.webFilter.contextBrainEnabled = enabled
+        case let .removeBrainStrictTopics(topics):
+            configuration.webFilter.brainStrictTopics.subtract(topics)
+        case let .addBrainAllowedContextNotes(notes):
+            configuration.webFilter.brainAllowedContextNotes = Self.normalizeBrainEntries(
+                Array(configuration.webFilter.brainAllowedContextNotes) + notes,
+                maxLen: 100,
+                maxCount: 20
+            )
         case let .setAllowlistExemptsKeywords(exempts):
             configuration.webFilter.allowlistExemptsKeywords = exempts
         case let .setAutoTrustSafeAppleApps(enabled):
@@ -3630,6 +3758,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             applyServiceBlockMutation(serviceID: serviceID, scope: scope)
         case let .setServiceCategory(category, enabled):
             applyServiceCategoryMutation(category: category, enabled: enabled)
+        case let .setBlockAlternativeMirrors(enabled):
+            configuration.webFilter.blockAlternativeMirrors = enabled
         case let .setAllowedPatternKeywordScan(pattern, scanKeywords):
             let norm = KeywordMatcher.normalizeWebPattern(pattern)
             if scanKeywords {
@@ -3665,6 +3795,16 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             } else {
                 configuration.remoteLists.enabledCommunityFeeds.remove(feed)
             }
+        case let .addCustomBlocklistSubscription(sub):
+            if !configuration.remoteLists.customSubscriptions.contains(where: { $0.id == sub.id || $0.url.caseInsensitiveCompare(sub.url) == .orderedSame }) {
+                configuration.remoteLists.customSubscriptions.append(sub)
+            }
+        case let .setCustomBlocklistSubscriptionEnabled(id, enabled):
+            if let idx = configuration.remoteLists.customSubscriptions.firstIndex(where: { $0.id == id }) {
+                configuration.remoteLists.customSubscriptions[idx].enabled = enabled
+            }
+        case let .removeCustomBlocklistSubscription(id):
+            configuration.remoteLists.customSubscriptions.removeAll { $0.id == id }
         case let .setBrowserProtectionLevel(level, _):
             applyBrowserProtectionLevel(level, at: now)
         case let .setBlockUnmanagedBrowsersBundle(blocked):
@@ -4555,6 +4695,27 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 .lowercased()
             return cleaned.isEmpty ? nil : cleaned
         })
+    }
+
+    private static func normalizeBrainEntries(_ raw: [String], maxLen: Int, maxCount: Int) -> Set<String> {
+        var cleaned: [String] = []
+        var seen = Set<String>()
+        for entry in raw {
+            let norm = String(
+                entry
+                    .components(separatedBy: .controlCharacters)
+                    .joined(separator: " ")
+                    .split(whereSeparator: { $0.isWhitespace })
+                    .joined(separator: " ")
+                    .lowercased()
+                    .prefix(maxLen)
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard norm.count >= 2, !seen.contains(norm) else { continue }
+            seen.insert(norm)
+            cleaned.append(norm)
+        }
+        cleaned.sort()
+        return Set(cleaned.prefix(maxCount))
     }
 
     private static func normalizeLowercaseTokens(_ raw: [String]) -> Set<String> {

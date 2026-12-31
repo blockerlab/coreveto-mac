@@ -503,4 +503,136 @@ struct BatchM2DaemonHardeningTests {
         #expect(fetcher.recordedIfNoneMatch.contains("\"etag-doh-v1\""))
         #expect(fetcher.recordedIfModifiedSince.contains("Wed, 01 Dec 2026 00:00:00 GMT"))
     }
+
+    @Test("shouldAutoRepairDaemonBinary skips identical SHA-256 and equal versions")
+    func autoRepairDaemonBinarySkipsIdenticalHash() {
+        let sameHash = String(repeating: "a", count: 64)
+        let otherHash = String(repeating: "b", count: 64)
+        // Identical binary must NEVER trigger a self-repair restart loop even if Info.plist > daemonVersion.
+        #expect(!DaemonStateActor.shouldAutoRepairDaemonBinary(
+            installedSHA256: sameHash,
+            bundledSHA256: sameHash.uppercased(),
+            currentVersion: "1.11.0",
+            bundledVersion: "1.12.0"
+        ))
+        // Equal versions must not repair even with different hashes.
+        #expect(!DaemonStateActor.shouldAutoRepairDaemonBinary(
+            installedSHA256: sameHash,
+            bundledSHA256: otherHash,
+            currentVersion: "1.13.0",
+            bundledVersion: "1.13.0"
+        ))
+        // Downgrades must not repair.
+        #expect(!DaemonStateActor.shouldAutoRepairDaemonBinary(
+            installedSHA256: sameHash,
+            bundledSHA256: otherHash,
+            currentVersion: "1.13.0",
+            bundledVersion: "1.12.0"
+        ))
+        // Different binary AND strictly newer version SHOULD repair.
+        #expect(DaemonStateActor.shouldAutoRepairDaemonBinary(
+            installedSHA256: sameHash,
+            bundledSHA256: otherHash,
+            currentVersion: "1.12.0",
+            bundledVersion: "1.13.0"
+        ))
+    }
+
+    @Test("AppUpdateManager refuses same-version reinstall and settles async install to Idle")
+    func appUpdateSkipsSameVersionReinstall() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+            .appendingPathComponent("cg-same-ver-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let targetApp = root.appendingPathComponent("CoreGuardApp.app", isDirectory: true)
+        let targetAppBin = targetApp.appendingPathComponent("Contents/MacOS/CoreGuardApp")
+        try fm.createDirectory(at: targetAppBin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("existing-installed-app".utf8).write(to: targetAppBin)
+
+        // Build minimal signed release zip with version == currentVersion ("1.13.0").
+        let stageDir = root.appendingPathComponent("stage", isDirectory: true)
+        let stagedApp = stageDir.appendingPathComponent("CoreGuardApp.app", isDirectory: true)
+        let stagedAppBin = stagedApp.appendingPathComponent("Contents/MacOS/CoreGuardApp")
+        let stagedDaemonBin = stagedApp.appendingPathComponent("Contents/Helpers/coreguardd")
+        try fm.createDirectory(at: stagedAppBin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: stagedDaemonBin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("incoming-same-version-app".utf8).write(to: stagedAppBin)
+        try Data("incoming-same-version-daemon".utf8).write(to: stagedDaemonBin)
+
+        let priv = Curve25519.Signing.PrivateKey()
+        let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
+        let privB64 = priv.rawRepresentation.base64EncodedString()
+        let appSHA = try ReleaseSignatureVerifier.sha256Hex(ofFileAt: stagedAppBin)
+        let daemonSHA = try ReleaseSignatureVerifier.sha256Hex(ofFileAt: stagedDaemonBin)
+        let manifest = ReleaseManifest(
+            version: "1.13.0",
+            buildNumber: 54,
+            appBinarySHA256: appSHA,
+            daemonBinarySHA256: daemonSHA,
+            publishedAtISO8601: "2026-12-29T00:00:00Z",
+            gitlabProject: ReleaseSignatureVerifier.gitlabProject
+        )
+        let envelope = try ReleaseSignatureVerifier.signManifest(manifest, privateKeyRawBase64: privB64)
+        let envelopeData = try JSONEncoder().encode(envelope)
+        let stagedSigURL = stageDir.appendingPathComponent("ReleaseSignature.json")
+        try envelopeData.write(to: stagedSigURL)
+
+        let zipURL = root.appendingPathComponent("CoreGuard-macOS.zip")
+        let dittoProc = Process()
+        dittoProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        dittoProc.arguments = ["-c", "-k", stageDir.path, zipURL.path]
+        try dittoProc.run()
+        dittoProc.waitUntilExit()
+        #expect(dittoProc.terminationStatus == 0)
+
+        let zipData = try Data(contentsOf: zipURL)
+        let zipSHA = SHA256.hash(data: zipData).map { String(format: "%02x", $0) }.joined()
+        let fetcher = M2ConditionalMockFetcher()
+        fetcher.conditionalResponder = { url, _, _ in
+            if url.lastPathComponent == "SHA256SUMS.txt" {
+                return ConditionalFetchResponse(data: Data("\(zipSHA)  CoreGuard-macOS.zip\n".utf8), statusCode: 200)
+            }
+            if url.lastPathComponent == "ReleaseSignature.json" {
+                return ConditionalFetchResponse(data: envelopeData, statusCode: 200)
+            }
+            return ConditionalFetchResponse(data: Data(), statusCode: 404)
+        }
+        fetcher.downloadHandler = { _, _, destURL in
+            try zipData.write(to: destURL)
+            return 200
+        }
+
+        let lifecycle = DaemonLifecycleManager(environment: .testing(rootURL: root))
+        let baseURL = URL(string: "https://gitlab.example/releases/v1.13.0/downloads")!
+        let updater = AppUpdateManager(fetcher: fetcher, baseDownloadsURL: baseURL, fallbackBaseDownloadsURL: nil)
+
+        await #expect(throws: AppUpdateError.alreadyUpToDate(version: "1.13.0")) {
+            _ = try await updater.downloadAndInstallVerifiedUpdate(
+                lifecycle: lifecycle,
+                currentVersion: "1.13.0",
+                targetAppBundleURL: targetApp,
+                publicKeyBase64: pubB64,
+                inactivityTimeoutSeconds: 1
+            )
+        }
+        #expect((try? String(contentsOf: targetAppBin, encoding: .utf8)) == "existing-installed-app")
+
+        _ = updater.startAsyncVerifiedUpdateInstall(
+            lifecycle: lifecycle,
+            currentVersion: "1.13.0",
+            targetAppBundleURL: targetApp,
+            publicKeyBase64: pubB64,
+            inactivityTimeoutSeconds: 1
+        )
+        var status = updater.currentStatus(currentVersion: "1.13.0")
+        for _ in 0 ..< 80 where status.isBusy {
+            try? await Task.sleep(for: .milliseconds(25))
+            status = updater.currentStatus(currentVersion: "1.13.0")
+        }
+        #expect(status.state == "UpToDate")
+        #expect(status.updateAvailable == false)
+        #expect(status.errorMessage == nil)
+    }
 }

@@ -246,7 +246,7 @@ struct CooldownShieldView: View {
                     systemImage: "hourglass.circle",
                     help: PolicyHelpContent(
                         title: "Cooldown Delay",
-                        summary: "Makes turning any protection OFF or uninstalling CoreGuard wait out a delay plus confirm inside a 30-minute window.",
+                        summary: "Makes turning any protection OFF or uninstalling CoreGuard wait out a cooldown delay, then stay ready until you confirm (never expires).",
                         howToUse: "Recommended: 15–30 minutes (under 1 hour) for everyday devices so you stay protected without getting locked out when troubleshooting.",
                         cooldownNote: "Raising your delay applies immediately; lowering it waits out the current delay."
                     )
@@ -648,9 +648,9 @@ struct CooldownShieldView: View {
                                 Text("Core Shields & Uninstall Only (Recommended)").tag(true)
                                 Text("All Pending Unlocks").tag(false)
                             }
-                            .pickerStyle(.segmented)
+                            .pickerStyle(.menu)
                             .labelsHidden()
-                            .frame(maxWidth: 420)
+                            .frame(width: 295)
 
                             Text("Recommended: skips the pause on accidental website, keyword, or app false positives while still pausing before disabling core shields or uninstalling. Typing a note is optional.")
                                 .font(.caption2)
@@ -1032,6 +1032,7 @@ struct CooldownShieldView: View {
 
     private func importAPNSP12() {
         let panel = NSOpenPanel()
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         panel.allowedContentTypes = [.pkcs12]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -1065,6 +1066,7 @@ struct CooldownShieldView: View {
 
     private func verifyRecoveryLockCard() {
         let panel = NSOpenPanel()
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         panel.allowedContentTypes = [.json]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -1659,7 +1661,7 @@ struct CooldownShieldView: View {
                     help: PolicyHelpContent(
                         title: "Uninstall CoreVeto",
                         summary: "Safely stops CoreVeto background protection, clears locks, and restores your original system network and browser settings.",
-                        howToUse: "Click 'Request Uninstall', wait out the Critical Cooldown (or override with your Emergency Override Passcode), then confirm within the 30-minute window. If `.mobileconfig` profiles are installed, CoreVeto shows their removal password before completing.",
+                        howToUse: "Click 'Request Uninstall', wait out the Critical Cooldown (or override with your Emergency Override Passcode), then confirm when ready (requests never expire). If `.mobileconfig` profiles are installed, CoreVeto shows their removal password before completing.",
                         cooldownNote: "Always waits out your Cooldown Delay."
                     )
                 )
@@ -1676,14 +1678,10 @@ struct CooldownShieldView: View {
                                 Text("Uninstall cooling down — ready in \(CoreGuardFormatters.formatCountdown(remaining))\(viewModel.hasPasscodeConfigured ? " (or override via Emergency Passcode above)" : "").")
                                     .font(.subheadline)
                                     .foregroundStyle(.orange)
-                            case let .readyToConfirm(expiresIn):
-                                Text("Uninstall ready to confirm — 30m window expires in \(CoreGuardFormatters.formatCountdown(expiresIn)).")
+                            case .readyToConfirm:
+                                Text("Uninstall ready to confirm — confirm or cancel whenever ready.")
                                     .font(.subheadline)
                                     .foregroundStyle(.green)
-                            case .expired:
-                                Text("Previous uninstall window expired.")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.red)
                             }
                         } else {
                             Text("Safely stops protection and restores network/browser settings after the \(CoreGuardFormatters.formatDelay(viewModel.cooldown.effectiveDelay(for: .critical))) critical cooldown.")

@@ -3,22 +3,49 @@ import Darwin
 import Foundation
 import OSLog
 
-/// Downloads, validates, and caches the public encrypted-DNS / VPN / Tor / Proxy bypass feeds:
-/// - HaGeZi `ips/doh.txt` (~1,500 IPs) for `PFAnchorManager`'s `<coreguard_doh_bypass_ips>` radix table.
-/// - HaGeZi `wildcard/doh-vpn-proxy-bypass-onlydomains.txt` (~15,000 domains) for `DNSFilterEngine`'s in-memory block set.
+/// Downloads, validates, and caches encrypted-DNS, VPN, Tor, and proxy bypass feeds:
+/// - First-party compiled `blockerlab/lists` feeds tried first, with upstream HaGeZi fallbacks.
+/// - `doh_bypass_ips.txt` for `PFAnchorManager`'s `<coreguard_doh_bypass_ips>` radix table.
+/// - `doh_vpn_proxy_bypass_domains.txt` for `DNSFilterEngine`'s in-memory block set.
+/// - `vpn_ip_ranges.txt` (first-party only) for `PFAnchorManager`'s `<coreguard_vpn_ip_ranges>` CIDR table.
 public final class DoHBypassIPSyncManager: @unchecked Sendable {
-    public static let defaultFeedURL = URL(string: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/ips/doh.txt")!
-    public static let fallbackIPFeedURL = URL(string: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/ips/doh.txt")!
-    public static let defaultDomainFeedURL = URL(string: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/doh-vpn-proxy-bypass-onlydomains.txt")!
-    public static let fallbackDomainFeedURL = URL(string: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/doh-vpn-proxy-bypass-onlydomains.txt")!
+    public static let defaultFeedURL = URL(string: "https://raw.githubusercontent.com/blockerlab/lists/main/feeds/doh_bypass_ips.txt")!
+    public static let fallbackIPFeedURL = URL(string: "https://gitlab.com/blockerlab/lists/-/raw/main/feeds/doh_bypass_ips.txt")!
+    public static let legacyHaGeZiIPFeedURL = URL(string: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/ips/doh.txt")!
+    public static let legacyHaGeZiFallbackIPFeedURL = URL(string: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/ips/doh.txt")!
+    public static let defaultIPFeedURLs: [URL] = [
+        defaultFeedURL,
+        fallbackIPFeedURL,
+        legacyHaGeZiIPFeedURL,
+        legacyHaGeZiFallbackIPFeedURL,
+    ]
+
+    public static let defaultDomainFeedURL = URL(string: "https://raw.githubusercontent.com/blockerlab/lists/main/feeds/doh_vpn_proxy_bypass_domains.txt")!
+    public static let fallbackDomainFeedURL = URL(string: "https://gitlab.com/blockerlab/lists/-/raw/main/feeds/doh_vpn_proxy_bypass_domains.txt")!
+    public static let legacyHaGeZiDomainFeedURL = URL(string: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/doh-vpn-proxy-bypass-onlydomains.txt")!
+    public static let legacyHaGeZiFallbackDomainFeedURL = URL(string: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/doh-vpn-proxy-bypass-onlydomains.txt")!
+    public static let defaultDomainFeedURLs: [URL] = [
+        defaultDomainFeedURL,
+        fallbackDomainFeedURL,
+        legacyHaGeZiDomainFeedURL,
+        legacyHaGeZiFallbackDomainFeedURL,
+    ]
+
+    public static let defaultVPNIPRangesFeedURLs: [URL] = [
+        URL(string: "https://raw.githubusercontent.com/blockerlab/lists/main/feeds/vpn_ip_ranges.txt")!,
+        URL(string: "https://gitlab.com/blockerlab/lists/-/raw/main/feeds/vpn_ip_ranges.txt")!,
+    ]
 
     public static let cacheFileName = "doh_bypass_ips.txt"
     public static let domainCacheFileName = "doh_vpn_bypass_domains.txt"
+    public static let vpnIPRangesCacheFileName = "vpn_ip_ranges.txt"
 
     private static let maxEntries = 20_000
     private static let maxDomainEntries = 50_000
+    private static let maxVPNIPRangeEntries = 50_000
     private static let maxResponseBytes = 4 * 1024 * 1024
     private static let maxDomainResponseBytes = 8 * 1024 * 1024
+    private static let maxVPNIPRangeResponseBytes = 8 * 1024 * 1024
     private static let logger = Logger(subsystem: "com.blockerlab.coreguard", category: "doh-bypass-sync")
 
     private struct Manifest: Codable {
@@ -32,6 +59,9 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
         var domainETag: String?
         var domainLastModified: String?
         var lastDomainSuccessAt: Date?
+        var vpnIPRangesETag: String?
+        var vpnIPRangesLastModified: String?
+        var vpnIPRangesLastSuccessAt: Date?
     }
 
     private struct RateLimitedError: LocalizedError {
@@ -44,17 +74,18 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
     private let listsDirectoryURL: URL
     private let cacheFileURL: URL
     private let domainCacheFileURL: URL
+    private let vpnIPRangesCacheFileURL: URL
     private let manifestURL: URL
-    private let feedURL: URL
-    private let fallbackFeedURL: URL?
-    private let domainFeedURL: URL?
-    private let fallbackDomainFeedURL: URL?
+    private let ipFeedURLs: [URL]
+    private let domainFeedURLs: [URL]
+    private let vpnIPRangesFeedURLs: [URL]
     private let syncIntervalSeconds: TimeInterval
     private let fetcher: any RemoteURLFetching
     private let lock = NSLock()
 
     private var cachedIPs: [String] = []
     private var cachedDomains: Set<String> = []
+    private var cachedVPNIPRanges: [String] = []
     private var manifest = Manifest()
     private var isSyncing = false
 
@@ -64,24 +95,29 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
         fallbackFeedURL: URL? = nil,
         domainFeedURL: URL? = nil,
         fallbackDomainFeedURL: URL? = nil,
+        vpnIPRangesFeedURLs: [URL]? = nil,
         syncIntervalSeconds: TimeInterval = 24 * 60 * 60,
         fetcher: any RemoteURLFetching = URLSessionRemoteFetcher()
     ) {
         self.listsDirectoryURL = stateDirectoryURL.appendingPathComponent("remote-lists", isDirectory: true)
         self.cacheFileURL = listsDirectoryURL.appendingPathComponent(Self.cacheFileName, isDirectory: false)
         self.domainCacheFileURL = listsDirectoryURL.appendingPathComponent(Self.domainCacheFileName, isDirectory: false)
+        self.vpnIPRangesCacheFileURL = listsDirectoryURL.appendingPathComponent(Self.vpnIPRangesCacheFileName, isDirectory: false)
         self.manifestURL = listsDirectoryURL.appendingPathComponent("doh-bypass-manifest.json", isDirectory: false)
-        self.feedURL = feedURL
-        let usingDefaultIPFeed = (feedURL == Self.defaultFeedURL)
-        self.fallbackFeedURL = fallbackFeedURL ?? (usingDefaultIPFeed ? Self.fallbackIPFeedURL : nil)
-        self.domainFeedURL = domainFeedURL ?? (usingDefaultIPFeed ? Self.defaultDomainFeedURL : nil)
-        if let fallbackDomainFeedURL {
-            self.fallbackDomainFeedURL = fallbackDomainFeedURL
-        } else if (domainFeedURL ?? (usingDefaultIPFeed ? Self.defaultDomainFeedURL : nil)) == Self.defaultDomainFeedURL {
-            self.fallbackDomainFeedURL = Self.fallbackDomainFeedURL
+        let usingDefaultIPFeed = (feedURL == Self.defaultFeedURL && fallbackFeedURL == nil)
+        if usingDefaultIPFeed {
+            self.ipFeedURLs = Self.defaultIPFeedURLs
         } else {
-            self.fallbackDomainFeedURL = nil
+            self.ipFeedURLs = [feedURL] + (fallbackFeedURL.map { [$0] } ?? [])
         }
+        if let domainFeedURL {
+            self.domainFeedURLs = [domainFeedURL] + (fallbackDomainFeedURL.map { [$0] } ?? [])
+        } else if usingDefaultIPFeed || feedURL == Self.defaultFeedURL {
+            self.domainFeedURLs = Self.defaultDomainFeedURLs
+        } else {
+            self.domainFeedURLs = []
+        }
+        self.vpnIPRangesFeedURLs = vpnIPRangesFeedURLs ?? (usingDefaultIPFeed || feedURL == Self.defaultFeedURL ? Self.defaultVPNIPRangesFeedURLs : [])
         self.syncIntervalSeconds = max(60, syncIntervalSeconds)
         self.fetcher = fetcher
         loadFromDisk()
@@ -93,6 +129,10 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
 
     public func currentBypassDomains() -> Set<String> {
         lock.withLock { cachedDomains }
+    }
+
+    public func currentVPNIPRanges() -> [String] {
+        lock.withLock { cachedVPNIPRanges }
     }
 
     public func isSyncDue(at now: Date = Date()) -> Bool {
@@ -111,10 +151,11 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
         }
     }
 
-    /// Fetches and validates the latest public DoH IP list (plus the optional DoH/VPN/Proxy bypass domain list),
-    /// preserving existing disk caches on error. Aborts immediately on HTTP 429 without hammering mirrors.
+    /// Fetches and validates the latest public DoH IP list, optional bypass domain list,
+    /// and (when `includeVPNIPRanges` is true) the first-party VPN/datacenter CIDR range list.
+    /// Falls back across distinct mirror hosts on HTTP 429 and preserves disk caches on failure.
     @discardableResult
-    public func syncNow(at now: Date = Date()) async -> [String] {
+    public func syncNow(includeVPNIPRanges: Bool = false, at now: Date = Date()) async -> [String] {
         let shouldProceed = lock.withLock { () -> Bool in
             if isSyncing { return false }
             isSyncing = true
@@ -129,9 +170,8 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
             let conditional = lock.withLock { () -> (String?, String?) in
                 cachedIPs.isEmpty ? (nil, nil) : (manifest.etag, manifest.lastModified)
             }
-            let ipURLs = [feedURL] + (fallbackFeedURL.map { [$0] } ?? [])
             let (ipResponse, usedIPURL) = try await fetchWithFallback(
-                urls: ipURLs,
+                urls: ipFeedURLs,
                 etag: conditional.0,
                 lastModified: conditional.1,
                 feedLabel: "DoH bypass IP feed"
@@ -184,14 +224,21 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
                 Self.logger.info("Synced \(parsed.count, privacy: .public) DoH bypass IPs from \(usedIPURL.absoluteString, privacy: .public)")
             }
 
-            if let primaryDomainURL = domainFeedURL {
-                let domainURLs = [primaryDomainURL] + (fallbackDomainFeedURL.map { [$0] } ?? [])
+            if !domainFeedURLs.isEmpty {
                 do {
-                    try await syncBypassDomains(urls: domainURLs, at: now)
+                    try await syncBypassDomains(urls: domainFeedURLs, at: now)
                 } catch is RateLimitedError {
                     throw RateLimitedError(feedLabel: "DoH/VPN/Proxy bypass domain feed")
                 } catch {
                     Self.logger.warning("DoH/VPN/Proxy bypass domain sync failed (preserving cached list): \(error.localizedDescription, privacy: .public)")
+                }
+            }
+
+            if includeVPNIPRanges, !vpnIPRangesFeedURLs.isEmpty {
+                do {
+                    try await syncVPNIPRanges(urls: vpnIPRangesFeedURLs, at: now)
+                } catch {
+                    Self.logger.warning("VPN/datacenter IP ranges sync failed (preserving cached list): \(error.localizedDescription, privacy: .public)")
                 }
             }
 
@@ -269,6 +316,57 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
         Self.logger.info("Synced \(parsed.count, privacy: .public) DoH/VPN/Proxy bypass domains from \(usedURL.absoluteString, privacy: .public)")
     }
 
+    private func syncVPNIPRanges(urls: [URL], at now: Date) async throws {
+        let conditional = lock.withLock { () -> (String?, String?) in
+            cachedVPNIPRanges.isEmpty ? (nil, nil) : (manifest.vpnIPRangesETag, manifest.vpnIPRangesLastModified)
+        }
+        let (response, usedURL) = try await fetchWithFallback(
+            urls: urls,
+            etag: conditional.0,
+            lastModified: conditional.1,
+            feedLabel: "VPN/datacenter IP ranges feed"
+        )
+        if response.statusCode == 304 {
+            let count = lock.withLock { () -> Int in
+                manifest.vpnIPRangesLastSuccessAt = now
+                if let newEtag = response.etag, !newEtag.isEmpty {
+                    manifest.vpnIPRangesETag = newEtag
+                }
+                if let newLastMod = response.lastModified, !newLastMod.isEmpty {
+                    manifest.vpnIPRangesLastModified = newLastMod
+                }
+                return cachedVPNIPRanges.count
+            }
+            Self.logger.info("VPN/datacenter IP ranges feed unchanged (HTTP 304); preserved \(count, privacy: .public) cached entries")
+            return
+        }
+
+        let data = response.data
+        guard !data.isEmpty, data.count <= Self.maxVPNIPRangeResponseBytes else {
+            throw EnforcementError.validationFailed("Empty or oversized VPN/datacenter IP ranges feed")
+        }
+        let text = String(decoding: data, as: UTF8.self)
+        try Self.rejectHTMLOrXML(text, label: "VPN/datacenter IP ranges feed")
+
+        let parsed = Self.parseVPNIPRanges(from: text)
+        guard !parsed.isEmpty else {
+            throw EnforcementError.validationFailed("No valid safe IP/CIDR entries found in VPN/datacenter IP ranges feed")
+        }
+
+        try writeCacheAtomically(parsed.joined(separator: "\n") + "\n", to: vpnIPRangesCacheFileURL)
+        lock.withLock {
+            cachedVPNIPRanges = parsed
+            manifest.vpnIPRangesLastSuccessAt = now
+            if let newEtag = response.etag, !newEtag.isEmpty {
+                manifest.vpnIPRangesETag = newEtag
+            }
+            if let newLastMod = response.lastModified, !newLastMod.isEmpty {
+                manifest.vpnIPRangesLastModified = newLastMod
+            }
+        }
+        Self.logger.info("Synced \(parsed.count, privacy: .public) VPN/datacenter IP/CIDR entries from \(usedURL.absoluteString, privacy: .public)")
+    }
+
     private func fetchWithFallback(
         urls: [URL],
         etag: String?,
@@ -276,6 +374,7 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
         feedLabel: String
     ) async throws -> (ConditionalFetchResponse, URL) {
         var lastError: Error = EnforcementError.validationFailed("No URL configured for \(feedLabel)")
+        var sawRateLimit = false
         for (index, url) in urls.enumerated() {
             let useETag = index == 0 ? etag : nil
             let useLastMod = index == 0 ? lastModified : nil
@@ -286,6 +385,13 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
                     lastModified: useLastMod
                 )
                 if response.statusCode == 429 {
+                    sawRateLimit = true
+                    let hasFallbackHost = urls.dropFirst(index + 1).contains { $0.host?.lowercased() != url.host?.lowercased() }
+                    if hasFallbackHost {
+                        Self.logger.warning("\(feedLabel, privacy: .public) rate-limited on \(url.host ?? "primary", privacy: .public) (HTTP 429); trying fallback mirror")
+                        lastError = RateLimitedError(feedLabel: feedLabel)
+                        continue
+                    }
                     throw RateLimitedError(feedLabel: feedLabel)
                 }
                 if response.statusCode == 304 || (200 ... 299).contains(response.statusCode) {
@@ -297,6 +403,9 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
             } catch {
                 lastError = error
             }
+        }
+        if sawRateLimit, let rl = lastError as? RateLimitedError {
+            throw rl
         }
         throw lastError
     }
@@ -377,6 +486,10 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
         return result.sorted()
     }
 
+    public static func parseVPNIPRanges(from text: String) -> [String] {
+        RemoteBlocklistParser.parseSafeIPOrCIDREntries(from: Data(text.utf8), maxEntries: maxVPNIPRangeEntries)
+    }
+
     private static func isValidDomainSyntax(_ host: String) -> Bool {
         let labels = host.split(separator: ".", omittingEmptySubsequences: false)
         guard labels.count >= 2 else { return false }
@@ -412,6 +525,11 @@ public final class DoHBypassIPSyncManager: @unchecked Sendable {
            let text = try? String(contentsOf: domainCacheFileURL, encoding: .utf8)
         {
             cachedDomains = Set(Self.parseBypassDomains(from: text))
+        }
+        if fm.fileExists(atPath: vpnIPRangesCacheFileURL.path),
+           let text = try? String(contentsOf: vpnIPRangesCacheFileURL, encoding: .utf8)
+        {
+            cachedVPNIPRanges = Self.parseVPNIPRanges(from: text)
         }
     }
 

@@ -149,6 +149,46 @@ struct PolicyPersistenceTests {
                 blockedKeywords: ["badword"]
             ) == "badword"
         )
+        // Word-bounded ignoredKeywords must not split adjacent blocked tokens
+        #expect(
+            KeywordMatcher.findMatch(
+                in: ["essexporn"],
+                blockedKeywords: ["porn"],
+                ignoredKeywords: ["essex"]
+            ) == nil
+        )
+        #expect(
+            KeywordMatcher.findMatch(
+                in: ["essex porn"],
+                blockedKeywords: ["porn"],
+                ignoredKeywords: ["essex"]
+            ) == "porn"
+        )
+        // Cyrillic homoglyph & conservative leetspeak (>= 4 chars)
+        #expect(
+            KeywordMatcher.findMatch(
+                in: ["\u{0440}orn"],
+                blockedKeywords: ["porn"]
+            ) == "porn"
+        )
+        #expect(
+            KeywordMatcher.findMatch(
+                in: ["p0rn"],
+                blockedKeywords: ["porn"]
+            ) == "porn"
+        )
+        #expect(
+            KeywordMatcher.findMatch(
+                in: ["hex id a55 here"],
+                blockedKeywords: ["ass"]
+            ) == nil
+        )
+        // PolicyEngine rejects 1-2 char blocked keywords
+        var kwEngine = PolicyEngine(configuration: .default, cooldown: try CooldownSettings(standardDelay: 60), passcodeDigest: nil)
+        let shortOutcome = try kwEngine.submit(.addBlockedKeywords(["x", "ab"]), at: Date(timeIntervalSince1970: 1_760_000_000))
+        if case .noOp = shortOutcome { } else {
+            Issue.record("Expected 1-2 char keywords to be rejected as noOp")
+        }
         #expect(
             KeywordMatcher.findMatch(
                 in: ["laan fucknig rhoades"],

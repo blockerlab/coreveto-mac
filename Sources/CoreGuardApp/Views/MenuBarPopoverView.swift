@@ -2,294 +2,271 @@ import AppKit
 import CorePolicy
 import SwiftUI
 
+/// Compact Control Center-style Menu Bar popover with consolidated status & 2-column quick actions.
 struct MenuBarPopoverView: View {
     @Bindable var viewModel: CoreGuardViewModel
     let openDashboard: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
+            // Header
             HStack(spacing: 8) {
                 Image(systemName: statusIconName)
                     .font(.title3)
                     .foregroundStyle(statusColor)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 1) {
                     Text("CoreVeto")
-                        .font(.headline)
+                        .font(.subheadline.weight(.semibold))
                     Text(connectionDescription)
-                        .font(.caption)
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 Spacer()
                 Button {
                     Task { await viewModel.refresh() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
+                        .font(.caption)
                 }
                 .buttonStyle(.borderless)
-                .help("Refresh protection status")
-                .accessibilityLabel("Refresh protection status")
+                .help("Refresh daemon status")
             }
 
-            Divider()
-
-            if case let .disconnected(reason) = viewModel.connectionMode {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("Protection Service Disconnected", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
-                    Text(
-                        viewModel.isOSProtectionInstalled
-                            ? "The background service is restarting or needs re-registration after an update (\(reason))."
-                            : "Enable OS protection in CoreVeto to start the background service."
-                    )
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 8) {
-                        if viewModel.isOSProtectionInstalled {
-                            Button(viewModel.isInstallingOSProtection ? "Repairing..." : "Start / Repair Service...") {
-                                Task { await viewModel.updateHelperDaemon() }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.mini)
-                            .tint(.orange)
-                            .disabled(viewModel.isInstallingOSProtection)
-                        }
-                        Button("Retry") {
-                            Task { await viewModel.retryDaemonConnection() }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-            }
-
-            if viewModel.bootCircuitBreakerTripped {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("Safe Mode Fallback Active", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
-                    Text(viewModel.bootCircuitBreakerReason ?? "Heuristic new-app blocks are paused; Core DNS/Firewall/Cooldowns remain enforced.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("Re-arm Full Protection") {
-                        Task { await viewModel.rearmBootCircuitBreaker() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
-                    .tint(.orange)
-                    .disabled(viewModel.isRearmingBootCircuitBreaker)
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-            }
-
-            if viewModel.isConnectedToDaemon && !viewModel.accessibilityGranted {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("Keyword Blocker Paused", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
-                    Text("Enable Accessibility for CoreVeto in Privacy & Security. If it is already listed and turning it ON doesn't work, select CoreVeto, click − to remove it, then click + to re-add /Applications/CoreGuardApp.app.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("Open Accessibility Settings") {
-                        viewModel.openAccessibilitySettings()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
-                    .tint(.orange)
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-            }
-
-            if viewModel.isConnectedToDaemon && (!viewModel.daemonHasFullDiskAccess || !viewModel.resourceProtectorErrors.isEmpty) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("Full Disk Access Needed", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
-                    Text("Enable Full Disk Access for CoreVeto Helper (/Library/PrivilegedHelperTools/coreguardd) to lock protected apps.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("Open Full Disk Access Settings") {
-                        viewModel.openFullDiskAccessSettings()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
-                    .tint(.orange)
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Active Shields")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(viewModel.activeShieldCount) / \(viewModel.totalShieldCount)")
-                        .fontWeight(.semibold)
-                }
-                HStack {
-                    Text("Active DNS")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(viewModel.configuration.dns.enforcementEnabled ? viewModel.configuration.dns.provider.displayName : "Off")
-                        .fontWeight(.medium)
-                }
-                HStack {
-                    Text("Pending Cooldowns")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(viewModel.pendingChanges.count)")
-                        .fontWeight(.semibold)
-                        .foregroundStyle(viewModel.readyToConfirmCount > 0 ? .green : .primary)
-                }
-            }
-            .font(.caption)
-
-            let actionableInboxCount = viewModel.appInbox.filter(\.isReversibleViaAllow).count
-            if actionableInboxCount > 0 {
+            // Single consolidated attention strip (highest priority first)
+            if let alert = topAttentionItem {
                 HStack(spacing: 8) {
-                    Image(systemName: "tray.full.fill")
-                        .foregroundStyle(.orange)
-                    Text("\(actionableInboxCount) app(s) waiting in App Inbox")
-                        .font(.caption.weight(.medium))
-                    Spacer()
-                    Button("Review") {
-                        viewModel.selectedTab = .appBlocker
-                        openDashboard()
+                    Image(systemName: alert.icon)
+                        .font(.caption)
+                        .foregroundStyle(alert.color)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(alert.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(alert.color)
+                        Text(alert.detail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    Spacer(minLength: 4)
+                    Button(alert.buttonTitle, action: alert.action)
+                        .buttonStyle(.borderedProminent)
+                        .tint(alert.color)
+                        .controlSize(.mini)
                 }
                 .padding(8)
-                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                .background(alert.color.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
             }
 
+            // 3-tile compact status grid
+            let dns = viewModel.configuration.dns
+            HStack(spacing: 6) {
+                metricTile(
+                    label: "Shields",
+                    value: "\(viewModel.activeShieldCount)/\(viewModel.totalShieldCount)",
+                    color: viewModel.activeShieldCount > 0 ? .green : .secondary
+                )
+                metricTile(
+                    label: "DNS",
+                    value: dns.enforcementEnabled ? dns.provider.displayName : "Off",
+                    color: dns.enforcementEnabled ? .primary : .secondary
+                )
+                metricTile(
+                    label: "Cooldowns",
+                    value: "\(viewModel.pendingChanges.count)",
+                    color: viewModel.pendingChanges.isEmpty ? .secondary : .orange
+                )
+            }
+
+            // Pending Cooldown Queue (max 3)
             if !viewModel.pendingChanges.isEmpty {
-                Divider()
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Cooldown Queue")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 5) {
                     ForEach(viewModel.pendingChanges.prefix(3)) { change in
                         menuBarPendingRow(change)
                     }
                     if viewModel.pendingChanges.count > 3 {
-                        Button("View all \(viewModel.pendingChanges.count) pending changes...") {
+                        Button("View all \(viewModel.pendingChanges.count) pending changes…") {
                             viewModel.selectedTab = .cooldownShield
                             openDashboard()
                         }
                         .buttonStyle(.link)
-                        .font(.caption)
+                        .font(.caption2)
                     }
                 }
             }
 
             Divider()
 
-            if !viewModel.configuration.appBlocker.focusModeEnabled {
-                Button {
-                    Task { await viewModel.submit(.setFocusModeEnabled(true)) }
-                } label: {
-                    Label("Enable Focus Mode Immediately", systemImage: "bolt.shield")
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            // 2-column quick action grid
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                if !viewModel.configuration.appBlocker.focusModeEnabled {
+                    quickActionButton(title: "Focus Mode", systemImage: "moon.stars.fill", prominent: true) {
+                        Task { await viewModel.submit(.setFocusModeEnabled(true)) }
+                    }
+                } else {
+                    quickActionButton(title: "Focus On", systemImage: "checkmark.circle.fill", prominent: false) {
+                        viewModel.selectedTab = .focusSchedules
+                        openDashboard()
+                    }
                 }
-                .buttonStyle(.bordered)
-            }
 
-            Button {
-                openDashboard()
-            } label: {
-                Label("Open CoreVeto Dashboard", systemImage: "macwindow")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(.borderedProminent)
+                quickActionButton(title: "Dashboard", systemImage: "macwindow", prominent: false) {
+                    openDashboard()
+                }
 
-            if viewModel.isConnectedToDaemon {
-                Button {
-                    Task {
-                        if viewModel.appUpdateStatus?.updateAvailable == true {
+                if viewModel.isConnectedToDaemon {
+                    let hasUpdate = viewModel.appUpdateStatus?.updateAvailable == true
+                    quickActionButton(
+                        title: hasUpdate ? "Update Ready" : (viewModel.isCheckingForUpdates ? "Checking…" : "Check Updates"),
+                        systemImage: hasUpdate ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath",
+                        prominent: false
+                    ) {
+                        if hasUpdate {
                             viewModel.selectedTab = .dashboard
                             openDashboard()
                         } else {
-                            await viewModel.checkForUpdates()
+                            Task { await viewModel.checkForUpdates() }
                         }
                     }
-                } label: {
-                    if let latest = viewModel.appUpdateStatus?.latestVersion,
-                       viewModel.appUpdateStatus?.updateAvailable == true
-                    {
-                        Label("Update Available (v\(latest))", systemImage: "arrow.down.circle.fill")
-                            .font(.caption)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        Label(
-                            viewModel.isCheckingForUpdates ? "Checking for Updates..." : "Check for Updates (v\(CoreGuardPaths.daemonVersion))",
-                            systemImage: "arrow.down.circle"
-                        )
-                        .font(.caption)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
                 }
-                .buttonStyle(.bordered)
-                .disabled(viewModel.isCheckingForUpdates || viewModel.isInstallingAppUpdate)
-            }
 
-            Button {
-                for window in NSApplication.shared.windows where window.canBecomeMain {
-                    window.close()
+                quickActionButton(title: "Hide Window", systemImage: "eye.slash", prominent: false) {
+                    for window in NSApplication.shared.windows where window.canBecomeMain {
+                        window.close()
+                    }
+                    NSApplication.shared.setActivationPolicy(.accessory)
                 }
-                NSApplication.shared.setActivationPolicy(.accessory)
-            } label: {
-                Text("Hide Dashboard Window (Protection Stays Active)")
-                    .font(.caption)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
         }
-        .padding(14)
-        .frame(width: 320)
+        .padding(12)
+        .frame(width: 316)
     }
 
-    @ViewBuilder
+    private struct AttentionItem {
+        let icon: String
+        let color: Color
+        let title: String
+        let detail: String
+        let buttonTitle: String
+        let action: () -> Void
+    }
+
+    private var topAttentionItem: AttentionItem? {
+        if case let .disconnected(reason) = viewModel.connectionMode {
+            return AttentionItem(
+                icon: "exclamationmark.octagon.fill",
+                color: .red,
+                title: "Service Disconnected",
+                detail: reason,
+                buttonTitle: viewModel.isOSProtectionInstalled ? "Repair" : "Retry",
+                action: {
+                    if viewModel.isOSProtectionInstalled {
+                        Task { await viewModel.updateHelperDaemon() }
+                    } else {
+                        Task { await viewModel.retryDaemonConnection() }
+                    }
+                }
+            )
+        }
+        if viewModel.bootCircuitBreakerTripped {
+            return AttentionItem(
+                icon: "bolt.trianglebadge.exclamationmark.fill",
+                color: .orange,
+                title: "Safety Recovery Active",
+                detail: "Boot circuit breaker paused strict shields.",
+                buttonTitle: "Re-arm",
+                action: { Task { await viewModel.rearmBootCircuitBreaker() } }
+            )
+        }
+        if viewModel.isConnectedToDaemon && !viewModel.accessibilityGranted {
+            return AttentionItem(
+                icon: "hand.raised.fill",
+                color: .orange,
+                title: "Accessibility Needed",
+                detail: "Grant access for window keyword scanning.",
+                buttonTitle: "Open",
+                action: { viewModel.openAccessibilitySettings() }
+            )
+        }
+        if viewModel.isConnectedToDaemon && (!viewModel.daemonHasFullDiskAccess || !viewModel.resourceProtectorErrors.isEmpty) {
+            return AttentionItem(
+                icon: "lock.trianglebadge.exclamationmark.fill",
+                color: .orange,
+                title: "Full Disk Access",
+                detail: "Required to lock browser profiles & files.",
+                buttonTitle: "Open",
+                action: { viewModel.openFullDiskAccessSettings() }
+            )
+        }
+        let actionableInboxCount = viewModel.appInbox.filter(\.isReversibleViaAllow).count
+        if actionableInboxCount > 0 {
+            return AttentionItem(
+                icon: "tray.full.fill",
+                color: .blue,
+                title: "\(actionableInboxCount) App\(actionableInboxCount == 1 ? "" : "s") in Inbox",
+                detail: "Review newly blocked or quarantined apps.",
+                buttonTitle: "Review",
+                action: {
+                    viewModel.selectedTab = .appBlocker
+                    openDashboard()
+                }
+            )
+        }
+        return nil
+    }
+
+    private func metricTile(label: String, value: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(color)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func quickActionButton(title: String, systemImage: String, prominent: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.caption2)
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+        }
+        .buttonStyle(.bordered)
+        .tint(prominent ? .accentColor : .secondary)
+        .controlSize(.small)
+    }
+
     private func menuBarPendingRow(_ change: PendingChange) -> some View {
         let status = change.status(at: viewModel.now)
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
+        return HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(change.mutation.summary)
-                    .font(.caption.weight(.medium))
+                    .font(.caption2.weight(.medium))
                     .lineLimit(1)
                 switch status {
                 case let .coolingDown(remaining):
                     Text("Ready in \(CoreGuardFormatters.formatCountdown(remaining))")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                case let .readyToConfirm(expiresIn):
-                    Text("Confirm within \(CoreGuardFormatters.formatCountdown(expiresIn))")
-                        .font(.caption2.weight(.semibold))
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(.orange)
+                case .readyToConfirm:
+                    Text("Ready to confirm")
+                        .font(.system(size: 10))
                         .foregroundStyle(.green)
-                        .monospacedDigit()
-                case .expired:
-                    Text("Expired")
-                        .font(.caption2)
-                        .foregroundStyle(.red)
                 }
             }
-            Spacer()
+            Spacer(minLength: 4)
             if case .readyToConfirm = status {
                 Button("Confirm") {
                     Task { await viewModel.confirmPendingChange(change.id) }
@@ -299,6 +276,9 @@ struct MenuBarPopoverView: View {
                 .tint(.green)
             }
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
     }
 
     private var statusIconName: String {

@@ -15,6 +15,11 @@ SUMS_PATH="$REPO_ROOT/dist/SHA256SUMS.txt"
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Packaging/CoreGuardApp-Info.plist)"
 BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Packaging/CoreGuardApp-Info.plist)"
+DAEMON_VERSION="$(grep -E 'public static let daemonVersion = "' Sources/CorePolicy/CoreGuardPaths.swift | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+if [[ "$VERSION" != "$DAEMON_VERSION" ]]; then
+  echo "ERROR: Version mismatch: Info.plist (${VERSION}) != CoreGuardPaths.daemonVersion (${DAEMON_VERSION})." >&2
+  exit 1
+fi
 
 echo "2. Building Release CoreGuardApp & coreguardd (v${VERSION} build ${BUILD_NUM})..."
 rm -rf "$APP_PATH"
@@ -29,26 +34,31 @@ if [[ "${COREGUARD_UNIVERSAL:-1}" == "1" ]]; then
   echo "   Building universal slices (arm64 + x86_64)..."
   swift build --disable-sandbox -c release --triple arm64-apple-macosx14.0 --product CoreGuardApp
   swift build --disable-sandbox -c release --triple arm64-apple-macosx14.0 --product coreguardd
+  swift build --disable-sandbox -c release --triple arm64-apple-macosx14.0 --product coreguard-native-host
   ARM64_BIN="$(swift build --disable-sandbox -c release --triple arm64-apple-macosx14.0 --show-bin-path)"
 
   swift build --disable-sandbox -c release --triple x86_64-apple-macosx14.0 --product CoreGuardApp
   swift build --disable-sandbox -c release --triple x86_64-apple-macosx14.0 --product coreguardd
+  swift build --disable-sandbox -c release --triple x86_64-apple-macosx14.0 --product coreguard-native-host
   X64_BIN="$(swift build --disable-sandbox -c release --triple x86_64-apple-macosx14.0 --show-bin-path)"
 
   lipo -create "$ARM64_BIN/CoreGuardApp" "$X64_BIN/CoreGuardApp" -output "$APP_PATH/Contents/MacOS/CoreGuardApp"
   lipo -create "$ARM64_BIN/coreguardd" "$X64_BIN/coreguardd" -output "$APP_PATH/Contents/Helpers/coreguardd"
+  lipo -create "$ARM64_BIN/coreguard-native-host" "$X64_BIN/coreguard-native-host" -output "$APP_PATH/Contents/Helpers/coreguard-native-host"
 else
   HOST_ARCH="$(uname -m)"
   echo "   Building host-only slice (${HOST_ARCH})..."
   swift build --disable-sandbox -c release --product CoreGuardApp
   swift build --disable-sandbox -c release --product coreguardd
+  swift build --disable-sandbox -c release --product coreguard-native-host
   HOST_BIN="$(swift build --disable-sandbox -c release --show-bin-path)"
   cp "$HOST_BIN/CoreGuardApp" "$APP_PATH/Contents/MacOS/CoreGuardApp"
   cp "$HOST_BIN/coreguardd" "$APP_PATH/Contents/Helpers/coreguardd"
+  cp "$HOST_BIN/coreguard-native-host" "$APP_PATH/Contents/Helpers/coreguard-native-host"
 fi
 
-chmod +x "$APP_PATH/Contents/MacOS/CoreGuardApp" "$APP_PATH/Contents/Helpers/coreguardd"
-lipo -info "$APP_PATH/Contents/MacOS/CoreGuardApp" "$APP_PATH/Contents/Helpers/coreguardd"
+chmod +x "$APP_PATH/Contents/MacOS/CoreGuardApp" "$APP_PATH/Contents/Helpers/coreguardd" "$APP_PATH/Contents/Helpers/coreguard-native-host"
+lipo -info "$APP_PATH/Contents/MacOS/CoreGuardApp" "$APP_PATH/Contents/Helpers/coreguardd" "$APP_PATH/Contents/Helpers/coreguard-native-host"
 
 if [[ -n "${COREGUARD_SIGN_IDENTITY:-}" ]]; then
   SIGN_IDENTITY="$COREGUARD_SIGN_IDENTITY"
@@ -67,6 +77,7 @@ fi
 
 echo "3. Code-signing bundle (identity: $SIGN_IDENTITY)..."
 codesign "${SIGN_FLAGS[@]}" --sign "$SIGN_IDENTITY" "$APP_PATH/Contents/Helpers/coreguardd"
+codesign "${SIGN_FLAGS[@]}" --identifier com.blockerlab.coreguard.native-host --sign "$SIGN_IDENTITY" "$APP_PATH/Contents/Helpers/coreguard-native-host"
 codesign "${SIGN_FLAGS[@]}" --sign "$SIGN_IDENTITY" "$APP_PATH"
 codesign --verify --deep --strict "$APP_PATH"
 

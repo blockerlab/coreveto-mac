@@ -11,18 +11,9 @@ struct AppBlockerView: View {
         var id: Self { self }
     }
 
-    private enum InstalledAppFilter: String, CaseIterable, Identifiable {
-        case all = "All"
-        case blockedOrUnapproved = "Blocked & Unapproved"
-        case allowed = "Allowed"
-        var id: Self { self }
-    }
-
     @Bindable var viewModel: CoreGuardViewModel
     @State private var newAlwaysAppIdentifier: String = ""
     @State private var discoveredApps: [InstalledApplicationInfo] = []
-    @State private var appSearchText: String = ""
-    @State private var installedAppFilter: InstalledAppFilter = .all
     @State private var newApprovedIdentifier: String = ""
     @State private var approveIsBrowserOrEngine: Bool = false
     @State private var inboxFilter: InboxFilter = .all
@@ -35,37 +26,6 @@ struct AppBlockerView: View {
         viewModel.quarantinedApps(from: discoveredApps)
     }
 
-    private func filteredDiscoveredApps(quarantinedByLowerID: [String: QuarantinedAppItem]) -> [InstalledApplicationInfo] {
-        let query = appSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return discoveredApps.filter { app in
-            if !query.isEmpty {
-                let matches = app.name.localizedCaseInsensitiveContains(query)
-                    || app.bundleIdentifier.localizedCaseInsensitiveContains(query)
-                if !matches { return false }
-            }
-            guard installedAppFilter != .all else { return true }
-            let status = viewModel.installedAppStatus(for: app, quarantinedByLowerID: quarantinedByLowerID)
-            switch installedAppFilter {
-            case .all:
-                return true
-            case .blockedOrUnapproved:
-                switch status {
-                case .alwaysBlocked, .browserBlocked, .quarantinedPendingApproval, .quarantined, .focusOrScheduleBlocked:
-                    return true
-                case .protected, .allowedBrowser, .systemApp, .approved, .allowed:
-                    return false
-                }
-            case .allowed:
-                switch status {
-                case .protected, .allowedBrowser, .systemApp, .approved, .allowed:
-                    return true
-                case .alwaysBlocked, .browserBlocked, .quarantinedPendingApproval, .quarantined, .focusOrScheduleBlocked:
-                    return false
-                }
-            }
-        }
-    }
-
     var body: some View {
         let currentQuarantined = quarantinedApps
         let quarantinedByLowerID = Dictionary(
@@ -76,32 +36,6 @@ struct AppBlockerView: View {
             VStack(alignment: .leading, spacing: 16) {
                 Text("App Protection & Blocker")
                     .font(.title2.bold())
-
-                if viewModel.bootCircuitBreakerTripped {
-                    GroupBox {
-                        HStack(spacing: 12) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.title3)
-                                .foregroundStyle(.orange)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Safe Mode Fallback Active (New-App Guard Paused to Protect Stability)")
-                                    .font(.subheadline.weight(.semibold))
-                                Text((viewModel.bootCircuitBreakerReason ?? "Repeated boot or desktop process instability detected.") + " Core DNS, Firewall, Anti-Tamper, and explicit blocks remain 100% enforced.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("Re-arm Full Protection") {
-                                Task { await viewModel.rearmBootCircuitBreaker() }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.orange)
-                            .controlSize(.small)
-                            .disabled(viewModel.isRearmingBootCircuitBreaker)
-                        }
-                        .padding(.vertical, 2)
-                    }
-                }
 
                 GroupBox {
                     VStack(alignment: .leading, spacing: 12) {
@@ -204,8 +138,9 @@ struct AppBlockerView: View {
                                                 Text(scope.displayTitle).tag(scope)
                                             }
                                         }
-                                        .pickerStyle(.segmented)
+                                        .pickerStyle(.menu)
                                         .labelsHidden()
+                                        .frame(width: 260)
 
                                         Text(
                                             viewModel.effectiveAppProtectionMode == .off
@@ -222,51 +157,6 @@ struct AppBlockerView: View {
                             .padding(9)
                             .background(isSelected ? Color.accentColor.opacity(0.1) : Color.secondary.opacity(0.05))
                             .clipShape(RoundedRectangle(cornerRadius: 8))
-                        }
-
-                        Divider()
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text("Developer Workspaces (Opt-In)")
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                Button("Add Build Folder...") {
-                                    chooseDeveloperWorkspaceFolder()
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                            Text("Allows your own unsigned non-quarantined builds inside explicit project folders (e.g. ~/Projects/my-app) without weakening blocks on downloaded or quarantined files.")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-
-                            if viewModel.developerWorkspaces.isEmpty {
-                                Text("No Developer Workspaces configured.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                ForEach(viewModel.developerWorkspaces) { ws in
-                                    HStack(spacing: 8) {
-                                        Image(systemName: "folder.badge.gearshape")
-                                            .foregroundStyle(.blue)
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(ws.displayName)
-                                                .font(.caption.weight(.semibold))
-                                            Text(ws.folderPath)
-                                                .font(.caption2.monospaced())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        Spacer()
-                                        Button("Remove", role: .destructive) {
-                                            Task { await viewModel.removeDeveloperWorkspace(id: ws.id) }
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .controlSize(.small)
-                                    }
-                                    .padding(6)
-                                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-                                }
-                            }
                         }
 
                         if viewModel.configuration.appBlocker.newAppGuardMode != .off || !viewModel.appInbox.isEmpty || !currentQuarantined.isEmpty {
@@ -290,9 +180,9 @@ struct AppBlockerView: View {
                                         Text(filter.rawValue).tag(filter)
                                     }
                                 }
-                                .pickerStyle(.segmented)
+                                .pickerStyle(.menu)
                                 .labelsHidden()
-                                .frame(maxWidth: 320)
+                                .frame(width: 150)
 
                                 Button("Rescan") {
                                     loadInstalledApps()
@@ -428,6 +318,52 @@ struct AppBlockerView: View {
                             Divider()
                             DisclosureGroup("Advanced & Legacy App Guard Controls", isExpanded: $showAdvancedGuardOptions) {
                                 VStack(alignment: .leading, spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack {
+                                            Text("Developer Workspaces (Opt-In)")
+                                                .font(.caption.weight(.semibold))
+                                            Spacer()
+                                            Button("Add Build Folder...") {
+                                                chooseDeveloperWorkspaceFolder()
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+                                        }
+                                        Text("Allows your own unsigned non-quarantined builds inside explicit project folders (e.g. ~/Projects/my-app) without weakening blocks on downloaded or quarantined files.")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+
+                                        if viewModel.developerWorkspaces.isEmpty {
+                                            Text("No Developer Workspaces configured.")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        } else {
+                                            ForEach(viewModel.developerWorkspaces) { ws in
+                                                HStack(spacing: 8) {
+                                                    Image(systemName: "folder.badge.gearshape")
+                                                        .foregroundStyle(.blue)
+                                                    VStack(alignment: .leading, spacing: 1) {
+                                                        Text(ws.displayName)
+                                                            .font(.caption.weight(.semibold))
+                                                        Text(ws.folderPath)
+                                                            .font(.caption2.monospaced())
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                                    Spacer()
+                                                    Button("Remove", role: .destructive) {
+                                                        Task { await viewModel.removeDeveloperWorkspace(id: ws.id) }
+                                                    }
+                                                    .buttonStyle(.borderless)
+                                                    .controlSize(.small)
+                                                }
+                                                .padding(6)
+                                                .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                                            }
+                                        }
+                                    }
+
+                                    Divider()
+
                                     Text("Low-Level 4-Mode Switch (Audit Learning / Delay / Lock)")
                                         .font(.caption.weight(.semibold))
                                     ForEach(NewAppGuardMode.allCases, id: \.self) { mode in
@@ -689,94 +625,6 @@ struct AppBlockerView: View {
             } label: {
                 Label("Select App or Binary…", systemImage: "macwindow.on.rectangle")
                     .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-        }
-    }
-
-    private func statusBadgeColor(for status: InstalledAppEffectiveStatus) -> Color {
-        switch status {
-        case .protected, .approved, .allowedBrowser:
-            return .green
-        case .alwaysBlocked, .browserBlocked:
-            return .red
-        case .quarantinedPendingApproval:
-            return .blue
-        case let .quarantined(blockedAt, _, _):
-            return blockedAt != nil ? .red : .orange
-        case .focusOrScheduleBlocked:
-            return .purple
-        case .systemApp, .allowed:
-            return .secondary
-        }
-    }
-
-    @ViewBuilder
-    private func installedAppActionButtons(
-        for app: InstalledApplicationInfo,
-        status: InstalledAppEffectiveStatus
-    ) -> some View {
-        switch status {
-        case .protected:
-            EmptyView()
-        case let .alwaysBlocked(matchedIdentifier):
-            Button("Remove", role: .destructive) {
-                Task { await viewModel.submit(.removeAlwaysBlockedApps([matchedIdentifier])) }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-        case .browserBlocked:
-            HStack(spacing: 6) {
-                Button("Browser Guard") {
-                    viewModel.selectedTab = .browserHardening
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                Button("Block 24/7") {
-                    Task { await viewModel.submit(.addAlwaysBlockedApps([app.bundleIdentifier])) }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-        case .quarantinedPendingApproval:
-            HStack(spacing: 6) {
-                Button("View Cooldown") {
-                    viewModel.selectedTab = .cooldownShield
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                Button("Block 24/7") {
-                    Task { await viewModel.submit(.addAlwaysBlockedApps([app.bundleIdentifier])) }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-        case let .quarantined(_, isBrowserOrWebEngine, _):
-            HStack(spacing: 6) {
-                Button("Allow App") {
-                    Task {
-                        await viewModel.submit(
-                            .approveNewApp(
-                                identifier: app.bundleIdentifier,
-                                isBrowserOrWebEngine: isBrowserOrWebEngine
-                            )
-                        )
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(viewModel.configuration.appBlocker.newAppGuardMode == .lockCompletely)
-
-                Button("Block 24/7") {
-                    Task { await viewModel.submit(.addAlwaysBlockedApps([app.bundleIdentifier])) }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-        case .focusOrScheduleBlocked, .allowedBrowser, .systemApp, .approved, .allowed:
-            Button("Block 24/7") {
-                Task { await viewModel.submit(.addAlwaysBlockedApps([app.bundleIdentifier])) }
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)

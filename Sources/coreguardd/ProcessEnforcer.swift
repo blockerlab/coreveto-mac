@@ -244,15 +244,15 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
         var activeBundleStamps = Set<BundleStampKey>()
         var pathBuffer = [CChar](repeating: 0, count: 4096)
         var reverifiesRemaining = Self.maxStaggeredReverificationsPerScan
+        lock.lock()
+        let cachedSnapshot = cachedProcesses
+        lock.unlock()
+        var updatedCacheEntries: [KernelProcessKey: CachedProcessEntry] = [:]
 
         for kernelKey in kernelProcs {
             liveKernelKeys.insert(kernelKey)
 
-            lock.lock()
-            let existingEntry = cachedProcesses[kernelKey]
-            lock.unlock()
-
-            if var entry = existingEntry {
+            if var entry = cachedSnapshot[kernelKey] {
                 let dueForReverify = (uptimeNow - entry.lastPathVerifiedUptime) >= Self.staggeredReverifyIntervalSeconds
                     && reverifiesRemaining > 0
                 if !dueForReverify {
@@ -276,9 +276,7 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                     }
                     if currentPath == entry.info.executablePath && csFlagsStable {
                         entry.lastPathVerifiedUptime = uptimeNow
-                        lock.lock()
-                        cachedProcesses[kernelKey] = entry
-                        lock.unlock()
+                        updatedCacheEntries[kernelKey] = entry
                         results.append(entry.info)
                         continue
                     }
@@ -304,9 +302,7 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                         path: currentPath,
                         inspection: inspection
                     )
-                    lock.lock()
-                    cachedProcesses[kernelKey] = CachedProcessEntry(info: updatedInfo, lastPathVerifiedUptime: uptimeNow)
-                    lock.unlock()
+                    updatedCacheEntries[kernelKey] = CachedProcessEntry(info: updatedInfo, lastPathVerifiedUptime: uptimeNow)
                     results.append(updatedInfo)
                     continue
                 }
@@ -338,13 +334,14 @@ public final class DarwinProcessController: ProcessControlling, @unchecked Senda
                 path: path,
                 inspection: inspection
             )
-            lock.lock()
-            cachedProcesses[kernelKey] = CachedProcessEntry(info: info, lastPathVerifiedUptime: uptimeNow)
-            lock.unlock()
+            updatedCacheEntries[kernelKey] = CachedProcessEntry(info: info, lastPathVerifiedUptime: uptimeNow)
             results.append(info)
         }
 
         lock.lock()
+        for (k, v) in updatedCacheEntries {
+            cachedProcesses[k] = v
+        }
         if cachedProcesses.count > liveKernelKeys.count + 64 {
             cachedProcesses = cachedProcesses.filter { liveKernelKeys.contains($0.key) }
         }
@@ -1384,6 +1381,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
         demoteTier6ToAudit: Bool = false,
         extraBlockedApps: Set<String> = [],
         extraBlockedAppReasons: [String: String] = [:],
+        runningProcesses: [RunningProcessInfo]? = nil,
         at now: Date = Date()
     ) -> ProcessEnforcementOutcome {
         let combinedBrowserTargets = config.browserHardening.blockedBrowserNames.union(remoteBundle.unmanagedBrowserTokens)
@@ -1447,7 +1445,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
             return ProcessEnforcementOutcome(sentSIGTERM: [], sentSIGKILL: [])
         }
 
-        let running = controller.listRunningProcesses()
+        let running = runningProcesses ?? controller.listRunningProcesses()
 
         let ruleKey = CompiledRuleCacheKey(
             remoteRevisionID: remoteBundle.revisionID,
@@ -1490,29 +1488,43 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let safeWorkspaces = config.appBlocker.developerWorkspaces.filter {
             AppGroupKeyBuilder.isSafeDeveloperWorkspacePath($0.folderPath)
         }
-        let procByPIDForSelfUpdate: [pid_t: RunningProcessInfo] = newAppGuard
-            ? Dictionary(running.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
-            : [:]
-        var ancestryTable: [pid_t: ProcessAncestryNode] = [:]
-        ancestryTable.reserveCapacity(running.count)
-        for item in running {
-            let itemHasTrustedSig = item.codeSignatureStatus == .validTrusted && item.hasTrustedSigningAuthorityEffective
-            let itemVerifiedID = itemHasTrustedSig
-                ? (item.signingIdentifier ?? item.bundleIdentifier)?.lowercased()
-                : nil
-            let itemManagedBrowser = itemVerifiedID.flatMap { ManagedBrowserKind.matchingKind(forBundleOrSigningID: $0) }
-            let itemAllowedManaged = itemManagedBrowser.map { config.browserHardening.allowedManagedBrowsers.contains($0) } ?? false
-            let itemIsAppleSystem = itemHasTrustedSig
-                && item.trustOrigin == .applePlatform
-                && AppBundleInspector.isSystemLocation(item.executablePath)
-            let itemBlockedUnmanaged = (item.declaresHTTPHandler && !itemAllowedManaged && !itemIsAppleSystem)
-                || (itemManagedBrowser != nil && !itemAllowedManaged)
-            ancestryTable[item.pid] = ProcessAncestryResolver.makeNode(
-                from: item,
-                isBlockedOrUnmanagedBrowser: itemBlockedUnmanaged,
-                isAllowedManagedBrowser: itemAllowedManaged,
-                isVerifiedAppleSystem: itemIsAppleSystem
-            )
+        // Built lazily on the first cache miss so steady-state ticks never call realpath/makeNode
+        // for ~470 already-verified processes sitting in `localCleanCache`.
+        var lazyAncestryTable: [pid_t: ProcessAncestryNode]?
+        var lazyProcByPID: [pid_t: RunningProcessInfo]?
+        func resolveAncestryTable() -> [pid_t: ProcessAncestryNode] {
+            if let existing = lazyAncestryTable { return existing }
+            var table: [pid_t: ProcessAncestryNode] = [:]
+            table.reserveCapacity(running.count)
+            for item in running {
+                let itemHasTrustedSig = item.codeSignatureStatus == .validTrusted && item.hasTrustedSigningAuthorityEffective
+                let itemVerifiedID = itemHasTrustedSig
+                    ? (item.signingIdentifier ?? item.bundleIdentifier)?.lowercased()
+                    : nil
+                let itemManagedBrowser = itemVerifiedID.flatMap { ManagedBrowserKind.matchingKind(forBundleOrSigningID: $0) }
+                let itemAllowedManaged = itemManagedBrowser.map { config.browserHardening.allowedManagedBrowsers.contains($0) } ?? false
+                let itemIsAppleSystem = itemHasTrustedSig
+                    && item.trustOrigin == .applePlatform
+                    && AppBundleInspector.isSystemLocation(item.executablePath)
+                let itemBlockedUnmanaged = (item.declaresHTTPHandler && !itemAllowedManaged && !itemIsAppleSystem)
+                    || (itemManagedBrowser != nil && !itemAllowedManaged)
+                table[item.pid] = ProcessAncestryResolver.makeNode(
+                    from: item,
+                    isBlockedOrUnmanagedBrowser: itemBlockedUnmanaged,
+                    isAllowedManagedBrowser: itemAllowedManaged,
+                    isVerifiedAppleSystem: itemIsAppleSystem
+                )
+            }
+            lazyAncestryTable = table
+            return table
+        }
+        func resolveProcByPID() -> [pid_t: RunningProcessInfo] {
+            if let existing = lazyProcByPID { return existing }
+            var map: [pid_t: RunningProcessInfo] = [:]
+            map.reserveCapacity(running.count)
+            for item in running { map[item.pid] = item }
+            lazyProcByPID = map
+            return map
         }
         let evalContextKey = EvaluationContextKey(
             ruleKey: ruleKey,
@@ -1616,7 +1628,6 @@ public final class ProcessEnforcer: @unchecked Sendable {
         var terminatedDescriptions: [String] = []
         var terminatedEvents: [TerminatedProcessEvent] = []
         var dryRunAuditEvents: [TerminatedProcessEvent] = []
-        var lazyProcByPID: [pid_t: RunningProcessInfo]?
 
         for proc in running {
             // Transient I/O inspection error must never cause a false-positive kill.
@@ -1735,7 +1746,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 underAllowanceBreak = false
             }
 
-            let ancestryChain = ProcessAncestryResolver.resolve(for: proc.pid, in: ancestryTable)
+            let ancestryChain = ProcessAncestryResolver.resolve(for: proc.pid, in: resolveAncestryTable())
             let hasTaintedDropAncestor = ancestryChain.hasQuarantinedOrTransientAncestor
                 || ancestryChain.hasUnmanagedBrowserAncestor
 
@@ -1765,14 +1776,9 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 && !(isDevWorkspaceExempt && !isHighRiskProcess)
             let launchFlagViolation: String? = {
                 guard launchFlagGuardActive, !proc.commandLineArgs.isEmpty else { return nil }
-                if lazyProcByPID == nil {
-                    var map: [pid_t: RunningProcessInfo] = [:]
-                    map.reserveCapacity(running.count)
-                    for item in running { map[item.pid] = item }
-                    lazyProcByPID = map
-                }
+                let procMap = resolveProcByPID()
                 let parentExec = ancestryChain.nearestNonWrapperParent?.executablePath
-                    ?? lazyProcByPID?[proc.ppid]?.executablePath
+                    ?? procMap[proc.ppid]?.executablePath
                 return BrowserLaunchFlagGuard.evaluate(
                     executablePath: proc.executablePath,
                     bundleIdentifier: proc.bundleIdentifier,
@@ -1799,13 +1805,15 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 && !trustEval.allowsEmbeddedWebEngine
                 && !underAllowanceBreak
             let selfUpdateParent: RunningProcessInfo? = {
-                if let direct = proc.ppid > 1 ? procByPIDForSelfUpdate[proc.ppid] : nil {
+                guard newAppGuard else { return nil }
+                let procMap = resolveProcByPID()
+                if let direct = proc.ppid > 1 ? procMap[proc.ppid] : nil {
                     if !ProcessAncestryChain.wrapperProcessNamesLower.contains(direct.processName.lowercased()) {
                         return direct
                     }
                 }
                 if let unwrapped = ancestryChain.nearestNonWrapperParent {
-                    return procByPIDForSelfUpdate[unwrapped.pid]
+                    return procMap[unwrapped.pid]
                 }
                 return nil
             }()

@@ -74,9 +74,30 @@ struct BatchV16BrowserDaemonTests {
         let companionPayload = extensionsMap?[chromeCompanionID] as? [String: Any]
         #expect(companionPayload?["blockPageStyle"] as? String == "simple")
 
-        // Firefox 3rdparty + WebsiteFilter.Block + ExtensionSettings allowlist
+        // macOS per-extension preference domains (`<bundleID>.extensions.<extID>.plist`, flat root dict)
+        let chromeExtPlistURL = env.managedPreferencesDirectory
+            .appendingPathComponent("com.google.Chrome.extensions.\(chromeCompanionID).plist")
+        let edgeExtPlistURL = env.managedPreferencesDirectory
+            .appendingPathComponent("com.microsoft.Edge.extensions.\(chromeCompanionID).plist")
+        let chromeExtDict = try #require(
+            try PropertyListSerialization.propertyList(from: Data(contentsOf: chromeExtPlistURL), format: nil) as? [String: Any]
+        )
+        let edgeExtDict = try #require(
+            try PropertyListSerialization.propertyList(from: Data(contentsOf: edgeExtPlistURL), format: nil) as? [String: Any]
+        )
+        #expect(chromeExtDict["blockPageStyle"] as? String == "simple")
+        #expect(edgeExtDict["blockPageStyle"] as? String == "simple")
+        #expect((edgeExtDict["mediaRules"] as? [[String: Any]])?.count == 2)
+        #expect(edgeExtDict["blockedDomains"] as? [String] != nil)
+        #expect(edgeExtDict["fleeKeywords"] as? [String] != nil)
+        #expect(edgeExtDict["safeSearch"] as? Bool != nil)
+
+        // Switching companionExtensionID cleans up stale Chromium extension domain plists
+        // and updates Firefox 3rdparty + WebsiteFilter.Block + ExtensionSettings allowlist
         config.browserHardening.companionExtensionID = "coreguard-companion@blockerlab.org"
         try writer.sync(config: config, in: env, writeFirefoxIfMissingBundle: true)
+        #expect(!FileManager.default.fileExists(atPath: chromeExtPlistURL.path))
+        #expect(!FileManager.default.fileExists(atPath: edgeExtPlistURL.path))
         let ffData = try Data(contentsOf: env.firefoxPoliciesURL)
         let ffRoot = try #require(try JSONSerialization.jsonObject(with: ffData) as? [String: Any])
         let ffPolicies = ffRoot["policies"] as? [String: Any]
@@ -88,6 +109,87 @@ struct BatchV16BrowserDaemonTests {
         #expect(ffCompanionSetting?["installation_mode"] as? String == "allowed")
         let ff3rd = (ffPolicies?["3rdparty"] as? [String: Any])?["Extensions"] as? [String: Any]
         #expect(ff3rd?["coreguard-companion@blockerlab.org"] != nil)
+    }
+
+    @Test("buildCompanionManagedPolicy syncs blockedDomains, remote lists, keywords, safeSearch & youtubeRestrictedMode")
+    func companionManagedPolicySyncsCoreVetoLists() {
+        var config = PolicyConfiguration.default
+        config.webFilter.blockedDomains = ["bad-site.example", "allowed-override.example"]
+        config.webFilter.blockedKeywords = ["localbadword"]
+        config.webFilter.ignoredKeywords = ["safeword"]
+        config.webFilter.safeSearchEnforced = true
+        config.dns.allowedDomains = ["allowed-override.example"]
+        config.browserHardening.youtubeMode = .strict
+        config.appBlocker.blockSets = [
+            IndependentBlockSet(
+                name: "Focus Sites",
+                enabled: true,
+                blockedDomains: ["blockset-site.example"],
+                budget: .alwaysBlock
+            ),
+        ]
+
+        let bundle = RemoteBlocklistBundle(
+            revisionID: "test-rev",
+            highPriorityDomains: ["remote-bad.example"],
+            domains: [],
+            communityDNSDomains: [],
+            customSubscriptionDomains: [],
+            customBlockedIPRanges: [],
+            keywords: ["remotebadword"],
+            urlSubstrings: ["bad-path/segment"],
+            unmanagedBrowserTokens: []
+        )
+
+        let payload = BrowserPolicyWriter.buildCompanionManagedPolicy(for: config, remoteBundle: bundle)
+        let blocked = Set(payload["blockedDomains"] as? [String] ?? [])
+        #expect(blocked.contains("bad-site.example"))
+        #expect(blocked.contains("blockset-site.example"))
+        #expect(blocked.contains("remote-bad.example"))
+        #expect(!blocked.contains("allowed-override.example"))
+
+        let keywords = Set(payload["fleeKeywords"] as? [String] ?? [])
+        #expect(keywords.contains("localbadword"))
+        #expect(keywords.contains("remotebadword"))
+
+        let urlPatterns = Set(payload["blockedUrlPatterns"] as? [String] ?? [])
+        #expect(urlPatterns.contains("bad-path/segment"))
+
+        #expect(payload["safeSearch"] as? Bool == true)
+        #expect(payload["youtubeRestrictedMode"] as? String == "strict")
+    }
+
+    @Test("CompanionManagedPolicyBuilder preserves user & p-z core keywords and urlBlocklistSafeKeywords filters short words")
+    func keywordPrioritizationAndSafeURLBlocklist() {
+        var remoteKeywords = Set<String>()
+        for i in 0 ..< 2000 {
+            remoteKeywords.insert(String(format: "aaaa performer %04d", i))
+        }
+        remoteKeywords.formUnion(["porn", "proxy", "vpn", "xxx", "sex", "hentai"])
+
+        let prioritized = CompanionManagedPolicyBuilder.prioritizeKeywords(
+            userKeywords: ["zebra-custom", "myterm"],
+            remoteKeywords: remoteKeywords,
+            ignoredKeywords: ["ignoredterm"],
+            limit: 1500
+        )
+        #expect(prioritized.count == 1500)
+        // Tier 1: user keywords always come first
+        #expect(prioritized.prefix(2) == ["myterm", "zebra-custom"])
+        // Tier 2: high-signal single-word remote terms across a-z are never truncated by a-d phrases
+        let kwSet = Set(prioritized)
+        #expect(kwSet.contains("porn"))
+        #expect(kwSet.contains("proxy"))
+        #expect(kwSet.contains("vpn"))
+        #expect(kwSet.contains("xxx"))
+        #expect(kwSet.contains("sex"))
+        #expect(kwSet.contains("hentai"))
+
+        var wf = WebFilterPolicy()
+        wf.blockedKeywords = ["ass", "sex", "vpn", "nsfwterm", "multi word phrase", "ignoredkw"]
+        wf.ignoredKeywords = ["ignoredkw"]
+        let safe = BrowserPolicyWriter.urlBlocklistSafeKeywords(for: wf)
+        #expect(safe == ["nsfwterm"])
     }
 
     @Test("BrowserExtensionWatchdog passes healthy Default profile and catches disabled/missing manifest in Profile 1")

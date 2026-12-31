@@ -487,6 +487,7 @@ public struct DaemonLifecycleManager: Sendable {
 
         // Replace any existing launchd registration using modern bootstrap/bootout (never launchctl load -w)
         if !skipSelfBootout {
+            writeIntentionalRestartMarker()
             _ = try? runner.run(
                 executable: Self.launchctlExecutable,
                 arguments: ["bootout", "system/\(environment.daemonLabel)"]
@@ -725,6 +726,7 @@ public struct DaemonLifecycleManager: Sendable {
         abortIfTCCResetRequired: Bool = false
     ) throws -> ReleaseManifest {
         let fm = FileManager.default
+        cleanupRetiredApps(olderThan: 60)
         try fm.createDirectory(
             at: environment.stateDirectoryURL,
             withIntermediateDirectories: true,
@@ -777,6 +779,7 @@ public struct DaemonLifecycleManager: Sendable {
 
         if !skipSelfBootout && environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
             // Stop the active LaunchDaemon before unprotecting files so FileTamperWatcher doesn't re-lock schg mid-swap.
+            writeIntentionalRestartMarker()
             _ = try? runner.run(
                 executable: Self.launchctlExecutable,
                 arguments: ["bootout", "system/\(environment.daemonLabel)"]
@@ -803,7 +806,20 @@ public struct DaemonLifecycleManager: Sendable {
         do {
             try fm.moveItem(at: privateStagedApp, to: targetAppBundleURL)
             if hadExistingTarget, fm.fileExists(atPath: previousURL.path) {
-                try? fm.removeItem(at: previousURL)
+                if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
+                    let retiredDir = environment.stateDirectoryURL.appendingPathComponent("retired-apps", isDirectory: true)
+                    let retiredTarget = retiredDir.appendingPathComponent("\(UUID().uuidString)-CoreGuardApp.app", isDirectory: true)
+                    do {
+                        try fm.createDirectory(at: retiredDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                        _ = Darwin.chmod(retiredDir.path, 0o700)
+                        setRootOwnershipIfApplicable(at: retiredDir)
+                        try fm.moveItem(at: previousURL, to: retiredTarget)
+                    } catch {
+                        try? fm.removeItem(at: previousURL)
+                    }
+                } else {
+                    try? fm.removeItem(at: previousURL)
+                }
             }
         } catch {
             if hadExistingTarget, fm.fileExists(atPath: previousURL.path), !fm.fileExists(atPath: targetAppBundleURL.path) {
@@ -831,6 +847,39 @@ public struct DaemonLifecycleManager: Sendable {
             skipSelfBootout: skipSelfBootout
         )
         return manifest
+    }
+
+    public static let intentionalRestartMarkerFilename = "intentional-restart.marker"
+
+    private func writeIntentionalRestartMarker(at now: Date = Date()) {
+        guard environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 else { return }
+        let fm = FileManager.default
+        let markerURL = environment.stateDirectoryURL.appendingPathComponent(Self.intentionalRestartMarkerFilename, isDirectory: false)
+        try? fm.createDirectory(at: environment.stateDirectoryURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let payload = "\(now.timeIntervalSince1970)\n"
+        guard let data = payload.data(using: .utf8) else { return }
+        try? data.write(to: markerURL, options: [.atomic])
+        _ = Darwin.chmod(markerURL.path, 0o600)
+        setRootOwnershipIfApplicable(at: markerURL)
+    }
+
+    private func cleanupRetiredApps(olderThan maxAgeSeconds: TimeInterval = 60) {
+        let fm = FileManager.default
+        let retiredDir = environment.stateDirectoryURL.appendingPathComponent("retired-apps", isDirectory: true)
+        guard let entries = try? fm.contentsOfDirectory(
+            at: retiredDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: []
+        ) else {
+            return
+        }
+        let cutoff = Date().addingTimeInterval(-maxAgeSeconds)
+        for entry in entries {
+            let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if modified < cutoff {
+                try? fm.removeItem(at: entry)
+            }
+        }
     }
 
     private static func validateBundleHasNoEscapingSymlinks(at bundleRoot: URL) throws {

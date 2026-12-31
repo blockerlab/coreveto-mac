@@ -2095,8 +2095,7 @@ public final class CoreGuardViewModel {
     public func restartBrowsersForPolicyReload(_ kinds: [ManagedBrowserKind]) async {
         let uniqueKinds = Array(Set(kinds)).sorted { $0.rawValue < $1.rawValue }
         guard !uniqueKinds.isEmpty else { return }
-        var appURLsToRelaunch: [URL] = []
-        var terminatingApps: [NSRunningApplication] = []
+        var terminatingEntries: [(kind: ManagedBrowserKind, app: NSRunningApplication, url: URL)] = []
 
         for kind in uniqueKinds {
             let ids = Set(kind.bundleIdentifiers.map { $0.lowercased() })
@@ -2105,27 +2104,45 @@ public final class CoreGuardViewModel {
                 return ids.contains(bid)
             }
             for app in matching {
-                if let url = app.bundleURL, !appURLsToRelaunch.contains(url) {
-                    appURLsToRelaunch.append(url)
+                if let url = app.bundleURL {
+                    _ = app.terminate()
+                    terminatingEntries.append((kind, app, url))
                 }
-                _ = app.terminate()
-                terminatingApps.append(app)
             }
         }
 
-        let deadline = Date().addingTimeInterval(2.5)
-        while Date() < deadline && terminatingApps.contains(where: { !$0.isTerminated }) {
-            try? await Task.sleep(for: .milliseconds(120))
+        // Give browsers up to 7 seconds to flush tabs/session state cleanly before relaunching.
+        let deadline = Date().addingTimeInterval(7.0)
+        while Date() < deadline && terminatingEntries.contains(where: { !$0.app.isTerminated }) {
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+
+        var relaunchedURLs: [URL] = []
+        var stubbornNames = Set<String>()
+        for entry in terminatingEntries {
+            if entry.app.isTerminated {
+                if !relaunchedURLs.contains(entry.url) {
+                    relaunchedURLs.append(entry.url)
+                }
+            } else {
+                stubbornNames.insert(entry.kind.displayName)
+            }
         }
 
         let openConfig = NSWorkspace.OpenConfiguration()
         openConfig.activates = false
-        for url in appURLsToRelaunch {
+        for url in relaunchedURLs {
             _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: openConfig)
         }
-        statusBannerMessage = appURLsToRelaunch.isEmpty
-            ? "No running browsers needed restarting."
-            : "Restarted browser(s) to load forced extension policy. Allow 15–60s for installation."
+
+        if terminatingEntries.isEmpty {
+            statusBannerMessage = "No running browsers needed restarting."
+        } else if !stubbornNames.isEmpty {
+            let names = stubbornNames.sorted().joined(separator: ", ")
+            statusBannerMessage = "Restarted \(relaunchedURLs.count) browser(s). Please quit (⌘Q) and reopen \(names) manually (it may have an open confirmation dialog)."
+        } else {
+            statusBannerMessage = "Restarted \(relaunchedURLs.count) browser(s) cleanly to load forced extension policy. Allow 15–60s for installation."
+        }
     }
 
     public func checkForUpdates() async {
@@ -2205,6 +2222,11 @@ public final class CoreGuardViewModel {
             await submit(.upsertBrowserMediaRule(rule))
         case let .blockSite(host):
             await submit(.addBlockedDomains([host]))
+        case let .requestAllowSite(host):
+            await submit(.addAllowedWebPatterns([host]))
+        case let .requestAllowMedia(host):
+            let rule = BrowserMediaRule(hostPattern: host, action: .allowMedia).normalized()
+            await submit(.upsertBrowserMediaRule(rule))
         }
     }
 
@@ -3063,14 +3085,11 @@ public final class CoreGuardViewModel {
                 self.syncInputInterceptorState()
 
                 let crossedBoundary = self.pendingChanges.contains { change in
-                    let justBecameReady = current >= change.readyAt && current.timeIntervalSince(change.readyAt) < 1.5
-                    let justExpired = current > change.expiresAt
-                    return justBecameReady || justExpired
+                    current >= change.readyAt && current.timeIntervalSince(change.readyAt) < 1.5
                 }
 
                 if case .localSandbox = self.connectionMode {
                     if crossedBoundary {
-                        _ = self.sandboxEngine.pruneExpiredPendingChanges(at: current)
                         self.syncFromSandbox()
                     }
                 } else if self.isCompletingOnboardingPermissions
@@ -3155,7 +3174,10 @@ public final class CoreGuardViewModel {
                         maxNodesPerWindow: 48,
                         maxDepthPerWindow: 8,
                         scanActiveBrowserWebContent: (fastTick % 2 == 0),
-                        scanTypedTextFields: self.configuration.webFilter.scanTypedTextFields
+                        scanTypedTextFields: self.configuration.webFilter.scanTypedTextFields,
+                        enableContextBrain: self.configuration.webFilter.contextBrainEnabled,
+                        strictTopics: Array(self.configuration.webFilter.brainStrictTopics),
+                        allowedContextNotes: Array(self.configuration.webFilter.brainAllowedContextNotes)
                     )
                     await self.handleKeywordMatches(hits)
                 } else if self.activeNonBrowserKeywordWarning != nil {
@@ -3392,18 +3414,72 @@ public final class CoreGuardViewModel {
         }
     }
 
+    private func hasActiveCompanionExtension(for bundleIdentifier: String?) -> Bool {
+        if !configuration.browserHardening.companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        let triggers: Set<String> = [
+            "coreveto",
+            "coreveto companion",
+            BrowserExtensionParser.coreVetoChromeExtensionID,
+            BrowserExtensionParser.coreVetoEdgeExtensionID,
+            BrowserExtensionParser.coreVetoFirefoxExtensionID,
+        ]
+        if configuration.browserHardening.forceExtensions.contains(where: {
+            triggers.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }) {
+            return true
+        }
+        guard let bid = bundleIdentifier?.lowercased(),
+              let kind = ManagedBrowserKind.allCases.first(where: { $0.bundleIdentifiers.map({ $0.lowercased() }).contains(bid) })
+        else { return false }
+        return forcedExtensionStatuses.contains {
+            $0.browser == kind
+                && $0.state == .installed
+                && $0.extensionName.localizedCaseInsensitiveContains("coreveto")
+        }
+    }
+
     private func handleKeywordMatches(_ hits: [KeywordWindowMatch]) async {
         let now = Date()
         browserMitigationState = browserMitigationState.filter { now.timeIntervalSince($0.value.lastAttemptAt) <= 12.0 }
 
+        var effectiveHits: [KeywordWindowMatch] = []
+        for hit in hits {
+            if hit.tier1Verdict == .borderline && !hit.isTypedOrSearchInput {
+                let tier2 = await NativeBrainTier2.shared.classifyBorderline(
+                    appName: hit.processName,
+                    url: hit.contextURL,
+                    title: hit.contextTitle,
+                    snippet: hit.contextSnippet,
+                    matchedKeyword: hit.keyword,
+                    strictTopics: Array(configuration.webFilter.brainStrictTopics),
+                    allowedContextNotes: Array(configuration.webFilter.brainAllowedContextNotes)
+                )
+                if tier2 == .allow {
+                    continue
+                }
+            }
+            effectiveHits.append(hit)
+        }
+
         var nonBrowserHits: [KeywordWindowMatch] = []
 
-        for hit in hits {
+        for hit in effectiveHits {
             if ContentKeywordScanner.isManagedBrowserBundleID(hit.bundleIdentifier) {
                 let key = "\(hit.pid)|\(hit.keyword)"
                 if let existing = browserMitigationState[key],
                    now.timeIntervalSince(existing.lastAttemptAt) < 1.5
                 {
+                    continue
+                }
+                if browserMitigationState[key] == nil,
+                   hit.isFrontmost,
+                   hasActiveCompanionExtension(for: hit.bundleIdentifier)
+                {
+                    // Give CoreVeto's browser extension 1.5s to redirect to `blocked.html` and log Activity
+                    // before macOS Accessibility falls back to `about:blank` (fail-closed if still visible).
+                    browserMitigationState[key] = (now, 0)
                     continue
                 }
                 let attempt = (browserMitigationState[key]?.attempts ?? 0) + 1
@@ -3458,7 +3534,7 @@ public final class CoreGuardViewModel {
 
                 case .closeTabThenCloseWindow:
                     if await ContentKeywordScanner.closeBrowserActiveTab(pid: hit.pid) {
-                        browserMitigationState[key] = (now, 2)
+                        browserMitigationState[key] = (now, 1)
                         _ = try? await client.send(
                             .reportBrowserKeywordRedirected(
                                 pid: hit.pid,
@@ -3527,6 +3603,10 @@ public final class CoreGuardViewModel {
                     }
 
                 case .terminateProcessFallback:
+                    guard hit.isFrontmost else {
+                        browserMitigationState[key] = (now, 1)
+                        continue
+                    }
                     browserMitigationState.removeValue(forKey: key)
                     _ = try? await client.send(
                         .reportKeywordViolation(

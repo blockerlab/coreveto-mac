@@ -174,10 +174,10 @@
       const tag = el.tagName.toLowerCase();
       const id = el.id ? `#${el.id}` : "";
       const cls = el.classList && el.classList.length > 0 ? `.${Array.from(el.classList).slice(0, 2).join(".")}` : "";
-      tooltipEl.textContent = `${tag}${id}${cls}`.slice(0, 64);
+      tooltipEl.textContent = `${tag}${id}${cls}`.slice(0, 72);
       const topPos = rect.top > 28 ? rect.top - 24 : rect.bottom + 6;
       tooltipEl.style.top = `${Math.max(4, Math.min(window.innerHeight - 24, topPos))}px`;
-      tooltipEl.style.left = `${Math.max(4, Math.min(window.innerWidth - 260, rect.left))}px`;
+      tooltipEl.style.left = `${Math.max(4, Math.min(window.innerWidth - 280, rect.left))}px`;
       tooltipEl.style.display = "block";
     }
   }
@@ -268,32 +268,56 @@
       selectedElement = ancestorChain[currentDepth] || baseElement;
       const cands = generateSelectorCandidates(selectedElement);
       currentSelector = cands.length > 0 ? cands[0].selector : "";
+      depthLabel.textContent = `Parent depth: ${currentDepth} / ${maxDepth}`;
+      input.value = currentSelector;
+      const cnt = countMatches(currentSelector);
+      matchInfo.className = `cv-match${cnt < 1 ? " err" : ""}`;
+      matchInfo.textContent =
+        cnt >= 1 ? `Matches ${cnt} element${cnt === 1 ? "" : "s"}` : "Invalid or forbidden selector";
+      hideBtn.disabled = cnt < 1;
+      if (lockBtn) lockBtn.disabled = cnt < 1;
+      copyBtn.disabled = !currentSelector;
+      hint.textContent = `Rule: ${host}##${currentSelector}`.slice(0, 120);
+      populateChips(cands);
       positionHighlight(selectedElement);
       updatePreviewStyle();
-      renderPanel();
     });
     depthWrap.appendChild(depthLabel);
     depthWrap.appendChild(slider);
     panelEl.appendChild(depthWrap);
 
     // Candidate selector chips
-    if (candidates.length > 0) {
-      const chipsWrap = document.createElement("div");
-      chipsWrap.className = "cv-chips";
-      for (const cand of candidates) {
+    const chipsWrap = document.createElement("div");
+    chipsWrap.className = "cv-chips";
+    const populateChips = (cands) => {
+      chipsWrap.textContent = "";
+      chipsWrap.style.display = cands && cands.length > 0 ? "" : "none";
+      for (const cand of cands || []) {
         const chip = document.createElement("button");
         chip.className = `cv-chip${cand.selector === currentSelector ? " active" : ""}`;
         chip.textContent = `${cand.label} (${cand.count})`;
         chip.title = cand.selector;
         chip.addEventListener("click", () => {
           currentSelector = cand.selector;
+          input.value = currentSelector;
+          const cnt = countMatches(currentSelector);
+          matchInfo.className = `cv-match${cnt < 1 ? " err" : ""}`;
+          matchInfo.textContent =
+            cnt >= 1 ? `Matches ${cnt} element${cnt === 1 ? "" : "s"}` : "Invalid or forbidden selector";
+          hideBtn.disabled = cnt < 1;
+          if (lockBtn) lockBtn.disabled = cnt < 1;
+          copyBtn.disabled = !currentSelector;
+          hint.textContent = `Rule: ${host}##${currentSelector}`.slice(0, 120);
+          for (const ch of chipsWrap.querySelectorAll(".cv-chip")) {
+            ch.classList.toggle("active", ch.title === currentSelector);
+          }
           updatePreviewStyle();
-          renderPanel();
         });
         chipsWrap.appendChild(chip);
       }
-      panelEl.appendChild(chipsWrap);
-    }
+    };
+    populateChips(candidates);
+    panelEl.appendChild(chipsWrap);
 
     // Rule editor
     const editorWrap = document.createElement("div");
@@ -316,8 +340,9 @@
       matchInfo.textContent =
         cnt >= 1 ? `Matches ${cnt} element${cnt === 1 ? "" : "s"}` : "Invalid or forbidden selector";
       hideBtn.disabled = cnt < 1;
-      lockBtn.disabled = cnt < 1;
+      if (lockBtn) lockBtn.disabled = cnt < 1;
       copyBtn.disabled = !currentSelector;
+      hint.textContent = `Rule: ${host}##${currentSelector}`.slice(0, 120);
       updatePreviewStyle();
     });
     editorWrap.appendChild(matchInfo);
@@ -357,22 +382,25 @@
       );
     });
 
-    const lockBtn = document.createElement("button");
-    lockBtn.className = "cv-btn lock";
-    lockBtn.textContent = "Lock in CoreVeto";
-    lockBtn.disabled = matchCount < 1;
-    lockBtn.addEventListener("click", () => {
-      const sel = currentSelector.trim();
-      if (countMatches(sel) < 1) return;
-      chrome.runtime.sendMessage(
-        { type: "cg_add_local_rule", rule: { kind: "cosmetic", host, selector: sel } },
-        () => {
-          const deepLink = buildDeepLinkURL(host, sel);
-          stopPicker();
-          location.href = deepLink;
-        }
-      );
-    });
+    const isMobileUa = /Android|Mobile/i.test(navigator.userAgent || "");
+    const lockBtn = isMobileUa ? null : document.createElement("button");
+    if (lockBtn) {
+      lockBtn.className = "cv-btn lock";
+      lockBtn.textContent = "Lock in CoreVeto";
+      lockBtn.disabled = matchCount < 1;
+      lockBtn.addEventListener("click", () => {
+        const sel = currentSelector.trim();
+        if (countMatches(sel) < 1) return;
+        chrome.runtime.sendMessage(
+          { type: "cg_add_local_rule", rule: { kind: "cosmetic", host, selector: sel } },
+          () => {
+            const deepLink = buildDeepLinkURL(host, sel);
+            stopPicker();
+            chrome.runtime.sendMessage({ type: "cg_open_deep_link", url: deepLink });
+          }
+        );
+      });
+    }
 
     const secondaryRow = document.createElement("div");
     secondaryRow.className = "cv-actions-sub";
@@ -395,7 +423,7 @@
     });
 
     actions.appendChild(hideBtn);
-    actions.appendChild(lockBtn);
+    if (lockBtn) actions.appendChild(lockBtn);
     secondaryRow.appendChild(copyBtn);
     secondaryRow.appendChild(repickBtn);
     panelEl.appendChild(actions);
@@ -563,7 +591,7 @@
   }
 
   function startPicker() {
-    if (active) return;
+    if (active) stopPicker();
     active = true;
     frozen = false;
     previewEnabled = false;

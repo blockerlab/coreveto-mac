@@ -1,0 +1,10 @@
+{
+  "name": "com.blockerlab.coreguard",
+  "description": "CoreVeto / CoreGuard Native Messaging Host (macOS / Windows)",
+  "path": "/Library/Application Support/BlockerLab/CoreGuard/coreguard-native-host",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://iaklhmkmdacfefcfnndhpjegcanbjnag/",
+    "chrome-extension://ojggippnioiklpoieenpbgkndnnmobel/"
+  ]
+}

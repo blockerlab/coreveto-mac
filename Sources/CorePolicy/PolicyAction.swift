@@ -23,6 +23,7 @@ public enum PolicyAction: Equatable, Sendable {
     case setCaptivePortalBypassAllowed(Bool)
     case setFirewallMode(FirewallMode)
     case setBlockQUICAndDoHBypassIPs(Bool)
+    case setBlockVPNDatacenterIPRanges(Bool)
     case setAllowQUICCompatibilityOptOut(Bool)
     case addAllowedDomains([String])
     case removeAllowedDomains([String])
@@ -36,6 +37,11 @@ public enum PolicyAction: Equatable, Sendable {
     case removeBlockedKeywords([String])
     case addIgnoredKeywords([String])
     case removeIgnoredKeywords([String])
+    case setContextBrainEnabled(Bool)
+    case addBrainStrictTopics([String])
+    case removeBrainStrictTopics([String])
+    case addBrainAllowedContextNotes([String])
+    case removeBrainAllowedContextNotes([String])
     case setAllowlistExemptsKeywords(Bool)
     case setAutoTrustSafeAppleApps(Bool)
     case addTrustedScannerApps([String])
@@ -46,6 +52,7 @@ public enum PolicyAction: Equatable, Sendable {
     case setMixedServiceBlock(MixedService, scope: MixedServiceScope?)
     case setServiceBlock(serviceID: String, scope: MixedServiceScope?)
     case setServiceCategory(category: ServiceCategory, enabled: Bool)
+    case setBlockAlternativeMirrors(Bool)
     case setAllowedPatternKeywordScan(pattern: String, scanKeywords: Bool)
     case setKeywordScope(KeywordBlockingScope)
     case setScanTypedTextFields(Bool)
@@ -60,6 +67,9 @@ public enum PolicyAction: Equatable, Sendable {
     case setRemoteFeedGroup(RemoteFeedGroup, enabled: Bool)
     case setRemoteSearchEngineFeedMode(RemoteSearchEngineFeedMode)
     case setCommunityBlocklistFeed(RemoteBlocklistFeed, enabled: Bool)
+    case addCustomBlocklistSubscription(CustomBlocklistSubscription)
+    case setCustomBlocklistSubscriptionEnabled(id: String, enabled: Bool)
+    case removeCustomBlocklistSubscription(id: String)
 
     // Browser Hardening, Heuristic Detection & Media Controls
     case setBrowserProtectionLevel(BrowserProtectionLevel)
@@ -190,6 +200,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setCaptivePortalBypassAllowed(Bool)
     case setFirewallMode(FirewallMode)
     case setBlockQUICAndDoHBypassIPs(Bool)
+    case setBlockVPNDatacenterIPRanges(Bool)
     case setAllowQUICCompatibilityOptOut(Bool)
     case addAllowedDomains([String])
 
@@ -197,6 +208,9 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case addAllowedWebPatterns([String])
     case removeBlockedKeywords([String])
     case addIgnoredKeywords([String])
+    case setContextBrainEnabled(Bool)
+    case removeBrainStrictTopics([String])
+    case addBrainAllowedContextNotes([String])
     case setAllowlistExemptsKeywords(Bool)
     case setAutoTrustSafeAppleApps(Bool)
     case addTrustedScannerApps([String])
@@ -206,6 +220,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setMixedServiceBlock(MixedService, scope: MixedServiceScope?)
     case setServiceBlock(serviceID: String, scope: MixedServiceScope?)
     case setServiceCategory(category: ServiceCategory, enabled: Bool)
+    case setBlockAlternativeMirrors(Bool)
     case setAllowedPatternKeywordScan(pattern: String, scanKeywords: Bool)
     case setKeywordScope(KeywordBlockingScope)
     case setScanTypedTextFields(Bool)
@@ -220,6 +235,9 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setRemoteFeedGroup(RemoteFeedGroup, enabled: Bool)
     case setRemoteSearchEngineFeedMode(RemoteSearchEngineFeedMode)
     case setCommunityBlocklistFeed(RemoteBlocklistFeed, enabled: Bool)
+    case addCustomBlocklistSubscription(CustomBlocklistSubscription)
+    case setCustomBlocklistSubscriptionEnabled(id: String, enabled: Bool)
+    case removeCustomBlocklistSubscription(id: String)
 
     case setBrowserProtectionLevel(BrowserProtectionLevel, includesTextOnly: Bool)
     case setBlockUnmanagedBrowsersBundle(Bool)
@@ -336,6 +354,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "dns.firewallMode"
         case .setBlockQUICAndDoHBypassIPs:
             return "dns.blockQUICAndDoH"
+        case .setBlockVPNDatacenterIPRanges:
+            return "dns.blockVPNDatacenterIPRanges"
         case .setAllowQUICCompatibilityOptOut:
             return "dns.allowQUICOptOut"
         case let .addAllowedDomains(domains):
@@ -348,6 +368,12 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "web.removeKeywords:\(keywords.sorted().joined(separator: ","))"
         case let .addIgnoredKeywords(keywords):
             return "web.addIgnoredKeywords:\(keywords.sorted().joined(separator: ","))"
+        case .setContextBrainEnabled:
+            return "web.contextBrainEnabled"
+        case let .removeBrainStrictTopics(topics):
+            return "web.removeBrainStrictTopics:\(topics.sorted().joined(separator: ","))"
+        case let .addBrainAllowedContextNotes(notes):
+            return "web.addBrainAllowedContextNotes:\(notes.sorted().joined(separator: ","))"
         case .setAllowlistExemptsKeywords:
             return "web.allowlistExemptsKeywords"
         case .setAutoTrustSafeAppleApps:
@@ -366,6 +392,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "web.service:\(serviceID.lowercased())"
         case let .setServiceCategory(category, _):
             return "web.serviceCategory:\(category.rawValue)"
+        case .setBlockAlternativeMirrors:
+            return "web.blockAlternativeMirrors"
         case let .setAllowedPatternKeywordScan(pattern, _):
             return "web.allowedKeywordScan:\(KeywordMatcher.normalizeWebPattern(pattern))"
         case .setKeywordScope:
@@ -390,6 +418,12 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "remoteLists.searchEngineMode"
         case let .setCommunityBlocklistFeed(feed, _):
             return "remoteLists.community:\(feed.rawValue)"
+        case let .addCustomBlocklistSubscription(sub):
+            return "remoteLists.custom.add:\(sub.id)"
+        case let .setCustomBlocklistSubscriptionEnabled(id, _):
+            return "remoteLists.custom.enabled:\(id)"
+        case let .removeCustomBlocklistSubscription(id):
+            return "remoteLists.custom.remove:\(id)"
         case .setBrowserProtectionLevel:
             return "browser.protectionLevel"
         case .setBlockUnmanagedBrowsersBundle:
@@ -579,6 +613,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Change firewall mode to \(mode.displayName)"
         case let .setBlockQUICAndDoHBypassIPs(enabled):
             return enabled ? "Block QUIC & rogue DoH IPs" : "Allow QUIC & external DoH IPs"
+        case let .setBlockVPNDatacenterIPRanges(enabled):
+            return enabled ? "Block VPN & datacenter IP ranges (PF)" : "Allow VPN & datacenter IP ranges (PF)"
         case let .setAllowQUICCompatibilityOptOut(allowed):
             return allowed ? "Allow QUIC / HTTP3 (Compatibility Opt-Out)" : "Block QUIC / HTTP3 bypasses"
         case let .addAllowedDomains(domains):
@@ -591,6 +627,12 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Remove blocked keywords: \(keywords.joined(separator: ", "))"
         case let .addIgnoredKeywords(keywords):
             return "Ignore false-positive keywords: \(keywords.joined(separator: ", "))"
+        case let .setContextBrainEnabled(enabled):
+            return enabled ? "Enable local Context Brain" : "Disable local Context Brain"
+        case let .removeBrainStrictTopics(topics):
+            return "Remove strict brain topics: \(topics.joined(separator: ", "))"
+        case let .addBrainAllowedContextNotes(notes):
+            return "Add brain context notes: \(notes.joined(separator: ", "))"
         case let .setAllowlistExemptsKeywords(exempts):
             return exempts ? "Skip keyword scanning on allowed pages" : "Enforce keyword scanning on allowed pages"
         case let .setAutoTrustSafeAppleApps(enabled):
@@ -616,6 +658,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Unblock \(name)"
         case let .setServiceCategory(category, enabled):
             return enabled ? "Block all \(category.displayName) services" : "Unblock all \(category.displayName) services"
+        case let .setBlockAlternativeMirrors(enabled):
+            return enabled ? "Block alternative front-end mirrors" : "Stop blocking alternative front-end mirrors"
         case let .setAllowedPatternKeywordScan(pattern, scanKeywords):
             return scanKeywords
                 ? "Keep keyword scanning on allowed site '\(pattern)'"
@@ -642,6 +686,12 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Set remote search-engine feed to \(mode.displayName)"
         case let .setCommunityBlocklistFeed(feed, enabled):
             return enabled ? "Enable community DNS list: \(feed.communityDisplayName)" : "Disable community DNS list: \(feed.communityDisplayName)"
+        case let .addCustomBlocklistSubscription(sub):
+            return "Add custom blocklist: \(sub.name)"
+        case let .setCustomBlocklistSubscriptionEnabled(_, enabled):
+            return enabled ? "Enable custom blocklist subscription" : "Disable custom blocklist subscription"
+        case .removeCustomBlocklistSubscription:
+            return "Remove custom blocklist subscription"
         case let .setBrowserProtectionLevel(level, includesTextOnly):
             switch level {
             case .strict:
@@ -845,6 +895,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
              .setCaptivePortalBypassAllowed,
              .setFirewallMode,
              .setBlockQUICAndDoHBypassIPs,
+             .setBlockVPNDatacenterIPRanges,
              .setAllowQUICCompatibilityOptOut,
              .addAllowedDomains,
              .setBlockVPNAndProxyApps,
@@ -862,6 +913,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
                  .setCaptivePortalBypassAllowed,
                  .setFirewallMode,
                  .setBlockQUICAndDoHBypassIPs,
+                 .setBlockVPNDatacenterIPRanges,
                  .setAllowQUICCompatibilityOptOut,
                  .addAllowedDomains,
                  .removeAllowedDomains,
@@ -961,6 +1013,9 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
              .addAllowedWebPatterns,
              .removeBlockedKeywords,
              .addIgnoredKeywords,
+             .setContextBrainEnabled,
+             .removeBrainStrictTopics,
+             .addBrainAllowedContextNotes,
              .setAllowlistExemptsKeywords,
              .setAutoTrustSafeAppleApps,
              .addTrustedScannerApps,
@@ -970,6 +1025,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
              .setMixedServiceBlock,
              .setServiceBlock,
              .setServiceCategory,
+             .setBlockAlternativeMirrors,
              .setAllowedPatternKeywordScan,
              .setKeywordScope,
              .setScanTypedTextFields,
@@ -982,6 +1038,9 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
              .setRemoteFeedGroup,
              .setRemoteSearchEngineFeedMode,
              .setCommunityBlocklistFeed,
+             .addCustomBlocklistSubscription,
+             .setCustomBlocklistSubscriptionEnabled,
+             .removeCustomBlocklistSubscription,
              .setYouTubeMode,
              .setDistractionRemovalPreset,
              .upsertBrowserMediaRule,
@@ -999,6 +1058,11 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
                  .removeBlockedKeywords,
                  .addIgnoredKeywords,
                  .removeIgnoredKeywords,
+                 .setContextBrainEnabled,
+                 .addBrainStrictTopics,
+                 .removeBrainStrictTopics,
+                 .addBrainAllowedContextNotes,
+                 .removeBrainAllowedContextNotes,
                  .setAllowlistExemptsKeywords,
                  .setAutoTrustSafeAppleApps,
                  .addTrustedScannerApps,
@@ -1009,6 +1073,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
                  .setMixedServiceBlock,
                  .setServiceBlock,
                  .setServiceCategory,
+                 .setBlockAlternativeMirrors,
                  .setAllowedPatternKeywordScan,
                  .setKeywordScope,
                  .setScanTypedTextFields,
@@ -1021,6 +1086,9 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
                  .setRemoteFeedGroup,
                  .setRemoteSearchEngineFeedMode,
                  .setCommunityBlocklistFeed,
+                 .addCustomBlocklistSubscription,
+                 .setCustomBlocklistSubscriptionEnabled,
+                 .removeCustomBlocklistSubscription,
                  .setYouTubeMode,
                  .setDistractionRemovalPreset,
                  .upsertBrowserMediaRule,
@@ -1067,9 +1135,10 @@ public extension PolicyAction {
         switch self {
         case .setDNSProtectionBundle,
              .setDNSEnforcement, .setDNSProvider, .setPFPortBlock, .setCaptivePortalBypassAllowed,
-             .setFirewallMode, .setBlockQUICAndDoHBypassIPs, .setAllowQUICCompatibilityOptOut,
+             .setFirewallMode, .setBlockQUICAndDoHBypassIPs, .setBlockVPNDatacenterIPRanges, .setAllowQUICCompatibilityOptOut,
              .setRemoteListsEnabled, .setRemoteListsBaseURL, .setRemoteAutoSync,
              .setRemoteFeedGroup, .setRemoteSearchEngineFeedMode, .setCommunityBlocklistFeed,
+             .addCustomBlocklistSubscription, .setCustomBlocklistSubscriptionEnabled, .removeCustomBlocklistSubscription,
              .setBrowserProtectionLevel, .setBlockUnmanagedBrowsersBundle,
              .setManagedBrowsersEnabled, .setDisableIncognito, .setDisableGuestAndProfileCreation,
              .setForceBrowserDoH, .setBrowserDoHMode, .setBlockUnmanagedBrowsers, .setAutoDetectHeuristicBrowsers,

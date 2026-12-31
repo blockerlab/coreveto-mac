@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CoreVeto — Settings &amp; Rules</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <div class="container">
+      <header class="page-header">
+        <div class="brand">
+          <img src="icons/icon48.png" alt="" width="28" height="28" />
+          <div>
+            <h1>CoreVeto — Settings &amp; Rules</h1>
+            <p class="subtitle">Manage websites, keywords, mixed-site shields, Telegram Safe Chats &amp; backups</p>
+          </div>
+        </div>
+        <div class="pills">
+          <span id="pill-mode" class="pill">Standalone</span>
+          <span id="pill-synced" class="pill">0 sites · 0 keywords</span>
+        </div>
+      </header>
+
+      <div id="toast" class="toast hidden"></div>
+      <div id="managed-options-note" class="notice hidden" style="margin-bottom:12px;padding:10px 12px;border-radius:8px;background:#eff6ff;color:#1e3a8a;font-size:13px;">
+        Managed by CoreVeto App — desktop-enforced rules cannot be weakened here.
+      </div>
+
+      <section id="pending-panel" class="card hidden">
+        <h2>Pending Cooldown Queue</h2>
+        <div id="pending-list" class="stack"></div>
+      </section>
+
+      <section class="card">
+        <h2>Mixed-Site NSFW Shield, Telegram &amp; Local AI Brain</h2>
+        <p class="muted">Zero-latency on-device protections for mixed platforms, unknown Telegram web viewers, and ambiguous keyword hits.</p>
+        <div class="grid-2" style="gap:12px;">
+          <div class="subcard">
+            <h3>Mixed-Site NSFW Shield</h3>
+            <label class="toggle-line"><input id="nsfw-enabled" type="checkbox" /> Enable Mixed-Site Shield</label>
+            <details class="sync-details" style="margin-top:8px;">
+              <summary>Customize per-site platforms (7)</summary>
+              <div style="margin-top:6px;">
+                <label class="toggle-line"><input id="nsfw-reddit" type="checkbox" /> Reddit (NSFW subreddits, /over18, SafeSearch)</label>
+                <label class="toggle-line"><input id="nsfw-x" type="checkbox" /> X / Twitter (sensitive tweets &amp; profiles)</label>
+                <label class="toggle-line"><input id="nsfw-bluesky" type="checkbox" /> Bluesky (adult labels &amp; moderation lock)</label>
+                <label class="toggle-line"><input id="nsfw-pixiv" type="checkbox" /> Pixiv (block R-18 tags &amp; URLs)</label>
+                <label class="toggle-line"><input id="nsfw-deviantart" type="checkbox" /> DeviantArt (hide mature cards)</label>
+                <label class="toggle-line"><input id="nsfw-tumblr" type="checkbox" /> Tumblr (hide sensitive overlays)</label>
+                <label class="toggle-line"><input id="nsfw-twitch" type="checkbox" /> Twitch (mature gate guard)</label>
+              </div>
+            </details>
+          </div>
+          <div class="subcard">
+            <h3>Telegram Web Guard</h3>
+            <label class="toggle-line"><input id="tg-enabled" type="checkbox" /> Enable Telegram Guard</label>
+            <label class="toggle-line"><input id="tg-lock-filter" type="checkbox" /> Lock "Disable filtering" setting</label>
+            <label class="toggle-line"><input id="tg-hide-global" type="checkbox" /> Hide Global Search (keep local chat search)</label>
+            <label class="toggle-line"><input id="tg-block-unofficial" type="checkbox" /> Block known &amp; unknown 3rd-party viewers</label>
+            <label class="toggle-line"><input id="tg-block-forwards" type="checkbox" /> Block forwarded media in chats</label>
+            <label class="toggle-line"><input id="tg-block-video" type="checkbox" /> Block video playback on Telegram Web</label>
+            <label class="toggle-line"><input id="tg-block-miniapps" type="checkbox" /> Block Mini App iframes</label>
+          </div>
+        </div>
+        <div class="subcard" style="margin-top:12px;">
+          <h3>Local Context Brain &amp; Built-In Browser AI</h3>
+          <label class="toggle-line"><input id="brain-enabled" type="checkbox" /> Local &lt;2ms Context Brain (reduces medical/dev false positives)</label>
+          <div class="row-actions" style="margin-top:8px;">
+            <span id="browser-ai-status" class="muted small">Checking on-device browser AI availability…</span>
+            <button id="btn-enable-browser-ai" class="primary hidden" type="button">Enable Browser AI</button>
+          </div>
+          <details class="sync-details" style="margin-top:10px;">
+            <summary>Customize Brain Instructions (Strict Topics &amp; Context Notes)</summary>
+            <div class="details-body grid-2" style="margin-top:8px;">
+              <div>
+                <h3 style="margin-top:0;">Extra Strict Topics (instant)</h3>
+                <div class="inline-add">
+                  <input id="add-strict-topic-input" type="text" placeholder="e.g. gambling, dating, ecchi..." />
+                  <button id="btn-add-strict-topic" class="primary" type="button">Add</button>
+                </div>
+                <div id="strict-topics-list" class="chips"></div>
+              </div>
+              <div>
+                <h3 style="margin-top:0;">Allowed Context Notes (cooldown-locked)</h3>
+                <div class="inline-add">
+                  <input id="add-context-note-input" type="text" placeholder="e.g. medical oncology papers..." />
+                  <button id="btn-add-context-note" type="button">Add</button>
+                </div>
+                <div id="context-notes-list" class="chips"></div>
+                <p class="muted small" style="margin-top:6px;">
+                  Hard-blocked keywords, search queries, typed inputs, and explicit NSFW pages can never be overridden.
+                </p>
+              </div>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Add Website, Subpath, or Per-Site Media Rule</h2>
+        <div class="grid-2">
+          <label class="field">
+            <span>Rule Type</span>
+            <select id="add-kind">
+              <option value="block-site">Block Website</option>
+              <option value="subpath">Block Subpath / URL</option>
+              <option value="exact_url">Block Exact URL</option>
+              <option value="media-images">Block Images (Site)</option>
+              <option value="media-video">Block Video/Audio (Site)</option>
+              <option value="media-all">Block All Media (Site)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Target Domain or URL</span>
+            <input id="add-target" type="text" placeholder="example.com or https://example.com/shorts" />
+          </label>
+        </div>
+        <details class="sync-details" style="margin-top:8px;">
+          <summary>Advanced: Schedule &amp; Priority</summary>
+          <div class="details-body grid-2">
+            <label class="field">
+              <span>Schedule (optional <code>when</code>)</span>
+              <input id="add-when" type="text" placeholder="always (e.g. M-F 9-17)" />
+            </label>
+            <label class="field">
+              <span>Priority Offset</span>
+              <select id="add-priority">
+                <option value="0" selected>0 (Normal)</option>
+                <option value="1">+1</option>
+                <option value="2">+2</option>
+                <option value="3">+3 (Override)</option>
+              </select>
+            </label>
+          </div>
+        </details>
+        <div class="row-actions" style="margin-top:10px;">
+          <button id="btn-add-site-rule" class="primary" type="button">Add Rule</button>
+          <span class="muted small">Global all-sites image/video blocking is disabled by CoreVeto policy.</span>
+        </div>
+
+        <h3 style="margin-top:14px;">Local Extension Rules (<span id="local-rules-count">0</span>)</h3>
+        <div id="local-rules-list" class="list-wrap"></div>
+
+        <details class="sync-details">
+          <summary>Synced CoreVeto Managed Websites (<span id="managed-sites-count">0</span>)</summary>
+          <div class="details-body">
+            <input id="search-managed-sites" type="text" placeholder="Filter synced blocked domains..." />
+            <div id="managed-sites-list" class="chips"></div>
+          </div>
+        </details>
+      </section>
+
+      <section class="card">
+        <h2>In-Browser Keyword Protection</h2>
+        <div class="grid-2">
+          <div>
+            <div class="inline-add">
+              <input id="add-kw-input" type="text" placeholder="Add blocked keyword or phrase..." />
+              <button id="btn-add-kw" class="primary" type="button">Block</button>
+            </div>
+            <h3>Local Blocked Keywords (<span id="local-kw-count">0</span>)</h3>
+            <div id="local-kw-list" class="chips"></div>
+          </div>
+          <div>
+            <div class="inline-add">
+              <input id="add-ig-input" type="text" placeholder="Add ignored/safe keyword..." />
+              <button id="btn-add-ig" type="button">Ignore</button>
+            </div>
+            <h3>Local Ignored Keywords (<span id="local-ig-count">0</span>)</h3>
+            <div id="local-ig-list" class="chips"></div>
+          </div>
+        </div>
+        <details class="sync-details">
+          <summary>Synced CoreVeto Managed Keywords (<span id="managed-kw-count">0</span>)</summary>
+          <div class="details-body">
+            <input id="search-managed-kw" type="text" placeholder="Filter synced keywords..." />
+            <div id="managed-kw-list" class="chips"></div>
+          </div>
+        </details>
+      </section>
+
+      <details class="card sync-details">
+        <summary style="font-size:15px;font-weight:700;cursor:pointer;">Backup, Cross-Device Sync &amp; Filters</summary>
+        <div class="details-body" style="margin-top:10px;">
+          <div class="subcard">
+            <h3>Portable JSON Backup (Anti-Cheat Merge)</h3>
+            <p class="muted small">Tightening rules apply immediately; loosening changes respect your cooldown delay.</p>
+            <div class="row-actions" style="margin-top:8px;">
+              <button id="btn-export-json" class="primary" type="button">Export JSON</button>
+              <button id="btn-import-json" type="button">Import JSON</button>
+            </div>
+            <textarea id="portable-json-area" rows="5" placeholder="Paste exported JSON here to import..." style="width:100%;margin-top:8px;"></textarea>
+            <div id="portable-json-status" class="muted small" style="margin-top:4px;"></div>
+          </div>
+          <div class="subcard" style="margin-top:10px;">
+            <h3>My Element Filters (<code>domain##selector</code>)</h3>
+            <textarea id="filters-textarea" rows="4" placeholder="youtube.com###related&#10;x.com##[data-testid=&quot;trend&quot;]" style="width:100%;"></textarea>
+            <div class="row-actions" style="margin-top:6px;">
+              <button id="btn-copy-filters" type="button">Copy All</button>
+              <button id="btn-import-filters" class="primary" type="button">Import Filters</button>
+            </div>
+            <div id="filters-status" class="muted small" style="margin-top:4px;"></div>
+          </div>
+        </div>
+      </details>
+
+      <details class="card sync-details">
+        <summary style="font-size:15px;font-weight:700;cursor:pointer;">Live Rule &amp; Keyword Tester</summary>
+        <div class="details-body test-grid" style="margin-top:10px;">
+          <div class="subcard">
+            <h3>Website / URL / Media Verdict</h3>
+            <label class="field">
+              <span>Target URL</span>
+              <input id="test-url" type="text" placeholder="https://reddit.com/r/all or https://cdn.example/pic.jpg" />
+            </label>
+            <label class="field">
+              <span>Initiator Page URL (optional)</span>
+              <input id="test-initiator" type="text" placeholder="https://example.com/article" />
+            </label>
+            <label class="field">
+              <span>Resource Type</span>
+              <select id="test-type">
+                <option value="main_frame">Website (main_frame)</option>
+                <option value="image">Image</option>
+                <option value="media">Video / Audio</option>
+              </select>
+            </label>
+            <button id="btn-test-url" class="primary" type="button">Test URL Rule</button>
+            <div id="test-url-result" class="result-box hidden"></div>
+          </div>
+
+          <div class="subcard">
+            <h3>Keyword / Search Tester</h3>
+            <label class="field">
+              <span>Page URL (supports ?q= search queries)</span>
+              <input id="test-kw-url" type="text" placeholder="https://www.google.com/search?q=my+test+term" />
+            </label>
+            <label class="field">
+              <span>Page Title or Headings</span>
+              <input id="test-kw-title" type="text" placeholder="Optional page title / heading" />
+            </label>
+            <label class="field">
+              <span>Sample Body Text</span>
+              <textarea id="test-kw-body" rows="2" placeholder="Optional body text snippet..."></textarea>
+            </label>
+            <label class="field">
+              <span>Typed Search Input (optional)</span>
+              <input id="test-kw-typed" type="text" placeholder="Optional search box input..." />
+            </label>
+            <button id="btn-test-kw" class="primary" type="button">Test Keyword Rule</button>
+            <div id="test-kw-result" class="result-box hidden"></div>
+          </div>
+        </div>
+      </details>
+    </div>
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

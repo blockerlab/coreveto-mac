@@ -8,6 +8,7 @@ struct InstalledAppPickerSheet: View {
     enum Mode {
         case appBlocker(onBrowseBinary: () -> Void)
         case resourceProtector(lockImmutable: Bool, onBrowseApp: () -> Void)
+        case focusApps
     }
 
     private enum Filter: String, CaseIterable, Identifiable {
@@ -56,6 +57,9 @@ struct InstalledAppPickerSheet: View {
                 }
                 let builtIn = PolicyConfiguration.coreProtectedSystemAndSelfTokens.contains(app.bundleIdentifier.lowercased())
                 isPinned = protected || builtIn
+            case .focusApps:
+                isPinned = viewModel.configuration.appBlocker.blockedAppIdentifiers.contains(app.bundleIdentifier)
+                    || viewModel.configuration.isProtectedFromBlocking(app.bundleIdentifier)
             }
             return (app, status, isPinned)
         }
@@ -128,10 +132,13 @@ struct InstalledAppPickerSheet: View {
                         onBrowseBinary()
                     case let .resourceProtector(_, onBrowseApp):
                         onBrowseApp()
+                    case .focusApps:
+                        break
                     }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(isFocusAppsMode)
             }
             .padding(12)
 
@@ -171,10 +178,16 @@ struct InstalledAppPickerSheet: View {
         .frame(minWidth: 660, minHeight: 520)
     }
 
+    private var isFocusAppsMode: Bool {
+        if case .focusApps = mode { return true }
+        return false
+    }
+
     private var headerTitle: String {
         switch mode {
         case .appBlocker: return "Select App or Binary"
         case .resourceProtector: return "Select App to Protect"
+        case .focusApps: return "Select Focus-Mode Apps"
         }
     }
 
@@ -182,6 +195,7 @@ struct InstalledAppPickerSheet: View {
         switch mode {
         case .appBlocker: return "Browse /Applications / Binary…"
         case .resourceProtector: return "Browse /Applications…"
+        case .focusApps: return "Installed Apps"
         }
     }
 
@@ -246,11 +260,24 @@ struct InstalledAppPickerSheet: View {
                 $0.bundleIdentifier.lowercased() == app.bundleIdentifier.lowercased()
             }
             return isProtected ? "Protected" : "Unprotected"
+        case .focusApps:
+            if viewModel.configuration.isProtectedFromBlocking(app.bundleIdentifier) {
+                return "Protected"
+            }
+            return viewModel.configuration.appBlocker.blockedAppIdentifiers.contains(app.bundleIdentifier)
+                ? "Blocked in Focus"
+                : "Allowed"
         }
     }
 
     private func statusColor(for status: InstalledAppEffectiveStatus) -> Color {
         switch mode {
+        case .focusApps:
+            switch status {
+            case .protected: return .green
+            case .focusOrScheduleBlocked: return .purple
+            default: return .secondary
+            }
         case .resourceProtector:
             switch status {
             case .protected: return .green
@@ -271,6 +298,27 @@ struct InstalledAppPickerSheet: View {
     @ViewBuilder
     private func actionControls(for app: InstalledApplicationInfo, status: InstalledAppEffectiveStatus) -> some View {
         switch mode {
+        case .focusApps:
+            let isProtectedApp = viewModel.configuration.isProtectedFromBlocking(app.bundleIdentifier)
+            let isBlocked = viewModel.configuration.appBlocker.blockedAppIdentifiers.contains(app.bundleIdentifier)
+            if isProtectedApp {
+                Text("Protected")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if isBlocked {
+                Button("Remove", role: .destructive) {
+                    Task { await viewModel.submit(.removeBlockedApps([app.bundleIdentifier])) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else {
+                Button("Block in Focus") {
+                    Task { await viewModel.submit(.addBlockedApps([app.bundleIdentifier])) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+
         case let .resourceProtector(lockImmutable, _):
             let alreadyProtected = viewModel.configuration.resourceProtection.protectedApps.contains {
                 $0.bundleIdentifier.lowercased() == app.bundleIdentifier.lowercased()

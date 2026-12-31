@@ -40,7 +40,7 @@ struct PendingChangesSection: View {
                     ContentUnavailableView(
                         "No Active Cooldowns",
                         systemImage: "checkmark.shield",
-                        description: Text("Tightening rules applies immediately. Loosening rules or requesting uninstall creates a timed request here with a 30-minute confirmation window.")
+                        description: Text("Tightening rules applies immediately. Loosening rules or requesting uninstall creates a timed request here that stays ready until you confirm or cancel (never expires).")
                     )
                     .frame(maxWidth: .infinity, minHeight: 110)
                 } else {
@@ -181,7 +181,7 @@ struct InlinePendingCooldownsCard: View {
                                 .tint(.green)
                                 .controlSize(.small)
                             }
-                            if canOverride, status != .expired {
+                            if canOverride {
                                 Button("Override...") {
                                     overrideTarget = change
                                 }
@@ -201,15 +201,10 @@ struct InlinePendingCooldownsCard: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
-                        case let .readyToConfirm(expiresIn):
-                            Text("Ready to confirm — window expires in \(CoreGuardFormatters.formatCountdown(expiresIn))")
+                        case .readyToConfirm:
+                            Text("Ready to confirm — confirm or cancel whenever ready")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.green)
-                                .monospacedDigit()
-                        case .expired:
-                            Text("Confirmation window expired")
-                                .font(.caption)
-                                .foregroundStyle(.red)
                         }
                     }
                     .padding(8)
@@ -424,7 +419,7 @@ private struct PendingChangeRow: View {
                         .tint(.green)
                 }
 
-                if canOverride, status != .expired {
+                if canOverride {
                     Button("Override...", action: onRequestOverride)
                         .buttonStyle(.bordered)
                 }
@@ -438,7 +433,7 @@ private struct PendingChangeRow: View {
             HStack(spacing: 12) {
                 statusSubtitle(for: status)
                 Spacer()
-                Text("Requested \(change.requestedAt.formatted(date: .omitted, time: .shortened)) • Ready \(change.readyAt.formatted(date: .omitted, time: .shortened)) • Expires \(change.expiresAt.formatted(date: .omitted, time: .shortened))")
+                Text("Requested \(change.requestedAt.formatted(date: .omitted, time: .shortened)) • Ready \(change.readyAt.formatted(date: .omitted, time: .shortened))")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -455,13 +450,8 @@ private struct PendingChangeRow: View {
             ProgressView(value: elapsed, total: total)
                 .tint(.orange)
         case .readyToConfirm:
-            let windowTotal = max(1, change.expiresAt.timeIntervalSince(change.readyAt))
-            let remaining = max(0, min(windowTotal, change.expiresAt.timeIntervalSince(now)))
-            ProgressView(value: remaining, total: windowTotal)
+            ProgressView(value: 1, total: 1)
                 .tint(.green)
-        case .expired:
-            ProgressView(value: 0, total: 1)
-                .tint(.red)
         }
     }
 
@@ -476,18 +466,13 @@ private struct PendingChangeRow: View {
             .font(.caption)
             .foregroundStyle(.secondary)
             .monospacedDigit()
-        case let .readyToConfirm(expiresIn):
+        case .readyToConfirm:
             Label(
-                "Confirmation window open — expires in \(CoreGuardFormatters.formatCountdown(expiresIn))",
+                "Ready to confirm — does not expire",
                 systemImage: "checkmark.circle.fill"
             )
             .font(.caption.weight(.medium))
             .foregroundStyle(.green)
-            .monospacedDigit()
-        case .expired:
-            Label("30-minute confirmation window expired", systemImage: "clock.badge.xmark")
-                .font(.caption)
-                .foregroundStyle(.red)
         }
     }
 }

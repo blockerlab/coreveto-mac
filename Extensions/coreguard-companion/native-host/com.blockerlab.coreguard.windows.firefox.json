@@ -1,0 +1,9 @@
+{
+  "name": "com.blockerlab.coreguard",
+  "description": "CoreVeto / CoreGuard Native Messaging Host (Windows Firefox)",
+  "path": "C:\\Program Files\\BlockerLab\\CoreGuard\\CoreGuardNativeHost.exe",
+  "type": "stdio",
+  "allowed_extensions": [
+    "coreveto@blockerlab.com"
+  ]
+}

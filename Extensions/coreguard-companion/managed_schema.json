@@ -57,6 +57,16 @@
       "items": { "type": "string" },
       "title": "Allowed Domains"
     },
+    "blockedDomains": {
+      "type": "array",
+      "items": { "type": "string" },
+      "title": "Blocked Website Domains"
+    },
+    "blockedUrlPatterns": {
+      "type": "array",
+      "items": { "type": "string" },
+      "title": "Blocked URL Subpath Patterns"
+    },
     "requireIncognitoNotice": {
       "type": "boolean",
       "title": "Show Incognito Permission Notice"
@@ -64,6 +74,109 @@
     "commitmentNote": {
       "type": "string",
       "title": "Personal reminder note shown on block screen"
+    },
+    "safeSearch": {
+      "type": "boolean",
+      "title": "Enforce SafeSearch URL parameters"
+    },
+    "youtubeRestrictedMode": {
+      "type": "string",
+      "enum": ["off", "moderate", "strict"],
+      "title": "YouTube Restricted Mode header"
+    },
+    "scopedRules": {
+      "type": "array",
+      "title": "Scoped Site, Host, Subpath, and Exact-URL Rules",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "kind": { "type": "string", "enum": ["network", "media", "cosmetic", "delay"] },
+          "action": { "type": "string", "enum": ["allow", "block", "hide", "unhide"] },
+          "priorityOffset": { "type": "integer" },
+          "scope": {
+            "type": "object",
+            "properties": {
+              "type": { "type": "string", "enum": ["exact_url", "subpath", "domain", "global"] },
+              "value": { "type": "string" },
+              "domainMatchMode": { "type": "string", "enum": ["site", "exact_host"] }
+            }
+          },
+          "mediaFilter": {
+            "type": "object",
+            "properties": {
+              "types": {
+                "type": "array",
+                "items": { "type": "string", "enum": ["all", "image", "video", "audio", "svg", "gif"] }
+              },
+              "mimeTypes": { "type": "array", "items": { "type": "string" } }
+            }
+          },
+          "selectors": { "type": "array", "items": { "type": "string" } },
+          "schedule": {
+            "type": "object",
+            "properties": {
+              "when": { "type": "string" },
+              "timezone": { "type": "string" }
+            }
+          },
+          "delaySec": { "type": "integer" },
+          "expiresAt": { "type": "integer" }
+        }
+      }
+    },
+    "visualShield": {
+      "type": "object",
+      "title": "Opt-In Local Visual Classifier",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "mode": { "type": "string", "enum": ["blur", "strict"] },
+        "trustedDomains": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "mixedSiteNsfw": {
+      "type": "object",
+      "title": "Mixed-Site NSFW Shield & Context Brain",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "reddit": { "type": "boolean" },
+        "x": { "type": "boolean" },
+        "bluesky": { "type": "boolean" },
+        "pixiv": { "type": "boolean" },
+        "deviantart": { "type": "boolean" },
+        "tumblr": { "type": "boolean" },
+        "twitch": { "type": "boolean" },
+        "contextBrainEnabled": { "type": "boolean" },
+        "browserAiEnabled": { "type": "boolean" },
+        "strictTopics": { "type": "array", "items": { "type": "string" } },
+        "allowedContextNotes": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "telegramGuard": {
+      "type": "object",
+      "title": "Telegram Web Guard & Safe Chats Allowlist",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "lockContentFilter": { "type": "boolean" },
+        "hideGlobalSearch": { "type": "boolean" },
+        "blockUnofficialViewers": { "type": "boolean" },
+        "blockForwardedMedia": { "type": "boolean" },
+        "blockVideoPlayback": { "type": "boolean" },
+        "blockUnapprovedMiniApps": { "type": "boolean" },
+        "allowlistEnabled": { "type": "boolean" },
+        "allowedChats": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "title": { "type": "string" },
+              "category": { "type": "string", "enum": ["dm", "group", "channel", "bot"] }
+            },
+            "required": ["id"]
+          }
+        }
+      }
     }
   }
 }

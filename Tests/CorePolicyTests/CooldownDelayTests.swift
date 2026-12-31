@@ -28,7 +28,7 @@ struct CooldownDelayTests {
         #expect(maxBounds.criticalMinimumDelay == 172_800)
     }
 
-    @Test("Zero delay permits immediate confirmation within the 30-minute window")
+    @Test("Zero delay permits immediate confirmation and never expires")
     func zeroDelayAllowsImmediateConfirmation() throws {
         let cooldown = try CooldownSettings(standardDelay: 0, criticalMinimumDelay: 0)
         var engine = PolicyEngine(configuration: .recommendedHardened, cooldown: cooldown)
@@ -38,7 +38,7 @@ struct CooldownDelayTests {
             return
         }
         #expect(change.readyAt == baseTime)
-        #expect(engine.pendingStatus(for: change.id, at: baseTime) == .readyToConfirm(expiresIn: 1_800))
+        #expect(engine.pendingStatus(for: change.id, at: baseTime) == .readyToConfirm)
 
         let confirmed = try engine.confirmPendingChange(id: change.id, at: baseTime)
         #expect(confirmed.kind == .confirmedPending)
@@ -95,7 +95,7 @@ struct CooldownDelayTests {
 
         #expect(change.tier == .standard)
         #expect(change.readyAt == baseTime.addingTimeInterval(600))
-        #expect(change.expiresAt == baseTime.addingTimeInterval(600 + 1_800))
+        #expect(change.expiresAt == .distantFuture)
         #expect(engine.configuration.webFilter.blockedDomains.contains("distraction.com"))
     }
 
@@ -167,8 +167,8 @@ struct CooldownDelayTests {
             _ = try engine.confirmPendingChange(id: change.id, at: baseTime.addingTimeInterval(60))
         }
 
-        // Once lockEnd arrives, the 30-minute confirmation window opens and confirmation succeeds
-        #expect(engine.pendingStatus(for: change.id, at: lockEnd) == .readyToConfirm(expiresIn: 1_800))
+        // Once lockEnd arrives, the request stays ready until confirmed
+        #expect(engine.pendingStatus(for: change.id, at: lockEnd) == .readyToConfirm)
         _ = try engine.confirmPendingChange(id: change.id, at: lockEnd)
         #expect(engine.configuration.webFilter.safeSearchEnforced == false)
     }

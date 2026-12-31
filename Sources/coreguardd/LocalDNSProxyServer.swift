@@ -362,16 +362,40 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
         configuration: PolicyConfiguration,
         remoteBundle: RemoteBlocklistBundle = .empty,
         dynamicDoHBypassDomains: Set<String> = [],
-        extraBlockedDomains: Set<String> = [],
+        extraBlockedDomains: Set<String>? = nil,
         captivePortalGraceActive: Bool = false,
         scheduleActiveBlackout: Bool = false,
         onAllowlistIPsResolved: (@Sendable ([String]) -> Void)? = nil
     ) {
+        let resolvedExtraBlocked: Set<String> = extraBlockedDomains.map {
+            Set($0.map(DNSFilterEngine.normalizeHost).filter { !$0.isEmpty && $0 != "*" })
+        } ?? stateLock.withLock { $0.lastExtraBlockedDomains }
+
+        let unchanged = stateLock.withLock { st -> Bool in
+            guard st.policyGeneration > 0,
+                  st.lastConfiguration == configuration,
+                  st.lastRemoteBundle == remoteBundle,
+                  st.lastDynamicDoHBypassDomains == dynamicDoHBypassDomains,
+                  st.lastExtraBlockedDomains == resolvedExtraBlocked,
+                  st.lastCaptiveGrace == captivePortalGraceActive,
+                  st.lastScheduleBlackout == scheduleActiveBlackout
+            else {
+                return false
+            }
+            if let cb = onAllowlistIPsResolved {
+                st.onAllowlistIPsResolved = cb
+            }
+            return true
+        }
+        if unchanged {
+            return
+        }
+
         let engine = DNSFilterEngine(
             configuration: configuration,
             remoteBundle: remoteBundle,
             dynamicDoHBypassDomains: dynamicDoHBypassDomains,
-            extraBlockedDomains: extraBlockedDomains,
+            extraBlockedDomains: resolvedExtraBlocked,
             captivePortalGraceActive: captivePortalGraceActive,
             scheduleActiveBlackout: scheduleActiveBlackout
         )
@@ -380,7 +404,7 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
             st.lastConfiguration = configuration
             st.lastRemoteBundle = remoteBundle
             st.lastDynamicDoHBypassDomains = dynamicDoHBypassDomains
-            st.lastExtraBlockedDomains = extraBlockedDomains
+            st.lastExtraBlockedDomains = resolvedExtraBlocked
             st.lastCaptiveGrace = captivePortalGraceActive
             st.lastScheduleBlackout = scheduleActiveBlackout
             st.provider = configuration.dns.provider
@@ -536,6 +560,13 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
                 }
                 if cnameBlocked {
                     response = DNSWireCodec.buildBlockedResponse(for: query, useNXDomain: true)
+                    let cacheKey = CacheKey(
+                        qname: query.qname,
+                        qtype: query.qtype,
+                        qclass: query.qclass,
+                        providerURL: upstreamURL
+                    )
+                    storeCachedResponse(response, key: cacheKey, policyGeneration: snapshot.generation, now: nowProvider(), allowBlockedNXDomain: true)
                 } else {
                     if snapshot.engine.firewallMode == .allowlistOnly && snapshot.engine.isExplicitlyAllowed(query.qname) {
                         let ips = DNSWireCodec.extractAnswerIPAddresses(forwarded)
@@ -666,15 +697,17 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
         _ normalizedResp: Data,
         key: CacheKey,
         policyGeneration: Int,
-        now: Date
+        now: Date,
+        allowBlockedNXDomain: Bool = false
     ) {
         let bytes = [UInt8](normalizedResp)
         guard bytes.count >= DNSWireCodec.headerSize else { return }
         let tc = (bytes[2] & 0x02) != 0
         let rcode = bytes[3] & 0x0F
-        guard !tc && rcode == DNSResponseCode.noError else { return }
+        let isAllowedBlockedNXDomain = allowBlockedNXDomain && rcode == DNSResponseCode.nxDomain
+        guard !tc && (rcode == DNSResponseCode.noError || isAllowedBlockedNXDomain) else { return }
 
-        let ttl = DNSWireCodec.extractMinimumAnswerTTL(normalizedResp)
+        let ttl: UInt32 = isAllowedBlockedNXDomain ? 60 : DNSWireCodec.extractMinimumAnswerTTL(normalizedResp)
         let expiresAt = now.addingTimeInterval(TimeInterval(ttl))
         let staleUntil = expiresAt.addingTimeInterval(staleGraceSeconds)
         stateLock.withLock { st in

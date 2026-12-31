@@ -18,3 +18,5 @@ Packaging/AppIcon-1024.png
 *.mobileprovision
 *.env
 .env.*
+Extensions/coreguard-companion/models/*.onnx
+Extensions/coreguard-companion/ort/

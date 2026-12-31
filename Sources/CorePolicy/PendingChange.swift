@@ -1,13 +1,13 @@
 import Foundation
 
 /// Lifecycle status of a pending loosening or uninstall change evaluated at a point in time.
+/// Ready changes never auto-expire and never auto-apply — they stay ready until confirmed or cancelled.
 public enum PendingChangeStatus: Equatable, Sendable {
     case coolingDown(remaining: TimeInterval)
-    case readyToConfirm(expiresIn: TimeInterval)
-    case expired
+    case readyToConfirm
 }
 
-/// A queued loosening change or uninstall request awaiting its cooldown and 30-minute confirmation window.
+/// A queued loosening change or uninstall request awaiting its cooldown delay.
 public struct PendingChange: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
     public let tier: DelayTier
@@ -29,7 +29,7 @@ public struct PendingChange: Codable, Equatable, Identifiable, Sendable {
         self.mutation = mutation
         self.requestedAt = requestedAt
         self.readyAt = requestedAt.addingTimeInterval(delay)
-        self.expiresAt = self.readyAt.addingTimeInterval(confirmationWindow)
+        self.expiresAt = .distantFuture
     }
 
     private init(
@@ -60,15 +60,12 @@ public struct PendingChange: Codable, Equatable, Identifiable, Sendable {
         )
     }
 
-    /// Evaluates the current lifecycle status at `now`.
+    /// Evaluates the current lifecycle status at `now`. Ready changes never expire.
     public func status(at now: Date) -> PendingChangeStatus {
         if now < readyAt {
             return .coolingDown(remaining: readyAt.timeIntervalSince(now))
         }
-        if now <= expiresAt {
-            return .readyToConfirm(expiresIn: expiresAt.timeIntervalSince(now))
-        }
-        return .expired
+        return .readyToConfirm
     }
 }
 

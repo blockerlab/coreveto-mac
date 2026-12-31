@@ -621,6 +621,7 @@ public struct DNSPolicy: Codable, Equatable, Sendable {
     public var captivePortalBypassAllowed: Bool
     public var firewallMode: FirewallMode
     public var blockQUICAndDoHBypassIPs: Bool
+    public var blockVPNDatacenterIPRanges: Bool
     public var allowedDomains: Set<String>
     public var allowQUICCompatibilityOptOut: Bool
 
@@ -631,6 +632,7 @@ public struct DNSPolicy: Codable, Equatable, Sendable {
         captivePortalBypassAllowed: Bool = true,
         firewallMode: FirewallMode = .standard,
         blockQUICAndDoHBypassIPs: Bool = false,
+        blockVPNDatacenterIPRanges: Bool = false,
         allowedDomains: Set<String> = [],
         allowQUICCompatibilityOptOut: Bool = false
     ) {
@@ -640,6 +642,7 @@ public struct DNSPolicy: Codable, Equatable, Sendable {
         self.captivePortalBypassAllowed = captivePortalBypassAllowed
         self.firewallMode = firewallMode
         self.blockQUICAndDoHBypassIPs = blockQUICAndDoHBypassIPs
+        self.blockVPNDatacenterIPRanges = blockVPNDatacenterIPRanges
         self.allowedDomains = allowedDomains
         self.allowQUICCompatibilityOptOut = allowQUICCompatibilityOptOut
     }
@@ -652,6 +655,7 @@ public struct DNSPolicy: Codable, Equatable, Sendable {
         self.captivePortalBypassAllowed = try c.decodeIfPresent(Bool.self, forKey: .captivePortalBypassAllowed) ?? true
         self.firewallMode = try c.decodeIfPresent(FirewallMode.self, forKey: .firewallMode) ?? .standard
         self.blockQUICAndDoHBypassIPs = try c.decodeIfPresent(Bool.self, forKey: .blockQUICAndDoHBypassIPs) ?? false
+        self.blockVPNDatacenterIPRanges = try c.decodeIfPresent(Bool.self, forKey: .blockVPNDatacenterIPRanges) ?? false
         self.allowedDomains = try c.decodeIfPresent(Set<String>.self, forKey: .allowedDomains) ?? []
         self.allowQUICCompatibilityOptOut = try c.decodeIfPresent(Bool.self, forKey: .allowQUICCompatibilityOptOut) ?? false
     }
@@ -661,6 +665,7 @@ public struct DNSPolicy: Codable, Equatable, Sendable {
             || pfPortBlockEnabled
             || firewallMode != .standard
             || blockQUICAndDoHBypassIPs
+            || blockVPNDatacenterIPRanges
     }
 
     /// True when the full anti-bypass DNS + firewall stack is active without QUIC compatibility opt-out.
@@ -701,6 +706,14 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
     public var serviceBlocks: [String: MixedServiceScope]
     /// Allowed website patterns where keyword scanning remains active even when `allowlistExemptsKeywords` is enabled.
     public var keywordScannedAllowedPatterns: Set<String>
+    /// Automatically blocks known alternative front-ends/mirrors (Invidious, Redlib, Nitter, Imginn, etc.) for blocked web services.
+    public var blockAlternativeMirrors: Bool
+    /// Enables Tier 1 (<2ms) local Context Brain to reduce false positives on ambiguous keywords.
+    public var contextBrainEnabled: Bool
+    /// User-added extra strict topics (instant tightening) enforced by both native and browser Context Brain.
+    public var brainStrictTopics: Set<String>
+    /// User-added study/work context notes (cooldown-locked loosening) that can never override hard-blocked keywords/searches/NSFW.
+    public var brainAllowedContextNotes: Set<String>
 
     public struct SafeAppleAppEntry: Identifiable, Hashable, Sendable {
         public let bundleIdentifier: String
@@ -855,7 +868,11 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         mixedServiceBlocks: [MixedServiceBlock] = [],
         autoTrustSafeAppleApps: Bool = true,
         serviceBlocks: [String: MixedServiceScope] = [:],
-        keywordScannedAllowedPatterns: Set<String> = []
+        keywordScannedAllowedPatterns: Set<String> = [],
+        blockAlternativeMirrors: Bool = false,
+        contextBrainEnabled: Bool = true,
+        brainStrictTopics: Set<String> = [],
+        brainAllowedContextNotes: Set<String> = []
     ) {
         self.blockedDomains = blockedDomains
         self.allowedWebPatterns = allowedWebPatterns
@@ -875,6 +892,10 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         self.mixedServiceBlocks = mixedServiceBlocks
         self.serviceBlocks = serviceBlocks
         self.keywordScannedAllowedPatterns = keywordScannedAllowedPatterns
+        self.blockAlternativeMirrors = blockAlternativeMirrors
+        self.contextBrainEnabled = contextBrainEnabled
+        self.brainStrictTopics = brainStrictTopics
+        self.brainAllowedContextNotes = brainAllowedContextNotes
     }
 
     public init(from decoder: Decoder) throws {
@@ -897,6 +918,10 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         self.mixedServiceBlocks = try c.decodeIfPresent([MixedServiceBlock].self, forKey: .mixedServiceBlocks) ?? []
         self.serviceBlocks = try c.decodeIfPresent([String: MixedServiceScope].self, forKey: .serviceBlocks) ?? [:]
         self.keywordScannedAllowedPatterns = try c.decodeIfPresent(Set<String>.self, forKey: .keywordScannedAllowedPatterns) ?? []
+        self.blockAlternativeMirrors = try c.decodeIfPresent(Bool.self, forKey: .blockAlternativeMirrors) ?? false
+        self.contextBrainEnabled = try c.decodeIfPresent(Bool.self, forKey: .contextBrainEnabled) ?? true
+        self.brainStrictTopics = try c.decodeIfPresent(Set<String>.self, forKey: .brainStrictTopics) ?? []
+        self.brainAllowedContextNotes = try c.decodeIfPresent(Set<String>.self, forKey: .brainAllowedContextNotes) ?? []
     }
 
     /// Effective scope of a catalog service across `serviceBlocks`, legacy `mixedServiceBlocks`, and legacy `enabledCategoryPacks`.
@@ -979,9 +1004,21 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         return result
     }
 
-    /// `/etc/hosts`-enforceable subset of `mixedServiceBlockedDomains` and `serviceBlockedDomains` (honors website exceptions).
+    /// Mirror/alternative front-end domains automatically blocked when `blockAlternativeMirrors` is enabled.
+    public var effectiveMirrorBlockedDomains: Set<String> {
+        guard blockAlternativeMirrors else { return [] }
+        var result = Set<String>()
+        for item in ServiceCatalog.allServices where !item.mirrorDomains.isEmpty {
+            if effectiveServiceScope(for: item)?.blocksWeb == true {
+                result.formUnion(item.mirrorDomains)
+            }
+        }
+        return result
+    }
+
+    /// `/etc/hosts`-enforceable subset of `mixedServiceBlockedDomains`, `serviceBlockedDomains`, and active mirror domains (honors website exceptions).
     public var mixedServiceHostDomains: Set<String> {
-        hostEnforceable(mixedServiceBlockedDomains.union(serviceBlockedDomains))
+        hostEnforceable(mixedServiceBlockedDomains.union(serviceBlockedDomains).union(effectiveMirrorBlockedDomains))
     }
 
     /// App names/bundle IDs of every enabled service whose scope includes the native app.
@@ -1000,6 +1037,7 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         }
         result.formUnion(mixedServiceBlockedDomains)
         result.formUnion(serviceBlockedDomains)
+        result.formUnion(effectiveMirrorBlockedDomains)
         result.formUnion(
             SearchEngineCatalog.blockedSearchDomains(
                 mode: searchEngineMode,

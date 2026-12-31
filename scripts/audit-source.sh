@@ -52,7 +52,7 @@ if [[ -n "$URLS" ]]; then
   echo "$URLS" | sed 's/^/    • /'
 fi
 
-URL_ALLOWLIST='^http://captive\.apple\.com/hotspot-detect\.html$|^https://(api\.push\.apple\.com|doh\.cleanbrowsing\.org|family\.cloudflare-dns\.com|family\.adguard-dns\.com|family\.dns\.mullvad\.net|freedns\.controld\.com|dns\.quad9\.net|dns\.nextdns\.io|dns\.example|captive\.apple\.com|cdn\.jsdelivr\.net/gh/hagezi/dns-blocklists|raw\.githubusercontent\.com/hagezi/dns-blocklists|big\.oisd\.nl|raw\.githubusercontent\.com/blockerlab/coredpc|gitlab\.com/blockerlab|github\.com/blockerlab|clients2\.google\.com/service/update2/crx|edge\.microsoft\.com/extensionwebstorebase/v1/crx|addons\.mozilla\.org/firefox/downloads|reddit\.com/r/swift|www\.apple\.com/DTDs)(/|$|@)'
+URL_ALLOWLIST='^http://captive\.apple\.com/hotspot-detect\.html$|^https://(api\.push\.apple\.com|doh\.cleanbrowsing\.org|family\.cloudflare-dns\.com|family\.adguard-dns\.com|family\.dns\.mullvad\.net|freedns\.controld\.com|dns\.quad9\.net|dns\.nextdns\.io|dns\.example|captive\.apple\.com|cdn\.jsdelivr\.net/gh/hagezi/dns-blocklists|raw\.githubusercontent\.com/hagezi/dns-blocklists|big\.oisd\.nl|raw\.githubusercontent\.com/blockerlab|gitlab\.com/blockerlab|github\.com/blockerlab|clients2\.google\.com/service/update2/crx|edge\.microsoft\.com/extensionwebstorebase/v1/crx|addons\.mozilla\.org/firefox/downloads|reddit\.com/r/swift|www\.apple\.com/DTDs)(/|$|@)'
 UNEXPECTED_URLS="$(printf '%s\n' "$URLS" | sed '/^$/d' | grep -vE "$URL_ALLOWLIST" || true)"
 if [[ -n "$UNEXPECTED_URLS" ]]; then
   echo "  [FAIL] Unrecognized outbound URL(s) found in Sources/ or Plugins/:"
@@ -116,6 +116,17 @@ for TARGET_APP in "${TARGETS[@]}"; do
     done
   fi
 done
+
+echo ""
+echo "[9/9] Checking version parity (CoreGuardPaths.daemonVersion == Packaging/CoreGuardApp-Info.plist)..."
+PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$REPO_ROOT/Packaging/CoreGuardApp-Info.plist" 2>/dev/null || true)"
+DAEMON_VERSION="$(grep -E 'public static let daemonVersion = "' "$REPO_ROOT/Sources/CorePolicy/CoreGuardPaths.swift" | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+if [[ -z "$PLIST_VERSION" || -z "$DAEMON_VERSION" || "$PLIST_VERSION" != "$DAEMON_VERSION" ]]; then
+  echo "  [FAIL] Version mismatch: Info.plist='$PLIST_VERSION' vs CoreGuardPaths.daemonVersion='$DAEMON_VERSION'"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "  [PASS] Version parity verified: v${PLIST_VERSION}"
+fi
 
 echo ""
 if [[ "$FAILURES" -gt 0 ]]; then

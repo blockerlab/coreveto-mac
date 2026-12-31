@@ -82,6 +82,9 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
     public var blockedKeywords: [String]
     public var ignoredKeywords: [String]
     public var allowlistExemptsKeywords: Bool
+    public var contextBrainEnabled: Bool?
+    public var brainStrictTopics: [String]?
+    public var brainAllowedContextNotes: [String]?
     public var safeSearch: Bool
     public var youtubeMode: String
     public var dnsPreset: String
@@ -98,6 +101,9 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
         blockedKeywords: [String] = [],
         ignoredKeywords: [String] = [],
         allowlistExemptsKeywords: Bool = true,
+        contextBrainEnabled: Bool? = nil,
+        brainStrictTopics: [String]? = nil,
+        brainAllowedContextNotes: [String]? = nil,
         safeSearch: Bool = false,
         youtubeMode: String = "unrestricted",
         dnsPreset: String = "none",
@@ -113,6 +119,9 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
         self.blockedKeywords = blockedKeywords
         self.ignoredKeywords = ignoredKeywords
         self.allowlistExemptsKeywords = allowlistExemptsKeywords
+        self.contextBrainEnabled = contextBrainEnabled
+        self.brainStrictTopics = brainStrictTopics
+        self.brainAllowedContextNotes = brainAllowedContextNotes
         self.safeSearch = safeSearch
         self.youtubeMode = youtubeMode
         self.dnsPreset = dnsPreset
@@ -130,6 +139,9 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
         case blockedKeywords
         case ignoredKeywords
         case allowlistExemptsKeywords
+        case contextBrainEnabled
+        case brainStrictTopics
+        case brainAllowedContextNotes
         case safeSearch
         case youtubeMode
         case dnsPreset
@@ -148,6 +160,9 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
         self.blockedKeywords = try c.decodeIfPresent([String].self, forKey: .blockedKeywords) ?? []
         self.ignoredKeywords = try c.decodeIfPresent([String].self, forKey: .ignoredKeywords) ?? []
         self.allowlistExemptsKeywords = try c.decodeIfPresent(Bool.self, forKey: .allowlistExemptsKeywords) ?? true
+        self.contextBrainEnabled = try c.decodeIfPresent(Bool.self, forKey: .contextBrainEnabled)
+        self.brainStrictTopics = try c.decodeIfPresent([String].self, forKey: .brainStrictTopics)
+        self.brainAllowedContextNotes = try c.decodeIfPresent([String].self, forKey: .brainAllowedContextNotes)
         self.safeSearch = try c.decodeIfPresent(Bool.self, forKey: .safeSearch) ?? false
         self.youtubeMode = try c.decodeIfPresent(String.self, forKey: .youtubeMode) ?? "unrestricted"
         self.dnsPreset = try c.decodeIfPresent(String.self, forKey: .dnsPreset) ?? "none"
@@ -236,6 +251,9 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
             blockedKeywords: Self.canonicalList(config.webFilter.blockedKeywords),
             ignoredKeywords: Self.canonicalList(config.webFilter.ignoredKeywords),
             allowlistExemptsKeywords: config.webFilter.allowlistExemptsKeywords,
+            contextBrainEnabled: config.webFilter.contextBrainEnabled,
+            brainStrictTopics: Self.canonicalList(config.webFilter.brainStrictTopics),
+            brainAllowedContextNotes: Self.canonicalList(config.webFilter.brainAllowedContextNotes),
             safeSearch: config.webFilter.safeSearchEnforced,
             youtubeMode: ytMode,
             dnsPreset: dnsPreset,
@@ -262,6 +280,15 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
         next.webFilter.blockedKeywords = Set(Self.canonicalList(blockedKeywords))
         next.webFilter.ignoredKeywords = Set(Self.canonicalList(ignoredKeywords))
         next.webFilter.allowlistExemptsKeywords = allowlistExemptsKeywords
+        if let brainEnabled = contextBrainEnabled {
+            next.webFilter.contextBrainEnabled = brainEnabled
+        }
+        if let topics = brainStrictTopics {
+            next.webFilter.brainStrictTopics = Set(Self.canonicalList(topics))
+        }
+        if let notes = brainAllowedContextNotes {
+            next.webFilter.brainAllowedContextNotes = Set(Self.canonicalList(notes))
+        }
         next.webFilter.safeSearchEnforced = safeSearch
 
         var nextPacks = Set<BlocklistCategoryPack>()

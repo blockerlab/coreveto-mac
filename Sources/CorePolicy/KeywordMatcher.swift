@@ -157,14 +157,23 @@ public struct CompiledKeywordMatcher: Sendable {
 
         for raw in texts where !raw.isEmpty {
             let normalizedRaw = KeywordMatcher.stripInvisibleCharacters(raw)
-            var variants = [normalizedRaw]
+            var variants: [(text: String, isLeetspeak: Bool)] = [(normalizedRaw, false)]
+            var seenVariants = Set<String>([normalizedRaw])
+            func addVariant(_ v: String, isLeetspeak: Bool = false) {
+                guard !v.isEmpty, seenVariants.insert(v).inserted else { return }
+                variants.append((v, isLeetspeak))
+            }
+
             if normalizedRaw.contains("+") || normalizedRaw.contains("%") {
                 var current = normalizedRaw
                 for _ in 0 ..< 2 {
                     let plusDecoded = current.replacingOccurrences(of: "+", with: " ")
                     let decoded = KeywordMatcher.lenientPercentDecode(plusDecoded)
                     if decoded != current && !decoded.isEmpty {
-                        variants.append(decoded)
+                        addVariant(decoded)
+                        let decFolded = KeywordMatcher.foldConfusables(decoded)
+                        addVariant(decFolded)
+                        addVariant(KeywordMatcher.foldLeetspeak(decFolded), isLeetspeak: true)
                         current = decoded
                     } else {
                         break
@@ -172,15 +181,14 @@ public struct CompiledKeywordMatcher: Sendable {
                 }
             }
 
-            let asciiFolded = normalizedRaw.folding(options: [.diacriticInsensitive], locale: .current)
-            if asciiFolded != normalizedRaw && !variants.contains(asciiFolded) {
-                variants.append(asciiFolded)
-            }
+            let confusableFolded = KeywordMatcher.foldConfusables(normalizedRaw)
+            addVariant(confusableFolded)
+            addVariant(KeywordMatcher.foldLeetspeak(confusableFolded), isLeetspeak: true)
 
-            for variant in variants {
+            for (variant, isLeetspeak) in variants {
                 var candidate = variant
                 for ignored in ignoredKeywords {
-                    candidate = KeywordMatcher.replaceCaseInsensitive(ignored, in: candidate, with: " ")
+                    candidate = KeywordMatcher.replaceWordBoundedCaseInsensitive(ignored, in: candidate, with: " ")
                 }
 
                 let tokens = KeywordMatcher.extractWordTokens(from: candidate)
@@ -194,6 +202,9 @@ public struct CompiledKeywordMatcher: Sendable {
                         }
                     }
                     for entry in candidateKeywords {
+                        if isLeetspeak && entry.keyword.count < 4 {
+                            continue
+                        }
                         if !entry.extraTokens.isEmpty && !entry.extraTokens.allSatisfy({ tokens.contains($0) }) {
                             continue
                         }
@@ -204,12 +215,15 @@ public struct CompiledKeywordMatcher: Sendable {
                 }
 
                 for keyword in fallbackSymbolKeywords {
+                    if isLeetspeak && keyword.count < 4 {
+                        continue
+                    }
                     if KeywordMatcher.matchesWordBoundary(keyword, in: candidate) {
                         matchedForText.append(keyword)
                     }
                 }
 
-                if matchedForText.isEmpty && (!multiWordPhrasesByToken.isEmpty || !longSingleWordsByTranspositionSig.isEmpty) {
+                if matchedForText.isEmpty && !isLeetspeak && (!multiWordPhrasesByToken.isEmpty || !longSingleWordsByTranspositionSig.isEmpty) {
                     let orderedTokens = KeywordMatcher.extractOrderedWordTokens(from: candidate)
                     if orderedTokens.count >= 2 && !multiWordPhrasesByToken.isEmpty {
                         let candidateScalars = orderedTokens.map { Array($0.unicodeScalars) }
@@ -497,14 +511,92 @@ public enum KeywordMatcher {
         return false
     }
 
-    fileprivate static func replaceCaseInsensitive(_ needle: String, in haystack: String, with replacement: String) -> String {
+    private static let confusableScalarMap: [Unicode.Scalar: Character] = [
+        // Cyrillic lookalikes
+        "\u{0430}": "a", "\u{0410}": "a",
+        "\u{0435}": "e", "\u{0415}": "e",
+        "\u{043E}": "o", "\u{041E}": "o",
+        "\u{0440}": "p", "\u{0420}": "p",
+        "\u{0441}": "c", "\u{0421}": "c",
+        "\u{0445}": "x", "\u{0425}": "x",
+        "\u{0456}": "i", "\u{0406}": "i",
+        "\u{0443}": "y", "\u{0423}": "y",
+        "\u{043A}": "k", "\u{041A}": "k",
+        "\u{043C}": "m", "\u{041C}": "m",
+        "\u{043D}": "h", "\u{041D}": "h",
+        "\u{0442}": "t", "\u{0422}": "t",
+        // Greek lookalikes
+        "\u{03B1}": "a", "\u{0391}": "a",
+        "\u{03B5}": "e", "\u{0395}": "e",
+        "\u{03BF}": "o", "\u{039F}": "o",
+        "\u{03C1}": "p", "\u{03A1}": "p",
+    ]
+
+    public static func foldConfusables(_ input: String) -> String {
+        let diacriticFolded = input.folding(options: [.diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+        var out = ""
+        out.reserveCapacity(diacriticFolded.count)
+        for scalar in diacriticFolded.unicodeScalars {
+            if let mapped = confusableScalarMap[scalar] {
+                out.append(mapped)
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
+    public static func foldLeetspeak(_ input: String) -> String {
+        var out = ""
+        out.reserveCapacity(input.count)
+        for ch in input {
+            switch ch {
+            case "0": out.append("o")
+            case "1": out.append("i")
+            case "3": out.append("e")
+            case "4": out.append("a")
+            case "5": out.append("s")
+            case "7": out.append("t")
+            case "@": out.append("a")
+            case "$": out.append("s")
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
+
+    fileprivate static func replaceWordBoundedCaseInsensitive(_ needle: String, in haystack: String, with replacement: String) -> String {
+        guard !needle.isEmpty, !haystack.isEmpty else { return haystack }
+        let scalars = Array(needle.unicodeScalars)
+        let prefixBoundary = scalars.first.map(CharacterSet.alphanumerics.contains) ?? false
+        let suffixBoundary = scalars.last.map(CharacterSet.alphanumerics.contains) ?? false
+
         var result = haystack
         var searchStart = result.startIndex
         while searchStart < result.endIndex,
               let range = result.range(of: needle, options: [.caseInsensitive], range: searchStart ..< result.endIndex)
         {
-            result.replaceSubrange(range, with: replacement)
-            searchStart = result.index(range.lowerBound, offsetBy: replacement.count, limitedBy: result.endIndex) ?? result.endIndex
+            let beforeOK: Bool
+            if prefixBoundary && range.lowerBound > result.startIndex {
+                let prevIndex = result.index(before: range.lowerBound)
+                beforeOK = !isWordScalar(result.unicodeScalars[prevIndex])
+            } else {
+                beforeOK = true
+            }
+
+            let afterOK: Bool
+            if suffixBoundary && range.upperBound < result.endIndex {
+                afterOK = !isWordScalar(result.unicodeScalars[range.upperBound])
+            } else {
+                afterOK = true
+            }
+
+            if beforeOK && afterOK {
+                result.replaceSubrange(range, with: replacement)
+                searchStart = result.index(range.lowerBound, offsetBy: replacement.count, limitedBy: result.endIndex) ?? result.endIndex
+            } else {
+                searchStart = result.index(after: range.lowerBound)
+            }
         }
         return result
     }
