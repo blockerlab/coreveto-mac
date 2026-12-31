@@ -112,6 +112,7 @@ public actor DaemonStateActor {
     }
 
     private let updateManager: AppUpdateManager
+    private let installedAppScanner: @Sendable () -> Set<String>
     private let updateInstallHandler: (@Sendable (_ abortIfTCCResetRequired: Bool) async throws -> ReleaseManifest)?
     private let uninstallHandler: (@Sendable () async -> Void)?
     private let restartDaemonHandler: (@Sendable () -> Void)?
@@ -159,7 +160,8 @@ public actor DaemonStateActor {
         uninstallHandler: (@Sendable () async -> Void)? = nil,
         restartDaemonHandler: (@Sendable () -> Void)? = nil,
         bootCircuitBreaker: BootHealthCircuitBreaker? = nil,
-        bootStatusInspector: any HardwareBootStatusChecking = MDMBootStatusInspector()
+        bootStatusInspector: any HardwareBootStatusChecking = MDMBootStatusInspector(),
+        installedAppScanner: @escaping @Sendable () -> Set<String> = { AppBundleInspector.scanInstalledAppIdentifiers() }
     ) throws {
         let stateDirURL = URL(fileURLWithPath: stateDirectoryPath, isDirectory: true)
         let localStateFileURL = stateDirURL.appendingPathComponent("state.json", isDirectory: false)
@@ -205,6 +207,7 @@ public actor DaemonStateActor {
         self.restartDaemonHandler = restartDaemonHandler
         self.bootCircuitBreaker = bootCircuitBreaker ?? BootHealthCircuitBreaker()
         self.bootStatusInspector = bootStatusInspector
+        self.installedAppScanner = installedAppScanner
         self.recoveryLockVault = RecoveryLockVault(stateDirectoryURL: stateDirURL, fileFlags: resolvedFileFlags)
         self.localMDMHandler = LocalMDMProtocolHandler()
 
@@ -1306,16 +1309,16 @@ public actor DaemonStateActor {
                    mode != .off,
                    engine.configuration.appBlocker.newAppGuardMode == .off
                 {
-                    let scanned = AppBundleInspector.scanInstalledAppIdentifiers()
+                    let scanned = installedAppScanner()
                     action = .setNewAppGuardMode(mode, baselineApprovedApps: scanned)
                 } else if case let .setAppProtectionMode(mode, _) = action,
                           mode != .off,
                           engine.configuration.appBlocker.effectiveProtectionMode == .off
                 {
-                    let scanned = AppBundleInspector.scanInstalledAppIdentifiers()
+                    let scanned = installedAppScanner()
                     action = .setAppProtectionMode(mode, baselineApprovedApps: scanned)
                 } else if case let .requestInstallWindow(durationMinutes, _) = action {
-                    let scanned = AppBundleInspector.scanInstalledAppIdentifiers()
+                    let scanned = installedAppScanner()
                     action = .requestInstallWindow(durationMinutes: durationMinutes, baselineBundleIDs: scanned)
                 } else if case .endInstallWindowEarly = action,
                           engine.configuration.appBlocker.activeInstallWindow.activeUntil != nil
@@ -1938,7 +1941,7 @@ public actor DaemonStateActor {
             }
 
         case let .importBackup(backup):
-            let scanned = AppBundleInspector.scanInstalledAppIdentifiers()
+            let scanned = installedAppScanner()
             let (applied, queued) = engine.importBackup(backup, baselineApps: scanned, at: now)
             try? persistCurrentState()
             scheduleAsyncReconcile()

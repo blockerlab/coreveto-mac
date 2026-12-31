@@ -49,7 +49,8 @@ struct ViewModelAndIPCTests {
             stateDirectoryPath: stateDir,
             coordinator: coordinator,
             profileInspector: HermeticProfileInspector(),
-            enableFileTamperWatcher: false
+            enableFileTamperWatcher: false,
+            installedAppScanner: { ["com.example.Existing"] }
         )
         let server = UnixSocketServer(socketPath: socketPath, stateActor: stateActor)
         try server.start()
@@ -1343,7 +1344,8 @@ struct ViewModelAndIPCTests {
             stateDirectoryPath: stateDir,
             coordinator: coordinator,
             profileInspector: HermeticProfileInspector(),
-            enableFileTamperWatcher: false
+            enableFileTamperWatcher: false,
+            installedAppScanner: { ["com.example.Existing"] }
         )
         let server = UnixSocketServer(socketPath: socketPath, stateActor: stateActor)
         try server.start()
@@ -1691,7 +1693,8 @@ struct ViewModelAndIPCTests {
             stateDirectoryPath: stateDir,
             coordinator: coordinator,
             profileInspector: HermeticProfileInspector(),
-            enableFileTamperWatcher: false
+            enableFileTamperWatcher: false,
+            installedAppScanner: { ["com.example.Existing"] }
         )
         let server = UnixSocketServer(socketPath: socketPath, stateActor: stateActor)
         try server.start()
@@ -1752,7 +1755,8 @@ struct ViewModelAndIPCTests {
             stateDirectoryPath: stateDir,
             coordinator: coordinator,
             profileInspector: HermeticProfileInspector(),
-            enableFileTamperWatcher: false
+            enableFileTamperWatcher: false,
+            installedAppScanner: { ["com.example.Existing"] }
         )
         let server = UnixSocketServer(socketPath: socketPath, stateActor: stateActor)
         try server.start()
@@ -1810,7 +1814,8 @@ struct ViewModelAndIPCTests {
             stateDirectoryPath: stateDir,
             coordinator: coordinator,
             profileInspector: HermeticProfileInspector(),
-            enableFileTamperWatcher: false
+            enableFileTamperWatcher: false,
+            installedAppScanner: { ["com.example.Existing"] }
         )
         let server = UnixSocketServer(socketPath: socketPath, stateActor: stateActor)
         try server.start()

@@ -100,7 +100,7 @@ public struct SystemHardeningManager: Sendable {
             "/sbin/pfctl -f *",
             "/sbin/pfctl -a coreguard*",
             // Sudoers & directory admin tamper vectors
-            "/usr/bin/sudoedit",
+            "sudoedit",
             "/usr/sbin/visudo",
             "/usr/sbin/dseditgroup",
             "/usr/bin/dscl",

@@ -821,8 +821,8 @@ struct DaemonLifecycleTests {
         if FileManager.default.isExecutableFile(atPath: "/usr/sbin/visudo") {
             let staged = root.appendingPathComponent("sudoers.prot")
             try Data((hardeningRules + "\n").utf8).write(to: staged)
-            let visudoRes = try ProcessCommandRunner().run(executable: "/usr/sbin/visudo", arguments: ["-cf", staged.path])
-            #expect(visudoRes.exitCode == 0)
+            let visudoRes = try ProcessCommandRunner().run(executable: "/usr/sbin/visudo", arguments: ["-scf", staged.path])
+            #expect(visudoRes.exitCode == 0, "visudo stderr: \(visudoRes.stderr)")
         }
 
         // 3. Authorized uninstall restores exact original uid 501 BEFORE uninstallHandler runs!

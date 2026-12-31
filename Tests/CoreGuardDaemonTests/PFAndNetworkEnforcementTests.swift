@@ -238,8 +238,8 @@ struct PFAndNetworkEnforcementTests {
         if FileManager.default.isExecutableFile(atPath: "/usr/sbin/visudo") {
             let staged = root.appendingPathComponent("sudoers.test")
             try Data((rules + "\n").utf8).write(to: staged)
-            let result = try ProcessCommandRunner().run(executable: "/usr/sbin/visudo", arguments: ["-cf", staged.path])
-            #expect(result.exitCode == 0)
+            let result = try ProcessCommandRunner().run(executable: "/usr/sbin/visudo", arguments: ["-scf", staged.path])
+            #expect(result.exitCode == 0, "visudo stderr: \(result.stderr)")
         }
 
         // 2. Verify PF external-disable self-healing + chflags schg tracking across sync and teardown
@@ -495,8 +495,8 @@ struct PFAndNetworkEnforcementTests {
             for (name, content) in [("balanced", balancedRules), ("strict", strictRules)] {
                 let file = root.appendingPathComponent("sudoers.\(name)")
                 try Data((content + "\n").utf8).write(to: file)
-                let res = try runner.run(executable: "/usr/sbin/visudo", arguments: ["-cf", file.path])
-                #expect(res.exitCode == 0)
+                let res = try runner.run(executable: "/usr/sbin/visudo", arguments: ["-scf", file.path])
+                #expect(res.exitCode == 0, "visudo stderr: \(res.stderr)")
             }
         }
 
