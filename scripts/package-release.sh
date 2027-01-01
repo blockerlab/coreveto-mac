@@ -76,7 +76,7 @@ if [[ "$SIGN_IDENTITY" == Developer\ ID\ Application:* ]]; then
 fi
 
 echo "3. Code-signing bundle (identity: $SIGN_IDENTITY)..."
-codesign "${SIGN_FLAGS[@]}" --sign "$SIGN_IDENTITY" "$APP_PATH/Contents/Helpers/coreguardd"
+codesign "${SIGN_FLAGS[@]}" --identifier com.blockerlab.coreguard --sign "$SIGN_IDENTITY" "$APP_PATH/Contents/Helpers/coreguardd"
 codesign "${SIGN_FLAGS[@]}" --identifier com.blockerlab.coreguard.native-host --sign "$SIGN_IDENTITY" "$APP_PATH/Contents/Helpers/coreguard-native-host"
 codesign "${SIGN_FLAGS[@]}" --sign "$SIGN_IDENTITY" "$APP_PATH"
 codesign --verify --deep --strict "$APP_PATH"

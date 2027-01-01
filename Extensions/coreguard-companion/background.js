@@ -118,6 +118,15 @@ let cachedPolicyDigest = "";
 let cachedRevision = 0;
 let cachedMergedPolicy = null;
 const tabContextRisk = new Map();
+const lastVisualNativeReportByTab = new Map();
+
+function shouldReportVisualNative(tabId) {
+  const now = nowMs();
+  const prev = lastVisualNativeReportByTab.get(tabId) || 0;
+  if (now - prev < 15000) return false;
+  lastVisualNativeReportByTab.set(tabId, now);
+  return true;
+}
 
 function markTabContextRisk(tabId, elevated) {
   if (typeof tabId !== "number" || tabId < 0) return;
@@ -125,6 +134,7 @@ function markTabContextRisk(tabId, elevated) {
     tabContextRisk.set(tabId, { elevated: true, updatedAt: nowMs() });
   } else {
     tabContextRisk.delete(tabId);
+    lastVisualNativeReportByTab.delete(tabId);
   }
 }
 
@@ -134,6 +144,7 @@ function isTabRiskElevated(tabId) {
   if (!entry) return false;
   if (nowMs() - entry.updatedAt > 10 * 60 * 1000) {
     tabContextRisk.delete(tabId);
+    lastVisualNativeReportByTab.delete(tabId);
     return false;
   }
   return Boolean(entry.elevated);
@@ -1079,7 +1090,7 @@ function ensureNativeBridge() {
   if (nativeBridge) return nativeBridge;
   nativeBridge = new NativeMessagingBridge({
     hostName: NATIVE_HOST_NAME,
-    extensionVersion: chrome?.runtime?.getManifest?.().version || "1.10.0",
+    extensionVersion: chrome?.runtime?.getManifest?.().version || "1.11.0",
     getTelemetry: () => ({
       revision: cachedRevision,
       policyDigest: cachedPolicyDigest,
@@ -1418,6 +1429,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 if (chrome.tabs && chrome.tabs.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
     tabContextRisk.delete(tabId);
+    lastVisualNativeReportByTab.delete(tabId);
     ensureInferenceHost().cancelTab(tabId);
     loadSpeedBumpAllows().then((allows) => {
       const next = removeSpeedBumpAllowsForTab(allows, tabId);
@@ -2390,6 +2402,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             resourceType: message.resourceType || "image"
           })
         ]);
+        if (nativeBridge && typeof nativeBridge.reportBlockEvent === "function" && shouldReportVisualNative(tabId)) {
+          nativeBridge.reportBlockEvent({
+            action: policy.visualShield.mode === "strict" ? "visual-blocked" : "visual-blurred",
+            reason: verdict.reason || "On-device visual blur matched explicit media",
+            url: pageUrl,
+            layer: policy.visualShield.mode === "strict" ? "visual_block" : "visual_blur",
+            matched: parsedPage?.host || ""
+          });
+        }
       }
       sendResponse(verdict);
     });
@@ -2441,6 +2462,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             resourceType: message.resourceType || "image"
           })
         ]);
+        if (nativeBridge && typeof nativeBridge.reportBlockEvent === "function" && shouldReportVisualNative(tabId)) {
+          nativeBridge.reportBlockEvent({
+            action: policy.visualShield.mode === "strict" ? "visual-blocked" : "visual-blurred",
+            reason: verdict.reason || "On-device visual blur matched explicit media",
+            url: pageUrl,
+            layer: policy.visualShield.mode === "strict" ? "visual_block" : "visual_blur",
+            matched: parsedPage?.host || ""
+          });
+        }
       }
       sendResponse(verdict);
     });

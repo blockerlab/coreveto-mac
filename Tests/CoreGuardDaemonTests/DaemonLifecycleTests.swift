@@ -1872,6 +1872,17 @@ struct DaemonLifecycleTests {
         #expect(Set(killed) == Set([1002, 1003]))
         #expect(procs.signalsSent.map(\.pid).sorted() == [1002, 1003])
     }
+
+    @Test("AppBundleInspector verifies flat Apple CoreServices liquiddetectiond without false tampered classification")
+    func flatCoreServicesLiquidDetectiondIsValidTrusted() {
+        let exeURL = URL(fileURLWithPath: "/System/Library/CoreServices/liquiddetectiond.app/liquiddetectiond")
+        guard FileManager.default.isExecutableFile(atPath: exeURL.path) else {
+            return
+        }
+        let details = AppBundleInspector.inspectCodeSignatureDetails(at: exeURL)
+        #expect(details.status == .validTrusted)
+        #expect(details.trustOrigin == .applePlatform)
+    }
 }
 
 private final class RetryingBootstrapCommandRunner: CommandExecuting, Sendable {

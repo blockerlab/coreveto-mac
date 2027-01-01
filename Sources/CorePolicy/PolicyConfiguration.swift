@@ -2982,10 +2982,13 @@ public struct PolicyConfiguration: Codable, Equatable, Sendable {
     public static let coreProtectedSystemAndSelfTokens: Set<String> = [
         "com.blockerlab.coreguard",
         "com.blockerlab.coreguard.app",
+        "com.blockerlab.coreguard.agent",
         "com.blockerlab.coreguard.native-host",
         "coreguard",
         "coreguardapp",
         "coreguardd",
+        "coreguardax",
+        "coreguardaxagent",
         "coreguard-native-host",
         "coreveto",
         "launchd",

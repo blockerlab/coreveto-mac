@@ -76,11 +76,17 @@ struct DashboardView: View {
 
         for entry in auditLog {
             let isMirroredBlockSummary = entry.summary.hasPrefix("Blocked ")
+                || entry.summary.hasPrefix("Closed '")
+                || entry.summary.hasPrefix("Redirected tab")
+                || entry.summary.hasPrefix("Browser Extension blocked")
+                || entry.summary.hasPrefix("kqueue restored")
+                || entry.summary.hasPrefix("Self-healed PF")
+                || entry.summary.hasPrefix("External ")
                 || entry.summary.localizedCaseInsensitiveContains("keyword match")
                 || entry.summary.localizedCaseInsensitiveContains("matched keyword '")
 
             if isMirroredBlockSummary,
-               blockedEvents.contains(where: { abs($0.timestamp.timeIntervalSince(entry.timestamp)) <= 2.0 })
+               blockedEvents.contains(where: { abs($0.timestamp.timeIntervalSince(entry.timestamp)) <= 2.5 })
             {
                 continue
             }
@@ -651,24 +657,23 @@ struct DashboardView: View {
     }
 
     private func blockedEventRow(_ event: BlockedEventRecord) -> some View {
-        let iconName: String
-        let iconColor: Color
-        switch event.kind {
-        case .processTerminated:
-            iconName = "hand.raised.fill"
-            iconColor = .orange
-        case .keywordMatch:
-            iconName = "text.magnifyingglass"
-            iconColor = .red
-        case .tamperAttempt:
-            iconName = "shield.lefthalf.filled"
-            iconColor = .purple
-        }
+        let sourceLabel = event.blockerSourceLabel
+        let (iconName, iconColor): (String, Color) = {
+            switch sourceLabel {
+            case "Tamper Defense": return ("shield.lefthalf.filled", .purple)
+            case "Smart Shield (Context)": return ("brain", .indigo)
+            case "Visual Blur", "Visual Block": return ("eye.slash.fill", .teal)
+            case "Cascade / Media Shield": return ("rectangle.stack.badge.minus", .pink)
+            case "Site / URL Filter": return ("globe", .blue)
+            case "Hard Keyword", "Soft Keyword", "Keyword Filter", "App Keyword Filter": return ("text.magnifyingglass", .red)
+            case "Settings Lock": return ("lock.fill", .purple)
+            case "Browser Hardening": return ("safari", .blue)
+            case "New-App Guard": return ("app.badge.checkmark", .orange)
+            default: return ("hand.raised.fill", .orange)
+            }
+        }()
 
-        let lowerTarget = event.target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isIgnorableKeyword = event.kind == .keywordMatch
-            && !lowerTarget.hasPrefix("http://")
-            && !lowerTarget.hasPrefix("https://")
+        let isIgnorableKeyword = event.isActualKeywordEvent
         let approvalID = event.canApproveFromQuarantine == true
             ? CoreGuardViewModel.quarantineApprovalIdentifier(for: event)
             : nil
@@ -685,14 +690,22 @@ struct DashboardView: View {
                 .background(iconColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(event.target)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(event.target)
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                    Text(sourceLabel)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(iconColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(iconColor.opacity(0.12), in: Capsule())
+                }
                 Text(event.reason)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
             }
 
             Spacer(minLength: 8)
@@ -756,9 +769,19 @@ struct DashboardView: View {
                 .background(iconColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .accessibilityHidden(true)
 
-            Text(entry.summary)
-                .font(.subheadline)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(entry.kind.displayTitle)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(iconColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(iconColor.opacity(0.12), in: Capsule())
+                }
+                Text(entry.summary)
+                    .font(.subheadline)
+                    .lineLimit(2)
+            }
 
             Spacer(minLength: 8)
 

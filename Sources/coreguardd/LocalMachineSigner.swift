@@ -325,6 +325,7 @@ public struct LocalMachineSigner: Sendable {
                 executable: Self.codesignExecutable,
                 arguments: [
                     "--force", "--options", "runtime",
+                    "--identifier", "com.blockerlab.coreguard",
                     "--keychain", keychainURL.path,
                     "--sign", resolvedSignTarget,
                     daemonBinaryURL.path,

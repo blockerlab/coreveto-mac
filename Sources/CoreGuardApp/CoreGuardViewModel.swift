@@ -3812,9 +3812,11 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Redirected tab to about:blank\(Self.attributionSuffix(for: hit))",
+                                actionDescription: "Redirected tab to about:blank",
                                 bundleIdentifier: hit.bundleIdentifier,
-                                isBrowserOrWebEngine: true
+                                isBrowserOrWebEngine: true,
+                                layer: hit.layer ?? (hit.isProactive ? "smart_shield_proactive" : (hit.isSoftKeyword ? "keyword_soft" : "keyword_hard")),
+                                mlProbability: hit.mlProbability
                             )
                         )
                     }
@@ -3827,9 +3829,11 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Redirected tab to about:blank\(Self.attributionSuffix(for: hit))",
+                                actionDescription: "Redirected tab to about:blank",
                                 bundleIdentifier: hit.bundleIdentifier,
-                                isBrowserOrWebEngine: true
+                                isBrowserOrWebEngine: true,
+                                layer: hit.layer ?? (hit.isProactive ? "smart_shield_proactive" : (hit.isSoftKeyword ? "keyword_soft" : "keyword_hard")),
+                                mlProbability: hit.mlProbability
                             )
                         )
                     } else if await ContentKeywordScanner.closeBrowserActiveTab(pid: hit.pid) {
@@ -3839,9 +3843,11 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Closed blocked tab\(Self.attributionSuffix(for: hit))",
+                                actionDescription: "Closed blocked tab",
                                 bundleIdentifier: hit.bundleIdentifier,
-                                isBrowserOrWebEngine: true
+                                isBrowserOrWebEngine: true,
+                                layer: hit.layer ?? (hit.isProactive ? "smart_shield_proactive" : (hit.isSoftKeyword ? "keyword_soft" : "keyword_hard")),
+                                mlProbability: hit.mlProbability
                             )
                         )
                     } else {
@@ -3857,9 +3863,11 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Closed blocked tab\(Self.attributionSuffix(for: hit))",
+                                actionDescription: "Closed blocked tab",
                                 bundleIdentifier: hit.bundleIdentifier,
-                                isBrowserOrWebEngine: true
+                                isBrowserOrWebEngine: true,
+                                layer: hit.layer ?? (hit.isProactive ? "smart_shield_proactive" : (hit.isSoftKeyword ? "keyword_soft" : "keyword_hard")),
+                                mlProbability: hit.mlProbability
                             )
                         )
                     } else if await ContentKeywordScanner.closeBrowserFrontWindow(pid: hit.pid) {
@@ -3871,7 +3879,9 @@ public final class CoreGuardViewModel {
                                 keyword: hit.keyword,
                                 actionDescription: "Closed browser window",
                                 bundleIdentifier: hit.bundleIdentifier,
-                                isBrowserOrWebEngine: true
+                                isBrowserOrWebEngine: true,
+                                layer: hit.layer ?? (hit.isProactive ? "smart_shield_proactive" : (hit.isSoftKeyword ? "keyword_soft" : "keyword_hard")),
+                                mlProbability: hit.mlProbability
                             )
                         )
                     } else {
@@ -3888,7 +3898,9 @@ public final class CoreGuardViewModel {
                                 keyword: hit.keyword,
                                 actionDescription: "Closed browser window",
                                 bundleIdentifier: hit.bundleIdentifier,
-                                isBrowserOrWebEngine: true
+                                isBrowserOrWebEngine: true,
+                                layer: hit.layer ?? (hit.isProactive ? "smart_shield_proactive" : (hit.isSoftKeyword ? "keyword_soft" : "keyword_hard")),
+                                mlProbability: hit.mlProbability
                             )
                         )
                     } else if await ContentKeywordScanner.closeBrowserActiveTab(pid: hit.pid) {
@@ -3898,9 +3910,11 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Closed blocked tab\(Self.attributionSuffix(for: hit))",
+                                actionDescription: "Closed blocked tab",
                                 bundleIdentifier: hit.bundleIdentifier,
-                                isBrowserOrWebEngine: true
+                                isBrowserOrWebEngine: true,
+                                layer: hit.layer ?? (hit.isProactive ? "smart_shield_proactive" : (hit.isSoftKeyword ? "keyword_soft" : "keyword_hard")),
+                                mlProbability: hit.mlProbability
                             )
                         )
                     } else if await ContentKeywordScanner.redirectBrowserToBlank(pid: hit.pid) {
@@ -3910,9 +3924,11 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Redirected tab to about:blank\(Self.attributionSuffix(for: hit))",
+                                actionDescription: "Redirected tab to about:blank",
                                 bundleIdentifier: hit.bundleIdentifier,
-                                isBrowserOrWebEngine: true
+                                isBrowserOrWebEngine: true,
+                                layer: hit.layer ?? (hit.isProactive ? "smart_shield_proactive" : (hit.isSoftKeyword ? "keyword_soft" : "keyword_hard")),
+                                mlProbability: hit.mlProbability
                             )
                         )
                     } else {
@@ -3931,7 +3947,9 @@ public final class CoreGuardViewModel {
                             processName: hit.processName,
                             keyword: hit.keyword,
                             bundleIdentifier: hit.bundleIdentifier,
-                            isBrowserOrWebEngine: true
+                            isBrowserOrWebEngine: true,
+                            layer: hit.layer ?? (hit.isProactive ? "smart_shield_proactive" : (hit.isSoftKeyword ? "keyword_soft" : "keyword_hard")),
+                            mlProbability: hit.mlProbability
                         )
                     )
                 }
@@ -3966,7 +3984,9 @@ public final class CoreGuardViewModel {
                         processName: processName,
                         keyword: keyword,
                         bundleIdentifier: bundleID,
-                        isBrowserOrWebEngine: isEmbeddedWeb
+                        isBrowserOrWebEngine: isEmbeddedWeb,
+                        layer: matchedHit.map { $0.layer ?? ($0.isProactive ? "smart_shield_proactive" : ($0.isSoftKeyword ? "keyword_soft" : "keyword_hard")) },
+                        mlProbability: matchedHit?.mlProbability
                     )
                 )
 
@@ -3982,9 +4002,11 @@ public final class CoreGuardViewModel {
                             pid: pid,
                             processName: processName,
                             keyword: keyword,
-                            actionDescription: "Hid app (non-browser keyword match)",
+                            actionDescription: "Hid app",
                             bundleIdentifier: bundleID,
-                            isBrowserOrWebEngine: isEmbeddedWeb
+                            isBrowserOrWebEngine: isEmbeddedWeb,
+                            layer: matchedHit.map { $0.layer ?? ($0.isProactive ? "smart_shield_proactive" : ($0.isSoftKeyword ? "keyword_soft" : "keyword_hard")) },
+                            mlProbability: matchedHit?.mlProbability
                         )
                     )
                 }
@@ -4003,9 +4025,11 @@ public final class CoreGuardViewModel {
                             pid: pid,
                             processName: processName,
                             keyword: keyword,
-                            actionDescription: "Warned only (non-browser keyword match)",
+                            actionDescription: "Warned only",
                             bundleIdentifier: bundleID,
-                            isBrowserOrWebEngine: isEmbeddedWeb
+                            isBrowserOrWebEngine: isEmbeddedWeb,
+                            layer: matchedHit.map { $0.layer ?? ($0.isProactive ? "smart_shield_proactive" : ($0.isSoftKeyword ? "keyword_soft" : "keyword_hard")) },
+                            mlProbability: matchedHit?.mlProbability
                         )
                     )
                 }

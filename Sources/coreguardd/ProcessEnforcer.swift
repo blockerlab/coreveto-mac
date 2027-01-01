@@ -2382,7 +2382,9 @@ public final class ProcessEnforcer: @unchecked Sendable {
     private static let officialSelfIdentifiers: Set<String> = [
         "com.blockerlab.coreguard",
         "com.blockerlab.coreguard.app",
+        "com.blockerlab.coreguard.agent",
         "com.blockerlab.coreguard.native-host",
+        "coreguardd",
     ]
 
     private static func isEd25519VerifiedCoreVetoBundle(forExecutablePath path: String, cdHashHex: String?) -> Bool {
@@ -2454,7 +2456,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
                     return true
                 }
             }
-            if proc.normalizedExecutablePathLower == "/applications/coreguardapp.app/contents/helpers/coreguardd"
+            if proc.normalizedExecutablePathLower == "/applications/coreguardapp.app/contents/macos/coreguardapp"
+                || proc.normalizedExecutablePathLower == "/applications/coreguardapp.app/contents/helpers/coreguardd"
                 || proc.normalizedExecutablePathLower == "/applications/coreguardapp.app/contents/helpers/coreguard-native-host"
             {
                 if let attrs = try? FileManager.default.attributesOfItem(atPath: proc.executablePath),

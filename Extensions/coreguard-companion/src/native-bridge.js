@@ -20,7 +20,7 @@ export class NativeMessagingBridge {
     this.permissions = options.permissions || (typeof chrome !== "undefined" ? chrome.permissions : null);
     this.hostName = options.hostName || NATIVE_HOST_NAME;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs || HEARTBEAT_INTERVAL_MS;
-    this.extensionVersion = options.extensionVersion || "1.10.0";
+    this.extensionVersion = options.extensionVersion || "1.11.0";
     this.onPolicyPull = options.onPolicyPull || null;
     this.getTelemetry = options.getTelemetry || (() => ({}));
     this.onStatusChange = options.onStatusChange || null;

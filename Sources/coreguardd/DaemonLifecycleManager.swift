@@ -397,6 +397,9 @@ public struct DaemonLifecycleManager: Sendable {
             try? fileFlags.setSystemImmutable(false, at: environment.launchAgentPlistURL)
         }
         try? fileFlags.setSystemImmutable(false, at: environment.enforcementEnvironment.sudoersDropInURL)
+        // Signal any currently running daemon before modifying protected files or re-signing in-place.
+        writeIntentionalRestartMarker()
+
         if appExecutableURL != nil && !installedAppRecordUnchanged {
             try? fileFlags.setSystemImmutable(false, at: environment.installedAppRecordURL)
         }
@@ -408,6 +411,15 @@ public struct DaemonLifecycleManager: Sendable {
         if let sourceAppBundleURL = Self.resolveAppBundleURL(fromDaemonSource: sourceExecutableURL) {
             Self.setCoreGuardAppBundleImmutable(false, at: sourceAppBundleURL, using: fileFlags)
             if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
+                // Boot out the AX LaunchAgent before re-signing its on-disk bundle so ProcessEnforcer
+                // never sees errSecCSStaticCodeChanged on the running CoreGuardApp --background-agent process.
+                if appExecutableURL != nil, let consoleUser = ConsoleSessionInspector.activeConsoleUser() {
+                    let guiDomain = "gui/\(consoleUser.uid)"
+                    _ = try? runner.run(
+                        executable: Self.launchctlExecutable,
+                        arguments: ["bootout", "\(guiDomain)/\(environment.agentLabel)"]
+                    )
+                }
                 _ = try? makeLocalMachineSigner().signAppBundleIfAdHoc(at: sourceAppBundleURL)
             }
         }
@@ -508,7 +520,7 @@ public struct DaemonLifecycleManager: Sendable {
            Darwin.geteuid() == 0,
            let installedAppBundle = Self.resolveAppBundleURL(fromDaemonSource: sourceExecutableURL)
         {
-            setRootOwnershipIfApplicable(at: installedAppBundle)
+            setRootOwnershipRecursivelyIfApplicable(at: installedAppBundle)
             Self.setCoreGuardAppBundleImmutable(true, at: installedAppBundle, using: fileFlags)
         }
         try fileFlags.setSystemImmutable(true, at: environment.enforcementEnvironment.sudoersDropInURL)
@@ -819,6 +831,26 @@ public struct DaemonLifecycleManager: Sendable {
         }
     }
 
+    /// Recursively sets `root:wheel` ownership across an installed `.app` bundle (including
+    /// `Contents/MacOS/CoreGuardApp`, `Contents/Helpers/coreguardd`, and `coreguard-native-host`).
+    private func setRootOwnershipRecursivelyIfApplicable(at rootURL: URL) {
+        guard environment.requiresRootForOwnershipAndFlags, Darwin.geteuid() == 0 else {
+            return
+        }
+        _ = Darwin.chown(rootURL.path, 0, 0)
+        let fm = FileManager.default
+        if let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            options: [],
+            errorHandler: nil
+        ) {
+            for case let itemURL as URL in enumerator {
+                _ = Darwin.lchown(itemURL.path, 0, 0)
+            }
+        }
+    }
+
     /// Verifies an offline Ed25519-signed release bundle (`stagedAppBundleURL` + `ReleaseSignature.json`),
     /// re-signs ad-hoc builds with the per-machine TCC signer, atomically swaps `targetAppBundleURL`,
     /// and updates the installed root LaunchDaemon/LaunchAgent even while shields are locked.
@@ -949,7 +981,7 @@ public struct DaemonLifecycleManager: Sendable {
         }
 
         if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
-            setRootOwnershipIfApplicable(at: targetAppBundleURL)
+            setRootOwnershipRecursivelyIfApplicable(at: targetAppBundleURL)
             if let previousAppSignature, previousAppSignature.requiresTCCResetOnUpgrade(to: newAppSignature) {
                 _ = try? runner.run(
                     executable: Self.tccutilExecutable,

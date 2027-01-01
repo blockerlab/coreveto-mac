@@ -788,11 +788,34 @@ public actor DaemonStateActor {
         }
     }
 
+    private func isRecentAuthorizedInstallRestart(at now: Date, maxAgeSeconds: TimeInterval = 15.0) -> Bool {
+        let markerURL = stateDirectoryURL.appendingPathComponent(DaemonLifecycleManager.intentionalRestartMarkerFilename, isDirectory: false)
+        guard FileManager.default.fileExists(atPath: markerURL.path) else {
+            return false
+        }
+        if Darwin.geteuid() == 0,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: markerURL.path),
+           (attrs[.ownerAccountID] as? NSNumber)?.intValue != 0
+        {
+            return false
+        }
+        guard let text = try? String(contentsOf: markerURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+              let ts = Double(text)
+        else {
+            return false
+        }
+        let age = now.timeIntervalSince1970 - ts
+        return age >= -5.0 && age <= maxAgeSeconds
+    }
+
     private func handleExternalFileTamper(path: String) async {
         guard !engine.isUninstallAuthorized, engine.configuration.hasActiveRestrictions else {
             return
         }
         let now = Date()
+        if isRecentAuthorizedInstallRestart(at: now) {
+            return
+        }
         if let prev = lastTamperHandledAtByPath[path], now.timeIntervalSince(prev) < 3.0 {
             return
         }
@@ -810,7 +833,8 @@ public actor DaemonStateActor {
                 timestamp: now,
                 kind: .tamperAttempt,
                 target: fileName,
-                reason: "External modification detected by kqueue on \(path)"
+                reason: "External modification detected by kqueue on \(path)",
+                blockerLayer: "tamper_defense"
             )
         )
         try? persistCurrentState()
@@ -1236,28 +1260,43 @@ public actor DaemonStateActor {
     private func recordProcessEnforcementOutcome(_ outcome: ProcessEnforcementOutcome, at now: Date) {
         if !outcome.terminatedEvents.isEmpty || !outcome.dryRunAuditEvents.isEmpty {
             for ev in outcome.terminatedEvents {
+                let layer: String = {
+                    if ev.isTamperEvent { return "tamper_defense" }
+                    switch ev.reasonTag {
+                    case "New-App Guard": return "new_app_guard"
+                    case "Unapproved Embedded Web Engine": return "new_app_guard"
+                    case "24/7 App Block": return "app_block"
+                    case "Focus App Block": return "focus_block"
+                    case "Process Keyword Filter": return "process_keyword"
+                    default:
+                        if ev.reasonTag.contains("Settings Extension") { return "settings_lock" }
+                        if ev.reasonTag.contains("Browser") { return "browser_hardening" }
+                        return "app_block"
+                    }
+                }()
                 let reasonText: String
                 if ev.isTamperEvent {
-                    reasonText = "Blocked by \(ev.reasonTag). Not individually approvable from App Inbox."
+                    reasonText = "\(ev.reasonTag) — not individually approvable from App Inbox."
                 } else if ev.reasonTag == "New-App Guard" {
-                    reasonText = "New-App Guard closed unapproved app '\(ev.displayName)' — open App Blocker to allow it."
+                    reasonText = "Unapproved app closed — open App Blocker to allow it."
                 } else if ev.reasonTag == "Unapproved Embedded Web Engine" {
-                    reasonText = "Blocked unapproved embedded web-engine app '\(ev.displayName)' — open App Blocker to allow it."
+                    reasonText = "Unapproved embedded web-engine app closed — open App Blocker to allow it."
                 } else {
-                    reasonText = "Blocked by \(ev.reasonTag)."
+                    reasonText = "Closed by \(ev.reasonTag)."
                 }
                 engine.recordBlockedEvent(
                     BlockedEventRecord(
                         timestamp: now,
                         kind: ev.isTamperEvent ? .tamperAttempt : .processTerminated,
-                        target: "\(ev.displayName) (\(ev.reasonTag))",
+                        target: ev.displayName,
                         reason: reasonText,
                         bundleIdentifier: ev.verifiedIdentifier,
                         displayName: ev.displayName,
                         executablePath: ev.executablePath,
                         isBrowserOrWebEngine: ev.isBrowserOrWebEngine,
                         canApproveFromQuarantine: ev.canApproveFromQuarantine,
-                        ancestryChain: ev.ancestryChain
+                        ancestryChain: ev.ancestryChain,
+                        blockerLayer: layer
                     )
                 )
                 engine.recordInboxEntry(buildInboxEntry(from: ev, reasonText: reasonText, at: now), at: now)
@@ -1689,7 +1728,7 @@ public actor DaemonStateActor {
                 return .error(message: error.localizedDescription)
             }
 
-        case let .reportKeywordViolation(pid, processName, keyword, bundleIdentifier, isBrowserOrWebEngine):
+        case let .reportKeywordViolation(pid, processName, keyword, bundleIdentifier, isBrowserOrWebEngine, layer, mlProbability):
             guard let resolved = validateReportedKeyword(keyword) else {
                 return .error(message: "Reported keyword is not in the active blocklist.")
             }
@@ -1705,9 +1744,12 @@ public actor DaemonStateActor {
             } else {
                 recentKeywordTermPIDs[pid] = now
             }
-            let summary = terminated
-                ? "Closed '\(processName)' (PID \(pid)) — \(resolved.displayRule)"
-                : "Detected in '\(processName)' (PID \(pid)) — \(resolved.displayRule)"
+            let effectiveLayer = (layer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? layer!
+                : (keyword.lowercased().hasPrefix("smart-shield:") ? "smart_shield_proactive" : "keyword_hard")
+            let probSuffix = mlProbability.map { " · Context \(Int(round(max(0, min(1, $0)) * 100)))%" } ?? ""
+            let verb = terminated ? "Closed" : "Detected in"
+            let summary = "\(verb) '\(processName)' — \(resolved.displayRule)\(probSuffix)"
             let normalizedBundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             engine.recordEnforcementEvent(summary: summary, at: now)
             engine.recordBlockedEvent(
@@ -1715,22 +1757,28 @@ public actor DaemonStateActor {
                     timestamp: now,
                     kind: .keywordMatch,
                     target: resolved.target,
-                    reason: "\(processName) (PID \(pid))",
+                    reason: "\(verb) '\(processName)'\(probSuffix)",
                     bundleIdentifier: (normalizedBundleID?.isEmpty == false ? normalizedBundleID : nil),
                     displayName: processName,
-                    isBrowserOrWebEngine: isBrowserOrWebEngine
+                    isBrowserOrWebEngine: isBrowserOrWebEngine,
+                    blockerLayer: effectiveLayer,
+                    mlProbability: mlProbability
                 )
             )
             try? persistCurrentState()
             return .actionApplied(message: summary, snapshot: makeSnapshot(at: now))
 
-        case let .reportBrowserKeywordRedirected(pid, processName, keyword, actionDescription, bundleIdentifier, isBrowserOrWebEngine):
+        case let .reportBrowserKeywordRedirected(pid, processName, keyword, actionDescription, bundleIdentifier, isBrowserOrWebEngine, layer, mlProbability):
             guard let resolved = validateReportedKeyword(keyword) else {
                 return .error(message: "Reported keyword is not in the active blocklist.")
             }
             let rawAction = actionDescription.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanAction = rawAction.isEmpty ? "Redirected tab to about:blank" : rawAction
-            let summary = "\(cleanAction) in '\(processName)' (PID \(pid)) — \(resolved.displayRule)"
+            let effectiveLayer = (layer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? layer!
+                : (keyword.lowercased().hasPrefix("smart-shield:") ? "smart_shield_proactive" : "keyword_hard")
+            let probSuffix = mlProbability.map { " · Context \(Int(round(max(0, min(1, $0)) * 100)))%" } ?? ""
+            let summary = "\(cleanAction) in '\(processName)' (PID \(pid)) — \(resolved.displayRule)\(probSuffix)"
             let normalizedBundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             engine.recordEnforcementEvent(summary: summary, at: now)
             engine.recordBlockedEvent(
@@ -1738,10 +1786,12 @@ public actor DaemonStateActor {
                     timestamp: now,
                     kind: .keywordMatch,
                     target: resolved.target,
-                    reason: "\(processName): \(cleanAction)",
+                    reason: "\(processName): \(cleanAction)\(probSuffix)",
                     bundleIdentifier: (normalizedBundleID?.isEmpty == false ? normalizedBundleID : nil),
                     displayName: processName,
-                    isBrowserOrWebEngine: isBrowserOrWebEngine
+                    isBrowserOrWebEngine: isBrowserOrWebEngine,
+                    blockerLayer: effectiveLayer,
+                    mlProbability: mlProbability
                 )
             )
             try? persistCurrentState()
@@ -1790,7 +1840,7 @@ public actor DaemonStateActor {
             try? persistCurrentState()
             return .actionApplied(message: summary, snapshot: makeSnapshot(at: now))
 
-        case let .reportSafariURLViolation(pid, urlString, reason):
+        case let .reportSafariURLViolation(_, urlString, reason):
             guard engine.configuration.hasActiveRestrictions,
                   engine.configuration.browserHardening.allowSafari
             else {
@@ -1806,6 +1856,15 @@ public actor DaemonStateActor {
             guard evaluation.isBlocked else {
                 return .error(message: "Reported Safari URL does not match any active filter rule.")
             }
+            let lowerEval = evaluation.summary.lowercased()
+            let safariLayer: String
+            if lowerEval.contains("keyword") {
+                safariLayer = "keyword_hard"
+            } else if lowerEval.contains("smart shield") || lowerEval.contains("context") {
+                safariLayer = "smart_shield_proactive"
+            } else {
+                safariLayer = "safari_url_guard"
+            }
             let summary = "Blocked Safari navigation (\(evaluation.summary))"
             engine.recordEnforcementEvent(summary: summary, at: now)
             engine.recordBlockedEvent(
@@ -1813,7 +1872,10 @@ public actor DaemonStateActor {
                     timestamp: now,
                     kind: .keywordMatch,
                     target: urlString,
-                    reason: reason.isEmpty ? "Safari (PID \(pid)): \(evaluation.summary)" : reason
+                    reason: reason.isEmpty ? "Safari: \(evaluation.summary)" : reason,
+                    displayName: "Safari",
+                    isBrowserOrWebEngine: true,
+                    blockerLayer: safariLayer
                 )
             )
             try? persistCurrentState()
@@ -1884,14 +1946,25 @@ public actor DaemonStateActor {
             } else {
                 targetValue = reason
             }
-            var attrParts: [String] = []
-            if let layer, !layer.isEmpty { attrParts.append(layer) }
-            if let mlProbability { attrParts.append(String(format: "CVML %.2f", mlProbability)) }
+            let normalizedLayer: String = {
+                if let layer, !layer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return layer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                }
+                if action == "visual-blurred" { return "visual_blur" }
+                if action == "visual-blocked" { return "visual_block" }
+                if action == "borderline-pause" { return "context_brain" }
+                return "keyword_hard"
+            }()
+            let humanLayer = BlockedEventRecord.humanizeBlockerLayer(normalizedLayer)
+            var detailParts: [String] = []
+            if let mlProbability {
+                detailParts.append("Context \(Int(round(max(0, min(1, mlProbability)) * 100)))%")
+            }
             let filteredSignals = signals.filter { !$0.hasPrefix("ml_p=") }.prefix(2)
-            attrParts.append(contentsOf: filteredSignals)
-            let attrSuffix = attrParts.isEmpty ? "" : " [\(attrParts.joined(separator: " · "))]"
-            let cleanReason = "Browser Extension (\(action)): \(reason)\(attrSuffix)"
-            let summary = "Browser Extension blocked '\(targetValue)'\(attrSuffix)"
+            detailParts.append(contentsOf: filteredSignals)
+            let detailSuffix = detailParts.isEmpty ? "" : " · \(detailParts.joined(separator: " · "))"
+            let cleanReason = "Browser Extension (\(humanLayer)): \(reason)\(detailSuffix)"
+            let summary = "Browser Extension blocked '\(targetValue)' (\(humanLayer)\(detailSuffix))"
             engine.recordEnforcementEvent(summary: summary, at: now)
             engine.recordBlockedEvent(
                 BlockedEventRecord(
@@ -1900,7 +1973,9 @@ public actor DaemonStateActor {
                     target: targetValue,
                     reason: cleanReason,
                     displayName: "Browser Extension",
-                    isBrowserOrWebEngine: true
+                    isBrowserOrWebEngine: true,
+                    blockerLayer: normalizedLayer,
+                    mlProbability: mlProbability
                 )
             )
             try? persistCurrentState()

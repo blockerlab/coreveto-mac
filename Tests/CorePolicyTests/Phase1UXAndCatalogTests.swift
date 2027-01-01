@@ -355,4 +355,31 @@ struct Phase1UXAndCatalogTests {
         }
         #expect(binChange.tier == .standard)
     }
+
+    @Test("BlockedEventRecord exposes human-readable blockerSourceLabel, isActualKeywordEvent, and decodes legacy JSON")
+    func blockedEventRecordBlockerSourceLabels() throws {
+        let now = Date(timeIntervalSince1970: 1_760_400_000)
+        let hardKW = BlockedEventRecord(timestamp: now, kind: .keywordMatch, target: "badword", reason: "Closed 'Chrome'", blockerLayer: "keyword_hard")
+        let smart = BlockedEventRecord(timestamp: now, kind: .keywordMatch, target: "Smart Shield (explicit content)", reason: "Context 88%", blockerLayer: "smart_shield_cvml", mlProbability: 0.88)
+        let visual = BlockedEventRecord(timestamp: now, kind: .keywordMatch, target: "reddit.com", reason: "Blurred", blockerLayer: "visual_blur")
+        let safariURL = BlockedEventRecord(timestamp: now, kind: .keywordMatch, target: "https://blocked.example/path", reason: "Safari: blocked", blockerLayer: "safari_url_guard")
+
+        #expect(hardKW.blockerSourceLabel == "Hard Keyword")
+        #expect(hardKW.isActualKeywordEvent == true)
+        #expect(smart.blockerSourceLabel == "Smart Shield (Context)")
+        #expect(smart.isActualKeywordEvent == false)
+        #expect(visual.blockerSourceLabel == "Visual Blur")
+        #expect(visual.isActualKeywordEvent == false)
+        #expect(safariURL.blockerSourceLabel == "Site / URL Filter")
+        #expect(safariURL.isActualKeywordEvent == false)
+
+        // Legacy JSON missing blockerLayer / mlProbability decodes cleanly
+        let legacyJSON = """
+        {"id":"00000000-0000-0000-0000-000000000001","timestamp":"2025-10-14T02:40:00Z","kind":"keywordMatch","target":"https://example.org","reason":"Safari (PID 12): domain blocked"}
+        """.data(using: .utf8)!
+        let decoded = try CoreGuardCodec.makeDecoder().decode(BlockedEventRecord.self, from: legacyJSON)
+        #expect(decoded.blockerLayer == nil)
+        #expect(decoded.blockerSourceLabel == "Site / URL Filter")
+        #expect(decoded.isActualKeywordEvent == false)
+    }
 }

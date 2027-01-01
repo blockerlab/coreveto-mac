@@ -1094,7 +1094,27 @@ public enum AppBundleInspector {
             }
         } else {
             resolvedStatus = mapFailureStatus(validityStatus)
-            if allowManagedBrowserResourceFallback {
+            // Flat SIP-protected Apple CoreServices bundles (e.g. liquiddetectiond.app/liquiddetectiond)
+            // declare `Sealed Resources=none` yet fail resource-level verification with
+            // errSecCSResourcesNotFound (-67056). Verify strictly against `anchor apple` without resources.
+            if validityStatus == errSecCSResourcesNotFound,
+               Self.isSystemLocation(url.path)
+            {
+                var appleReq: SecRequirement?
+                if SecRequirementCreateWithString("anchor apple" as CFString, SecCSFlags(), &appleReq) == errSecSuccess,
+                   let appleReq,
+                   SecStaticCodeCheckValidity(
+                       staticCode,
+                       SecCSFlags(rawValue: kSecCSDoNotValidateResources),
+                       appleReq
+                   ) == errSecSuccess
+                {
+                    intact = true
+                    resolvedStatus = .validTrusted
+                    resolvedOrigin = .applePlatform
+                }
+            }
+            if resolvedStatus != .validTrusted, allowManagedBrowserResourceFallback {
                 let resolvedURL = url.resolvingSymlinksInPath()
                 if !isTransientDownloadLocation(url.path),
                    !isTransientDownloadLocation(resolvedURL.path),

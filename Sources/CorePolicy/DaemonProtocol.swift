@@ -269,7 +269,9 @@ public enum DaemonRequest: Codable, Equatable, Sendable {
         processName: String,
         keyword: String,
         bundleIdentifier: String? = nil,
-        isBrowserOrWebEngine: Bool? = nil
+        isBrowserOrWebEngine: Bool? = nil,
+        layer: String? = nil,
+        mlProbability: Double? = nil
     )
     case reportBrowserKeywordRedirected(
         pid: Int32,
@@ -277,7 +279,9 @@ public enum DaemonRequest: Codable, Equatable, Sendable {
         keyword: String,
         actionDescription: String,
         bundleIdentifier: String? = nil,
-        isBrowserOrWebEngine: Bool? = nil
+        isBrowserOrWebEngine: Bool? = nil,
+        layer: String? = nil,
+        mlProbability: Double? = nil
     )
     case reportSettingsTamperViolation(pid: Int32, paneName: String)
     case reportSafariURLViolation(pid: Int32, urlString: String, reason: String)

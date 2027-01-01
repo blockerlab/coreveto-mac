@@ -332,8 +332,15 @@ struct AuditLogView: View {
                                 .accessibilityHidden(true)
 
                             VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 8) {
-                                    if event.kind == .keywordMatch {
+                                HStack(spacing: 6) {
+                                    Text(event.blockerSourceLabel)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(blockedIconColor(for: event.kind))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(blockedIconColor(for: event.kind).opacity(0.12), in: Capsule())
+
+                                    if event.isActualKeywordEvent {
                                         Text("Keyword: \(event.target)")
                                             .font(.subheadline.monospaced().weight(.semibold))
                                             .foregroundStyle(.orange)
