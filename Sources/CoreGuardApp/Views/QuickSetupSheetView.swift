@@ -182,7 +182,7 @@ struct QuickSetupSheetView: View {
                         case "brave_only": .brave
                         default: nil
                         }
-                        var extensions = ["uBlock Origin", "uBlock Origin Lite"]
+                        var extensions = ["CoreVeto", "uBlock Origin Lite"]
                         if selectedBrowserChoice == "edge_only" && includePluckyLite {
                             extensions.append("Plucky Lite")
                         }

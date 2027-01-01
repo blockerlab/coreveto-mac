@@ -79,6 +79,31 @@ public enum SafeSearchDNSCatalog {
         unrestrictedYouTubeUpstreamOverride(for: provider) != nil
     }
 
+    /// CleanBrowsing Family blocks Reddit and other mixed platforms server-side;
+    /// when Reddit is not blocked by CoreVeto policy, route Reddit domains (never `redgifs.com`)
+    /// through CleanBrowsing Adult so safe Reddit stays usable while adult sites stay blocked.
+    public static func forcesUpstreamMixedSiteBlocking(_ provider: DNSProvider) -> Bool {
+        provider == .cleanBrowsingFamily
+    }
+
+    public static func allowedMixedSiteUpstreamOverride(
+        for provider: DNSProvider
+    ) -> (url: String, addresses: [String])? {
+        guard forcesUpstreamMixedSiteBlocking(provider) else { return nil }
+        let adult = DNSProvider.cleanBrowsingAdult
+        return (adult.serverURL, adult.serverAddresses)
+    }
+
+    public static func isRedditDomain(_ rawHost: String) -> Bool {
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n")).lowercased()
+        guard !host.isEmpty else { return false }
+        if host == "redgifs.com" || host.hasSuffix(".redgifs.com") {
+            return false
+        }
+        let suffixes = ["reddit.com", "redd.it", "redditstatic.com", "redditmedia.com"]
+        return suffixes.contains(where: { host == $0 || host.hasSuffix(".\($0)") })
+    }
+
     public static func unrestrictedYouTubeUpstreamOverride(
         for provider: DNSProvider
     ) -> (url: String, addresses: [String])? {

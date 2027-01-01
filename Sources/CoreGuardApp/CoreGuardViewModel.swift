@@ -35,7 +35,7 @@ public enum SidebarTab: String, CaseIterable, Identifiable, Sendable {
         case .cooldownShield: return "Protection & Cooldown"
         case .auditLog: return "Activity Log"
         case .screenTimeLocks: return "Screen Time & Settings"
-        case .elementPicker: return "Settings & Element Picker"
+        case .elementPicker: return "Settings Locks"
         case .systemProfiles: return "System Profiles"
         case .protector: return "App & Folder Protector"
         }
@@ -79,8 +79,8 @@ public enum SidebarTab: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum SettingsLockerSubTab: String, CaseIterable, Identifiable, Sendable {
+    case presets = "1-Click Presets"
     case elementPicker = "Element Picker"
-    case presets = "1-Click Presets (Screen Time & System)"
 
     public var id: SettingsLockerSubTab { self }
 }
@@ -237,7 +237,7 @@ public enum ConnectionMode: Equatable, Sendable {
 @MainActor
 public final class CoreGuardViewModel {
     public var selectedTab: SidebarTab = .dashboard
-    public var settingsLockerSubTab: SettingsLockerSubTab = .elementPicker
+    public var settingsLockerSubTab: SettingsLockerSubTab = .presets
     public private(set) var connectionMode: ConnectionMode = .disconnected(reason: "Connecting...")
     public private(set) var configuration: PolicyConfiguration = .default
     public private(set) var cooldown: CooldownSettings = try! CooldownSettings()
@@ -3159,9 +3159,10 @@ public final class CoreGuardViewModel {
 
                 let hasAnyKeywords = !self.configuration.webFilter.blockedKeywords.isEmpty
                     || !self.cachedRemoteBundle.keywords.isEmpty
+                let proactiveBrainActive = self.configuration.webFilter.contextBrainEnabled
                 if self.isConnectedToDaemon,
                    self.configuration.webFilter.keywordScope == .browsersAndWindowContent,
-                   hasAnyKeywords
+                   (hasAnyKeywords || proactiveBrainActive)
                 {
                     let matcher = self.activeWindowKeywordMatcher()
                     let protectedAndTrusted = self.configuration.webFilter.trustedScannerAppBundleIdentifiers
@@ -3175,9 +3176,11 @@ public final class CoreGuardViewModel {
                         maxDepthPerWindow: 8,
                         scanActiveBrowserWebContent: (fastTick % 2 == 0),
                         scanTypedTextFields: self.configuration.webFilter.scanTypedTextFields,
-                        enableContextBrain: self.configuration.webFilter.contextBrainEnabled,
+                        enableContextBrain: proactiveBrainActive,
                         strictTopics: Array(self.configuration.webFilter.brainStrictTopics),
-                        allowedContextNotes: Array(self.configuration.webFilter.brainAllowedContextNotes)
+                        allowedContextNotes: Array(self.configuration.webFilter.brainAllowedContextNotes),
+                        allowedDomains: self.configuration.dns.allowedDomains,
+                        allowedWebPatterns: self.configuration.webFilter.allowedWebPatterns
                     )
                     await self.handleKeywordMatches(hits)
                 } else if self.activeNonBrowserKeywordWarning != nil {
@@ -3456,7 +3459,12 @@ public final class CoreGuardViewModel {
                     strictTopics: Array(configuration.webFilter.brainStrictTopics),
                     allowedContextNotes: Array(configuration.webFilter.brainAllowedContextNotes)
                 )
-                if tier2 == .allow {
+                if hit.isProactive {
+                    // Proactive borderline hits NEVER force-close without explicit Tier 2 block confirmation.
+                    if tier2 != .block {
+                        continue
+                    }
+                } else if tier2 == .allow {
                     continue
                 }
             }

@@ -1210,8 +1210,18 @@ struct DaemonLifecycleTests {
             enableFileTamperWatcher: false
         )
 
-        // Generate DNS removal passcode in profile-lockbox.json
-        _ = await actor.handle(.exportMobileConfig(kind: .dns))
+        // Generate DNS removal passcode in profile-lockbox.json (also verify CleanBrowsing Family Reddit Split-DNS export)
+        _ = await actor.handle(.submitAction(.setDNSProvider(.cleanBrowsingFamily)))
+        let exportResp = await actor.handle(.exportMobileConfig(kind: .dns))
+        if case let .mobileConfigExported(payload, _) = exportResp,
+           let plist = try? PropertyListSerialization.propertyList(from: payload.profileData, format: nil) as? [String: Any],
+           let payloads = plist["PayloadContent"] as? [[String: Any]] {
+            let splitDomains = payloads.compactMap { ($0["DNSSettings"] as? [String: Any])?["SupplementalMatchDomains"] as? [String] }.flatMap { $0 }
+            #expect(splitDomains.contains("reddit.com"))
+            #expect(!splitDomains.contains("redgifs.com"))
+        } else {
+            Issue.record("Expected mobileConfigExported payload with Reddit Split-DNS domains")
+        }
         let lockboxURL = stateDir.appendingPathComponent("profile-lockbox.json")
         #expect(FileManager.default.fileExists(atPath: lockboxURL.path))
 

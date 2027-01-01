@@ -1041,12 +1041,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
              .addCustomBlocklistSubscription,
              .setCustomBlocklistSubscriptionEnabled,
              .removeCustomBlocklistSubscription,
-             .setYouTubeMode,
-             .setDistractionRemovalPreset,
-             .upsertBrowserMediaRule,
-             .removeBrowserMediaRule,
-             .setBrowserBlockPageStyle,
-             .setCompanionExtensionID:
+             .setYouTubeMode:
             return true
         case let .deferredTighten(actionDTO, _, _):
             switch actionDTO.policyAction {

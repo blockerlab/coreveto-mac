@@ -94,14 +94,15 @@ export class InferenceHost {
     });
   }
 
-  async classifyUrl({ taskId, tabId = -1, url, priority = TASK_PRIORITY.IN_VIEWPORT }) {
+  async classifyUrl({ taskId, tabId = -1, url, priority = TASK_PRIORITY.IN_VIEWPORT, sensitivity = "standard" }) {
     if (this.usesOffscreen()) {
       return this._sendToOffscreen({
         type: "offscreen_classify_url",
         taskId,
         tabId,
         url,
-        priority
+        priority,
+        sensitivity
       });
     }
     if (!this.inProcessEngine) {
@@ -113,11 +114,12 @@ export class InferenceHost {
       tabId,
       cacheKey: `url:${url}`,
       priority,
+      sensitivity,
       getInput: () => (fetchFn ? fetchFn(url) : null)
     });
   }
 
-  async classifyPixels({ taskId, tabId = -1, pixels, cacheKey = "", priority = TASK_PRIORITY.IN_VIEWPORT }) {
+  async classifyPixels({ taskId, tabId = -1, pixels, cacheKey = "", priority = TASK_PRIORITY.IN_VIEWPORT, sensitivity = "standard" }) {
     const rgba = pixels instanceof Uint8Array || pixels instanceof Uint8ClampedArray
       ? pixels
       : new Uint8Array(pixels || []);
@@ -130,7 +132,8 @@ export class InferenceHost {
         tabId,
         cacheKey: key,
         pixels: Array.from(rgba),
-        priority
+        priority,
+        sensitivity
       });
     }
     if (!this.inProcessEngine) {
@@ -141,6 +144,7 @@ export class InferenceHost {
       tabId,
       cacheKey: key,
       priority,
+      sensitivity,
       getInput: async () => rgba
     });
   }

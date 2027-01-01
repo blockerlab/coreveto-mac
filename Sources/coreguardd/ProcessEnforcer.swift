@@ -1307,6 +1307,28 @@ public final class ProcessEnforcer: @unchecked Sendable {
     private let selfPID: pid_t
     private let selfTeamID: String?
     private let selfPinnedLeafCertSHA256: String?
+    private let selfCDHashHex: String?
+    private final class VerifiedReleaseCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: Bool] = [:]
+
+        func get(_ key: String) -> Bool? {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[key]
+        }
+
+        func set(_ value: Bool, forKey key: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries.count > 32 {
+                entries.removeAll()
+            }
+            entries[key] = value
+        }
+    }
+
+    private static let verifiedReleaseBundleCache = VerifiedReleaseCache()
     private let gracePeriod: TimeInterval
     private let tamperGracePeriod: TimeInterval
     private let lock = NSLock()
@@ -1323,18 +1345,24 @@ public final class ProcessEnforcer: @unchecked Sendable {
         gracePeriod: TimeInterval = 2.0,
         tamperGracePeriod: TimeInterval = 0.0,
         selfTeamID: String? = nil,
-        selfPinnedLeafCertSHA256: String? = nil
+        selfPinnedLeafCertSHA256: String? = nil,
+        selfCDHashHex: String? = nil
     ) {
         self.controller = controller
         self.selfPID = selfPID
+        let selfURL = Bundle.main.executableURL ?? URL(fileURLWithPath: ProcessInfo.processInfo.arguments.first ?? CoreGuardPaths.daemonBinaryPath)
         if selfTeamID != nil || selfPinnedLeafCertSHA256 != nil {
             self.selfTeamID = selfTeamID
             self.selfPinnedLeafCertSHA256 = selfPinnedLeafCertSHA256
         } else {
-            let selfURL = Bundle.main.executableURL ?? URL(fileURLWithPath: ProcessInfo.processInfo.arguments.first ?? CoreGuardPaths.daemonBinaryPath)
             let summary = AppBundleInspector.readSigningIdentitySummary(at: selfURL)
             self.selfTeamID = summary.teamIdentifier
             self.selfPinnedLeafCertSHA256 = summary.leafCertificateSHA256Hex
+        }
+        if let selfCDHashHex {
+            self.selfCDHashHex = selfCDHashHex.lowercased()
+        } else {
+            self.selfCDHashHex = AppBundleInspector.inspectCodeSignatureDetails(at: selfURL).cdHashHex?.lowercased()
         }
         self.gracePeriod = gracePeriod
         self.tamperGracePeriod = max(0, tamperGracePeriod)
@@ -1357,7 +1385,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 compiledProtection: compiledProtection,
                 selfPID: selfPID,
                 selfTeamID: selfTeamID,
-                selfPinnedLeafCertSHA256: selfPinnedLeafCertSHA256
+                selfPinnedLeafCertSHA256: selfPinnedLeafCertSHA256,
+                selfCDHashHex: selfCDHashHex
             ) else {
                 return false
             }
@@ -1654,7 +1683,8 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 compiledProtection: compiledProtection,
                 selfPID: selfPID,
                 selfTeamID: selfTeamID,
-                selfPinnedLeafCertSHA256: selfPinnedLeafCertSHA256
+                selfPinnedLeafCertSHA256: selfPinnedLeafCertSHA256,
+                selfCDHashHex: selfCDHashHex
             ) else {
                 if !hasPendingGrace {
                     localCleanCache.insert(cleanKey)
@@ -2217,7 +2247,6 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 if rule.valueLower.hasPrefix("cdhash:") {
                     let expectedHash = String(rule.valueLower.dropFirst(7))
                     matched = proc.codeSignatureStatus != .tampered
-                        && proc.hasValidCodeSignature
                         && proc.cdHashHex?.lowercased() == expectedHash
                 } else {
                     matched = proc.codeSignatureStatus != .tampered
@@ -2316,18 +2345,81 @@ public final class ProcessEnforcer: @unchecked Sendable {
         return nil
     }
 
+    private static let officialSelfIdentifiers: Set<String> = [
+        "com.blockerlab.coreguard",
+        "com.blockerlab.coreguard.app",
+        "com.blockerlab.coreguard.native-host",
+    ]
+
+    private static func isEd25519VerifiedCoreVetoBundle(forExecutablePath path: String, cdHashHex: String?) -> Bool {
+        let lower = path.lowercased()
+        guard let range = lower.range(of: "/coreguardapp.app/contents/") else {
+            return false
+        }
+        let bundlePathEnd = path.index(path.startIndex, offsetBy: lower.distance(from: lower.startIndex, to: range.lowerBound) + "/coreguardapp.app".count)
+        let bundlePath = String(path[..<bundlePathEnd])
+        let bundleURL = URL(fileURLWithPath: bundlePath, isDirectory: true)
+        let sigURL = bundleURL.deletingLastPathComponent().appendingPathComponent("ReleaseSignature.json", isDirectory: false)
+        guard FileManager.default.fileExists(atPath: sigURL.path) else {
+            return false
+        }
+        let cacheKey = "\(bundlePath)|\(cdHashHex?.lowercased() ?? "")"
+        if let cached = verifiedReleaseBundleCache.get(cacheKey) {
+            return cached
+        }
+
+        let verified: Bool
+        do {
+            _ = try ReleaseSignatureVerifier.verifyBundle(
+                at: bundleURL,
+                signatureFileURL: sigURL,
+                minimumVersion: nil,
+                publicKeyBase64: ReleaseSignatureVerifier.officialPublicKeyBase64
+            )
+            verified = true
+        } catch {
+            verified = false
+        }
+        verifiedReleaseBundleCache.set(verified, forKey: cacheKey)
+        return verified
+    }
+
     private static func isProtected(
         _ proc: RunningProcessInfo,
         compiledProtection: CompiledProtectionSet,
         selfPID: pid_t,
         selfTeamID: String?,
-        selfPinnedLeafCertSHA256: String?
+        selfPinnedLeafCertSHA256: String?,
+        selfCDHashHex: String?
     ) -> Bool {
         if proc.pid <= 1 || proc.pid == selfPID {
             return true
         }
         if proc.executablePath == "/sbin/launchd" || proc.executablePath == CoreGuardPaths.daemonBinaryPath {
             return true
+        }
+
+        if proc.codeSignatureStatus != .tampered {
+            if let selfCD = selfCDHashHex, !selfCD.isEmpty,
+               let procCD = proc.cdHashHex, selfCD.caseInsensitiveCompare(procCD) == .orderedSame
+            {
+                return true
+            }
+
+            if let sid = (proc.signingIdentifier ?? proc.bundleIdentifier)?.lowercased(),
+               officialSelfIdentifiers.contains(sid)
+            {
+                if proc.normalizedExecutablePathLower.hasPrefix("/applications/coreguardapp.app/contents/") {
+                    if let attrs = try? FileManager.default.attributesOfItem(atPath: proc.executablePath),
+                       (attrs[.ownerAccountID] as? NSNumber)?.intValue == 0
+                    {
+                        return true
+                    }
+                }
+                if isEd25519VerifiedCoreVetoBundle(forExecutablePath: proc.executablePath, cdHashHex: proc.cdHashHex) {
+                    return true
+                }
+            }
         }
 
         guard proc.codeSignatureStatus == .validTrusted, proc.hasTrustedSigningAuthorityEffective else {

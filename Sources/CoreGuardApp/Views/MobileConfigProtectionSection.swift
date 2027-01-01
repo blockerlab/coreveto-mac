@@ -204,9 +204,20 @@ struct MobileConfigProtectionSection: View {
             let dns = viewModel.configuration.dns
             let ytMode = viewModel.configuration.browserHardening.youtubeMode
             let upstreamForcesYT = SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(dns.provider)
+            let wf = viewModel.configuration.webFilter
+            let redditBlocked = wf.blockedDomains.contains(where: { SafeSearchDNSCatalog.isRedditDomain($0) })
+                || wf.mixedServiceBlocks.contains(where: { $0.service == .reddit && $0.scope != .appOnly })
+                || (wf.serviceBlocks["reddit"].map { $0 != .appOnly } ?? false)
+                || wf.enabledCategoryPacks.contains(.socialMedia)
+            let includeRedditSplit = dns.provider == .cleanBrowsingFamily && !redditBlocked
             let summaryText: String = {
                 if (ytMode == .unrestricted || ytMode == .moderate) && upstreamForcesYT {
+                    if includeRedditSplit {
+                        return "Payloads: \(dns.provider.displayName) (Global) + YouTube & Reddit Split-DNS (keeps redgifs.com blocked)"
+                    }
                     return "Payloads: \(dns.provider.displayName) (Global) + YouTube Split-DNS (prevents Strict YouTube override)"
+                } else if includeRedditSplit {
+                    return "Payloads: \(dns.provider.displayName) (Global) + Reddit Split-DNS (keeps redgifs.com blocked)"
                 } else if ytMode == .strict && !upstreamForcesYT {
                     return "Payloads: \(dns.provider.displayName) (Global) + YouTube Strict DNS"
                 } else {
@@ -432,57 +443,6 @@ struct ProfileRemovalPasscodesSheet: View {
                     .buttonStyle(.borderedProminent)
                     .tint(copiedKind == kind ? .green : .accentColor)
                 }
-            }
-            .padding(.vertical, 4)
-        }
-    }
-}
-
-/// Compact single-profile status card linking to the dedicated System Profiles tab.
-struct SystemProfileStatusCard: View {
-    @Bindable var viewModel: CoreGuardViewModel
-    let kind: MobileConfigProfileKind
-    let title: String
-    let subtitle: String
-
-    var body: some View {
-        let installed = viewModel.isProfileInstalled(kind)
-        let sealed = viewModel.hasRemovalPasscodeConfigured(for: kind)
-        GroupBox {
-            HStack(spacing: 12) {
-                Image(systemName: installed ? "lock.doc.fill" : "doc.badge.gearshape")
-                    .font(.title3)
-                    .foregroundStyle(installed ? .green : .orange)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text(title)
-                            .font(.subheadline.weight(.semibold))
-                        Text(installed ? "Installed & Password-Locked" : "Not Installed")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .background((installed ? Color.green : Color.orange).opacity(0.15))
-                            .foregroundStyle(installed ? .green : .orange)
-                            .clipShape(Capsule())
-                        if sealed {
-                            Text("Passcode Sealed")
-                                .font(.caption2.weight(.medium))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.secondary.opacity(0.12))
-                                .clipShape(Capsule())
-                        }
-                    }
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("Manage Profile Hardening →") {
-                    viewModel.selectedTab = .systemProfiles
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
             .padding(.vertical, 4)
         }

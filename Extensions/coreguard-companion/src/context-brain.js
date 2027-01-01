@@ -4,6 +4,11 @@
 
 import { escapeRegex, parseHttpUrl } from "./url-utils.js";
 import { unwrapProxyUrl } from "./mixed-site-guard.js";
+import {
+  ML_THRESHOLD_BLOCK,
+  ML_THRESHOLD_BORDERLINE,
+  scoreContextBrainML
+} from "./context-brain-ml.js";
 
 /**
  * Keywords that frequently occur in legitimate medical, educational, news,
@@ -11,17 +16,30 @@ import { unwrapProxyUrl } from "./mixed-site-guard.js";
  * in this list and stay strictly hard-blocked regardless of page context.
  */
 export const AMBIGUOUS_KEYWORDS = new Set([
-  "adult", "adults", "anatomy", "arousal", "ass", "bare", "bed", "breast",
-  "breasts", "breastfeed", "breastfeeding", "butt", "cervix", "chest", "choke",
-  "climax", "condom", "contraceptive", "desire", "erotic", "escort", "expose",
+  "adult", "adults", "anatomy", "arousal", "ass", "bare", "bed", "bikini",
+  "boob", "boobs", "booty", "boudoir", "breast", "breasts", "breastfeed",
+  "breastfeeding", "butt", "cervix", "chest", "choke", "cleavage", "climax",
+  "condom", "contraceptive", "desire", "ecchi", "erotic", "escort", "expose",
   "exposed", "fetish", "genital", "genitals", "groin", "hardcore", "hiv",
-  "intimate", "intimacy", "kink", "latex", "libido", "lingerie", "master",
-  "massage", "mature", "naked", "nipple", "nipples", "nude", "nudity", "oral",
-  "orgasm", "penis", "pregnant", "pregnancy", "prostate", "puberty",
-  "reproductive", "seduce", "seductive", "sensual", "sex", "sexual",
-  "sexuality", "sexy", "skin", "slave", "spank", "std", "sti", "strip",
-  "stripped", "testicle", "testicles", "thigh", "thighs", "topless", "undress",
-  "uterus", "vagina", "vaginal", "vulva"
+  "intimate", "intimacy", "kink", "latex", "lewd", "libido", "lingerie",
+  "master", "massage", "mature", "naked", "nipple", "nipples", "nsfw", "nude",
+  "nudes", "nudity", "oral", "orgasm", "panties", "penis", "pregnant",
+  "pregnancy", "prostate", "puberty", "r18", "reproductive", "seduce",
+  "seductive", "sensual", "sex", "sexual", "sexuality", "sexy", "skin",
+  "slave", "spank", "std", "sti", "strip", "stripped", "stripper", "testicle",
+  "testicles", "thigh", "thighs", "thong", "tits", "titty", "topless", "twerk",
+  "underwear", "undress", "uterus", "vagina", "vaginal", "vulva"
+]);
+
+export const PROACTIVE_SUSPICIOUS_TERMS = new Set([
+  "boob", "boobs", "tits", "titty", "cleavage", "bikini", "panties", "underwear",
+  "camgirl", "onlyfans", "fansly", "nsfw", "r18", "lewd", "ecchi", "ahegao",
+  "milf", "hentai", "boudoir", "thong", "booty", "twerk", "stripper", "lap dance",
+  "nudes", "sexy", "topless", "naked", "nude", "lingerie"
+]);
+
+export const PROACTIVE_HIGH_RISK_TERMS = new Set([
+  "camgirl", "onlyfans", "fansly", "hentai", "ahegao", "milf"
 ]);
 
 const SAFE_DOMAINS = [
@@ -41,6 +59,7 @@ const SAFE_CONTEXT_PATTERNS = [
   /\b(anatomy|physiology|biology|medical|medicine|healthcare|nursing|physician|doctor|hospital)\b/i,
   /\b(prevention|screening|contraception|education|curriculum|university|journal|study|peer[- ]reviewed|abstract)\b/i,
   /\b(algorithm|compiler|documentation|repository|pull request|commit|javascript|python|swift|typescript|database)\b/i,
+  /\b(func\s+\w+|class\s+\w+|struct\s+\w+|import\s+\w+|def\s+\w+|const\s+\w+|let\s+\w+|git\s+commit|regex|unit\s+test|blocklist|safesearch|content\s+filter|keyword\s+matcher|contextbrain)\b/i,
   /\b(master\s+branch|master\s+key|slave\s+node|strip\s+whitespace|string\s+strip|bare\s+repo)\b/i,
   /\b(art history|museum|sculpture|renaissance|painting|gallery|statue|exhibition|classical art)\b/i,
   /\b(legislation|statute|court ruling|supreme court|research paper|counseling|support group|recovery|survivor)\b/i
@@ -277,6 +296,25 @@ export function evaluatePageContext({
     signals.push(`dense_ambiguous:${keywords.length}`);
   }
 
+  const ml = scoreContextBrainML({
+    url: effectiveUrl || "",
+    title,
+    text: String(text || "").slice(0, 1500)
+  });
+  if (ml.featureCount >= 6) {
+    const pStr = ml.probability.toFixed(2);
+    if (ml.probability >= ML_THRESHOLD_BLOCK && !isSafeHost(host)) {
+      score += 3;
+      signals.push(`ml_high:${pStr}`);
+    } else if (ml.probability >= ML_THRESHOLD_BORDERLINE && !isSafeHost(host)) {
+      score += 1.5;
+      signals.push(`ml_mid:${pStr}`);
+    } else if (ml.probability <= 0.12 && ml.featureCount >= 12 && unsafeHits === 0 && !hasUnsafeUrlPath && strictHits.length === 0) {
+      score -= 1;
+      signals.push(`ml_safe:${pStr}`);
+    }
+  }
+
   if (score <= -2) {
     return {
       verdict: "allow",
@@ -355,6 +393,25 @@ export function evaluateTelegramChannelContext({
     if (contextHits.length > 0) {
       score -= 2;
       signals.push(...contextHits.slice(0, 2).map((n) => `tg_user_context:${n}`));
+    }
+  }
+
+  const ml = scoreContextBrainML({
+    url: "",
+    title: `${title || ""} ${bio || ""}`,
+    text: `${captionStr}\n${recentText || ""}`.slice(0, 1500)
+  });
+  if (ml.featureCount >= 6) {
+    const pStr = ml.probability.toFixed(2);
+    if (ml.probability >= ML_THRESHOLD_BLOCK) {
+      score += 3;
+      signals.push(`ml_high:${pStr}`);
+    } else if (ml.probability >= ML_THRESHOLD_BORDERLINE) {
+      score += 1.5;
+      signals.push(`ml_mid:${pStr}`);
+    } else if (ml.probability <= 0.12 && ml.featureCount >= 12 && unsafeHits === 0 && strictHits.length === 0) {
+      score -= 1.5;
+      signals.push(`ml_safe:${pStr}`);
     }
   }
 
@@ -592,4 +649,162 @@ export async function classifyBorderlineWithBrowserAi(
     if (timer) clearTimeout(timer);
     try { session?.destroy?.(); } catch {}
   }
+}
+
+/**
+ * Out-of-the-box proactive Context Brain evaluation that checks built-in
+ * suspicious terms and user strictTopics even when manual blockedKeywords is empty.
+ */
+function isBareHomepageUrl(rawUrl) {
+  const parsed = parseHttpUrl(rawUrl);
+  if (!parsed || !parsed.host) return false;
+  if (parsed.search && parsed.search.length > 0) return false;
+  const p = parsed.pathname || "";
+  return p === "" || p === "/";
+}
+
+export function evaluateProactiveContext({
+  url = "",
+  title = "",
+  text = "",
+  isSearchPage = false,
+  isTypedInput = false,
+  strictTopics = [],
+  allowedContextNotes = []
+} = {}) {
+  const unwrapped = unwrapProxyUrl(url);
+  const effectiveUrl = (unwrapped ? unwrapped.unwrappedUrl : url) || "";
+  const combined = `${title || ""}\n${String(text || "").slice(0, 4000)}`;
+  const fullText = `${effectiveUrl}\n${combined}`;
+  const normStrict = Array.isArray(strictTopics)
+    ? strictTopics.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean)
+    : [];
+
+  for (const topic of normStrict) {
+    const re = new RegExp(`(^|[^a-z0-9])${escapeRegex(topic)}(?=[^a-z0-9]|$)`, "i");
+    if (re.test(fullText)) {
+      return { verdict: "block", score: 8, confidence: 0.92, reason: "user_strict_topic", signals: [`user_strict:${topic}`] };
+    }
+  }
+
+  const parsed = parseHttpUrl(effectiveUrl);
+  const host = parsed ? parsed.host : "";
+  const onSafeDomain = Boolean(
+    host && (
+      host.endsWith(".edu") || host.endsWith(".gov") ||
+      SAFE_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`))
+    )
+  );
+  const hasUnsafePath = UNSAFE_URL_PATH_RE.test(effectiveUrl);
+  if (onSafeDomain && !hasUnsafePath && normStrict.length === 0) {
+    return { verdict: "allow", score: -3, confidence: 0.92, reason: "safe_domain", signals: [`safe_domain:${host}`] };
+  }
+
+  const matchedTerms = [];
+  for (const term of PROACTIVE_SUSPICIOUS_TERMS) {
+    const re = new RegExp(`(^|[^a-z0-9])${escapeRegex(term)}(?=[^a-z0-9]|$)`, "i");
+    if (re.test(fullText)) matchedTerms.push(term);
+  }
+  if (
+    !String(text || "").trim() &&
+    !isSearchPage &&
+    !isTypedInput &&
+    !hasUnsafePath &&
+    matchedTerms.length === 0 &&
+    isBareHomepageUrl(effectiveUrl)
+  ) {
+    return {
+      verdict: "allow",
+      score: -2.5,
+      confidence: 0.92,
+      reason: "bare_homepage_skip",
+      signals: [`bare_homepage:${host}`]
+    };
+  }
+  const ml = scoreContextBrainML({
+    url: effectiveUrl,
+    title,
+    text: String(text || "").slice(0, 1500)
+  });
+  const mlSignal = `ml_p=${ml.probability.toFixed(3)}`;
+
+  if (matchedTerms.length === 0) {
+    if (ml.featureCount >= 6 && ml.probability >= ML_THRESHOLD_BLOCK) {
+      return {
+        verdict: "block",
+        score: 8.5,
+        confidence: Math.min(0.97, ml.probability),
+        reason: "ml_proactive_high_risk",
+        signals: [mlSignal]
+      };
+    }
+    if (ml.featureCount >= 8 && ml.probability >= ML_THRESHOLD_BORDERLINE) {
+      return {
+        verdict: "borderline",
+        score: 1.5,
+        confidence: ml.probability,
+        reason: "ml_proactive_borderline",
+        signals: [mlSignal]
+      };
+    }
+    return { verdict: "allow", score: -2, confidence: 0.9, reason: "proactive_clean", signals: [] };
+  }
+
+  const highRisk = matchedTerms.filter((t) => PROACTIVE_HIGH_RISK_TERMS.has(t));
+  if (highRisk.length > 0 && !onSafeDomain) {
+    return {
+      verdict: "block",
+      score: 9,
+      confidence: 0.95,
+      reason: "proactive_high_risk",
+      signals: [...highRisk.slice(0, 5).map((t) => `proactive_hr:${t}`), mlSignal]
+    };
+  }
+  if (isSearchPage || isTypedInput) {
+    return {
+      verdict: "block",
+      score: 8,
+      confidence: 0.9,
+      reason: "proactive_search_intent",
+      signals: [...matchedTerms.slice(0, 5).map((t) => `proactive_kw:${t}`), mlSignal]
+    };
+  }
+  const pageEval = evaluatePageContext({
+    url: effectiveUrl,
+    title,
+    text,
+    matchedKeywords: matchedTerms,
+    isSearchPage,
+    strictTopics,
+    allowedContextNotes
+  });
+  if (pageEval.verdict === "block") return pageEval;
+  if (ml.featureCount >= 6 && ml.probability >= ML_THRESHOLD_BLOCK) {
+    return {
+      verdict: "block",
+      score: Math.max(pageEval.score, 8.5),
+      confidence: Math.min(0.97, ml.probability),
+      reason: "ml_proactive_high_risk",
+      signals: [...pageEval.signals, mlSignal]
+    };
+  }
+  if (ml.featureCount >= 8 && ml.probability >= ML_THRESHOLD_BORDERLINE) {
+    return {
+      verdict: "borderline",
+      score: Math.max(pageEval.score, 1.5),
+      confidence: ml.probability,
+      reason: "ml_proactive_borderline",
+      signals: [...pageEval.signals, mlSignal]
+    };
+  }
+  if (ml.featureCount >= 12 && ml.probability <= 0.12 && !hasUnsafePath && highRisk.length === 0) {
+    return {
+      verdict: "allow",
+      score: Math.min(pageEval.score, -2.5),
+      confidence: Math.max(pageEval.confidence, 0.85),
+      reason: "ml_safe_context",
+      signals: [...pageEval.signals, mlSignal]
+    };
+  }
+  return pageEval;
 }

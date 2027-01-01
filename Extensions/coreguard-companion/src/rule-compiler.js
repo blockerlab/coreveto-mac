@@ -380,7 +380,20 @@ export function compileCoreVetoDnrRules(policy, options = {}) {
     mediaSpecificity: 0,
     action: "block"
   });
-  const presets = Array.from(new Set(policy?.distractionPresets || []));
+  const LEGACY_PRESET_ALIASES = {
+    "yt-home": "youtubeHomeFeed",
+    "yt-shorts": "youtubeShorts",
+    "yt-sidebar": "youtubeSidebarAndEndScreens",
+    "yt-comments": "youtubeComments",
+    "x-feed": "xTwitterHomeFeed",
+    "reddit-feed": "redditHomeFeed",
+    "ig-reels": "instagramReelsAndExplore",
+    "fb-feed": "facebookFeedAndReels",
+    "li-feed": "linkedInFeed"
+  };
+  const presets = Array.from(
+    new Set((policy?.distractionPresets || []).map((p) => LEGACY_PRESET_ALIASES[p] || p))
+  );
   for (const preset of presets) {
     const patterns = DISTRACTION_URL_PATTERNS[preset];
     if (!patterns) continue;

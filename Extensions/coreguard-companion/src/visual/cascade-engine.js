@@ -9,6 +9,7 @@ import { TASK_PRIORITY } from "./inference-queue.js";
 export const STAGE1_LOW_THRESHOLD = 0.35;
 export const STAGE1_HIGH_THRESHOLD = 0.75;
 export const STAGE1_SINGLE_STAGE_THRESHOLD = 0.65;
+export const STAGE1_STRICT_THRESHOLD = 0.38;
 export const STAGE2_BOX_THRESHOLD = 0.45;
 export const STAGE2_MIN_AREA_RATIO = 0.005;
 
@@ -130,11 +131,16 @@ export class VisualCascadeEngine {
     tabId = -1,
     cacheKey = "",
     priority = TASK_PRIORITY.IN_VIEWPORT,
+    sensitivity = "standard",
     getInput,
     nowMs = Date.now()
   }) {
-    if (cacheKey && this.cache) {
-      const hit = this.cache.get(cacheKey, nowMs);
+    const isStrictSensitivity = sensitivity === "strict";
+    const effectiveCacheKey = cacheKey
+      ? (isStrictSensitivity ? `strict:${cacheKey}` : cacheKey)
+      : "";
+    if (effectiveCacheKey && this.cache) {
+      const hit = this.cache.get(effectiveCacheKey, nowMs);
       if (hit) {
         return { ...hit, cached: true };
       }
@@ -154,8 +160,8 @@ export class VisualCascadeEngine {
       }
       if (input.skipReason) {
         const skippedVerdict = { decision: "safe", stage: 0, score: 0, reason: input.skipReason };
-        if (cacheKey && this.cache && !isCanceled()) {
-          this.cache.set(cacheKey, skippedVerdict, Date.now());
+        if (effectiveCacheKey && this.cache && !isCanceled()) {
+          this.cache.set(effectiveCacheKey, skippedVerdict, Date.now());
         }
         return { ...skippedVerdict, cached: false };
       }
@@ -163,9 +169,17 @@ export class VisualCascadeEngine {
       const s1 = await this.stage1Runner(input);
       if (isCanceled()) return { decision: "canceled", canceled: true };
       const score = Number(s1?.score) || 0;
+      const singleThreshold = isStrictSensitivity ? STAGE1_STRICT_THRESHOLD : this.singleStageThreshold;
 
       let verdict;
-      if (score < this.lowThreshold) {
+      if (isStrictSensitivity && score >= STAGE1_STRICT_THRESHOLD) {
+        verdict = {
+          decision: "flagged",
+          stage: 1,
+          score,
+          reason: `Strict Visual Shield flagged (${score.toFixed(2)} >= ${STAGE1_STRICT_THRESHOLD})`
+        };
+      } else if (score < this.lowThreshold) {
         verdict = {
           decision: "safe",
           stage: 1,
@@ -196,19 +210,19 @@ export class VisualCascadeEngine {
         };
       } else {
         // Single-stage fallback if Stage 2 detector model is not bundled
-        const flagged = score >= this.singleStageThreshold;
+        const flagged = score >= singleThreshold;
         verdict = {
           decision: flagged ? "flagged" : "safe",
           stage: 1,
           score,
           reason: flagged
-            ? `Stage 1 single-stage flagged (${score.toFixed(2)} >= ${this.singleStageThreshold})`
-            : `Stage 1 single-stage safe (${score.toFixed(2)} < ${this.singleStageThreshold})`
+            ? `Stage 1 single-stage flagged (${score.toFixed(2)} >= ${singleThreshold})`
+            : `Stage 1 single-stage safe (${score.toFixed(2)} < ${singleThreshold})`
         };
       }
 
-      if (cacheKey && this.cache && !isCanceled()) {
-        this.cache.set(cacheKey, verdict, Date.now());
+      if (effectiveCacheKey && this.cache && !isCanceled()) {
+        this.cache.set(effectiveCacheKey, verdict, Date.now());
       }
       return { ...verdict, cached: false };
     };
@@ -217,7 +231,7 @@ export class VisualCascadeEngine {
       return this.queue.enqueue({
         taskId,
         tabId,
-        dedupeKey: cacheKey || taskId,
+        dedupeKey: effectiveCacheKey || taskId,
         priority,
         run: execute
       });

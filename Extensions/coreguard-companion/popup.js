@@ -300,7 +300,7 @@ function renderSiteTab() {
       if (!latestState?.platform?.isMobile) {
         const lockBtn = document.createElement("button");
         lockBtn.className = "mini-btn lock";
-        lockBtn.textContent = "Lock";
+        lockBtn.textContent = "Sync to App";
         lockBtn.title = "Lock permanently in CoreVeto App";
         lockBtn.addEventListener("click", () => openDeepLink(entry.deepLink));
         actions.appendChild(lockBtn);
@@ -383,11 +383,19 @@ function applyPopupState(res) {
   if (meta && meta.managed) {
     dot.classList.add("ok");
     badge.classList.add("managed");
-    badge.textContent = res.platform?.isMobile ? "Managed (CoreDPC)" : "Managed";
+    badge.textContent = res.platform?.isMobile ? "Synced (CoreDPC)" : "Synced";
   } else {
-    dot.classList.remove("ok");
+    dot.classList.add("ok");
     badge.classList.remove("managed");
-    badge.textContent = res.platform?.isMobile ? "Android" : "Preview";
+    badge.textContent = res.platform?.isMobile ? "Android" : "Standalone";
+  }
+  const resyncBtn = document.getElementById("btn-resync");
+  const isStandaloneDesktop = !meta?.managed && !res.platform?.isMobile;
+  if (resyncBtn) {
+    resyncBtn.classList.toggle("hidden", !meta?.managed && !isStandaloneDesktop);
+    resyncBtn.textContent = isStandaloneDesktop && !res.nativeStatus?.connected
+      ? "Connect Desktop"
+      : "Resync Policy";
   }
 
   // Show "False positive? Allow Site / Allow Media" only when Managed on desktop.
@@ -462,10 +470,10 @@ function describePendingChange(c) {
     return "Update Visual Shield";
   }
   if (c.operation === "set_mixed_site_nsfw") return "Loosen Mixed-Site NSFW Shield";
-  if (c.operation === "add_brain_strict_topics") return `Add ${(c.payload?.topics || []).length} strict brain topic(s)`;
-  if (c.operation === "remove_brain_strict_topics") return `Remove ${(c.payload?.topics || []).length} strict brain topic(s)`;
-  if (c.operation === "add_brain_context_notes") return `Add ${(c.payload?.notes || []).length} brain context note(s)`;
-  if (c.operation === "remove_brain_context_notes") return `Remove ${(c.payload?.notes || []).length} brain context note(s)`;
+  if (c.operation === "add_brain_strict_topics") return `Add ${(c.payload?.topics || []).length} blocked topic(s)`;
+  if (c.operation === "remove_brain_strict_topics") return `Remove ${(c.payload?.topics || []).length} blocked topic(s)`;
+  if (c.operation === "add_brain_context_notes") return `Add ${(c.payload?.notes || []).length} safe context exception(s)`;
+  if (c.operation === "remove_brain_context_notes") return `Remove ${(c.payload?.notes || []).length} safe context exception(s)`;
   if (c.operation === "set_telegram_guard") return "Loosen Telegram Guard";
   if (c.operation === "set_telegram_allowlist") return c.payload?.enabled ? "Update Telegram Safe Chats" : "Unlock Telegram Safe Chats";
   if (c.operation === "add_telegram_allowed_chats") return `Allow ${(c.payload?.chats || []).length} new Telegram chat(s)`;
@@ -594,85 +602,121 @@ function proposeGuardChange(mutation) {
 }
 
 function renderGuardControls(res) {
-  const gs = res.guardState || {};
   const policy = res.policy || {};
-  const ssEl = document.getElementById("toggle-safesearch");
-  const ytEl = document.getElementById("select-yt-restrict");
-  const delayEl = document.getElementById("select-cooldown-delay");
-  const presetsEl = document.getElementById("guard-presets");
+  const nsfw = policy.mixedSiteNsfw || {};
+  const tg = policy.telegramGuard || {};
+  const vs = policy.visualShield || { enabled: false, mode: "blur", sensitivity: "standard" };
+  const vStat = res.visualStatus || {};
 
-  const standaloneWrap = document.getElementById("standalone-only-controls");
-  const managedNote = document.getElementById("managed-controls-note");
-  const guardSummary = document.getElementById("guard-controls-summary");
-  const isManaged = Boolean(res.meta && res.meta.managed);
-  if (standaloneWrap) standaloneWrap.classList.toggle("hidden", isManaged);
-  if (managedNote) {
-    managedNote.classList.toggle("hidden", !isManaged);
-    managedNote.textContent = res.platform?.isMobile
-      ? "Cooldown delay, SafeSearch, and YouTube controls are managed by CoreDPC."
-      : "Cooldown delay, SafeSearch, and YouTube controls are managed by CoreVeto App.";
-  }
-  if (guardSummary) {
-    guardSummary.textContent = isManaged
-      ? "Visual Shield"
-      : "Visual Shield & Standalone Controls";
-  }
-
-  if (ssEl) ssEl.checked = Boolean(policy.safeSearch);
-  if (ytEl) ytEl.value = policy.youtubeRestrictedMode || "off";
-  if (delayEl) {
-    const val = String(gs.defaultDelaySec ?? 0);
-    if (!Array.from(delayEl.options).some((o) => o.value === val)) {
-      const opt = document.createElement("option");
-      opt.value = val;
-      opt.textContent = formatCountdownSec(Number(val));
-      delayEl.appendChild(opt);
-    }
-    delayEl.value = val;
-  }
-
-  if (presetsEl) {
-    presetsEl.textContent = "";
-    const activeSet = new Set(gs.standalonePresets || []);
-    const managedSet = new Set((res.managedPolicy?.distractionPresets) || []);
-    for (const [id, label] of STANDALONE_PRESET_LABELS) {
-      const row = document.createElement("label");
-      row.className = "guard-preset-item";
-      const span = document.createElement("span");
-      span.textContent = managedSet.has(id) ? `${label} (Managed)` : label;
-      const cb = document.createElement("input");
-      cb.type = "checkbox";
-      cb.checked = managedSet.has(id) || activeSet.has(id);
-      cb.disabled = managedSet.has(id);
-      cb.addEventListener("change", () => proposeGuardChange({ operation: "set_preset", presetId: id, enabled: cb.checked }));
-      row.appendChild(span);
-      row.appendChild(cb);
-      presetsEl.appendChild(row);
-    }
-  }
+  const setPill = (id, on, onText = "On", offText = "Off") => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = on ? onText : offText;
+    el.className = `site-pill${on ? " managed" : ""}`;
+  };
+  setPill("pill-smart-shield", nsfw.contextBrainEnabled !== false);
+  setPill("pill-mixed-shield", nsfw.enabled !== false);
+  setPill("pill-tg-shield", tg.enabled !== false);
+  setPill("pill-vis-shield", Boolean(vs.enabled), vs.sensitivity === "strict" ? "Strict" : "On");
 
   const visToggle = document.getElementById("toggle-visual-shield");
-  const visModeRow = document.getElementById("visual-mode-row");
-  const visMode = document.getElementById("select-visual-mode");
+  const visSensRow = document.getElementById("visual-sens-row");
+  const visSens = document.getElementById("select-visual-sens");
   const visText = document.getElementById("visual-status-text");
-  const vs = policy.visualShield || { enabled: false, mode: "blur" };
-  const vStat = res.visualStatus || {};
   if (visToggle) visToggle.checked = Boolean(vs.enabled);
-  if (visMode) visMode.value = vs.mode === "strict" ? "strict" : "blur";
-  if (visModeRow) visModeRow.classList.toggle("hidden", !vs.enabled);
+  if (visSens) visSens.value = vs.sensitivity === "strict" ? "strict" : "standard";
+  if (visSensRow) visSensRow.classList.toggle("hidden", !vs.enabled);
   if (visText) {
     if (!vs.enabled) {
       visText.textContent = vStat.ready
-        ? "Visual Shield off — ready on this device."
-        : "Visual Shield off.";
+        ? "Off — ready on this device (toggle on for image/video checks)."
+        : "Off — local model not bundled.";
     } else if (vStat.ready) {
-      visText.textContent = vs.mode === "strict"
-        ? "Active — Brain-Gated Strict (pre-blur + strip src)."
-        : "Active — Brain-Gated (blur flagged, asleep on normal sites).";
+      visText.textContent = vs.sensitivity === "strict"
+        ? "Active — Strict (explicit + suggestive/swimwear, pre-blur + hide tainted video)."
+        : "Active — Standard (explicit nudity, wakes on mixed/social/sketchy pages).";
     } else {
       visText.textContent = "Enabled — local model not bundled.";
     }
   }
+  renderPlatformShieldCard();
+}
+
+const MIXED_PLATFORM_CARDS = [
+  { hosts: ["reddit.com"], key: "reddit", title: "Reddit NSFW Shield", desc: "Blocks NSFW subreddits, /over18 gates & forces SafeSearch." },
+  { hosts: ["x.com", "twitter.com"], key: "x", title: "X / Twitter Shield", desc: "Hides sensitive media & adult promo funnels." },
+  { hosts: ["bsky.app"], key: "bluesky", title: "Bluesky Shield", desc: "Hides adult-labeled posts & outbound funnels." },
+  { hosts: ["pixiv.net"], key: "pixiv", title: "Pixiv R-18 Shield", desc: "Blocks R-18 tags & adult URL paths." },
+  { hosts: ["deviantart.com"], key: "deviantart", title: "DeviantArt Shield", desc: "Hides mature-rated cards & overlays." },
+  { hosts: ["tumblr.com"], key: "tumblr", title: "Tumblr Shield", desc: "Hides sensitive content overlays." },
+  { hosts: ["twitch.tv"], key: "twitch", title: "Twitch Mature Guard", desc: "Guards mature-rated stream gates." }
+];
+
+function hostMatchesAny(host, list) {
+  return Boolean(host && list.some((d) => host === d || host.endsWith("." + d)));
+}
+
+function renderPlatformShieldCard() {
+  const card = document.getElementById("platform-shield-card");
+  if (!card || !latestState) return;
+  const nsfw = latestState.policy?.mixedSiteNsfw || {};
+  const vs = latestState.policy?.visualShield || {};
+  const titleEl = document.getElementById("platform-shield-title");
+  const pillEl = document.getElementById("platform-shield-pill");
+  const descEl = document.getElementById("platform-shield-desc");
+  const actionsEl = document.getElementById("platform-shield-actions");
+  const actionBtn = document.getElementById("btn-platform-shield-action");
+
+  const match = MIXED_PLATFORM_CARDS.find((p) => hostMatchesAny(currentHost, p.hosts));
+  if (match) {
+    const active = nsfw.enabled !== false && nsfw[match.key] !== false;
+    titleEl.textContent = match.title;
+    pillEl.textContent = active ? "Active" : "Off";
+    pillEl.className = `site-pill${active ? " managed" : ""}`;
+    descEl.textContent = active
+      ? match.desc
+      : "Disabled in Settings — open Full Settings to re-enable.";
+    if (active) {
+      actionsEl.classList.add("hidden");
+    } else {
+      actionBtn.textContent = "Open Settings";
+      actionBtn.onclick = () => {
+        if (chrome.runtime?.openOptionsPage) chrome.runtime.openOptionsPage();
+      };
+      actionsEl.classList.remove("hidden");
+    }
+    card.classList.remove("hidden");
+    return;
+  }
+
+  if (hostMatchesAny(currentHost, ["instagram.com", "tiktok.com"])) {
+    const visOn = Boolean(vs.enabled);
+    titleEl.textContent = "Visual Shield (Images & Reels)";
+    pillEl.textContent = visOn ? (vs.sensitivity === "strict" ? "Strict" : "Active") : "Off";
+    pillEl.className = `site-pill${visOn ? " managed" : ""}`;
+    descEl.textContent = visOn
+      ? (vs.sensitivity === "strict"
+          ? "Scanning images & reels in Strict mode (explicit + suggestive)."
+          : "Scanning images & reels for explicit content. Switch to Strict for suggestive/swimwear.")
+      : "Turn on Visual Shield to scan images & reels on this site.";
+    actionBtn.textContent = visOn
+      ? (vs.sensitivity === "strict" ? "Open Settings" : "Switch to Strict")
+      : "Enable Visual Shield";
+    actionBtn.onclick = () => {
+      if (!visOn) {
+        proposeGuardChange({ operation: "set_visual_shield", enabled: true });
+      } else if (vs.sensitivity !== "strict") {
+        proposeGuardChange({ operation: "set_visual_shield", sensitivity: "strict", mode: "strict" });
+      } else if (chrome.runtime?.openOptionsPage) {
+        chrome.runtime.openOptionsPage();
+      }
+    };
+    actionsEl.classList.remove("hidden");
+    card.classList.remove("hidden");
+    return;
+  }
+
+  card.classList.add("hidden");
 }
 
 const OFFICIAL_TG_HOSTS = [
@@ -693,13 +737,17 @@ function renderTelegramSafeCard() {
   const tg = latestState.policy?.telegramGuard || {};
   const lockPill = document.getElementById("tg-lock-pill");
   const lockBtn = document.getElementById("btn-tg-lock");
+  const unlockBtn = document.getElementById("btn-tg-unlock");
   const locked = Boolean(tg.allowlistEnabled);
   if (lockPill) {
-    lockPill.textContent = locked ? `Locked (${(tg.allowedChats || []).length})` : "Unlocked";
-    lockPill.className = `site-pill${locked ? " managed" : ""}`;
+    lockPill.textContent = locked ? `Locked (${(tg.allowedChats || []).length})` : "Active";
+    lockPill.className = "site-pill managed";
   }
   if (lockBtn) {
-    lockBtn.textContent = locked ? "Update Safe Chats" : "Lock to Selected";
+    lockBtn.textContent = locked ? "Update Safe Chats" : "Lock Current Chats";
+  }
+  if (unlockBtn) {
+    unlockBtn.classList.toggle("hidden", !locked);
   }
   const hg = document.getElementById("tg-hide-global");
   const bf = document.getElementById("tg-block-forwards");
@@ -840,7 +888,17 @@ document.getElementById("btn-tg-scan")?.addEventListener("click", () => {
 document.getElementById("btn-tg-lock")?.addEventListener("click", () => {
   const s = document.getElementById("tg-status");
   if (scannedTgChats.length === 0) {
-    if (s) s.textContent = "Click Scan My Chats first so you don't lock out all your chats.";
+    if (!currentTabId) return;
+    chrome.tabs.sendMessage(currentTabId, { type: "cg_scan_telegram_chats" }, (res) => {
+      if (chrome.runtime.lastError || !res?.ok) {
+        if (s) s.textContent = "Reload the Telegram tab once to scan chats.";
+        return;
+      }
+      renderScannedTgChats(res.chats || []);
+      if (s && (res.chats || []).length > 0) {
+        s.textContent = "Review selected chats above, then click Lock Current Chats again.";
+      }
+    });
     return;
   }
   const wrap = document.getElementById("tg-chats-groups");
@@ -869,6 +927,27 @@ document.getElementById("btn-tg-lock")?.addEventListener("click", () => {
         s.textContent = res.outcome?.status === "cooling_down"
           ? `Added chats queued in cooldown (${formatCountdownSec(res.outcome.delayAppliedSec || 0)}).`
           : `Saved ${allowedChats.length} allowed chat(s). Adding new chats respects cooldown.`;
+      }
+    }
+  );
+});
+document.getElementById("btn-tg-unlock")?.addEventListener("click", () => {
+  const s = document.getElementById("tg-status");
+  chrome.runtime.sendMessage(
+    {
+      type: "cg_propose_guard_change",
+      mutation: { operation: "set_telegram_allowlist", enabled: false }
+    },
+    (res) => {
+      if (chrome.runtime.lastError || !res?.ok) {
+        if (s) s.textContent = res?.error || "Could not unlock Safe Chats.";
+        return;
+      }
+      if (res.state) applyPopupState(res.state);
+      if (s) {
+        s.textContent = res.outcome?.status === "cooling_down"
+          ? `Unlock queued in cooldown (${formatCountdownSec(res.outcome.delayAppliedSec || 0)}).`
+          : "Safe Chats allowlist unlocked.";
       }
     }
   );
@@ -921,20 +1000,16 @@ document.getElementById("btn-open-options").addEventListener("click", () => {
   }
 });
 
-document.getElementById("toggle-safesearch").addEventListener("change", (e) => {
-  proposeGuardChange({ operation: "set_safe_search", enabled: e.target.checked });
-});
-document.getElementById("select-yt-restrict").addEventListener("change", (e) => {
-  proposeGuardChange({ operation: "set_youtube_restricted", mode: e.target.value });
-});
-document.getElementById("select-cooldown-delay").addEventListener("change", (e) => {
-  proposeGuardChange({ operation: "set_default_delay", delaySec: Number(e.target.value) || 0 });
-});
-document.getElementById("toggle-visual-shield").addEventListener("change", (e) => {
+document.getElementById("toggle-visual-shield")?.addEventListener("change", (e) => {
   proposeGuardChange({ operation: "set_visual_shield", enabled: e.target.checked });
 });
-document.getElementById("select-visual-mode").addEventListener("change", (e) => {
-  proposeGuardChange({ operation: "set_visual_shield", mode: e.target.value });
+document.getElementById("select-visual-sens")?.addEventListener("change", (e) => {
+  const sens = e.target.value === "strict" ? "strict" : "standard";
+  proposeGuardChange({
+    operation: "set_visual_shield",
+    sensitivity: sens,
+    mode: sens === "strict" ? "strict" : "blur"
+  });
 });
 chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
   if (tabs && tabs[0]) {

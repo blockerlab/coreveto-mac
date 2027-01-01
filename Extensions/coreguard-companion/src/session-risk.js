@@ -4,13 +4,13 @@
 // Privacy invariant: NEVER persist risk events to chrome.storage.local or send over network.
 
 export const RISK_WINDOW_MS = 5 * 60 * 1000;
-export const RISK_ESCALATION_THRESHOLD = 3;
+export const RISK_ESCALATION_THRESHOLD = 4;
 export const SPEED_BUMP_SECONDS = 15;
 export const SPEED_BUMP_ALLOW_TTL_MS = 10 * 60 * 1000;
 export const MAX_RISK_EVENTS = 64;
 
 const RISK_WEIGHTS = Object.freeze({
-  hard_block: 3,
+  hard_block: 2,
   visual_flag: 1,
   borderline: 1,
   speed_bump_continue: 1
@@ -62,11 +62,11 @@ export function normalizeSpeedBumpKey(rawUrl) {
   const noHash = hashIdx === -1 ? trimmed : trimmed.slice(0, hashIdx);
   const m = noHash.match(/^(https?):\/\/([^/?#]+)([^?#]*)(?:\?(.*))?$/i);
   if (!m) return noHash.toLowerCase();
-  const scheme = m[1].toLowerCase();
-  const authority = m[2].toLowerCase();
+  const rawAuth = m[2].toLowerCase();
+  const authority = rawAuth.startsWith("www.") && rawAuth.length > 4 ? rawAuth.slice(4) : rawAuth;
   const pathname = m[3] || "/";
   const rawQuery = m[4] || "";
-  if (!rawQuery) return `${scheme}://${authority}${pathname}`;
+  if (!rawQuery) return `${authority}${pathname}`;
   const pairs = rawQuery
     .split("&")
     .filter(Boolean)
@@ -75,7 +75,7 @@ export function normalizeSpeedBumpKey(rawUrl) {
       return eq === -1 ? [p, ""] : [p.slice(0, eq), p.slice(eq + 1)];
     })
     .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
-  return `${scheme}://${authority}${pathname}?${pairs.map(([k, v]) => (v === "" ? k : `${k}=${v}`)).join("&")}`;
+  return `${authority}${pathname}?${pairs.map(([k, v]) => (v === "" ? k : `${k}=${v}`)).join("&")}`;
 }
 
 export function hasActiveSpeedBumpAllow(allows, tabId, rawUrl, now = Date.now()) {

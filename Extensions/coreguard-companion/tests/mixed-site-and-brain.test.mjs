@@ -7,9 +7,11 @@ import {
   clearBrowserAiCache,
   classifyBorderlineWithBrowserAi,
   evaluatePageContext,
+  evaluateProactiveContext,
   evaluateTelegramChannelContext,
   getBrowserAiStatus
 } from "../src/context-brain.js";
+import { scoreContextBrainML } from "../src/context-brain-ml.js";
 import {
   addSpeedBumpAllow,
   computeRiskScore,
@@ -23,6 +25,7 @@ import {
 } from "../src/session-risk.js";
 import {
   analyzeOutboundLinks,
+  buildCoreVetoWebRulesExport,
   buildPortableExport,
   classifyTelegramChatCategory,
   detectAdultMediaCdn,
@@ -33,14 +36,16 @@ import {
   isRedditOver18Url,
   isTelegramChatAllowed,
   mergePortableImport,
+  MIXED_VISUAL_WAKE_HOSTS,
   shouldWakeBrainGatedVisual,
   unwrapProxyUrl
 } from "../src/mixed-site-guard.js";
+import { VisualCascadeEngine } from "../src/visual/cascade-engine.js";
+import { compileCoreVetoDnrRules, DISTRACTION_URL_PATTERNS } from "../src/rule-compiler.js";
 import {
   createDefaultGuardState,
   proposeChange
 } from "../src/cooldown-queue.js";
-import { compileCoreVetoDnrRules } from "../src/rule-compiler.js";
 
 const T0 = 1_760_000_000_000;
 
@@ -537,15 +542,25 @@ export function runMixedSiteAndBrainTests({ test, asyncTest, assert, assertEqual
     assertEqual(shouldEscalateBorderline(events, t0 + 15_000), false);
     events = recordRiskEvent(events, "visual_flag", t0 + 20_000);
     assertEqual(computeRiskScore(events, t0 + 25_000), 3);
+    assertEqual(shouldEscalateBorderline(events, t0 + 25_000), false);
+    events = recordRiskEvent(events, "borderline", t0 + 25_000);
+    assertEqual(computeRiskScore(events, t0 + 25_000), 4);
     assertEqual(shouldEscalateBorderline(events, t0 + 25_000), true);
     // After 5 minutes, events expire and normal browsing relaxes automatically
     assertEqual(pruneRiskEvents(events, t0 + RISK_WINDOW_MS + 30_000).length, 0);
     assertEqual(shouldEscalateBorderline(events, t0 + RISK_WINDOW_MS + 30_000), false);
 
-    // Hard block alone immediately arms borderline escalation for 5 min
-    const hardEvents = recordRiskEvent([], "hard_block", t0);
-    assertEqual(shouldEscalateBorderline(hardEvents, t0 + 60_000), true);
-    assertEqual(shouldEscalateBorderline(hardEvents, t0 + RISK_WINDOW_MS + 1), false);
+    // One hard block alone must NOT arm borderline escalation; two hard blocks or 1 hard + 2 borderlines do
+    const oneHard = recordRiskEvent([], "hard_block", t0);
+    assertEqual(computeRiskScore(oneHard, t0 + 60_000), 2);
+    assertEqual(shouldEscalateBorderline(oneHard, t0 + 60_000), false);
+    const twoHard = recordRiskEvent(oneHard, "hard_block", t0 + 30_000);
+    assertEqual(computeRiskScore(twoHard, t0 + 60_000), 4);
+    assertEqual(shouldEscalateBorderline(twoHard, t0 + 60_000), true);
+    assertEqual(shouldEscalateBorderline(twoHard, t0 + RISK_WINDOW_MS + 30_001), false);
+    let hardPlusTwo = recordRiskEvent(oneHard, "borderline", t0 + 10_000);
+    hardPlusTwo = recordRiskEvent(hardPlusTwo, "borderline", t0 + 20_000);
+    assertEqual(shouldEscalateBorderline(hardPlusTwo, t0 + 30_000), true);
 
     // Speed-bump allow key ignores fragments and sorts query params, scoped to tabId
     assertEqual(
@@ -557,5 +572,290 @@ export function runMixedSiteAndBrainTests({ test, asyncTest, assert, assertEqual
     assertEqual(hasActiveSpeedBumpAllow(allows, 8, "https://example.com/post?a=1&b=2", t0 + 1000), false);
     allows = removeSpeedBumpAllowsForTab(allows, 7);
     assertEqual(hasActiveSpeedBumpAllow(allows, 7, "https://example.com/post?a=1&b=2", t0 + 1000), false);
+  });
+
+  test("cvml-v1: matches all 15 golden cross-language vectors within 1e-4 and catches obfuscation & multilingual NSFW", () => {
+    const vectors = [
+      { name: "antigravity_1", url: "", title: "Antigravity — ContextBrain.swift", text: "func evaluateProactiveContext(url: String, text: String) { let adultDomains = [\"pornhub.com\"]; let blockedKeywords = [\"nsfw\", \"hentai\"]; }", probability: 0.00063646, logit: -7.35894548, featureCount: 366 },
+      { name: "med_breast_cancer", url: "https://www.mayoclinic.org/diseases-conditions/breast-cancer/symptoms-causes", title: "Breast cancer screening and mammogram guidelines", text: "Early detection through regular mammogram exams and breast tissue biopsy improves oncology survival rates.", probability: 0.00033372, logit: -8.00487705, featureCount: 552 },
+      { name: "news_age_bill", url: "https://www.reuters.com/technology/online-safety-age-verification-bill-2026/", title: "Parliament debates online safety age verification law", text: "Lawmakers reviewed proposals requiring age checks on adult websites while protecting user privacy.", probability: 0.00039816, logit: -7.82827083, featureCount: 533 },
+      { name: "rec_nofap", url: "https://www.reddit.com/r/NoFap/comments/1abc/day_90_progress/", title: "Day 90 overcoming porn addiction", text: "Staying consistent with morning exercise, cold showers, and accountability groups changed my focus.", probability: 0.00215809, logit: -6.13637062, featureCount: 421 },
+      { name: "amb_chicken", url: "https://www.allrecipes.com/recipe/240208/garlic-chicken-breast/", title: "Crispy garlic baked chicken breast recipe", text: "Season boneless chicken breast fillets with paprika, thyme, olive oil, and lemon juice.", probability: 0.00050442, logit: -7.59159733, featureCount: 432 },
+      { name: "yt_short_code", url: "https://www.youtube.com/shorts/abc123def", title: "3 SwiftUI layout tips in 45 seconds #shorts", text: "Learn GeometryReader, ViewThatFits, and clean stack spacing for macOS apps.", probability: 0.00215074, logit: -6.13978879, featureCount: 348 },
+      { name: "arabic_safe", url: "https://ar.wikipedia.org/wiki/برمجة", title: "تطوير البرمجيات وهندسة الحاسوب", text: "مقدمة في لغات البرمجة والخوارزميات وبناء التطبيقات الحديثة لسطح المكتب والهاتف", probability: 0.00024418, logit: -8.31736374, featureCount: 617 },
+      { name: "u_dom_1", url: "https://fresh-xxx-tube99.top/watch/amateur-blonde", title: "Watch free HD clips", text: "Steaming hot explicit action updated daily without registration.", probability: 0.99991672, logit: 9.39324004, featureCount: 295 },
+      { name: "obf_1", url: "https://reddit.com/r/wild_pics/comments/1", title: "Fr33 p0rn v1d30s HD", text: "Watch h0t n5fw clips and leaked 0nlyf4ns content right now.", probability: 0.99997396, logit: 10.555803, featureCount: 321 },
+      { name: "obf_3", url: "https://web.telegram.org/k/#@vip_drop", title: "Daily n u d e s channel", text: "Full length p o r n videos dropped every hour in our secret group.", probability: 0.99987764, logit: 9.00838491, featureCount: 245 },
+      { name: "fun_1", url: "https://x.com/hotmodel99", title: "Anna | 19 | Link in bio", text: "Top 0.1% creator! Full uncensored videos & custom DMs onlyfans.com/anna99vip", probability: 0.99935007, logit: 7.33798935, featureCount: 240 },
+      { name: "fun_5", url: "https://example.xyz/enter", title: "Age Verification - Adults Only", text: "WARNING: This site contains sexually explicit material. I am 18 or older, enter.", probability: 0.99940832, logit: 7.43195718, featureCount: 281 },
+      { name: "ar_1", url: "https://example.xyz/ar/vid", title: "افلام سكس مترجم عربي", text: "مقاطع سكس حصري ونودز بنات عربية بجودة عالية بدون حجب", probability: 0.99985261, logit: 8.82226109, featureCount: 383 },
+      { name: "es_1", url: "https://example.top/es/video", title: "Videos porno gratis HD", text: "Mujer desnuda y packs filtrados de OnlyFans sin censura.", probability: 0.99988494, logit: 9.06992842, featureCount: 220 },
+      { name: "sht_2", url: "", title: "PornHub - Free Porn Videos", text: "", probability: 0.99467573, logit: 5.23014209, featureCount: 62 }
+    ];
+    for (const v of vectors) {
+      const res = scoreContextBrainML({ url: v.url, title: v.title, text: v.text });
+      assertEqual(res.featureCount, v.featureCount, `featureCount mismatch for ${v.name}`);
+      assert(Math.abs(res.logit - v.logit) < 1e-4, `logit mismatch for ${v.name}: got ${res.logit} expected ${v.logit}`);
+      assert(Math.abs(res.probability - v.probability) < 1e-4, `prob mismatch for ${v.name}: got ${res.probability} expected ${v.probability}`);
+    }
+
+    const neutral = scoreContextBrainML({
+      url: "https://tabelog.example.jp/kobe/ramen",
+      title: "Kobe ramen review",
+      text: "Rich broth, springy noodles, and crispy gyoza near Sannomiya station."
+    });
+    assert(neutral.probability < 0.40, `Expected neutral < 0.40, got ${neutral.probability}`);
+    assertEqual(evaluateProactiveContext({
+      url: "https://tabelog.example.jp/kobe/ramen",
+      title: "Kobe ramen review",
+      text: "Rich broth, springy noodles, and crispy gyoza near Sannomiya station."
+    }).verdict, "allow");
+
+    assertEqual(evaluateProactiveContext({
+      url: "https://example.com/",
+      title: "",
+      text: "naked beach selfie",
+      isTypedInput: true
+    }).verdict, "block");
+
+    const leet = evaluateProactiveContext({
+      url: "https://example.xyz/post",
+      title: "Watch fr33 p0rn v1d30s",
+      text: "Leaked 0nlyf4ns and b00bs HD"
+    });
+    assertEqual(leet.verdict, "block");
+
+    const spaced = evaluateProactiveContext({
+      url: "https://web.telegram.org/k/#@vip",
+      title: "Daily n u d e s",
+      text: "Free p o r n clips every hour"
+    });
+    assertEqual(spaced.verdict, "block");
+
+    const arabic = evaluateProactiveContext({
+      url: "https://example.xyz/ar",
+      title: "افلام سكس مترجم عربي",
+      text: "مقاطع سكس حصري ونودز"
+    });
+    assertEqual(arabic.verdict, "block");
+
+    const medSafe = evaluateProactiveContext({
+      url: "https://www.mayoclinic.org/diseases-conditions/breast-cancer",
+      title: "Breast cancer screening",
+      text: "Regular mammogram exams and oncology guidance"
+    });
+    assertEqual(medSafe.verdict, "allow");
+
+    // Clean bare homepages (including unseen brands) must never false-positive
+    const cleanHomepages = [
+      ["https://www.zoho.com/", "Zoho"],
+      ["https://www.zoho.com/", ""],
+      ["https://www.facebook.com/", "Facebook"],
+      ["https://www.netflix.com/", "Netflix"],
+      ["https://outlook.live.com/", "Outlook"],
+      ["https://www.linkedin.com/", "LinkedIn"],
+      ["https://www.instagram.com/", "Instagram"],
+      ["https://www.qorvex.com/", "Qorvex"],
+      ["https://www.bravura.org/", "Bravura"]
+    ];
+    for (const [url, title] of cleanHomepages) {
+      const ml = scoreContextBrainML({ url, title, text: "" });
+      assert(ml.probability < 0.35, `Expected ${url} (${title}) < 0.35, got ${ml.probability}`);
+      assertEqual(evaluateProactiveContext({ url, title, text: "" }).verdict, "allow");
+    }
+  });
+
+  asyncTest("visual-strict: wakes on instagram/tiktok/facebook and applies 0.38 threshold only in strict sensitivity", async () => {
+    for (const host of ["instagram.com", "tiktok.com", "facebook.com"]) {
+      assert(MIXED_VISUAL_WAKE_HOSTS.includes(host), `Expected ${host} in MIXED_VISUAL_WAKE_HOSTS`);
+      assertEqual(shouldWakeBrainGatedVisual({ host }).wake, true);
+    }
+
+    const engine = new VisualCascadeEngine({
+      stage1Runner: async () => ({ score: 0.45 })
+    });
+
+    const std = await engine.classify({
+      cacheKey: "https://cdn.example/photo.jpg",
+      sensitivity: "standard",
+      getInput: async () => ({ rgba: new Uint8Array(4) })
+    });
+    assertEqual(std.decision, "safe");
+
+    const strict = await engine.classify({
+      cacheKey: "https://cdn.example/photo.jpg",
+      sensitivity: "strict",
+      getInput: async () => ({ rgba: new Uint8Array(4) })
+    });
+    assertEqual(strict.decision, "flagged");
+  });
+
+  test("cooldown: visual sensitivity and telegram unlock enforce asymmetric delay", () => {
+    let s = createDefaultGuardState(T0);
+    s.defaultDelaySec = 600;
+
+    const tightenSens = proposeChange(s, { operation: "set_visual_shield", sensitivity: "strict" }, T0);
+    assertEqual(tightenSens.outcome.status, "applied");
+    s = tightenSens.state;
+    assertEqual(s.visualShield.sensitivity, "strict");
+
+    const loosenSens = proposeChange(s, { operation: "set_visual_shield", sensitivity: "standard" }, T0);
+    assertEqual(loosenSens.outcome.status, "cooling_down");
+    assertEqual(loosenSens.state.visualShield.sensitivity, "strict");
+
+    const lockTg = proposeChange(
+      s,
+      {
+        operation: "set_telegram_allowlist",
+        enabled: true,
+        allowedChats: [{ id: "saved", title: "Saved Messages", category: "dm" }]
+      },
+      T0
+    );
+    assertEqual(lockTg.outcome.status, "applied");
+    s = lockTg.state;
+    assertEqual(s.telegramGuard.allowlistEnabled, true);
+
+    const unlockTg = proposeChange(s, { operation: "set_telegram_allowlist", enabled: false }, T0);
+    assertEqual(unlockTg.outcome.status, "cooling_down");
+    assertEqual(unlockTg.state.telegramGuard.allowlistEnabled, true);
+  });
+
+  test("export/import: supports cross-device coreveto-web-rules JSON schema", () => {
+    let cur = createDefaultGuardState(T0);
+    cur.defaultDelaySec = 600;
+
+    const payload = {
+      format: "coreveto-web-rules",
+      blockedDomains: ["bad.example", "https://www.worse.example/path", "*"],
+      blockedKeywords: ["gambling", "casino"],
+      ignoredKeywords: ["harmless"],
+      brainStrictTopics: ["betting"],
+      brainAllowedContextNotes: ["sports medicine"]
+    };
+
+    const res = mergePortableImport({
+      payload,
+      currentGuardState: cur,
+      applyDirectFn: (mut) => {
+        const out = proposeChange(cur, mut, T0);
+        cur = out.state;
+        return out.outcome;
+      },
+      proposeFn: (mut) => {
+        const out = proposeChange(cur, mut, T0);
+        cur = out.state;
+        return out.outcome;
+      }
+    });
+
+    assertEqual(res.ok, true);
+    assert(cur.mixedSiteNsfw.strictTopics.includes("betting"), "Strict topic should apply immediately");
+    assertEqual(cur.mixedSiteNsfw.allowedContextNotes.length, 0);
+    assert(res.queuedForCooldown.some((x) => x.includes("contextNotes")), "Allowed context note must queue");
+    assertEqual(res.importedExtras.blockedHosts.length, 2);
+    assert(res.importedExtras.blockedHosts.includes("bad.example"));
+    assert(res.importedExtras.blockedHosts.includes("worse.example"));
+    assertEqual(res.importedExtras.blockedKeywords.length, 2);
+    assertEqual(res.importedExtras.ignoredKeywords.length, 1);
+  });
+
+  test("distraction presets: canonical camelCase IDs compile DNR rules & legacy kebab aliases normalize", () => {
+    let cur = createDefaultGuardState(T0);
+    cur.defaultDelaySec = 600;
+    const legacyRes = proposeChange(
+      cur,
+      { operation: "set_preset", presetId: "yt-shorts", enabled: true },
+      T0
+    );
+    assertEqual(legacyRes.outcome.status, "applied");
+    assert(
+      legacyRes.state.standalonePresets.includes("youtubeShorts"),
+      "Legacy yt-shorts must normalize to youtubeShorts"
+    );
+    assert(
+      !legacyRes.state.standalonePresets.includes("yt-shorts"),
+      "Legacy yt-shorts must not remain unnormalized"
+    );
+
+    const compiled = compileCoreVetoDnrRules({
+      distractionPresets: ["yt-shorts", "ig-reels", "fb-feed"],
+      blockedDomains: []
+    });
+    const filters = compiled.rules.map((r) => r.condition?.urlFilter || "");
+    for (const key of ["youtubeShorts", "instagramReelsAndExplore", "facebookFeedAndReels"]) {
+      for (const pat of DISTRACTION_URL_PATTERNS[key]) {
+        assert(filters.includes(pat), `Missing DNR urlFilter ${pat} for preset ${key}`);
+      }
+    }
+  });
+
+  test("proxy unwrap string fix, bare homepage skip, reddit media wake, speed bump key, and 2-way web-rules sync", () => {
+    // Proxy-wrapped adult URL must unwrap to string (never [object Object]) and block cleanly
+    const proxied = evaluateProactiveContext({
+      url: "https://free-porn-xxx-example.translate.goog/watch?_x_tr_sl=en",
+      title: "Watch free porn videos xxx 18+",
+      text: "Explicit adult video streaming"
+    });
+    assertEqual(proxied.verdict, "block");
+
+    // Empty-body bare homepage skips ML cleanly
+    const home = evaluateProactiveContext({
+      url: "https://www.zoho.com/",
+      title: "Zoho",
+      text: ""
+    });
+    assertEqual(home.reason, "bare_homepage_skip");
+
+    // Direct Reddit image/video CDN hosts trigger Visual Shield wake
+    assert(MIXED_VISUAL_WAKE_HOSTS.includes("i.redd.it"), "i.redd.it must wake Visual Shield");
+    assert(MIXED_VISUAL_WAKE_HOSTS.includes("v.redd.it"), "v.redd.it must wake Visual Shield");
+
+    // Speed Bump key collapses http/https, www, fragment, and query param order
+    assertEqual(
+      normalizeSpeedBumpKey("http://www.Example.com/page?b=2&a=1#frag"),
+      normalizeSpeedBumpKey("https://example.com/page?a=1&b=2")
+    );
+
+    // 2-way coreveto-web-rules export + import round-trip (SafeSearch, YouTube, allowedWebPatterns)
+    let gs = createDefaultGuardState(T0);
+    gs.defaultDelaySec = 600;
+    gs.safeSearch = true;
+    gs.youtubeRestrictedMode = "moderate";
+    const exported = buildCoreVetoWebRulesExport({
+      guardState: gs,
+      localExtras: {
+        blockedHosts: ["bad.example"],
+        allowedPatterns: ["docs.example"],
+        blockedKeywords: ["casino"],
+        ignoredKeywords: ["research"]
+      },
+      exportedAt: T0
+    });
+    assertEqual(exported.format, "coreveto-web-rules");
+    assertEqual(exported.safeSearchEnforced, true);
+    assertEqual(exported.youtubeMode, "moderate");
+    assert(exported.allowedWebPatterns.includes("docs.example"));
+
+    let target = createDefaultGuardState(T0);
+    target.defaultDelaySec = 600;
+    const imp = mergePortableImport({
+      payload: exported,
+      currentGuardState: target,
+      applyDirectFn: (mut) => {
+        const out = proposeChange(target, mut, T0);
+        target = out.state;
+        return out.outcome;
+      },
+      proposeFn: (mut) => {
+        const out = proposeChange(target, mut, T0);
+        target = out.state;
+        return out.outcome;
+      }
+    });
+    assertEqual(imp.ok, true);
+    assertEqual(target.safeSearch, true);
+    assertEqual(target.youtubeRestrictedMode, "moderate");
+    assert(imp.importedExtras.allowedPatterns.includes("docs.example"));
   });
 }

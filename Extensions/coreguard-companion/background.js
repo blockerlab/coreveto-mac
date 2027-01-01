@@ -28,6 +28,7 @@ import { detectRuntimeCapabilities } from "./src/platform.js";
 import {
   classifyBorderlineWithBrowserAi,
   evaluatePageContext,
+  evaluateProactiveContext,
   evaluateTelegramChannelContext,
   getBrowserAiStatus,
   triggerBrowserAiDownload
@@ -43,6 +44,7 @@ import {
   SPEED_BUMP_SECONDS
 } from "./src/session-risk.js";
 import {
+  buildCoreVetoWebRulesExport,
   buildPortableExport,
   DEFAULT_MIXED_SITE_NSFW,
   DEFAULT_TELEGRAM_GUARD,
@@ -503,6 +505,7 @@ function mergeAllPolicies(managed, local, guardState) {
     visualShield: {
       enabled: visEnabled,
       mode: visMode,
+      sensitivity: gVis.sensitivity === "strict" ? "strict" : "standard",
       trustedDomains: visTrusted,
       ready: Boolean(visualReadyCache.ready)
     },
@@ -849,7 +852,7 @@ function ensureNativeBridge() {
   if (nativeBridge) return nativeBridge;
   nativeBridge = new NativeMessagingBridge({
     hostName: NATIVE_HOST_NAME,
-    extensionVersion: chrome?.runtime?.getManifest?.().version || "1.9.0",
+    extensionVersion: chrome?.runtime?.getManifest?.().version || "1.10.0",
     getTelemetry: () => ({
       revision: cachedRevision,
       policyDigest: cachedPolicyDigest,
@@ -1200,7 +1203,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "cg_get_policy") {
     Promise.all([loadManagedPolicy(), loadLocalRules(), loadGuardState()]).then(
-      ([managed, local, guardState]) => {
+      async ([managed, local, guardState]) => {
+        const vsEnabled = Boolean(guardState?.visualShield?.enabled || managed?.visualShield?.enabled);
+        if (vsEnabled && (!visualReadyCache.ready || (nowMs() - visualReadyCache.checkedAt) > 30000)) {
+          try {
+            await refreshVisualReadiness();
+          } catch {}
+        }
         sendResponse({
           policy: mergeAllPolicies(managed, local, guardState),
           managed,
@@ -1332,6 +1341,55 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     sendResponse({ ok: false });
     return false;
+  }
+
+  if (message.type === "cg_find_safe_pivot_tab") {
+    const senderTabId = sender?.tab ? sender.tab.id : null;
+    const windowId = sender?.tab ? sender.tab.windowId : undefined;
+    if (!chrome.tabs?.query) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    const query = typeof windowId === "number" ? { windowId } : { currentWindow: true };
+    chrome.tabs.query(query).then((tabs) => {
+      const candidates = (tabs || []).filter((t) => {
+        if (!t || t.id === senderTabId) return false;
+        const u = String(t.url || "");
+        return /^https?:\/\//i.test(u);
+      });
+      candidates.sort((a, b) => (Number(b.lastAccessed) || 0) - (Number(a.lastAccessed) || 0));
+      const best = candidates[0];
+      if (!best) {
+        sendResponse({ ok: false });
+        return;
+      }
+      const parsed = parseHttpUrl(best.url || "");
+      sendResponse({
+        ok: true,
+        tabId: best.id,
+        title: String(best.title || "").slice(0, 48),
+        host: parsed?.host || ""
+      });
+    }).catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (message.type === "cg_pivot_to_tab") {
+    const targetId = Number(message.tabId);
+    const senderTabId = sender?.tab ? sender.tab.id : null;
+    if (!Number.isInteger(targetId) || !chrome.tabs?.update) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    chrome.tabs.update(targetId, { active: true })
+      .then(() => {
+        if (typeof senderTabId === "number" && senderTabId !== targetId && chrome.tabs.remove) {
+          return chrome.tabs.remove(senderTabId).catch(() => {});
+        }
+      })
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
   }
 
   if (message.type === "cg_get_block_detail") {
@@ -1502,6 +1560,74 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "cg_evaluate_proactive_brain") {
+    Promise.all([loadManagedPolicy(), loadLocalRules(), loadGuardState()]).then(
+      async ([managed, local, guardState]) => {
+        const policy = mergeAllPolicies(managed, local, guardState);
+        if (policy.paused || policy.mixedSiteNsfw?.contextBrainEnabled === false) {
+          sendResponse({ action: "allow", verdict: "allow", skipped: true });
+          return;
+        }
+        const pageUrl = message.url || sender?.tab?.url || "";
+        const parsed = parseHttpUrl(pageUrl);
+        const host = parsed ? parsed.host : "";
+        if (host && (policy.allowedDomains || []).some((d) => {
+          const nd = normalizeHost(d);
+          return nd && (host === nd || host.endsWith(`.${nd}`));
+        })) {
+          sendResponse({ action: "allow", verdict: "allow", allowlisted: true });
+          return;
+        }
+        const strictTopics = policy.mixedSiteNsfw?.strictTopics || [];
+        const allowedContextNotes = policy.mixedSiteNsfw?.allowedContextNotes || [];
+        const tier1 = evaluateProactiveContext({
+          url: pageUrl,
+          title: message.title || "",
+          text: String(message.text || "").slice(0, 1500),
+          isSearchPage: Boolean(message.isSearchPage),
+          isTypedInput: Boolean(message.isTypedInput),
+          strictTopics,
+          allowedContextNotes
+        });
+        if (tier1.verdict === "block") {
+          await appendSessionRisk("hard_block");
+          sendResponse({ action: "block", verdict: "block", reason: tier1.reason, signals: tier1.signals, tier: 1 });
+          return;
+        }
+        if (tier1.verdict === "borderline") {
+          if (policy.mixedSiteNsfw?.browserAiEnabled) {
+            const aiVerdict = await classifyBorderlineWithBrowserAi({
+              kind: "page",
+              url: pageUrl,
+              title: message.title || "",
+              snippet: String(message.text || "").slice(0, 600),
+              matchedKeywords: tier1.signals || [],
+              strictTopics,
+              allowedContextNotes
+            });
+            if (aiVerdict?.verdict === "block") {
+              await appendSessionRisk("hard_block");
+              sendResponse({ action: "block", verdict: "block", reason: aiVerdict.reason || "browser_ai", tier: 2 });
+              return;
+            }
+          }
+          if (tier1.reason !== "ml_proactive_borderline") {
+            const riskEvents = await loadSessionRiskEvents();
+            if (shouldEscalateBorderline(riskEvents, nowMs())) {
+              await appendSessionRisk("borderline");
+              sendResponse({ action: "block", verdict: "block", reason: "session_risk_escalated", tier: 1 });
+              return;
+            }
+          }
+          sendResponse({ action: "allow", verdict: "borderline", borderline: true, wakeVisualShield: true, tier: 1 });
+          return;
+        }
+        sendResponse({ action: "allow", verdict: "allow", tier: 1 });
+      }
+    );
+    return true;
+  }
+
   if (message.type === "cg_evaluate_context_brain") {
     Promise.all([loadManagedPolicy(), loadLocalRules(), loadGuardState()]).then(
       async ([managed, local, guardState]) => {
@@ -1636,6 +1762,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "cg_export_settings") {
     Promise.all([loadLocalRules(), loadGuardState()]).then(([local, guardState]) => {
+      const allowedPatterns = Array.from(new Set([
+        ...(local.allowedPatterns || []),
+        ...((guardState.scopedRules || [])
+          .filter((r) => r && r.action === "allow" && r.host)
+          .map((r) => r.host))
+      ])).filter(Boolean).sort();
+      if (message.format === "coreveto-web-rules") {
+        const payload = buildCoreVetoWebRulesExport({
+          guardState,
+          localExtras: {
+            blockedHosts: local.blockedHosts || [],
+            allowedPatterns,
+            blockedKeywords: local.blockedKeywords || [],
+            ignoredKeywords: local.ignoredKeywords || []
+          },
+          exportedAt: nowMs()
+        });
+        sendResponse({ ok: true, payload });
+        return;
+      }
       const payload = buildPortableExport({
         guardState,
         localRules: local.mediaRules || [],
@@ -1646,6 +1792,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // Include local blockedHosts/keywords/ignoredKeywords as optional portable extras
       payload.localExtras = {
         blockedHosts: local.blockedHosts || [],
+        allowedPatterns,
         blockedKeywords: local.blockedKeywords || [],
         ignoredKeywords: local.ignoredKeywords || []
       };
@@ -1677,10 +1824,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
       // Merge imported local media rules + optional blocked hosts/keywords (tightening-only additions)
+      const imp = message.payload?.localExtras || result.importedExtras || {};
       const nextLocal = {
-        blockedHosts: Array.from(new Set([...(local.blockedHosts || []), ...(message.payload?.localExtras?.blockedHosts || [])])).filter((h) => h && h !== "*").sort(),
-        blockedKeywords: Array.from(new Set([...(local.blockedKeywords || []), ...(message.payload?.localExtras?.blockedKeywords || [])])).sort(),
-        ignoredKeywords: Array.from(new Set([...(local.ignoredKeywords || []), ...(message.payload?.localExtras?.ignoredKeywords || [])])).sort(),
+        blockedHosts: Array.from(new Set([...(local.blockedHosts || []), ...(imp.blockedHosts || [])])).filter((h) => h && h !== "*").sort(),
+        allowedPatterns: Array.from(new Set([...(local.allowedPatterns || []), ...(imp.allowedPatterns || [])])).filter(Boolean).sort(),
+        blockedKeywords: Array.from(new Set([...(local.blockedKeywords || []), ...(imp.blockedKeywords || [])])).sort(),
+        ignoredKeywords: Array.from(new Set([...(local.ignoredKeywords || []), ...(imp.ignoredKeywords || [])])).sort(),
         mediaRules: [...(local.mediaRules || []), ...(result.importedLocalRules || [])]
       };
       await saveGuardState(workingGuard);
@@ -1723,7 +1872,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           taskId: message.taskId || "",
           tabId,
           url: message.url,
-          priority: message.priority ?? TASK_PRIORITY.IN_VIEWPORT
+          priority: message.priority ?? TASK_PRIORITY.IN_VIEWPORT,
+          sensitivity: policy.visualShield.sensitivity === "strict" ? "strict" : "standard"
         });
         if (verdict?.decision === "flagged") {
           if (policy.visualShield.mode === "strict") {
@@ -1773,7 +1923,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           tabId,
           pixels: message.pixels,
           cacheKey: message.cacheKey || "",
-          priority: message.priority ?? TASK_PRIORITY.IN_VIEWPORT
+          priority: message.priority ?? TASK_PRIORITY.IN_VIEWPORT,
+          sensitivity: policy.visualShield.sensitivity === "strict" ? "strict" : "standard"
         });
         if (verdict?.decision === "flagged") {
           await Promise.all([

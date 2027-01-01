@@ -11,7 +11,7 @@ echo "============================================================"
 FAILURES=0
 
 echo ""
-echo "[1/8] Checking for shell scripts inside Swift targets (Sources/ & Plugins/)..."
+echo "[1/9] Checking for shell scripts inside Swift targets (Sources/ & Plugins/)..."
 SH_FILES="$(find Sources Plugins -type f -name '*.sh' 2>/dev/null || true)"
 if [[ -n "$SH_FILES" ]]; then
   echo "  [FAIL] Unexpected .sh script(s) found in Sources/ or Plugins/:"
@@ -22,7 +22,7 @@ else
 fi
 
 echo ""
-echo "[2/8] Checking for screen-capture, audio/camera, or analytics SDKs..."
+echo "[2/9] Checking for screen-capture, audio/camera, or analytics SDKs..."
 SPY_PATTERN='CGWindowListCreateImage|CGDisplayCreateImage|CGDisplayStream|SCScreenshotManager|SCStream|AVCaptureSession|AVAudioRecorder|AVAudioEngine|SFSpeechRecognizer|PHPhotoLibrary|CNContactStore|CoreLocation|CLLocationManager|Firebase|Mixpanel|Amplitude|Sentry|PostHog|Segment|Bugsnag|Datadog|Crashlytics|AppCenter|TelemetryDeck'
 SPY_APIS="$(grep -rnE "$SPY_PATTERN" Sources/ Plugins/ || true)"
 if [[ -n "$SPY_APIS" ]]; then
@@ -34,7 +34,7 @@ else
 fi
 
 echo ""
-echo "[3/8] Auditing every hardcoded HTTP/HTTPS URL in Sources/ & Plugins/..."
+echo "[3/9] Auditing every hardcoded HTTP/HTTPS URL in Sources/ & Plugins/..."
 INTERPOLATED_URLS="$(grep -rnE 'https?://\\\(' Sources/ Plugins/ | grep -vE 'https?://\\\((rawURL|trimmed|\$0)\)"' || true)"
 if [[ -n "$INTERPOLATED_URLS" ]]; then
   echo "  [FAIL] Unexpected dynamic interpolated HTTP/HTTPS URL(s) detected:"
@@ -63,7 +63,7 @@ elif [[ -z "$INTERPOLATED_URLS" ]]; then
 fi
 
 echo ""
-echo "[4/8] Checking license hygiene (no GPLv3/AGPL notices in Apache 2.0 Sources/, Plugins/, Classic/src/)..."
+echo "[4/9] Checking license hygiene (no GPLv3/AGPL notices in Apache 2.0 Sources/, Plugins/, Classic/src/)..."
 LICENSE_HITS="$(grep -rnIE 'GNU General Public License|GPLv3|AGPL' Sources/ Plugins/ Classic/src/ || true)"
 if [[ -n "$LICENSE_HITS" ]]; then
   echo "  [FAIL] GPL/AGPL notice detected in Sources/ or Plugins/:"
@@ -74,7 +74,7 @@ else
 fi
 
 echo ""
-echo "[5/8] Checking CorePolicy UI-framework purity (no AppKit/SwiftUI imports)..."
+echo "[5/9] Checking CorePolicy UI-framework purity (no AppKit/SwiftUI imports)..."
 POLICY_UI_IMPORTS="$(grep -rnE '^\s*import\s+(AppKit|SwiftUI)\b' Sources/CorePolicy/ || true)"
 if [[ -n "$POLICY_UI_IMPORTS" ]]; then
   echo "  [FAIL] UI framework imported inside Sources/CorePolicy/:"
@@ -85,8 +85,8 @@ else
 fi
 
 echo ""
-echo "[6/8] Checking for private keys / signing material in repository tree..."
-KEY_FILES="$(find . \( -name "*.pfx" -o -name "*.key" -o -name "*.snk" -o -name "*.pem" -o -name "*.p12" -o -name "*.jks" \) -not -path "./.git/*" -not -path "./.build/*" -not -path "./dist/*" -not -path "./Classic/build/*" 2>/dev/null || true)"
+echo "[6/9] Checking for private keys / signing material in repository tree..."
+KEY_FILES="$(find . \( -name "*.pfx" -o -name "*.key" -o -name "*.snk" -o -name "*.pem" -o -name "*.p12" -o -name "*.jks" \) -not -path "./.git/*" -not -path "./.build/*" -not -path "./.swiftpm/*" -not -path "./dist/*" -not -path "./Classic/build/*" 2>/dev/null || true)"
 if [[ -n "$KEY_FILES" ]]; then
   echo "  [FAIL] Unexpected private key / signing file(s) found:"
   echo "$KEY_FILES"
@@ -96,11 +96,11 @@ else
 fi
 
 echo ""
-echo "[7/8] Privileged helper surface inventory (Sources/coreguardd/)..."
+echo "[7/9] Privileged helper surface inventory (Sources/coreguardd/)..."
 wc -l Sources/coreguardd/*.swift | sed 's/^/    /'
 
 echo ""
-echo "[8/8] Inspecting packaged/installed binary signatures (if built)..."
+echo "[8/9] Inspecting packaged/installed binary signatures (if built)..."
 TARGETS=("$REPO_ROOT/dist/CoreGuardApp.app")
 if [[ -z "${CI:-}" ]]; then
   TARGETS+=("/Applications/CoreGuardApp.app")

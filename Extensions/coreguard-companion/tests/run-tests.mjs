@@ -94,4 +94,7 @@ runMixedSiteAndBrainTests(h);
     }
     throw new Error(`${failed} unit test(s) failed.`);
   }
+  if (typeof process !== "undefined" && typeof process.exit === "function") {
+    process.exit(0);
+  }
 })();

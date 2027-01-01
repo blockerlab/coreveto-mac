@@ -109,6 +109,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         tabId: msg.tabId ?? -1,
         cacheKey: `url:${msg.url}`,
         priority: msg.priority ?? TASK_PRIORITY.IN_VIEWPORT,
+        sensitivity: msg.sensitivity === "strict" ? "strict" : "standard",
         getInput: () => adapter.fetchAndDownscaleTo224(msg.url)
       });
       if (verdict && (verdict.decision === "safe" || verdict.decision === "flagged") && !verdict.cached) {
@@ -129,6 +130,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         tabId: msg.tabId ?? -1,
         cacheKey,
         priority: msg.priority ?? TASK_PRIORITY.IN_VIEWPORT,
+        sensitivity: msg.sensitivity === "strict" ? "strict" : "standard",
         getInput: async () => rgba
       });
     }

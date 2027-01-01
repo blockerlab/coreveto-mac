@@ -308,7 +308,21 @@ public actor DaemonStateActor {
                     )
                 }
             }
-            if loadedEngine.lastBootedDaemonVersion != Self.version {
+            if let priorVersion = loadedEngine.lastBootedDaemonVersion, priorVersion != Self.version {
+                if loadedEngine.bootCircuitBreaker.isTripped,
+                   (loadedEngine.bootCircuitBreaker.tripReason ?? "").localizedCaseInsensitiveContains("daemon restarts")
+                {
+                    loadedEngine.rearmBootCircuitBreaker(at: startupNow)
+                    loadedEngine.recordEnforcementEvent(
+                        summary: "Cleared prior Safe Mode boot-loop trip after upgrading daemon from v\(priorVersion) to v\(Self.version).",
+                        at: startupNow
+                    )
+                } else {
+                    loadedEngine.confirmHealthyBoot()
+                }
+                loadedEngine.lastBootedDaemonVersion = Self.version
+                self.needsPostUpgradeForceReapply = true
+            } else if loadedEngine.lastBootedDaemonVersion != Self.version {
                 loadedEngine.lastBootedDaemonVersion = Self.version
                 self.needsPostUpgradeForceReapply = true
             }
@@ -1643,9 +1657,19 @@ public actor DaemonStateActor {
             let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
             let matchesLocal = engine.configuration.webFilter.blockedKeywords.contains(normalizedKeyword)
             let matchesRemote = remoteBundle.keywords.contains(normalizedKeyword)
-            guard matchesLocal || matchesRemote else {
+            let matchesStrictTopic = engine.configuration.webFilter.contextBrainEnabled
+                && engine.configuration.webFilter.brainStrictTopics.contains(normalizedKeyword)
+            let matchesSmartShield = engine.configuration.webFilter.contextBrainEnabled
+                && (normalizedKeyword == "smart-shield:explicit-content"
+                    || normalizedKeyword == "smart-shield:sensitive-search"
+                    || normalizedKeyword == "smart-shield:strict-topic"
+                    || normalizedKeyword == "smart-shield:unsafe-content")
+            guard matchesLocal || matchesRemote || matchesStrictTopic || matchesSmartShield else {
                 return .error(message: "Reported keyword is not in the active blocklist.")
             }
+            let displayRule = matchesSmartShield
+                ? normalizedKeyword.replacingOccurrences(of: "smart-shield:", with: "Smart Shield (").replacingOccurrences(of: "-", with: " ") + ")"
+                : "matched keyword '\(normalizedKeyword)'"
             recentKeywordTermPIDs = recentKeywordTermPIDs.filter { now.timeIntervalSince($0.value) <= 15 }
             let shouldForceKill = recentKeywordTermPIDs[pid].map { now.timeIntervalSince($0) <= 10 } ?? false
             let terminated = await coordinator.terminateImmediatelyIfPermitted(
@@ -1659,15 +1683,15 @@ public actor DaemonStateActor {
                 recentKeywordTermPIDs[pid] = now
             }
             let summary = terminated
-                ? "Closed '\(processName)' (PID \(pid)) — matched keyword '\(normalizedKeyword)'"
-                : "Detected in '\(processName)' (PID \(pid)) — matched keyword '\(normalizedKeyword)'"
+                ? "Closed '\(processName)' (PID \(pid)) — \(displayRule)"
+                : "Detected in '\(processName)' (PID \(pid)) — \(displayRule)"
             let normalizedBundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             engine.recordEnforcementEvent(summary: summary, at: now)
             engine.recordBlockedEvent(
                 BlockedEventRecord(
                     timestamp: now,
                     kind: .keywordMatch,
-                    target: normalizedKeyword,
+                    target: matchesSmartShield ? displayRule : normalizedKeyword,
                     reason: "\(processName) (PID \(pid))",
                     bundleIdentifier: (normalizedBundleID?.isEmpty == false ? normalizedBundleID : nil),
                     displayName: processName,
@@ -1685,19 +1709,29 @@ public actor DaemonStateActor {
             let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
             let matchesLocal = engine.configuration.webFilter.blockedKeywords.contains(normalizedKeyword)
             let matchesRemote = remoteBundle.keywords.contains(normalizedKeyword)
-            guard matchesLocal || matchesRemote else {
+            let matchesStrictTopic = engine.configuration.webFilter.contextBrainEnabled
+                && engine.configuration.webFilter.brainStrictTopics.contains(normalizedKeyword)
+            let matchesSmartShield = engine.configuration.webFilter.contextBrainEnabled
+                && (normalizedKeyword == "smart-shield:explicit-content"
+                    || normalizedKeyword == "smart-shield:sensitive-search"
+                    || normalizedKeyword == "smart-shield:strict-topic"
+                    || normalizedKeyword == "smart-shield:unsafe-content")
+            guard matchesLocal || matchesRemote || matchesStrictTopic || matchesSmartShield else {
                 return .error(message: "Reported keyword is not in the active blocklist.")
             }
             let rawAction = actionDescription.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanAction = rawAction.isEmpty ? "Redirected tab to about:blank" : rawAction
-            let summary = "\(cleanAction) in '\(processName)' (PID \(pid)) — matched keyword '\(normalizedKeyword)'"
+            let displayRule = matchesSmartShield
+                ? normalizedKeyword.replacingOccurrences(of: "smart-shield:", with: "Smart Shield (").replacingOccurrences(of: "-", with: " ") + ")"
+                : "matched keyword '\(normalizedKeyword)'"
+            let summary = "\(cleanAction) in '\(processName)' (PID \(pid)) — \(displayRule)"
             let normalizedBundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             engine.recordEnforcementEvent(summary: summary, at: now)
             engine.recordBlockedEvent(
                 BlockedEventRecord(
                     timestamp: now,
                     kind: .keywordMatch,
-                    target: normalizedKeyword,
+                    target: matchesSmartShield ? displayRule : normalizedKeyword,
                     reason: "\(processName): \(cleanAction)",
                     bundleIdentifier: (normalizedBundleID?.isEmpty == false ? normalizedBundleID : nil),
                     displayName: processName,
@@ -1894,9 +1928,15 @@ public actor DaemonStateActor {
                 let note: String
                 switch kind {
                 case .dns:
+                    let cfg = engine.configuration
+                    let redditBlocked = cfg.webFilter.blockedDomains.contains(where: { SafeSearchDNSCatalog.isRedditDomain($0) })
+                        || cfg.webFilter.mixedServiceBlocks.contains(where: { $0.service == .reddit && $0.scope != .appOnly })
+                        || (cfg.webFilter.serviceBlocks["reddit"].map { $0 != .appOnly } ?? false)
+                        || cfg.webFilter.enabledCategoryPacks.contains(.socialMedia)
                     data = try mobileConfigGenerator.generateProfileData(
-                        for: engine.configuration.dns.provider,
-                        youtubeMode: engine.configuration.browserHardening.youtubeMode,
+                        for: cfg.dns.provider,
+                        youtubeMode: cfg.browserHardening.youtubeMode,
+                        allowRedditSplitDNS: !redditBlocked,
                         removalPasscode: removalPasscode
                     )
                     note = "macOS will prompt for your Mac login/Touch ID to install, and will lock removal behind CoreVeto's random removal password."
@@ -2439,6 +2479,35 @@ public actor DaemonStateActor {
         return targetVer > currentVer
     }
 
+    private static func readExecutableCompiledVersion(at binaryURL: URL) -> String? {
+        let proc = Process()
+        proc.executableURL = binaryURL
+        proc.arguments = ["--version"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in done.signal() }
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+        if done.wait(timeout: .now() + 2.0) == .timedOut {
+            proc.terminate()
+            return nil
+        }
+        guard proc.terminationStatus == 0 else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        guard let raw = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              SemanticVersion(raw) != nil
+        else {
+            return nil
+        }
+        return raw
+    }
+
     /// Root-daemon self-healing for upgrades: restarts cleanly when the on-disk binary changed,
     /// or syncs a verified newer bundled `coreguardd` from `/Applications/CoreGuardApp.app` without Touch ID.
     /// Strictly refuses unverified/ad-hoc overwrites while anti-tamper shields are locked.
@@ -2483,12 +2552,15 @@ public actor DaemonStateActor {
         }
 
         let infoPlistURL = appURL.appendingPathComponent("Contents/Info.plist", isDirectory: false)
-        let bundledVersion: String? = {
+        let plistVersion: String? = {
             guard let data = try? Data(contentsOf: infoPlistURL),
                   let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
             else { return nil }
             return dict["CFBundleShortVersionString"] as? String
         }()
+        // Prefer the helper binary's own compiled --version so Info.plist drift can never trigger a restart loop.
+        let compiledBinaryVersion = Self.readExecutableCompiledVersion(at: bundledDaemonURL)
+        let bundledVersion = compiledBinaryVersion ?? plistVersion
 
         let installedSHA = try? ReleaseSignatureVerifier.sha256Hex(ofFileAt: installedDaemonURL)
         let bundledSHA = try? ReleaseSignatureVerifier.sha256Hex(ofFileAt: bundledDaemonURL)
@@ -2535,6 +2607,9 @@ public actor DaemonStateActor {
     }
 
     private func markIntentionalRestartAndTrigger(summary: String, at now: Date) {
+        if isProductionRoot {
+            DaemonLifecycleManager.writeIntentionalRestartMarker(in: stateDirectoryURL, at: now)
+        }
         engine.markIntentionalRestart(at: now)
         engine.recordEnforcementEvent(summary: summary, at: now)
         try? persistCurrentState()

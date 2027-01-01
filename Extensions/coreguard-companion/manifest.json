@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CoreVeto",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlhfSHFDdSb4x2f2rPIMl9rYkaSe9+Pcw2SrhpNbdgxjSZG+HCqIJVHqjGn6hCNgbgYqGX7z4ecnzHYOD8gft8iTAdtjLsfbh8zN1Vey0HfRXoiFbCUs/TOfdauJ2s6+tL2EX7yioLoRBHKozXnuAoejFxGDiNE4eKZsr7vW5NUB5NZ6jRCHW0l1HIFaia7GPBIggQ5Bmn3b/5WE99pCOumIgqBallyJvcFH3HKHXtyVMaDKuji5Cnw4wG8JwzgpT6H5oSLS5dWewZSQdKqvTJZ1joGLpWZ212iH0gKB9+0Rd4XUvN3cTjF9Lr5eCA2HY4IJAr8MbFFyQzAKcCMn1sQIDAQAB",
   "description": "Local-only companion for distraction removal, per-site media rules, element hiding, keyword guard & activity log.",
   "homepage_url": "https://blockerlab.com",

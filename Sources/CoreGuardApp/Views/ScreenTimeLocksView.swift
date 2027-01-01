@@ -3,11 +3,10 @@ import SwiftUI
 
 struct ScreenTimeLocksView: View {
     @Bindable var viewModel: CoreGuardViewModel
-    var embedded: Bool = false
 
     @State private var expandedContentPrivacy: Bool = true
-    @State private var expandedUsageSchedules: Bool = true
-    @State private var expandedCommSafety: Bool = true
+    @State private var expandedUsageSchedules: Bool = false
+    @State private var expandedCommSafety: Bool = false
     @State private var expandedAppleAccount: Bool = false
 
     @State private var expandedRecommendedSettings: Bool = true
@@ -22,78 +21,9 @@ struct ScreenTimeLocksView: View {
     ]
 
     var body: some View {
-        if embedded {
-            contentStack
-        } else {
-            ScrollView {
-                contentStack
-                    .padding()
-            }
-        }
-    }
-
-    private var contentStack: some View {
         VStack(alignment: .leading, spacing: 18) {
-            if !embedded {
-                Text("Screen Time & System Locks")
-                    .font(.title2.bold())
-            }
-
-            masterShieldCard
             screenTimeGuardCard
             systemSettingsTreeCard
-            if !embedded {
-                elementPickerShortcutCard
-            }
-        }
-    }
-
-    private var masterShieldCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
-                PolicySectionHeader(
-                    "Settings Protection & Critical Self-Protection",
-                    systemImage: "switch.2",
-                    help: PolicyHelpContent(
-                        title: "Surgical System Settings & Switch Guard",
-                        summary: "Locks individual switches to ON or OFF, locks option pickers, or blocks sensitive System Settings panes while keeping everything else in System Settings browsable.",
-                        howToUse: "Enable the guard below, then lock Screen Time or System Settings items. Turning off CoreVeto's own permissions stays blocked automatically while restrictions are active.",
-                        cooldownNote: "Adding or tightening rules applies immediately; unlocking waits out Critical Minimum Delay."
-                    )
-                )
-
-                PolicyToggleRow(
-                    title: "Enable System Settings & Element Guard While Shielded (Critical Shield)",
-                    isOn: Binding(
-                        get: { viewModel.configuration.shields.protectSensitiveSettingsPanesWhenLocked },
-                        set: { enabled in
-                            Task { await viewModel.submit(.setProtectSensitiveSettingsPanes(enabled)) }
-                        }
-                    ),
-                    help: PolicyHelpContent(
-                        title: "Master Settings & Element Guard",
-                        summary: "Activates CoreVeto's switch, option, button, and settings pane protector whenever shields are active.",
-                        howToUse: "Keep ON so CoreVeto's own permissions and your locked switches, options, and panes below are enforced.",
-                        cooldownNote: "Critical Shield — turning OFF waits out Critical Minimum Delay."
-                    )
-                )
-
-                SettingsAccessibilityStatusStrip(viewModel: viewModel, style: .detailed)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Automatic Critical Self-Protection", systemImage: "lock.shield.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.green)
-                    Text("Whenever restrictions are active, CoreVeto automatically keeps its own Accessibility, Full Disk Access, App Management, and Background Activity toggles locked ON while leaving other apps and normal Terminal installs unrestricted.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.green.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
-            .padding(.vertical, 4)
         }
     }
 
@@ -109,75 +39,65 @@ struct ScreenTimeLocksView: View {
             }
             return viewModel.configuration.shields.blockedSettingsItems.contains(rule)
         }
-        let knownIDs: Set<String> = [
-            "app & website activity",
-            "content & privacy",
-            "web content",
-            "store, web, siri & game center content",
-            "preference restrictions",
-            "downtime",
-            "app limits",
-            "always allowed",
-            "communication limits",
-            "communication safety",
-            "screen distance",
-            "apple account sign out",
-        ]
-        let extraItems = ShieldProtectionPolicy.screenTimePresetItems.filter { !knownIDs.contains($0.id) }
-
         return GroupBox {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 10) {
-                    PolicySectionHeader(
-                        "Screen Time Protection Tree",
-                        systemImage: "hourglass.badge.plus",
-                        help: PolicyHelpContent(
-                            title: "Admin-Friendly Screen Time Protection Tree",
-                            summary: "Lets you keep your macOS Administrator account and lock Screen Time settings independently by category, including Content & Privacy and Safari Limit Adult Websites, with 0ms pre-click enforcement.",
-                            howToUse: "1) Turn on macOS Screen Time in System Settings.\n2) Expand any category below and lock individual switches, options, or sub-panes (or click 'Lock All Recommended').\n3) Locking a child setting automatically locks the parent master switches above it.",
-                            cooldownNote: "Locking applies immediately; unlocking waits out Critical Minimum Delay."
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 10) {
+                        PolicySectionHeader(
+                            "Screen Time Protection Tree",
+                            systemImage: "hourglass.badge.plus",
+                            help: PolicyHelpContent(
+                                title: "Admin-Friendly Screen Time Protection Tree",
+                                summary: "Lets you keep your macOS Administrator account and lock Screen Time settings independently by category, including Content & Privacy and Safari Limit Adult Websites, with 0ms pre-click enforcement.",
+                                howToUse: "1) Turn on macOS Screen Time in System Settings.\n2) Expand any category below and lock individual switches, options, or sub-panes (or click 'Set & Lock Recommended').\n3) Locking a child setting automatically locks the parent master switches above it.",
+                                cooldownNote: "Locking applies immediately; unlocking waits out Critical Minimum Delay."
+                            )
                         )
-                    )
-                    Spacer()
+                        Spacer()
 
-                    Button(viewModel.isApplyingScreenTimeSettings ? "Applying..." : "Apply & Verify Now") {
-                        Task { await viewModel.applyLockedScreenTimeSettingsNow() }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(
-                        viewModel.isApplyingScreenTimeSettings
-                            || !viewModel.accessibilityGranted
-                            || !viewModel.configuration.shields.hasActiveScreenTimeLocks
-                    )
-
-                    Button("Open Screen Time Settings") {
-                        viewModel.openScreenTimeSettings()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button("Scan Live Tree") {
-                        viewModel.scanOpenScreenTimeTree()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!viewModel.accessibilityGranted)
-
-                    Button(allRecommendedLocked ? "Recommended Locked ✓" : "Set & Lock Recommended") {
-                        Task {
-                            if !viewModel.configuration.shields.protectSensitiveSettingsPanesWhenLocked {
-                                await viewModel.submit(.setProtectSensitiveSettingsPanes(true))
-                            }
-                            await viewModel.submit(.addBlockedSettingsItems(recommendedEncoded))
-                            if viewModel.accessibilityGranted {
-                                await viewModel.applyLockedScreenTimeSettingsNow()
+                        Button(allRecommendedLocked ? "Recommended Locked ✓" : "Set & Lock Recommended") {
+                            Task {
+                                if !viewModel.configuration.shields.protectSensitiveSettingsPanesWhenLocked {
+                                    await viewModel.submit(.setProtectSensitiveSettingsPanes(true))
+                                }
+                                await viewModel.submit(.addBlockedSettingsItems(recommendedEncoded))
+                                if viewModel.accessibilityGranted {
+                                    await viewModel.applyLockedScreenTimeSettingsNow()
+                                }
                             }
                         }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(allRecommendedLocked && viewModel.configuration.shields.protectSensitiveSettingsPanesWhenLocked)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(allRecommendedLocked && viewModel.configuration.shields.protectSensitiveSettingsPanesWhenLocked)
+
+                    HStack(spacing: 8) {
+                        Button(viewModel.isApplyingScreenTimeSettings ? "Applying..." : "Apply & Verify") {
+                            Task { await viewModel.applyLockedScreenTimeSettingsNow() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(
+                            viewModel.isApplyingScreenTimeSettings
+                                || !viewModel.accessibilityGranted
+                                || !viewModel.configuration.shields.hasActiveScreenTimeLocks
+                        )
+
+                        Button("Scan Live Tree") {
+                            viewModel.scanOpenScreenTimeTree()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!viewModel.accessibilityGranted)
+
+                        Button("Open Screen Time Settings") {
+                            viewModel.openScreenTimeSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Spacer()
+                    }
                 }
 
                 if let summary = viewModel.lastScreenTimeApplySummary {
@@ -198,32 +118,20 @@ struct ScreenTimeLocksView: View {
                     .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                 }
 
-                HStack(spacing: 10) {
-                    Image(systemName: adminAntiTamperActive ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(adminAntiTamperActive ? Color.green : Color.orange)
-                    Text(
-                        adminAntiTamperActive
-                            ? "System-Level Screen Time Protection Active"
-                            : "System-Level Screen Time Protection is off — enable it for full background enforcement."
-                    )
-                    .font(.caption)
-                    .foregroundStyle(adminAntiTamperActive ? Color.secondary : Color.orange)
+                if !adminAntiTamperActive {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Color.orange)
+                        Text("System-level anti-tamper protection is off — enable it in Protection & Cooldown for full background enforcement.")
+                            .font(.caption)
+                            .foregroundStyle(Color.orange)
 
-                    Spacer()
+                        Spacer()
 
-                    if !adminAntiTamperActive {
-                        Button("Enable System Protection") {
-                            Task {
-                                if !viewModel.configuration.shields.daemonProtectionEnabled {
-                                    await viewModel.submit(.setDaemonProtectionEnabled(true))
-                                }
-                                if !viewModel.configuration.shields.systemTimeAndAuthProtectionEnabled {
-                                    await viewModel.submit(.setSystemTimeAndAuthProtectionEnabled(true))
-                                }
-                            }
+                        Button("Open Protection & Cooldown →") {
+                            viewModel.selectedTab = .cooldownShield
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
                 }
@@ -273,16 +181,6 @@ struct ScreenTimeLocksView: View {
                     isExpanded: $expandedAppleAccount,
                     ids: ["apple account sign out"]
                 )
-
-                if !extraItems.isEmpty {
-                    Divider()
-                    ForEach(extraItems) { item in
-                        screenTimePresetRow(item)
-                        if item.id != extraItems.last?.id {
-                            Divider()
-                        }
-                    }
-                }
 
                 if !viewModel.discoveredScreenTimeControls.isEmpty {
                     Divider()
@@ -401,7 +299,6 @@ struct ScreenTimeLocksView: View {
                             "device management / profiles",
                             "privacy & security",
                             "touch id & password",
-                            "firewall",
                             "login items & extensions",
                             "screen time",
                             "vpn",
@@ -432,30 +329,6 @@ struct ScreenTimeLocksView: View {
                         SettingsBadgePill(text: "Optional", color: .secondary)
                     }
                 }
-            }
-            .padding(.vertical, 4)
-        }
-    }
-
-    private var elementPickerShortcutCard: some View {
-        GroupBox {
-            HStack(spacing: 12) {
-                Image(systemName: "scope")
-                    .font(.title3)
-                    .foregroundStyle(.blue)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Want to lock a button or toggle inside another app?")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Use Element Picker to capture any button, switch, or option in System Settings or any macOS app.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("Open Element Picker →") {
-                    viewModel.selectedTab = .elementPicker
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
             }
             .padding(.vertical, 4)
         }
@@ -679,6 +552,9 @@ struct ScreenTimeLocksView: View {
         }
         ForEach(items) { item in
             let activeRule = currentSwitchRule(forTarget: item.id)
+            let pendingRemoval = activeRule.flatMap {
+                SettingsRuleDisplayHelpers.pendingRemovalChange(forEncodedRule: $0.rawEntry, in: viewModel)
+            }
             let isDaemonEnforced = ShieldProtectionPolicy.daemonEnforcedSwitchTargets.contains(item.id)
             let nativeStatus = viewModel.nativeSystemSettingsStatus[item.id]
             HStack(alignment: .center, spacing: 12) {
@@ -698,6 +574,9 @@ struct ScreenTimeLocksView: View {
                         if nativeStatus?.isEnforced == true {
                             SettingsBadgePill(text: "Daemon Applied", color: .green)
                         }
+                        if let pending = pendingRemoval {
+                            SettingsRuleDisplayHelpers.pendingStatusBadge(for: pending, now: viewModel.now)
+                        }
                     }
                     Text(
                         isDaemonEnforced
@@ -714,34 +593,23 @@ struct ScreenTimeLocksView: View {
                 }
                 Spacer()
 
-                HStack(spacing: 6) {
-                    Button(
-                        activeRule?.mode == .lockOn
-                            ? (isDaemonEnforced ? "Active ON ✓" : "Locked ON ✓")
-                            : (isDaemonEnforced ? "Set ON & Lock" : "Lock ON")
-                    ) {
-                        Task { await setSwitchPresetMode(target: item.id, mode: .lockOn, existing: activeRule) }
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(activeRule?.mode == .lockOn ? .green : nil)
-                    .controlSize(.small)
-                    .disabled(activeRule?.mode == .lockOn)
+                if let activeRule {
+                    SettingsRuleActionControls(
+                        viewModel: viewModel,
+                        encodedRule: activeRule.rawEntry,
+                        isLocked: true,
+                        unlockedButtonLabel: "Lock"
+                    )
+                } else {
+                    HStack(spacing: 6) {
+                        Button(isDaemonEnforced ? "Set ON & Lock" : "Lock ON") {
+                            Task { await setSwitchPresetMode(target: item.id, mode: .lockOn, existing: nil) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
 
-                    Button(
-                        activeRule?.mode == .lockOff
-                            ? (isDaemonEnforced ? "Active OFF ✓" : "Locked OFF ✓")
-                            : (isDaemonEnforced ? "Set OFF & Lock" : "Lock OFF")
-                    ) {
-                        Task { await setSwitchPresetMode(target: item.id, mode: .lockOff, existing: activeRule) }
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(activeRule?.mode == .lockOff ? .orange : nil)
-                    .controlSize(.small)
-                    .disabled(activeRule?.mode == .lockOff)
-
-                    if let activeRule {
-                        Button("Unlock") {
-                            Task { await viewModel.submit(.removeBlockedSettingsItems([activeRule.rawEntry])) }
+                        Button(isDaemonEnforced ? "Set OFF & Lock" : "Lock OFF") {
+                            Task { await setSwitchPresetMode(target: item.id, mode: .lockOff, existing: nil) }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -765,26 +633,11 @@ struct ScreenTimeLocksView: View {
                 forEncodedRule: preset.id,
                 in: viewModel
             )
-            Toggle(
-                isOn: Binding(
-                    get: { isBlocked },
-                    set: { enable in
-                        Task {
-                            if enable {
-                                if !viewModel.configuration.shields.protectSensitiveSettingsPanesWhenLocked {
-                                    await viewModel.submit(.setProtectSensitiveSettingsPanes(true))
-                                }
-                                await viewModel.submit(.addBlockedSettingsItems([preset.id]))
-                            } else {
-                                await viewModel.submit(.removeBlockedSettingsItems([preset.id]))
-                            }
-                        }
-                    }
-                )
-            ) {
+            let displayTitle = preset.id == "screen time" ? "Screen Time (Entire Pane)" : preset.title
+            HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
-                        Text(preset.title)
+                        Text(displayTitle)
                             .font(.subheadline.weight(.medium))
                         if isBlocked {
                             SettingsBadgePill(text: "Pane Blocked", color: .red)
@@ -800,6 +653,16 @@ struct ScreenTimeLocksView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                Spacer()
+                SettingsRuleActionControls(
+                    viewModel: viewModel,
+                    encodedRule: preset.id,
+                    isLocked: isBlocked,
+                    unlockedButtonLabel: "Lock Pane"
+                )
+            }
+            if preset.id != items.last?.id {
+                Divider()
             }
         }
     }

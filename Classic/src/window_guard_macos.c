@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "window_guard_macos.h"
+#include "context_brain.h"
 #include "macos_compat.h"
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -75,13 +76,21 @@ static int check_ax_browser_pid(pid_t pid, const char *owner, cv_policy_t *polic
         if (title[0] && cv_kw_match(kw, title, hit, sizeof(hit))) matched = 1;
         else if (doc_url[0] && cv_kw_match(kw, doc_url, hit, sizeof(hit))) matched = 1;
 
-        if (matched) {
+        int should_block = 0;
+        char reason[128] = {0};
+        if (matched && !cv_context_brain_should_allow(owner, title, doc_url, hit)) {
+            should_block = 1;
+            snprintf(reason, sizeof(reason), "Keyword match: %s", hit);
+        } else if (!matched && cv_context_brain_evaluate_proactive(owner, title, doc_url)) {
+            should_block = 1;
+            snprintf(reason, sizeof(reason), "Smart Shield: explicit content detected");
+        }
+        if (should_block) {
             if (!try_close_ax_window(win)) {
                 kill(pid, SIGTERM);
             }
-            char ts[24], reason[128];
+            char ts[24];
             cv_now_timestamp(ts, sizeof(ts));
-            snprintf(reason, sizeof(reason), "Keyword match: %s", hit);
             cv_policy_log_event(policy, ts, "KeywordBlocked", owner, reason);
             closed = 1;
         }
@@ -123,11 +132,17 @@ int cv_window_guard_macos_check(cv_policy_t *policy, const cv_keyword_matcher_t 
         char wtitle[1024] = {0};
         if (nameRef && cf_to_utf8(nameRef, wtitle, sizeof(wtitle)) && wtitle[0]) {
             char hit[128] = {0};
-            if (cv_kw_match(kw, wtitle, hit, sizeof(hit))) {
+            int kw_hit = cv_kw_match(kw, wtitle, hit, sizeof(hit));
+            int proactive_hit = (!kw_hit && cv_context_brain_evaluate_proactive(owner, wtitle, ""));
+            if ((kw_hit && !cv_context_brain_should_allow(owner, wtitle, "", hit)) || proactive_hit) {
                 kill((pid_t)pid_int, SIGTERM);
                 char ts[24], reason[128];
                 cv_now_timestamp(ts, sizeof(ts));
-                snprintf(reason, sizeof(reason), "Window title keyword match: %s", hit);
+                if (proactive_hit) {
+                    snprintf(reason, sizeof(reason), "Smart Shield: explicit content detected");
+                } else {
+                    snprintf(reason, sizeof(reason), "Window title keyword match: %s", hit);
+                }
                 cv_policy_log_event(policy, ts, "KeywordBlocked", owner, reason);
                 actions++;
                 continue;

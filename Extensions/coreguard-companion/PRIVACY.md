@@ -22,6 +22,8 @@
 - `storage`: Reads local enterprise managed policy (`managed`) and stores ephemeral activity entries (`session`).
 - `tabs`: Filters the Activity tab to the active tab and redirects tabs matching local Keyword Guard rules.
 - `alarms`: Schedules local re-synchronization when a temporary media or element rule expires.
+- `offscreen` (Chromium only): Runs the opt-in, 100% local on-device ONNX visual content classifier inside an MV3 offscreen document; zero images leave the browser.
+- `nativeMessaging` (Optional): Syncs rules, Element Picker selectors, and anti-tamper heartbeats with the local CoreVeto desktop app when explicitly enabled; degrades cleanly to Standalone mode if absent.
 - `<all_urls>`: Applies configured per-site media rules, CSS element hiding, distraction-removal presets, and Keyword Guard checks across user-selected sites.
 
 ## Contact & Source Code

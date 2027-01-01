@@ -44,11 +44,11 @@ function renderPending(pending) {
     const t = document.createElement("div");
     t.className = "rule-title";
     const opLabels = {
-      add_brain_strict_topics: `Add strict brain topic(s): ${(c.payload?.topics || []).join(", ")}`,
-      remove_brain_strict_topics: `Remove strict brain topic(s): ${(c.payload?.topics || []).join(", ")}`,
-      add_brain_context_notes: `Add brain context note(s): ${(c.payload?.notes || []).join(", ")}`,
-      remove_brain_context_notes: `Remove brain context note(s): ${(c.payload?.notes || []).join(", ")}`,
-      set_mixed_site_nsfw: "Update Mixed-Site NSFW Shield / AI Brain",
+      add_brain_strict_topics: `Add blocked topic(s): ${(c.payload?.topics || []).join(", ")}`,
+      remove_brain_strict_topics: `Remove blocked topic(s): ${(c.payload?.topics || []).join(", ")}`,
+      add_brain_context_notes: `Add safe context exception(s): ${(c.payload?.notes || []).join(", ")}`,
+      remove_brain_context_notes: `Remove safe context exception(s): ${(c.payload?.notes || []).join(", ")}`,
+      set_mixed_site_nsfw: "Update Mixed-Site Shield / Smart Content Shield",
       set_telegram_guard: "Update Telegram Web Guard",
       set_visual_shield: "Update Visual Shield",
       set_safesearch: `SafeSearch → ${c.payload?.enabled ? "On" : "Off"}`,
@@ -242,10 +242,83 @@ async function refresh() {
 
   const isManaged = Boolean(res.meta?.managed);
   const pillMode = document.getElementById("pill-mode");
-  pillMode.textContent = isManaged ? "Managed (CoreVeto Synced)" : "Standalone / Preview";
+  pillMode.textContent = isManaged ? "Synced (CoreVeto App)" : "Standalone";
   pillMode.className = `pill${isManaged ? " managed" : ""}`;
   const managedNote = document.getElementById("managed-options-note");
   if (managedNote) managedNote.classList.toggle("hidden", !isManaged);
+
+  // Sync Core Protections & Visual Shield (moved from cramped popup)
+  const coreStandalone = document.getElementById("standalone-core-controls");
+  const coreNote = document.getElementById("core-managed-note");
+  const presetsDetails = document.getElementById("opt-presets-details");
+  if (coreStandalone) {
+    const ssEl = document.getElementById("opt-safesearch");
+    const ytEl = document.getElementById("opt-yt-restrict");
+    const delayEl = document.getElementById("opt-cooldown-delay");
+    if (ssEl) { ssEl.checked = Boolean(res.policy?.safeSearch); ssEl.disabled = isManaged; }
+    if (ytEl) { ytEl.value = res.policy?.youtubeRestrictedMode || "off"; ytEl.disabled = isManaged; }
+    if (delayEl) {
+      const val = String(res.guardState?.defaultDelaySec ?? 0);
+      if (!Array.from(delayEl.options).some((o) => o.value === val)) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = `${Math.round(Number(val) / 60)}m`;
+        delayEl.appendChild(opt);
+      }
+      delayEl.value = val;
+      delayEl.disabled = isManaged;
+    }
+  }
+  if (coreNote) {
+    coreNote.textContent = isManaged
+      ? "SafeSearch, YouTube mode, cooldown delay, and presets are managed by CoreVeto App. Visual Shield can still be configured below."
+      : "Global search, YouTube, cooldown delay, visual scanning, and distraction presets.";
+  }
+  if (presetsDetails) presetsDetails.classList.toggle("hidden", isManaged);
+  const presetsGrid = document.getElementById("opt-presets-grid");
+  if (presetsGrid && !isManaged) {
+    const PRESET_LIST = [
+      ["youtubeHomeFeed", "YouTube Home Feed"],
+      ["youtubeShorts", "YouTube Shorts"],
+      ["youtubeSidebarAndEndScreens", "YouTube Sidebar"],
+      ["youtubeComments", "YouTube Comments"],
+      ["xTwitterHomeFeed", "X / Twitter Feed"],
+      ["redditHomeFeed", "Reddit Home Feed"],
+      ["instagramReelsAndExplore", "Instagram Reels"],
+      ["facebookFeedAndReels", "Facebook Feed"],
+      ["linkedInFeed", "LinkedIn Feed"]
+    ];
+    const activePresets = new Set(res.guardState?.standalonePresets || []);
+    presetsGrid.textContent = "";
+    for (const [pid, plabel] of PRESET_LIST) {
+      const lbl = document.createElement("label");
+      lbl.className = "toggle-line";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = activePresets.has(pid);
+      cb.addEventListener("change", async () => {
+        const out = await sendMsg({ type: "cg_propose_guard_change", mutation: { operation: "set_preset", presetId: pid, enabled: cb.checked } });
+        toast(out?.outcome?.status === "cooling_down" ? "Change queued in cooldown." : "Updated.");
+        await refresh();
+      });
+      lbl.appendChild(cb);
+      lbl.appendChild(document.createTextNode(` ${plabel}`));
+      presetsGrid.appendChild(lbl);
+    }
+  }
+  const vs = res.policy?.visualShield || { enabled: false, mode: "blur", sensitivity: "standard" };
+  const visChk = document.getElementById("opt-visual-enabled");
+  const visSens = document.getElementById("opt-visual-sens");
+  const visStatEl = document.getElementById("opt-visual-status");
+  if (visChk) visChk.checked = Boolean(vs.enabled);
+  if (visSens) { visSens.value = vs.sensitivity === "strict" ? "strict" : "standard"; visSens.disabled = !vs.enabled; }
+  if (visStatEl) {
+    visStatEl.textContent = !vs.enabled
+      ? (res.visualStatus?.ready ? "Off — local model ready." : "Off.")
+      : (vs.sensitivity === "strict"
+          ? "Active — Strict (explicit + suggestive/swimwear, pre-blur + hide tainted video)."
+          : "Active — Standard (explicit nudity, wakes on Instagram/TikTok/Reddit/X/Telegram/sketchy sites).");
+  }
 
   const siteCount = (res.managedPolicy?.blockedDomains || []).length + (res.localRules?.blockedHosts || []).length;
   const kwCount = (res.policy?.fleeKeywords || []).length;
@@ -277,27 +350,44 @@ async function refresh() {
   setChk("tg-block-forwards", tg.blockForwardedMedia);
   setChk("tg-block-video", tg.blockVideoPlayback);
   setChk("tg-block-miniapps", tg.blockUnapprovedMiniApps);
+  const tgStatusEl = document.getElementById("opt-tg-allowlist-status");
+  const tgUnlockBtn = document.getElementById("btn-opt-tg-unlock");
+  const tgChats = Array.isArray(tg.allowedChats) ? tg.allowedChats : [];
+  if (tgStatusEl) {
+    tgStatusEl.textContent = tg.allowlistEnabled
+      ? `Safe Chats allowlist: Locked (${tgChats.length} chat(s))`
+      : "Safe Chats allowlist: Not locked (scan chats inside Telegram Web popup)";
+  }
+  if (tgUnlockBtn) tgUnlockBtn.classList.toggle("hidden", !tg.allowlistEnabled);
+  renderChips("opt-tg-chats-list", tgChats.map((c) => c.title || c.id), (titleOrId) => {
+    const target = tgChats.find((c) => (c.title || c.id) === titleOrId);
+    if (!target) return Promise.resolve();
+    return sendMsg({ type: "cg_propose_guard_change", mutation: { operation: "remove_telegram_allowed_chats", peerIds: [target.id] } });
+  });
 
   const aiStat = res.browserAiStatus || { availability: "unavailable" };
+  const aiRow = document.getElementById("browser-ai-row");
   const aiText = document.getElementById("browser-ai-status");
   const aiBtn = document.getElementById("btn-enable-browser-ai");
-  if (aiText && aiBtn) {
+  if (aiRow && aiText && aiBtn) {
     if (aiStat.availability === "available") {
+      aiRow.classList.remove("hidden");
       aiText.textContent = nsfw.browserAiEnabled
-        ? "On-device Browser AI active (borderline pages only)."
-        : "On-device Browser AI ready — toggle to enable.";
+        ? "Optional browser deep check active (borderline pages only)."
+        : "Optional browser deep check ready — toggle to enable.";
       aiBtn.classList.toggle("hidden", Boolean(nsfw.browserAiEnabled));
-      aiBtn.textContent = "Activate Browser AI";
+      aiBtn.textContent = "Activate Deep Check";
     } else if (aiStat.availability === "downloadable") {
-      aiText.textContent = "Built-in Browser AI available for one-click download (on-device, zero telemetry).";
+      aiRow.classList.remove("hidden");
+      aiText.textContent = "Optional on-device browser deep check available (one-click download, zero telemetry).";
       aiBtn.classList.remove("hidden");
-      aiBtn.textContent = "Enable Browser AI";
+      aiBtn.textContent = "Enable Deep Check";
     } else if (aiStat.availability === "downloading") {
-      aiText.textContent = "Downloading built-in Browser AI model…";
+      aiRow.classList.remove("hidden");
+      aiText.textContent = "Downloading optional on-device deep-check model…";
       aiBtn.classList.add("hidden");
     } else {
-      aiText.textContent = "Built-in Browser AI unavailable in this browser (Local <2ms Context Brain stays active).";
-      aiBtn.classList.add("hidden");
+      aiRow.classList.add("hidden");
     }
   }
 
@@ -488,10 +578,42 @@ for (const [id, key] of TG_BINDINGS) {
   });
 }
 
+document.getElementById("opt-safesearch")?.addEventListener("change", async (e) => {
+  const res = await sendMsg({ type: "cg_propose_guard_change", mutation: { operation: "set_safe_search", enabled: e.target.checked } });
+  toast(res?.outcome?.status === "cooling_down" ? "Change queued in cooldown." : "Updated.");
+  await refresh();
+});
+document.getElementById("opt-yt-restrict")?.addEventListener("change", async (e) => {
+  const res = await sendMsg({ type: "cg_propose_guard_change", mutation: { operation: "set_youtube_restricted", mode: e.target.value } });
+  toast(res?.outcome?.status === "cooling_down" ? "Change queued in cooldown." : "Updated.");
+  await refresh();
+});
+document.getElementById("opt-cooldown-delay")?.addEventListener("change", async (e) => {
+  const res = await sendMsg({ type: "cg_propose_guard_change", mutation: { operation: "set_default_delay", delaySec: Number(e.target.value) || 0 } });
+  toast(res?.outcome?.status === "cooling_down" ? "Change queued in cooldown." : "Updated.");
+  await refresh();
+});
+document.getElementById("opt-visual-enabled")?.addEventListener("change", async (e) => {
+  const res = await sendMsg({ type: "cg_propose_guard_change", mutation: { operation: "set_visual_shield", enabled: e.target.checked } });
+  toast(res?.outcome?.status === "cooling_down" ? "Change queued in cooldown." : "Updated.");
+  await refresh();
+});
+document.getElementById("opt-visual-sens")?.addEventListener("change", async (e) => {
+  const sens = e.target.value === "strict" ? "strict" : "standard";
+  const res = await sendMsg({ type: "cg_propose_guard_change", mutation: { operation: "set_visual_shield", sensitivity: sens, mode: sens === "strict" ? "strict" : "blur" } });
+  toast(res?.outcome?.status === "cooling_down" ? "Change queued in cooldown." : "Updated.");
+  await refresh();
+});
+document.getElementById("btn-opt-tg-unlock")?.addEventListener("click", async () => {
+  const res = await sendMsg({ type: "cg_propose_guard_change", mutation: { operation: "set_telegram_allowlist", enabled: false } });
+  toast(res?.outcome?.status === "cooling_down" ? "Unlock queued in cooldown." : "Safe Chats allowlist unlocked.");
+  await refresh();
+});
+
 document.getElementById("btn-enable-browser-ai")?.addEventListener("click", async () => {
-  toast("Requesting built-in on-device Browser AI…");
+  toast("Requesting on-device Deep Check…");
   const res = await sendMsg({ type: "cg_enable_browser_ai" });
-  toast(res?.ok ? "On-device Browser AI enabled!" : (res?.error || "Browser AI unavailable."));
+  toast(res?.ok ? "On-device Deep Check enabled!" : (res?.error || "Deep Check unavailable."));
   await refresh();
 });
 
@@ -504,11 +626,11 @@ document.getElementById("btn-add-strict-topic")?.addEventListener("click", async
     mutation: { operation: "add_brain_strict_topics", topics: [topic] }
   });
   if (!res?.ok) {
-    toast(res?.error || "Failed to add strict topic.");
+    toast(res?.error || "Failed to add blocked topic.");
     return;
   }
   input.value = "";
-  toast(`Added strict topic "${topic}".`);
+  toast(`Added blocked topic "${topic}".`);
   await refresh();
 });
 
@@ -521,11 +643,11 @@ document.getElementById("btn-add-context-note")?.addEventListener("click", async
     mutation: { operation: "add_brain_context_notes", notes: [note] }
   });
   if (!res?.ok) {
-    toast(res?.error || "Failed to add context note.");
+    toast(res?.error || "Failed to add safe context exception.");
     return;
   }
   input.value = "";
-  toast(res?.outcome?.status === "cooling_down" ? "Context note queued in cooldown." : `Added context note "${note}".`);
+  toast(res?.outcome?.status === "cooling_down" ? "Safe context exception queued in cooldown." : `Added safe context exception "${note}".`);
   await refresh();
 });
 
@@ -539,6 +661,19 @@ document.getElementById("btn-export-json")?.addEventListener("click", async () =
     status.textContent = "Exported JSON (copied to clipboard if permitted).";
   } else {
     status.textContent = "Export failed.";
+  }
+});
+
+document.getElementById("btn-export-web-rules")?.addEventListener("click", async () => {
+  const res = await sendMsg({ type: "cg_export_settings", format: "coreveto-web-rules" });
+  const area = document.getElementById("portable-json-area");
+  const status = document.getElementById("portable-json-status");
+  if (res?.ok && res.payload) {
+    area.value = JSON.stringify(res.payload, null, 2);
+    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(area.value).catch(() => {});
+    status.textContent = "Exported cross-device coreveto-web-rules JSON (compatible with macOS, Windows & Android).";
+  } else {
+    status.textContent = "Cross-device export failed.";
   }
 });
 

@@ -163,4 +163,170 @@ struct BatchV16DaemonTests {
         #expect((cleared[3] & 0x0F) == DNSResponseCode.noError)
         #expect(DNSWireCodec.extractAnswerIPAddresses(cleared).ipv4s == ["93.184.216.34"])
     }
+
+    @Test("DaemonStateActor accepts smart-shield:* keyword reports only when contextBrainEnabled is true")
+    func smartShieldDaemonReportValidation() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("coreguard-smartshield-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let coordinator = EnforcementCoordinator(
+            environment: .testing(rootURL: tempRoot),
+            runner: V16CommandRunner(),
+            captivePortalChecker: V16PortalChecker(),
+            profileInspector: V16ProfileInspector(),
+            processController: V16ProcessController()
+        )
+        let stateActor = try DaemonStateActor(
+            stateDirectoryPath: tempRoot.appendingPathComponent("state", isDirectory: true).path,
+            coordinator: coordinator,
+            profileInspector: V16ProfileInspector(),
+            enableFileTamperWatcher: false
+        )
+        _ = await stateActor.handle(.submitAction(PolicyActionDTO(.setPasscode(newPasscode: "Pass123456!", currentPasscode: nil))))
+        _ = await stateActor.handle(.submitAction(PolicyActionDTO(.setKeywordScope(.browsersAndWindowContent))))
+
+        let accepted = await stateActor.handle(.reportBrowserKeywordRedirected(
+            pid: 999,
+            processName: "Safari",
+            keyword: "smart-shield:explicit-content",
+            actionDescription: "Redirected tab to about:blank",
+            bundleIdentifier: "com.apple.Safari",
+            isBrowserOrWebEngine: true
+        ))
+        if case .error(let msg) = accepted {
+            Issue.record("Expected smart-shield report to be accepted, got error: \(msg)")
+        }
+
+        let rejectedBogus = await stateActor.handle(.reportBrowserKeywordRedirected(
+            pid: 999,
+            processName: "Safari",
+            keyword: "not-in-list-bogus",
+            actionDescription: "Redirected tab to about:blank",
+            bundleIdentifier: "com.apple.Safari",
+            isBrowserOrWebEngine: true
+        ))
+        if case .error = rejectedBogus {
+            // Expected
+        } else {
+            Issue.record("Expected bogus keyword report to be rejected")
+        }
+
+        let disableResp = await stateActor.handle(.submitAction(PolicyActionDTO(.setContextBrainEnabled(false))))
+        if case .actionQueued(let pending, _) = disableResp {
+            _ = await stateActor.handle(.overridePendingChange(id: pending.id, passcode: "Pass123456!"))
+        }
+        let rejectedWhenOff = await stateActor.handle(.reportBrowserKeywordRedirected(
+            pid: 999,
+            processName: "Safari",
+            keyword: "smart-shield:explicit-content",
+            actionDescription: "Redirected tab to about:blank",
+            bundleIdentifier: "com.apple.Safari",
+            isBrowserOrWebEngine: true
+        ))
+        if case .error = rejectedWhenOff {
+            // Expected
+        } else {
+            Issue.record("Expected smart-shield report to be rejected when contextBrainEnabled is false")
+        }
+    }
+
+    @Test("shouldAutoRepairDaemonBinary refuses downgrade/equal and ProcessEnforcer exactBinary cdhash allows non-tampered ad-hoc")
+    func autoRepairVersionAndAdHocCdHashTrust() {
+        #expect(
+            DaemonStateActor.shouldAutoRepairDaemonBinary(
+                installedSHA256: "aaa",
+                bundledSHA256: "bbb",
+                currentVersion: "1.13.0",
+                bundledVersion: "1.12.0"
+            ) == false
+        )
+        #expect(
+            DaemonStateActor.shouldAutoRepairDaemonBinary(
+                installedSHA256: "aaa",
+                bundledSHA256: "bbb",
+                currentVersion: "1.13.0",
+                bundledVersion: "1.13.0"
+            ) == false
+        )
+        #expect(
+            DaemonStateActor.shouldAutoRepairDaemonBinary(
+                installedSHA256: "aaa",
+                bundledSHA256: "bbb",
+                currentVersion: "1.13.0",
+                bundledVersion: "1.14.0"
+            ) == true
+        )
+
+        let fakeHash = "deadbeefcafebabe1234567890abcdef"
+        var cfg = PolicyConfiguration()
+        cfg.appBlocker.protectionMode = .smartProtection
+        cfg.appBlocker.newAppGuardMode = .delayBeforeLaunch
+        cfg.appBlocker.smartQuarantineScope = .allNewApps
+        cfg.appBlocker.appTrustRules = [
+            AppTrustRule(
+                scope: .exactBinary,
+                value: "cdhash:\(fakeHash)",
+                displayName: "Local Ad-hoc Build",
+                overridesNewAppGuard: true
+            )
+        ]
+
+        let adHocProc = RunningProcessInfo(
+            pid: 4242,
+            ppid: 1,
+            executablePath: "/Users/dev/dist/LocalApp.app/Contents/MacOS/LocalApp",
+            processName: "LocalApp",
+            bundleIdentifier: "com.example.localapp",
+            signingIdentifier: "com.example.localapp",
+            cdHashHex: fakeHash,
+            hasValidCodeSignature: false,
+            isAdHocSignature: true,
+            codeSignatureStatus: .unsignedOrUntrusted,
+            hasQuarantineXattr: true
+        )
+        let tamperedProc = RunningProcessInfo(
+            pid: 4243,
+            ppid: 1,
+            executablePath: "/Users/dev/dist/LocalApp.app/Contents/MacOS/LocalApp",
+            processName: "LocalApp",
+            bundleIdentifier: "com.example.localapp",
+            signingIdentifier: "com.example.localapp",
+            cdHashHex: fakeHash,
+            hasValidCodeSignature: false,
+            isAdHocSignature: false,
+            codeSignatureStatus: .tampered,
+            hasQuarantineXattr: true
+        )
+        let unmatchedAdHocProc = RunningProcessInfo(
+            pid: 4244,
+            ppid: 1,
+            executablePath: "/Users/dev/dist/OtherApp.app/Contents/MacOS/OtherApp",
+            processName: "OtherApp",
+            bundleIdentifier: "com.example.otherapp",
+            signingIdentifier: "com.example.otherapp",
+            cdHashHex: "11111111111111111111111111111111",
+            hasValidCodeSignature: false,
+            isAdHocSignature: true,
+            codeSignatureStatus: .unsignedOrUntrusted,
+            hasQuarantineXattr: true
+        )
+        let mock = V16ProcessController(processes: [adHocProc, tamperedProc, unmatchedAdHocProc])
+        let enforcer = ProcessEnforcer(
+            controller: mock,
+            gracePeriod: 0,
+            tamperGracePeriod: 0,
+            selfCDHashHex: "00000000000000000000000000000000"
+        )
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        _ = enforcer.enforce(
+            with: cfg,
+            demoteTier6ToAudit: false,
+            at: now
+        )
+        #expect(!mock.killedPIDs.contains(4242))
+        #expect(mock.killedPIDs.contains(4243))
+        #expect(mock.killedPIDs.contains(4244))
+    }
 }

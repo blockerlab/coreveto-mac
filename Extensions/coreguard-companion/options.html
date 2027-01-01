@@ -32,9 +32,53 @@
         <div id="pending-list" class="stack"></div>
       </section>
 
+      <section class="card" id="core-protections-card">
+        <h2>Core Protections &amp; Visual Shield</h2>
+        <p class="muted small" id="core-managed-note" style="margin-bottom:8px;">Global search, YouTube, cooldown delay, visual scanning, and distraction presets.</p>
+        <div id="standalone-core-controls" class="grid-2" style="gap:12px;">
+          <div class="subcard">
+            <label class="toggle-line"><input id="opt-safesearch" type="checkbox" /> Enforce SafeSearch (all search engines)</label>
+            <label class="field" style="margin-top:8px;">
+              <span>YouTube Restricted Mode</span>
+              <select id="opt-yt-restrict">
+                <option value="off">Off</option>
+                <option value="moderate">Moderate</option>
+                <option value="strict">Strict</option>
+              </select>
+            </label>
+            <label class="field" style="margin-top:8px;">
+              <span>Cooldown on loosening</span>
+              <select id="opt-cooldown-delay">
+                <option value="0">Off (immediate)</option>
+                <option value="300">5 minutes</option>
+                <option value="900">15 minutes</option>
+                <option value="3600">1 hour</option>
+                <option value="14400">4 hours</option>
+              </select>
+            </label>
+          </div>
+          <div class="subcard">
+            <h3 style="margin-top:0;">Visual Shield (On-Device Image &amp; Video)</h3>
+            <label class="toggle-line"><input id="opt-visual-enabled" type="checkbox" /> Enable Visual Shield</label>
+            <label class="field" style="margin-top:8px;">
+              <span>Sensitivity</span>
+              <select id="opt-visual-sens">
+                <option value="standard">Standard — Explicit nudity</option>
+                <option value="strict">Strict — Suggestive/swimwear + hide tainted video</option>
+              </select>
+            </label>
+            <div id="opt-visual-status" class="muted small" style="margin-top:6px;">Visual Shield off</div>
+          </div>
+        </div>
+        <details class="sync-details" id="opt-presets-details" style="margin-top:10px;">
+          <summary>Distraction Feed Presets (9)</summary>
+          <div id="opt-presets-grid" class="grid-2" style="margin-top:8px;"></div>
+        </details>
+      </section>
+
       <section class="card">
-        <h2>Mixed-Site NSFW Shield, Telegram &amp; Local AI Brain</h2>
-        <p class="muted">Zero-latency on-device protections for mixed platforms, unknown Telegram web viewers, and ambiguous keyword hits.</p>
+        <h2>Mixed-Site Shield, Telegram &amp; Smart Content Shield</h2>
+        <p class="muted">Zero-latency on-device protections for mixed platforms, unknown Telegram web viewers, and context-aware explicit content blocking.</p>
         <div class="grid-2" style="gap:12px;">
           <div class="subcard">
             <h3>Mixed-Site NSFW Shield</h3>
@@ -61,20 +105,27 @@
             <label class="toggle-line"><input id="tg-block-forwards" type="checkbox" /> Block forwarded media in chats</label>
             <label class="toggle-line"><input id="tg-block-video" type="checkbox" /> Block video playback on Telegram Web</label>
             <label class="toggle-line"><input id="tg-block-miniapps" type="checkbox" /> Block Mini App iframes</label>
+            <div style="margin-top:8px;padding-top:8px;border-top:1px solid #e5e7eb;">
+              <div class="row-actions" style="justify-content:space-between;">
+                <span id="opt-tg-allowlist-status" class="muted small">Safe Chats allowlist: Not locked</span>
+                <button id="btn-opt-tg-unlock" class="hidden" type="button">Unlock Safe Chats</button>
+              </div>
+              <div id="opt-tg-chats-list" class="chips" style="margin-top:6px;"></div>
+            </div>
           </div>
         </div>
         <div class="subcard" style="margin-top:12px;">
-          <h3>Local Context Brain &amp; Built-In Browser AI</h3>
-          <label class="toggle-line"><input id="brain-enabled" type="checkbox" /> Local &lt;2ms Context Brain (reduces medical/dev false positives)</label>
-          <div class="row-actions" style="margin-top:8px;">
-            <span id="browser-ai-status" class="muted small">Checking on-device browser AI availability…</span>
-            <button id="btn-enable-browser-ai" class="primary hidden" type="button">Enable Browser AI</button>
+          <h3>Smart Content Shield (On-Device)</h3>
+          <label class="toggle-line"><input id="brain-enabled" type="checkbox" /> Smart Content Shield (blocks explicit content &amp; reduces medical/dev false positives)</label>
+          <div class="row-actions hidden" id="browser-ai-row" style="margin-top:8px;">
+            <span id="browser-ai-status" class="muted small"></span>
+            <button id="btn-enable-browser-ai" class="primary hidden" type="button">Enable Deep Check</button>
           </div>
           <details class="sync-details" style="margin-top:10px;">
-            <summary>Customize Brain Instructions (Strict Topics &amp; Context Notes)</summary>
+            <summary>Customize Rules (Extra Blocked Topics &amp; Safe Context Exceptions)</summary>
             <div class="details-body grid-2" style="margin-top:8px;">
               <div>
-                <h3 style="margin-top:0;">Extra Strict Topics (instant)</h3>
+                <h3 style="margin-top:0;">Extra Blocked Topics (instant)</h3>
                 <div class="inline-add">
                   <input id="add-strict-topic-input" type="text" placeholder="e.g. gambling, dating, ecchi..." />
                   <button id="btn-add-strict-topic" class="primary" type="button">Add</button>
@@ -82,7 +133,7 @@
                 <div id="strict-topics-list" class="chips"></div>
               </div>
               <div>
-                <h3 style="margin-top:0;">Allowed Context Notes (cooldown-locked)</h3>
+                <h3 style="margin-top:0;">Safe Context Exceptions (cooldown-locked)</h3>
                 <div class="inline-add">
                   <input id="add-context-note-input" type="text" placeholder="e.g. medical oncology papers..." />
                   <button id="btn-add-context-note" type="button">Add</button>
@@ -188,9 +239,10 @@
             <p class="muted small">Tightening rules apply immediately; loosening changes respect your cooldown delay.</p>
             <div class="row-actions" style="margin-top:8px;">
               <button id="btn-export-json" class="primary" type="button">Export JSON</button>
+              <button id="btn-export-web-rules" type="button">Export Cross-Device Rules</button>
               <button id="btn-import-json" type="button">Import JSON</button>
             </div>
-            <textarea id="portable-json-area" rows="5" placeholder="Paste exported JSON here to import..." style="width:100%;margin-top:8px;"></textarea>
+            <textarea id="portable-json-area" rows="5" placeholder="Paste exported CoreVeto JSON (companion backup or coreveto-web-rules) here..." style="width:100%;margin-top:8px;"></textarea>
             <div id="portable-json-status" class="muted small" style="margin-top:4px;"></div>
           </div>
           <div class="subcard" style="margin-top:10px;">

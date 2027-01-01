@@ -19,4 +19,5 @@ Packaging/AppIcon-1024.png
 *.env
 .env.*
 Extensions/coreguard-companion/models/*.onnx
-Extensions/coreguard-companion/ort/
+Extensions/coreguard-companion/ort/*.wasm
+Extensions/coreguard-companion/ort/*.mjs

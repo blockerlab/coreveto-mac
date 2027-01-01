@@ -347,6 +347,25 @@ export function buildPortableExport({
   };
 }
 
+export function buildCoreVetoWebRulesExport({ guardState, localExtras = {}, exportedAt = Date.now() } = {}) {
+  const dedupSort = (arr) =>
+    Array.from(new Set(Array.isArray(arr) ? arr.map((s) => String(s || "").trim()).filter(Boolean) : [])).sort();
+  return {
+    format: "coreveto-web-rules",
+    schemaVersion: 1,
+    exportedAt: new Date(exportedAt).toISOString(),
+    blockedDomains: dedupSort(localExtras.blockedHosts),
+    allowedWebPatterns: dedupSort(localExtras.allowedPatterns),
+    blockedKeywords: dedupSort(localExtras.blockedKeywords),
+    ignoredKeywords: dedupSort(localExtras.ignoredKeywords),
+    safeSearchEnforced: Boolean(guardState?.safeSearch),
+    youtubeMode: guardState?.youtubeRestrictedMode || "off",
+    contextBrainEnabled: guardState?.mixedSiteNsfw?.enabled !== false,
+    brainStrictTopics: normalizeBrainList(guardState?.mixedSiteNsfw?.strictTopics),
+    brainAllowedContextNotes: normalizeBrainList(guardState?.mixedSiteNsfw?.allowedContextNotes)
+  };
+}
+
 /**
  * Anti-cheat import merger:
  *   - Tightening changes apply immediately.
@@ -360,13 +379,93 @@ export function mergePortableImport({
   proposeFn = null,
   applyDirectFn = null
 } = {}) {
-  if (!payload || typeof payload !== "object" || payload.schema !== PORTABLE_EXPORT_SCHEMA) {
+  const isCompanionSchema = payload && typeof payload === "object" && payload.schema === PORTABLE_EXPORT_SCHEMA;
+  const isWebRulesSchema = payload && typeof payload === "object" && payload.format === "coreveto-web-rules";
+  if (!isCompanionSchema && !isWebRulesSchema) {
     return {
       ok: false,
-      error: `Invalid export schema. Expected "${PORTABLE_EXPORT_SCHEMA}".`,
+      error: `Invalid export schema. Expected "${PORTABLE_EXPORT_SCHEMA}" or "coreveto-web-rules".`,
       appliedImmediately: [],
       queuedForCooldown: [],
       rejected: []
+    };
+  }
+
+  // Support cross-platform Android CoreDPC / macOS / Windows `coreveto-web-rules` JSON directly
+  if (isWebRulesSchema) {
+    const appliedImmediately = [];
+    const queuedForCooldown = [];
+    const rejected = [];
+    const applyOrRecord = (mutation, label) => {
+      if (typeof applyDirectFn === "function") applyDirectFn(mutation);
+      appliedImmediately.push(label);
+    };
+    const routeMutation = (mutation, isTightening, label) => {
+      if (isTightening) {
+        applyOrRecord(mutation, label);
+      } else if (typeof proposeFn === "function") {
+        const res = proposeFn(mutation);
+        if (res?.status === "applied") appliedImmediately.push(label);
+        else queuedForCooldown.push(label);
+      } else {
+        queuedForCooldown.push(label);
+      }
+    };
+    const cleanStrList = (arr) =>
+      Array.isArray(arr)
+        ? Array.from(new Set(arr.map((s) => String(s || "").trim()).filter(Boolean)))
+        : [];
+    const blockedHosts = cleanStrList(payload.blockedDomains || payload.blockedSites)
+      .map((d) => {
+        const parsed = parseHttpUrl(d);
+        const h = normalizeHost(parsed ? parsed.host : d);
+        return h.startsWith("www.") && h.length > 4 ? h.slice(4) : h;
+      })
+      .filter((d) => d && d !== "*");
+    const blockedKeywords = cleanStrList(payload.blockedKeywords);
+    const ignoredKeywords = cleanStrList(payload.ignoredKeywords);
+    const allowedPatterns = cleanStrList(payload.allowedWebPatterns || payload.allowedDomains);
+    const strictTopics = cleanStrList(payload.brainStrictTopics);
+    const contextNotes = cleanStrList(payload.brainAllowedContextNotes);
+    if (strictTopics.length > 0) {
+      applyOrRecord({ operation: "add_brain_strict_topics", topics: strictTopics }, `strictTopics:+${strictTopics.length}`);
+    }
+    if (contextNotes.length > 0) {
+      routeMutation({ operation: "add_brain_context_notes", notes: contextNotes }, false, `contextNotes:+${contextNotes.length}`);
+    }
+    if (typeof payload.safeSearchEnforced === "boolean") {
+      const curSS = Boolean(currentGuardState?.safeSearch);
+      if (payload.safeSearchEnforced !== curSS) {
+        routeMutation(
+          { operation: "set_safe_search", enabled: payload.safeSearchEnforced },
+          payload.safeSearchEnforced === true,
+          `safeSearch:${payload.safeSearchEnforced}`
+        );
+      }
+    }
+    if (payload.youtubeMode === "off" || payload.youtubeMode === "moderate" || payload.youtubeMode === "strict") {
+      const rank = { off: 0, moderate: 1, strict: 2 };
+      const curYT = currentGuardState?.youtubeRestrictedMode || "off";
+      if (payload.youtubeMode !== curYT) {
+        routeMutation(
+          { operation: "set_youtube_restricted", mode: payload.youtubeMode },
+          (rank[payload.youtubeMode] || 0) >= (rank[curYT] || 0),
+          `youtubeMode:${payload.youtubeMode}`
+        );
+      }
+    }
+    if (blockedHosts.length > 0) appliedImmediately.push(`blockedHosts:${blockedHosts.length}`);
+    if (allowedPatterns.length > 0) appliedImmediately.push(`allowedPatterns:${allowedPatterns.length}`);
+    if (blockedKeywords.length > 0) appliedImmediately.push(`blockedKeywords:${blockedKeywords.length}`);
+    if (ignoredKeywords.length > 0) appliedImmediately.push(`ignoredKeywords:${ignoredKeywords.length}`);
+    return {
+      ok: true,
+      appliedImmediately,
+      queuedForCooldown,
+      rejected,
+      importedLocalRules: [],
+      importedExtras: { blockedHosts, allowedPatterns, blockedKeywords, ignoredKeywords },
+      summary: `Imported coreveto-web-rules: ${blockedHosts.length} sites, ${allowedPatterns.length} allowed, ${blockedKeywords.length} keywords, ${strictTopics.length} blocked topics`
     };
   }
 
@@ -673,8 +772,13 @@ export const SOFT_FUNNEL_HOSTS = [
 /** Mixed/social/image hosts where Brain-Gated Visual Shield stays awake automatically. */
 export const MIXED_VISUAL_WAKE_HOSTS = [
   "reddit.com",
+  "i.redd.it",
+  "v.redd.it",
   "x.com",
   "twitter.com",
+  "instagram.com",
+  "tiktok.com",
+  "facebook.com",
   "bsky.app",
   "tumblr.com",
   "deviantart.com",

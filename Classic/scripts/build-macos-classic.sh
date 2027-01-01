@@ -46,6 +46,7 @@ CORE_SRCS=(
   "${CLASSIC_DIR}/src/blocklist.c"
   "${CLASSIC_DIR}/src/keyword_match.c"
   "${CLASSIC_DIR}/src/policy.c"
+  "${CLASSIC_DIR}/src/context_brain.c"
 )
 ENGINE_SRCS=(
   "${CLASSIC_DIR}/src/macos_compat.c"
@@ -104,7 +105,7 @@ clang -std=c11 -O2 -Wall -Wextra \
   -DMBEDTLS_USER_CONFIG_FILE="\"${USER_CFG}\"" \
   -I"${CLASSIC_DIR}/src" -I"${GEN_DIR}" "${MBED_INCS[@]}" \
   "${CORE_SRCS[@]}" "${CLASSIC_DIR}/tests/test_classic.c" \
-  "${BUILD_DIR}/mbedtls-${HOST_ARCH}/libmbedall.a" \
+  "${BUILD_DIR}/mbedtls-${HOST_ARCH}/libmbedall.a" -lm \
   -o "${BUILD_DIR}/test_classic"
 "${BUILD_DIR}/test_classic"
 
@@ -121,7 +122,7 @@ for ARCH in x86_64 arm64; do
 
   clang -std=c11 "${COMMON_FLAGS[@]}" \
     "${CORE_SRCS[@]}" "${ENGINE_SRCS[@]}" "${CLASSIC_DIR}/src/main_daemon.c" \
-    "${BUILD_DIR}/mbedtls-${ARCH}/libmbedall.a" -lpthread \
+    "${BUILD_DIR}/mbedtls-${ARCH}/libmbedall.a" -lpthread -lm \
     -o "${BUILD_DIR}/coreveto-classicd-${ARCH}"
 
   clang "${COMMON_FLAGS[@]}" -fno-objc-arc \
@@ -129,7 +130,7 @@ for ARCH in x86_64 arm64; do
     "${CLASSIC_DIR}/src/window_guard_macos.c" \
     "${CLASSIC_DIR}/src/ui_appkit.m" "${CLASSIC_DIR}/src/main_app.m" \
     "${BUILD_DIR}/mbedtls-${ARCH}/libmbedall.a" \
-    -framework Cocoa -framework ApplicationServices -lpthread \
+    -framework Cocoa -framework ApplicationServices -lpthread -lm \
     -o "${BUILD_DIR}/CoreVetoClassic-${ARCH}"
 done
 

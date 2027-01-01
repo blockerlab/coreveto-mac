@@ -38,18 +38,57 @@ public enum ContextBrain {
     /// developer, or literary contexts. Unambiguous explicit words are NEVER in
     /// this set and remain hard-blocked regardless of context.
     public static let ambiguousKeywords: Set<String> = [
-        "adult", "adults", "anatomy", "arousal", "ass", "bare", "bed", "breast",
-        "breasts", "breastfeed", "breastfeeding", "butt", "cervix", "chest", "choke",
-        "climax", "condom", "contraceptive", "desire", "erotic", "escort", "expose",
+        "adult", "adults", "anatomy", "arousal", "ass", "bare", "bed", "bikini",
+        "boob", "boobs", "booty", "boudoir", "breast", "breasts", "breastfeed",
+        "breastfeeding", "butt", "cervix", "chest", "choke", "cleavage", "climax",
+        "condom", "contraceptive", "desire", "ecchi", "erotic", "escort", "expose",
         "exposed", "fetish", "genital", "genitals", "groin", "hardcore", "hiv",
-        "intimate", "intimacy", "kink", "latex", "libido", "lingerie", "master",
-        "massage", "mature", "naked", "nipple", "nipples", "nude", "nudity", "oral",
-        "orgasm", "penis", "pregnant", "pregnancy", "prostate", "puberty",
-        "reproductive", "seduce", "seductive", "sensual", "sex", "sexual",
-        "sexuality", "sexy", "skin", "slave", "spank", "std", "sti", "strip",
-        "stripped", "testicle", "testicles", "thigh", "thighs", "topless", "undress",
-        "uterus", "vagina", "vaginal", "vulva"
+        "intimate", "intimacy", "kink", "latex", "lewd", "libido", "lingerie",
+        "master", "massage", "mature", "naked", "nipple", "nipples", "nsfw", "nude",
+        "nudes", "nudity", "oral", "orgasm", "panties", "penis", "pregnant",
+        "pregnancy", "prostate", "puberty", "r18", "reproductive", "seduce",
+        "seductive", "sensual", "sex", "sexual", "sexuality", "sexy", "skin",
+        "slave", "spank", "std", "sti", "strip", "stripped", "stripper", "testicle",
+        "testicles", "thigh", "thighs", "thong", "tits", "titty", "topless", "twerk",
+        "underwear", "undress", "uterus", "vagina", "vaginal", "vulva"
     ]
+
+    /// Out-of-the-box borderline/suspicious terms that Context Brain watches even when
+    /// the user's manual keyword list is empty. Innocent medical/dev/news pages remain allowed.
+    public static let proactiveSuspiciousTerms: Set<String> = [
+        "boob", "boobs", "tits", "titty", "cleavage", "bikini", "panties", "underwear",
+        "camgirl", "onlyfans", "fansly", "nsfw", "r18", "lewd", "ecchi", "ahegao",
+        "milf", "hentai", "boudoir", "thong", "booty", "twerk", "stripper", "lap dance",
+        "nudes", "sexy", "topless", "naked", "nude", "lingerie"
+    ]
+
+    /// High-risk proactive terms that should never be treated as benign even on general pages.
+    public static let proactiveHighRiskTerms: Set<String> = [
+        "camgirl", "onlyfans", "fansly", "hentai", "ahegao", "milf"
+    ]
+
+    public static let developerAndWorkAppTokens: [String] = [
+        "antigravity", "vscode", "visual studio code", "cursor", "xcode",
+        "terminal", "iterm", "warp", "jetbrains", "intellij", "pycharm",
+        "webstorm", "goland", "clion", "rider", "obsidian", "notion",
+        "windsurf", "zed", "sublime text", "neovim", "android studio"
+    ]
+
+    public static let developerAndWorkBundlePrefixes: [String] = [
+        "com.google.antigravity", "com.microsoft.vscode", "com.todesktop.230313mzl4w4u92",
+        "com.apple.dt.xcode", "com.apple.terminal", "com.googlecode.iterm2",
+        "dev.warp.warp-stable", "com.jetbrains.", "md.obsidian", "notion.id",
+        "com.exafunction.windsurf", "dev.zed.zed", "com.sublimetext."
+    ]
+
+    public static func isDeveloperOrWorkApp(appName: String, bundleIdentifier: String?) -> Bool {
+        let lowerApp = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerBundle = (bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !lowerBundle.isEmpty && developerAndWorkBundlePrefixes.contains(where: { lowerBundle.hasPrefix($0) || lowerBundle == $0 }) {
+            return true
+        }
+        return developerAndWorkAppTokens.contains(where: { !lowerApp.isEmpty && lowerApp.contains($0) })
+    }
 
     /// Bare safe reference hostnames (no schemes/URLs).
     public static let safeDomains: [String] = [
@@ -87,6 +126,7 @@ public enum ContextBrain {
         "\\b(anatomy|physiology|biology|medical|medicine|healthcare|nursing|physician|doctor|hospital)\\b",
         "\\b(prevention|contraception|education|curriculum|university|journal|study|peer[- ]reviewed|abstract)\\b",
         "\\b(algorithm|compiler|documentation|repository|pull request|commit|javascript|python|swift|typescript|database)\\b",
+        "\\b(func\\s+\\w+|class\\s+\\w+|struct\\s+\\w+|import\\s+\\w+|def\\s+\\w+|const\\s+\\w+|let\\s+\\w+|git\\s+commit|regex|unit\\s+test|blocklist|safesearch|content\\s+filter|keyword\\s+matcher|contextbrain)\\b",
         "\\b(master\\s+branch|master\\s+key|slave\\s+node|strip\\s+whitespace|string\\s+strip|bare\\s+repo)\\b",
         "\\b(art history|museum|sculpture|renaissance|painting|gallery|statue|exhibition|classical art)\\b",
         "\\b(legislation|statute|court ruling|supreme court|research paper|counseling|support group|recovery|survivor)\\b"
@@ -142,6 +182,101 @@ public enum ContextBrain {
             count += 1
         }
         return count
+    }
+
+    private static let outboundFunnelAdultDomains: [String] = [
+        "onlyfans.com", "fansly.com", "chaturbate.com", "stripchat.com", "bongacams.com",
+        "cam4.com", "livejasmin.com", "myfreecams.com", "pornhub.com", "xvideos.com",
+        "xhamster.com", "xnxx.com", "redgifs.com", "erome.com", "bunkr.", "mega.nz",
+    ]
+
+    private static let outboundLinkAggregators: [String] = [
+        "linktr.ee", "beacons.ai", "allmylinks.com", "linkin.bio", "bio.site", "campsite.bio",
+    ]
+
+    private static let outboundPromoCueRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: "\\b(18\\+|nsfw|spicy|exclusive\\s+content|vip|uncensored|leaks?|nudes?|xxx|adult|subscribe)\\b",
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private final class SessionRiskStore: @unchecked Sendable {
+        static let shared = SessionRiskStore()
+        private let lock = NSLock()
+        private let windowSeconds: TimeInterval = 5 * 60
+        private let escalateBlocks = 2
+        private let holdSeconds: TimeInterval = 10 * 60
+        private var timestamps: [Date] = []
+        private var escalatedUntil: Date?
+
+        func reset() {
+            lock.lock()
+            defer { lock.unlock() }
+            timestamps.removeAll()
+            escalatedUntil = nil
+        }
+
+        func recordBlock(at now: Date) {
+            lock.lock()
+            defer { lock.unlock() }
+            let cutoff = now.addingTimeInterval(-windowSeconds)
+            timestamps.removeAll { $0 < cutoff }
+            timestamps.append(now)
+            if timestamps.count >= escalateBlocks {
+                let target = now.addingTimeInterval(holdSeconds)
+                if let cur = escalatedUntil {
+                    escalatedUntil = max(cur, target)
+                } else {
+                    escalatedUntil = target
+                }
+            }
+        }
+
+        func isEscalated(at now: Date) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let until = escalatedUntil else { return false }
+            if now > until {
+                escalatedUntil = nil
+                return false
+            }
+            return true
+        }
+    }
+
+    public static func resetSessionRiskForTests() {
+        SessionRiskStore.shared.reset()
+    }
+
+    public static func recordSessionBlock(at now: Date = Date()) {
+        SessionRiskStore.shared.recordBlock(at: now)
+    }
+
+    public static func isSessionRiskEscalated(at now: Date = Date()) -> Bool {
+        SessionRiskStore.shared.isEscalated(at: now)
+    }
+
+    public static func detectOutboundLinkFunnel(_ combined: String) -> String? {
+        guard !combined.isEmpty else { return nil }
+        let lower = combined.lowercased()
+        for domain in outboundFunnelAdultDomains where lower.contains(domain) {
+            return "funnel_domain:\(domain)"
+        }
+        for agg in outboundLinkAggregators where lower.contains(agg) && matches(outboundPromoCueRegex, in: lower) {
+            return "funnel_aggregator:\(agg)"
+        }
+        return nil
+    }
+
+    private static func isBareHomepageURL(_ rawURL: String?) -> Bool {
+        guard let rawURL = rawURL?.trimmingCharacters(in: .whitespacesAndNewlines), !rawURL.isEmpty,
+              let comps = URLComponents(string: rawURL),
+              let host = comps.host, !host.isEmpty
+        else { return false }
+        if let q = comps.query, !q.isEmpty { return false }
+        let path = comps.path
+        return path.isEmpty || path == "/"
     }
 
     private static func isSafeHost(_ rawHost: String?) -> Bool {
@@ -415,12 +550,18 @@ public enum ContextBrain {
             signals.append("unsafe_patterns:\(unsafeHits)")
         }
 
+        let funnelSignal = isSafeHost(host) ? nil : detectOutboundLinkFunnel("\(effectiveURL ?? "")\n\(combined)")
+        if let funnelSignal {
+            score += 8.0
+            signals.append(funnelSignal)
+        }
+
         if !strictHits.isEmpty {
             score += min(8, Double(strictHits.count) * 4)
             signals.append(contentsOf: strictHits.prefix(4).map { "user_strict:\($0)" })
         }
 
-        if unsafeHits == 0 && !hasUnsafePath && strictHits.isEmpty {
+        if unsafeHits == 0 && funnelSignal == nil && !hasUnsafePath && strictHits.isEmpty {
             let noteHits = matchContextNotes(combined, allowedContextNotes: allowedContextNotes)
             if !noteHits.isEmpty {
                 score -= 2
@@ -431,6 +572,35 @@ public enum ContextBrain {
         if keywords.count >= 3 && safeHits == 0 {
             score += 2
             signals.append("dense_ambiguous:\(keywords.count)")
+        }
+
+        let ml = ContextBrainML.score(
+            url: effectiveURL ?? "",
+            title: title,
+            text: String(trimmedText.prefix(1500))
+        )
+        if ml.featureCount >= 6 {
+            let pStr = String(format: "%.2f", ml.probability)
+            if ml.probability >= ContextBrainML.thresholdBlock && !isSafeHost(host) {
+                score += 3.0
+                signals.append("ml_high:\(pStr)")
+            } else if ml.probability >= ContextBrainML.thresholdBorderline && !isSafeHost(host) {
+                score += 1.5
+                signals.append("ml_mid:\(pStr)")
+            } else if ml.probability <= 0.12 && ml.featureCount >= 12 && unsafeHits == 0 && funnelSignal == nil && !hasUnsafePath && strictHits.isEmpty {
+                score -= 1.0
+                signals.append("ml_safe:\(pStr)")
+            }
+        }
+
+        if funnelSignal != nil {
+            return ContextBrainEvaluation(
+                verdict: .block,
+                score: max(score, 8.0),
+                confidence: 0.94,
+                reason: "smart_shield_outbound_funnel",
+                signals: signals
+            )
         }
 
         if score <= -2 {
@@ -509,6 +679,25 @@ public enum ContextBrain {
             }
         }
 
+        let ml = ContextBrainML.score(
+            url: "",
+            title: "\(title) \(bio)",
+            text: String("\(joinedCaptions)\n\(recentText)".prefix(1500))
+        )
+        if ml.featureCount >= 6 {
+            let pStr = String(format: "%.2f", ml.probability)
+            if ml.probability >= ContextBrainML.thresholdBlock {
+                score += 3.0
+                signals.append("ml_high:\(pStr)")
+            } else if ml.probability >= ContextBrainML.thresholdBorderline {
+                score += 1.5
+                signals.append("ml_mid:\(pStr)")
+            } else if ml.probability <= 0.12 && ml.featureCount >= 12 && unsafeHits == 0 && strictHits.isEmpty {
+                score -= 1.5
+                signals.append("ml_safe:\(pStr)")
+            }
+        }
+
         if score >= 3 {
             return ContextBrainEvaluation(
                 verdict: .block,
@@ -567,6 +756,8 @@ public enum ContextBrain {
         let lowerBundle = (bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let isTelegram = telegramDesktopBundleIdentifiers.contains(lowerBundle)
             || appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "telegram"
+        let isDevWorkApp = isDeveloperOrWorkApp(appName: appName, bundleIdentifier: bundleIdentifier)
+        let nativeContextHeader = "\(appName) \(bundleIdentifier ?? "") \(windowTitle)\n\(text)"
 
         if isTelegram && keywords.allSatisfy({ ambiguousKeywords.contains($0) }) {
             let tg = evaluateTelegramChannelContext(
@@ -616,7 +807,7 @@ public enum ContextBrain {
             )
         }
 
-        return evaluatePageContext(
+        let baseEval = evaluatePageContext(
             url: url,
             title: windowTitle,
             text: text,
@@ -625,6 +816,283 @@ public enum ContextBrain {
             isTypedInput: false,
             strictTopics: strictTopics,
             allowedContextNotes: allowedContextNotes
+        )
+
+        if baseEval.reason == "unambiguous_keyword" || baseEval.reason == "user_strict_topic" || baseEval.reason == "search_query_strict" {
+            return baseEval
+        }
+
+        let hasUnsafeURL = {
+            guard let u = unwrapProxyURL(url) ?? url, !u.isEmpty else { return false }
+            return matches(unsafeURLPathRegex, in: u)
+        }()
+        let hasUnsafeSignals = baseEval.signals.contains(where: { $0.hasPrefix("unsafe_patterns:") }) || hasUnsafeURL
+
+        var adjustedScore = baseEval.score
+        var adjustedSignals = baseEval.signals
+
+        if isDevWorkApp && !hasUnsafeSignals {
+            adjustedScore -= 3.0
+            adjustedSignals.append("safe_dev_app:\(appName.lowercased())")
+        }
+
+        if !hasUnsafeSignals && !allowedContextNotes.isEmpty {
+            let noteHits = matchContextNotes(nativeContextHeader, allowedContextNotes: allowedContextNotes)
+            if !noteHits.isEmpty && !adjustedSignals.contains(where: { $0.hasPrefix("user_context:") }) {
+                adjustedScore -= 2.5
+                adjustedSignals.append(contentsOf: noteHits.prefix(2).map { "user_context:\($0)" })
+            }
+        }
+
+        if adjustedScore == baseEval.score {
+            return baseEval
+        }
+        if adjustedScore <= -2.0 {
+            return ContextBrainEvaluation(
+                verdict: .allow,
+                score: adjustedScore,
+                confidence: min(0.95, 0.65 + abs(adjustedScore) * 0.05),
+                reason: isDevWorkApp ? "safe_dev_app" : "user_context_note",
+                signals: adjustedSignals
+            )
+        }
+        if adjustedScore >= 3.0 {
+            return ContextBrainEvaluation(
+                verdict: .block,
+                score: adjustedScore,
+                confidence: min(0.96, 0.65 + adjustedScore * 0.05),
+                reason: "unsafe_context",
+                signals: adjustedSignals
+            )
+        }
+        return ContextBrainEvaluation(
+            verdict: .borderline,
+            score: adjustedScore,
+            confidence: 0.45,
+            reason: "ambiguous_context",
+            signals: adjustedSignals
+        )
+    }
+
+    /// Out-of-the-box proactive Context Brain evaluation that watches built-in suspicious terms
+    /// and user `strictTopics` even when the user's manual keyword list is empty.
+    public static func evaluateProactiveContext(
+        appName: String = "",
+        bundleIdentifier: String? = nil,
+        windowTitle: String = "",
+        url: String? = nil,
+        text: String = "",
+        isSearchPage: Bool = false,
+        isTypedInput: Bool = false,
+        strictTopics: [String] = [],
+        allowedContextNotes: [String] = [],
+        now: Date = Date()
+    ) -> ContextBrainEvaluation {
+        let raw = evaluateProactiveContextCore(
+            appName: appName,
+            bundleIdentifier: bundleIdentifier,
+            windowTitle: windowTitle,
+            url: url,
+            text: text,
+            isSearchPage: isSearchPage,
+            isTypedInput: isTypedInput,
+            strictTopics: strictTopics,
+            allowedContextNotes: allowedContextNotes
+        )
+        if raw.verdict == .block {
+            recordSessionBlock(at: now)
+            return raw
+        }
+        if raw.verdict == .borderline
+            && raw.reason != "bare_homepage_skip"
+            && raw.reason != "safe_domain"
+            && raw.reason != "safe_dev_app"
+            && isSessionRiskEscalated(at: now)
+        {
+            return ContextBrainEvaluation(
+                verdict: .block,
+                score: max(raw.score, 5.0),
+                confidence: max(raw.confidence, 0.82),
+                reason: "smart_shield_session_risk_escalated",
+                signals: raw.signals + ["session_risk_escalated"]
+            )
+        }
+        return raw
+    }
+
+    private static func evaluateProactiveContextCore(
+        appName: String = "",
+        bundleIdentifier: String? = nil,
+        windowTitle: String = "",
+        url: String? = nil,
+        text: String = "",
+        isSearchPage: Bool = false,
+        isTypedInput: Bool = false,
+        strictTopics: [String] = [],
+        allowedContextNotes: [String] = []
+    ) -> ContextBrainEvaluation {
+        let effectiveURL = unwrapProxyURL(url) ?? url
+        let combined = String("\(windowTitle)\n\(String(text.prefix(4000)))".prefix(4200))
+        let fullSearchText = "\(effectiveURL ?? "")\n\(combined)"
+
+        let strictHits = matchStrictTopics(fullSearchText, strictTopics: strictTopics)
+        if !strictHits.isEmpty {
+            return ContextBrainEvaluation(
+                verdict: .block,
+                score: min(8, Double(strictHits.count) * 4),
+                confidence: 0.92,
+                reason: "user_strict_topic",
+                signals: strictHits.prefix(5).map { "user_strict:\($0)" }
+            )
+        }
+
+        let isDevWorkApp = isDeveloperOrWorkApp(appName: appName, bundleIdentifier: bundleIdentifier)
+        let parsedHost = effectiveURL.flatMap { URLComponents(string: $0)?.host }
+        let safeHost = isSafeHost(parsedHost)
+        let hasUnsafePath = effectiveURL.map { matches(unsafeURLPathRegex, in: $0) } ?? false
+
+        if safeHost && !hasUnsafePath && strictHits.isEmpty {
+            return ContextBrainEvaluation(
+                verdict: .allow,
+                score: -3,
+                confidence: 0.92,
+                reason: "safe_domain",
+                signals: ["safe_domain:\(parsedHost ?? "")"]
+            )
+        }
+
+        if isDevWorkApp && !hasUnsafePath {
+            return ContextBrainEvaluation(
+                verdict: .allow,
+                score: -3,
+                confidence: 0.92,
+                reason: "safe_dev_app",
+                signals: ["safe_dev_app:\(appName.lowercased())"]
+            )
+        }
+
+        if let funnelSignal = detectOutboundLinkFunnel(fullSearchText) {
+            return ContextBrainEvaluation(
+                verdict: .block,
+                score: 8.5,
+                confidence: 0.94,
+                reason: "smart_shield_outbound_funnel",
+                signals: [funnelSignal]
+            )
+        }
+
+        let matchedTerms = proactiveSuspiciousTerms.filter { matchWordBounded($0, in: fullSearchText) }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !isSearchPage
+            && !isTypedInput
+            && !hasUnsafePath
+            && matchedTerms.isEmpty
+            && isBareHomepageURL(effectiveURL)
+        {
+            return ContextBrainEvaluation(
+                verdict: .allow,
+                score: -2.5,
+                confidence: 0.92,
+                reason: "bare_homepage_skip",
+                signals: ["bare_homepage:\(parsedHost ?? "")"]
+            )
+        }
+        let ml = ContextBrainML.score(
+            url: effectiveURL ?? "",
+            title: windowTitle,
+            text: String(text.prefix(1500))
+        )
+        let mlSignal = "ml_p=\(String(format: "%.3f", ml.probability))"
+
+        if matchedTerms.isEmpty {
+            if ml.featureCount >= 6 && ml.probability >= ContextBrainML.thresholdBlock {
+                return ContextBrainEvaluation(
+                    verdict: .block,
+                    score: 8.5,
+                    confidence: min(0.97, ml.probability),
+                    reason: "ml_proactive_high_risk",
+                    signals: [mlSignal]
+                )
+            }
+            if ml.featureCount >= 8 && ml.probability >= ContextBrainML.thresholdBorderline {
+                return ContextBrainEvaluation(
+                    verdict: .borderline,
+                    score: 1.5,
+                    confidence: ml.probability,
+                    reason: "ml_proactive_borderline",
+                    signals: [mlSignal]
+                )
+            }
+            return ContextBrainEvaluation(verdict: .allow, score: -2, confidence: 0.9, reason: "proactive_clean")
+        }
+
+        let highRiskHits = matchedTerms.filter { proactiveHighRiskTerms.contains($0) }
+        if !highRiskHits.isEmpty && !isDevWorkApp && !safeHost {
+            return ContextBrainEvaluation(
+                verdict: .block,
+                score: 9,
+                confidence: 0.95,
+                reason: "proactive_high_risk",
+                signals: highRiskHits.prefix(5).map { "proactive_hr:\($0)" } + [mlSignal]
+            )
+        }
+
+        if isSearchPage || isTypedInput || isSearchQueryURL(effectiveURL) {
+            return ContextBrainEvaluation(
+                verdict: .block,
+                score: 8,
+                confidence: 0.9,
+                reason: "proactive_search_intent",
+                signals: matchedTerms.prefix(5).map { "proactive_kw:\($0)" } + [mlSignal]
+            )
+        }
+
+        let eval = evaluateNativeAppContext(
+            appName: appName,
+            bundleIdentifier: bundleIdentifier,
+            windowTitle: windowTitle,
+            url: effectiveURL,
+            text: text,
+            matchedKeywords: Array(matchedTerms),
+            strictTopics: strictTopics,
+            allowedContextNotes: allowedContextNotes
+        )
+        if eval.verdict == .block {
+            return eval
+        }
+        if ml.featureCount >= 6 && ml.probability >= ContextBrainML.thresholdBlock {
+            return ContextBrainEvaluation(
+                verdict: .block,
+                score: max(eval.score, 8.5),
+                confidence: min(0.97, ml.probability),
+                reason: "ml_proactive_high_risk",
+                signals: eval.signals + [mlSignal]
+            )
+        }
+        if ml.featureCount >= 8 && ml.probability >= ContextBrainML.thresholdBorderline {
+            return ContextBrainEvaluation(
+                verdict: .borderline,
+                score: max(eval.score, 1.5),
+                confidence: ml.probability,
+                reason: "ml_proactive_borderline",
+                signals: eval.signals + [mlSignal]
+            )
+        }
+        if ml.featureCount >= 12 && ml.probability <= 0.12 && !hasUnsafePath && highRiskHits.isEmpty {
+            return ContextBrainEvaluation(
+                verdict: .allow,
+                score: min(eval.score, -2.5),
+                confidence: max(eval.confidence, 0.85),
+                reason: "ml_safe_context",
+                signals: eval.signals + [mlSignal]
+            )
+        }
+        return ContextBrainEvaluation(
+            verdict: eval.verdict == .borderline ? .borderline : .allow,
+            score: eval.score,
+            confidence: eval.confidence,
+            reason: eval.verdict == .borderline ? "proactive_borderline" : eval.reason,
+            signals: eval.signals + [mlSignal]
         )
     }
 

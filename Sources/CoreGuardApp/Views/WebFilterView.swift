@@ -36,17 +36,10 @@ struct WebFilterView: View {
     @State private var pendingEmbeddedWebEngineExemption: (bundleID: String, appName: String)? = nil
     @State private var ruleTestQuery: String = ""
     @State private var ruleTestResult: RuleEvaluationResult?
-    @State private var mediaRuleHostInput: String = ""
-    @State private var mediaRuleAction: BrowserMediaAction = .blockMedia
-    @State private var mediaRuleSelectorsInput: String = ""
-    @State private var mediaRuleExpiryMinutes: Int = 0
-    @State private var companionIDInput: String = ""
-    @State private var showCompanionOverride: Bool = false
 
     private enum WebFilterSubTab: String, CaseIterable, Identifiable {
         case websitesAndFilters = "Sites & Packs"
         case keywords = "Keywords"
-        case distractionsAndMedia = "Distractions & Elements"
 
         var id: String { rawValue }
     }
@@ -83,26 +76,18 @@ struct WebFilterView: View {
                     websitesAndFiltersTab
                 case .keywords:
                     keywordsTab
-                case .distractionsAndMedia:
-                    distractionsAndMediaTab
                 }
             }
             .padding()
         }
         .onAppear {
             remoteBaseURLInput = viewModel.configuration.remoteLists.baseURL
-            if companionIDInput.isEmpty {
-                companionIDInput = viewModel.configuration.browserHardening.companionExtensionID
-            }
             if installedAppsForScanner.isEmpty {
                 loadInstalledAppsForScanner()
             }
         }
         .onChange(of: viewModel.configuration.remoteLists.baseURL) { _, newValue in
             remoteBaseURLInput = newValue
-        }
-        .onChange(of: viewModel.configuration.browserHardening.companionExtensionID) { _, newValue in
-            companionIDInput = newValue
         }
         .sheet(isPresented: $showServiceCatalogSheet) {
             ServiceCatalogSheet(viewModel: viewModel, initialSelection: serviceCatalogInitialSelection)
@@ -274,13 +259,6 @@ struct WebFilterView: View {
                                 if wf.keywordScope != .browsersAndWindowContent {
                                     Button("Enable Window Scope") {
                                         Task { await viewModel.submit(.setKeywordScope(.browsersAndWindowContent)) }
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                }
-                                if !viewModel.accessibilityGranted {
-                                    Button("Accessibility Settings") {
-                                        viewModel.openAccessibilitySettings()
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
@@ -852,306 +830,6 @@ struct WebFilterView: View {
         }
     }
 
-    // MARK: - Sub-Tab: Distractions & Elements (Consolidated from Browsers)
-
-    private var distractionsAndMediaTab: some View {
-        let activePresets = viewModel.configuration.browserHardening.distractionRemovalPresets
-        let groups: [String] = ["YouTube", "Social Feeds"]
-        let bh = viewModel.configuration.browserHardening
-        let companionIDTrimmed = companionIDInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let savedIDTrimmed = bh.companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let idRecognized = BrowserExtensionParser.isValidChromiumExtensionID(savedIDTrimmed.lowercased())
-            || BrowserExtensionParser.knownFirefoxExtensionID(for: savedIDTrimmed) != nil
-
-        return VStack(alignment: .leading, spacing: 16) {
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    PolicySectionHeader(
-                        "1-Click Distraction-Removal Presets",
-                        systemImage: "sparkles.rectangle.stack",
-                        help: PolicyHelpContent(
-                            title: "1-Click Distraction-Removal Presets",
-                            summary: "Hide algorithmic feeds, Shorts, Reels, and sidebars while keeping Search and DMs usable.",
-                            howToUse: "URL-path presets block immediately with zero extensions. DOM hiding uses the CoreVeto companion extension.",
-                            cooldownNote: "Standard cooldown to disable."
-                        )
-                    )
-
-                    ForEach(groups, id: \.self) { group in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(group)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-
-                            ForEach(DistractionRemovalPreset.allCases.filter { $0.groupLabel == group }) { preset in
-                                HStack(alignment: .top, spacing: 8) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Toggle(
-                                                preset.displayName,
-                                                isOn: Binding(
-                                                    get: { activePresets.contains(preset) },
-                                                    set: { enabled in
-                                                        Task { await viewModel.submit(.setDistractionRemovalPreset(preset, enabled: enabled)) }
-                                                    }
-                                                )
-                                            )
-                                            Text(preset.supportsZeroExtensionURLBlock ? "URL Block + Companion" : "Companion Element Hiding")
-                                                .font(.caption2.weight(.medium))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(
-                                                    (preset.supportsZeroExtensionURLBlock ? Color.green : Color.blue).opacity(0.14),
-                                                    in: Capsule()
-                                                )
-                                                .foregroundStyle(preset.supportsZeroExtensionURLBlock ? .green : .blue)
-                                        }
-                                        Text(preset.subtitle)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .padding(.leading, 20)
-                                    }
-                                    Spacer(minLength: 4)
-                                }
-                            }
-                        }
-                        if group != groups.last {
-                            Divider()
-                        }
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    PolicySectionHeader(
-                        "Per-Site Media & Element Rules",
-                        systemImage: "photo.on.rectangle.angled",
-                        help: PolicyHelpContent(
-                            title: "Per-Site Media & Element Rules",
-                            summary: "Block images, video, or audio per site, hide CSS elements, and choose how blocked pages appear.",
-                            howToUse: "Pushed via 3rdparty managed policy to the Apache-2.0 CoreVeto MV3 extension.",
-                            cooldownNote: "Loosening or removing blocking rules follows cooldown."
-                        )
-                    )
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 10) {
-                            Text("Block Page Style")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Picker(
-                                "Block Page Style",
-                                selection: Binding(
-                                    get: { bh.blockPageStyle },
-                                    set: { style in Task { await viewModel.submit(.setBrowserBlockPageStyle(style)) } }
-                                )
-                            ) {
-                                ForEach(BrowserBlockPageStyle.allCases) { style in
-                                    Text(style.displayName).tag(style)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                            .labelsHidden()
-                            .frame(width: 180)
-                            Spacer()
-                        }
-                        Text(bh.blockPageStyle.subtitle)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Divider()
-
-                    HStack(spacing: 8) {
-                        Button("Block Media on Reddit") {
-                            Task { await viewModel.submit(.upsertBrowserMediaRule(BrowserMediaRule(hostPattern: "reddit.com", action: .blockMedia))) }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Button("Block Video on X") {
-                            Task { await viewModel.submit(.upsertBrowserMediaRule(BrowserMediaRule(hostPattern: "x.com", action: .blockVideoAndAudio))) }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-
-                    let parsedCosmeticPreview = mediaRuleHostInput.contains("##")
-                        ? BrowserMediaRule.parseCosmeticFilters(mediaRuleHostInput)
-                        : []
-
-                    HStack(spacing: 8) {
-                        TextField("Host or uBlock rule (e.g. reddit.com or x.com##[data-testid=\"trend\"])", text: $mediaRuleHostInput)
-                            .textFieldStyle(.roundedBorder)
-                        if parsedCosmeticPreview.isEmpty {
-                            Picker("Action", selection: $mediaRuleAction) {
-                                ForEach(BrowserMediaAction.allCases) { action in
-                                    Text(action.displayName).tag(action)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(width: 200)
-                        }
-                        Picker("Expiry", selection: $mediaRuleExpiryMinutes) {
-                            Text("Permanent").tag(0)
-                            Text("30m").tag(30)
-                            Text("2h").tag(120)
-                            Text("24h").tag(1440)
-                        }
-                        .labelsHidden()
-                        .frame(width: 100)
-                        Button("Add Rule") {
-                            let rawInput = mediaRuleHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !rawInput.isEmpty else { return }
-                            let expiresAt: Date? = mediaRuleExpiryMinutes > 0
-                                ? Date().addingTimeInterval(TimeInterval(mediaRuleExpiryMinutes * 60))
-                                : nil
-                            if rawInput.contains("##") {
-                                let rules = BrowserMediaRule.parseCosmeticFilters(rawInput, expiresAt: expiresAt)
-                                guard !rules.isEmpty else { return }
-                                Task {
-                                    for r in rules {
-                                        await viewModel.submit(.upsertBrowserMediaRule(r))
-                                    }
-                                }
-                            } else {
-                                let selectors = mediaRuleSelectorsInput
-                                    .split(separator: ",")
-                                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                                    .filter { !$0.isEmpty }
-                                let rule = BrowserMediaRule(
-                                    hostPattern: rawInput,
-                                    action: mediaRuleAction,
-                                    cssSelectors: mediaRuleAction == .blotSelectors ? selectors : [],
-                                    expiresAt: expiresAt
-                                ).normalized()
-                                Task { await viewModel.submit(.upsertBrowserMediaRule(rule)) }
-                            }
-                            mediaRuleHostInput = ""
-                            mediaRuleSelectorsInput = ""
-                            mediaRuleExpiryMinutes = 0
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(mediaRuleHostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-
-                    if !parsedCosmeticPreview.isEmpty {
-                        HStack(spacing: 6) {
-                            Image(systemName: "wand.and.stars")
-                                .font(.caption2)
-                                .foregroundStyle(.green)
-                            Text("uBlock cosmetic rule detected → \(parsedCosmeticPreview.map { "\($0.hostPattern) (\($0.cssSelectors.count) selector\($0.cssSelectors.count == 1 ? "" : "s"))" }.joined(separator: ", "))")
-                                .font(.caption2)
-                                .foregroundStyle(.green)
-                        }
-                    } else if mediaRuleAction == .blotSelectors {
-                        TextField("CSS selectors (comma-separated, e.g. .feed-promo, #sidebar)", text: $mediaRuleSelectorsInput)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption)
-                    }
-
-                    if !bh.mediaRules.isEmpty {
-                        ForEach(bh.mediaRules.sorted { $0.hostPattern < $1.hostPattern }) { rule in
-                            HStack(spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(rule.hostPattern).font(.caption.weight(.semibold))
-                                        Text(rule.action.displayName).font(.caption2).foregroundStyle(.secondary)
-                                        if let expiresAt = rule.expiresAt {
-                                            let mins = max(0, Int(ceil(expiresAt.timeIntervalSince(viewModel.now) / 60)))
-                                            Text(mins > 0 ? "Expires in \(mins)m" : "Expired")
-                                                .font(.caption2.weight(.medium))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1)
-                                                .background((mins > 0 ? Color.orange : Color.gray).opacity(0.16), in: Capsule())
-                                                .foregroundStyle(mins > 0 ? .orange : .secondary)
-                                        }
-                                    }
-                                    if !rule.cssSelectors.isEmpty {
-                                        Text(rule.cssSelectors.joined(separator: ", "))
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer()
-                                Button {
-                                    Task { await viewModel.submit(.removeBrowserMediaRule(id: rule.id)) }
-                                } label: {
-                                    Image(systemName: "trash").foregroundStyle(.red)
-                                }
-                                .buttonStyle(.plain)
-                                .help("Remove rule")
-                            }
-                            .padding(8)
-                            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-                        }
-                    }
-
-                    Divider()
-
-                    ClickableDisclosureGroup(isExpanded: $showCompanionOverride) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 8) {
-                                TextField("Override ID (default: \(BrowserExtensionParser.coreVetoEdgeExtensionID))", text: $companionIDInput)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.caption.monospaced())
-                                Button("Save ID") {
-                                    Task { await viewModel.submit(.setCompanionExtensionID(companionIDTrimmed)) }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(companionIDTrimmed == savedIDTrimmed)
-                                if !savedIDTrimmed.isEmpty {
-                                    Button("Clear") {
-                                        companionIDInput = ""
-                                        Task { await viewModel.submit(.setCompanionExtensionID("")) }
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                }
-                                Button("Open Extension Folder") {
-                                    let bundledURL = Bundle.main.resourceURL?.appendingPathComponent("coreguard-companion", isDirectory: true)
-                                    let devURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                                        .appendingPathComponent("Extensions/coreguard-companion", isDirectory: true)
-                                    let fm = FileManager.default
-                                    if let bundledURL, fm.fileExists(atPath: bundledURL.path) {
-                                        NSWorkspace.shared.open(bundledURL)
-                                    } else if fm.fileExists(atPath: devURL.path) {
-                                        NSWorkspace.shared.open(devURL)
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                            if savedIDTrimmed.isEmpty {
-                                Text("Built-in CoreVeto IDs for Chrome/Brave, Edge, and Firefox receive managed policy automatically.")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            } else if idRecognized {
-                                Text("Managed 3rdparty policy active for \(savedIDTrimmed).")
-                                    .font(.caption2)
-                                    .foregroundStyle(.green)
-                            } else {
-                                Text("Unrecognized extension ID format.")
-                                    .font(.caption2)
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                        .padding(.top, 6)
-                    } label: {
-                        Text("Companion Extension ID Override (Advanced)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-        }
-    }
-
     // MARK: - Sub-Tab 2: Keywords
 
     private var keywordsTab: some View {
@@ -1379,11 +1057,11 @@ struct WebFilterView: View {
 
                     Divider()
 
-                    ClickableDisclosureGroup("Local Context Brain & On-Device AI", isExpanded: $showContextBrain) {
+                    ClickableDisclosureGroup("Smart Content Shield (On-Device)", isExpanded: $showContextBrain) {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
                                 Toggle(
-                                    "Local <2ms Context Brain",
+                                    "Smart Content Shield",
                                     isOn: Binding(
                                         get: { wf.contextBrainEnabled },
                                         set: { enabled in Task { await viewModel.submit(.setContextBrainEnabled(enabled)) } }
@@ -1391,7 +1069,7 @@ struct WebFilterView: View {
                                 )
                                 .font(.caption.weight(.semibold))
                                 Spacer()
-                                Text(nativeTier2Available ? "Apple Intelligence Tier 2 Ready" : "Tier 1 Local Active")
+                                Text(nativeTier2Available ? "Deep Check Ready" : "On-Device Active")
                                     .font(.caption2.weight(.medium))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
@@ -1403,7 +1081,7 @@ struct WebFilterView: View {
                             }
 
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("Extra Strict Topics (instant, \(wf.brainStrictTopics.count))")
+                                Text("Extra Blocked Topics (instant, \(wf.brainStrictTopics.count))")
                                     .font(.caption.weight(.semibold))
                                 HStack {
                                     TextField("e.g. gambling, dating, ecchi", text: $newStrictTopicInput)
@@ -1437,7 +1115,7 @@ struct WebFilterView: View {
                             }
 
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("Allowed Study/Work Context Notes (cooldown-locked, \(wf.brainAllowedContextNotes.count))")
+                                Text("Safe Context Exceptions (cooldown-locked, \(wf.brainAllowedContextNotes.count))")
                                     .font(.caption.weight(.semibold))
                                 HStack {
                                     TextField("e.g. medical oncology papers", text: $newContextNoteInput)

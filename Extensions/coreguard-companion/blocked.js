@@ -51,6 +51,7 @@
 
   function setupButtons(isBorderline, detail, serverOffsetMs) {
     const actionsEl = document.getElementById("actions");
+    const btnPivot = document.getElementById("btn-pivot");
     const btnBack = document.getElementById("btn-back");
     const btnClose = document.getElementById("btn-close");
     const btnContinue = document.getElementById("btn-continue");
@@ -61,6 +62,22 @@
     btnBack.textContent = isBorderline ? "Leave Page Safely" : "Go Back";
     btnBack.onclick = goBackOrClose;
     btnClose.onclick = closeTab;
+
+    if (btnPivot) {
+      sendRuntimeMessage({ type: "cg_find_safe_pivot_tab" }, (res) => {
+        if (!res || chrome.runtime?.lastError || !res.ok || typeof res.tabId !== "number") {
+          btnPivot.hidden = true;
+          return;
+        }
+        const label = res.title || res.host || "previous tab";
+        btnPivot.textContent = `Return to ${label.length > 28 ? label.slice(0, 27) + "…" : label}`;
+        btnPivot.hidden = false;
+        btnBack.classList.remove("primary");
+        btnPivot.onclick = () => {
+          sendRuntimeMessage({ type: "cg_pivot_to_tab", tabId: res.tabId }, () => {});
+        };
+      });
+    }
 
     if (countdownTimer) {
       clearInterval(countdownTimer);
@@ -146,6 +163,9 @@
       messageEl.textContent = reason;
     } else if (effectiveStyle === "simple") {
       titleEl.textContent = "Blocked";
+      messageEl.textContent = reason;
+    } else if (String(reason || "").startsWith("Smart Shield blocked")) {
+      titleEl.textContent = "Smart Shield";
       messageEl.textContent = reason;
     } else {
       titleEl.textContent = "Blocked by CoreVeto";

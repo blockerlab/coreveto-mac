@@ -20,8 +20,7 @@ struct UnifiedDNSView: View {
     @State private var hoveredDoHMode: BrowserDoHPolicyMode? = nil
     @State private var showWhatItEnforces: Bool = false
     @State private var showAdvancedSection: Bool = false
-    @State private var overrideTarget: PendingChange?
-    @State private var overridePasscode: String = ""
+    @State private var showOverrideSheet: Bool = false
 
     private enum DNSGroup: String, CaseIterable, Identifiable {
         case off = "Unfiltered"
@@ -97,7 +96,7 @@ struct UnifiedDNSView: View {
         var upstreamYouTubeNote: String {
             switch self {
             case .cleanBrowsingFamily:
-                return "Upstream enforces Strict YouTube. With Local Proxy, CoreVeto uses Split-DNS so Normal and Moderate modes still work."
+                return "Upstream enforces Strict YouTube & blocks Reddit. With Local Proxy, CoreVeto uses Split-DNS for YouTube & Reddit while keeping redgifs.com blocked."
             case .adGuardFamily, .controlDFamily:
                 return "Upstream enforces YouTube Restricted Mode. With Local Proxy, CoreVeto uses Split-DNS so Normal and Moderate modes still work."
             case .cleanBrowsingAdult:
@@ -182,9 +181,11 @@ struct UnifiedDNSView: View {
 
                     activeAdvancedChipsBar(proxy: proxy)
 
-                    if !viewModel.pendingDNSChanges.isEmpty {
-                        inlinePendingCooldownsCard
-                    }
+                    InlinePendingCooldownsCard(
+                        title: "Pending DNS & Firewall Changes",
+                        changes: viewModel.pendingDNSChanges,
+                        viewModel: viewModel
+                    )
 
                     providerSelectionCard(proxy: proxy)
                     dnsEnforcementOptionsCard
@@ -202,34 +203,6 @@ struct UnifiedDNSView: View {
         }
         .onChange(of: viewModel.configuration.dns.enforcementEnabled) { _, _ in
             syncFromProvider()
-        }
-        .sheet(item: $overrideTarget) { change in
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Emergency Passcode Override")
-                    .font(.headline)
-                Text("Enter your emergency passcode to apply \"\(change.mutation.summary)\" immediately without waiting for the cooldown.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                SecureField("Emergency passcode", text: $overridePasscode)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit {
-                        submitOverride(for: change)
-                    }
-                HStack {
-                    Spacer()
-                    Button("Cancel") {
-                        overridePasscode = ""
-                        overrideTarget = nil
-                    }
-                    Button("Apply Override") {
-                        submitOverride(for: change)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(overridePasscode.isEmpty)
-                }
-            }
-            .padding(20)
-            .frame(width: 420)
         }
     }
 
@@ -347,76 +320,6 @@ struct UnifiedDNSView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
             withAnimation(.easeInOut(duration: 0.25)) {
                 proxy.scrollTo(anchor, anchor: .top)
-            }
-        }
-    }
-
-    // MARK: - Inline Pending DNS Cooldowns
-
-    private var inlinePendingCooldownsCard: some View {
-        GroupBox {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let now = max(context.date, viewModel.now)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Label("Pending DNS & Firewall Changes", systemImage: "hourglass.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.orange)
-                        Spacer()
-                        Button("Protection & Cooldown →") {
-                            viewModel.selectedTab = .cooldownShield
-                        }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                    }
-
-                    ForEach(viewModel.pendingDNSChanges) { change in
-                        let status = change.status(at: now)
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 8) {
-                                Text(change.mutation.summary)
-                                    .font(.subheadline.weight(.medium))
-                                Spacer()
-                                if case .readyToConfirm = status {
-                                    Button("Confirm Change") {
-                                        Task { await viewModel.confirmPendingChange(change.id) }
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.green)
-                                    .controlSize(.small)
-                                }
-                                if viewModel.hasPasscodeConfigured {
-                                    Button("Override...") {
-                                        overridePasscode = ""
-                                        overrideTarget = change
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                }
-                                Button("Cancel", role: .destructive) {
-                                    Task { await viewModel.cancelPendingChange(change.id) }
-                                }
-                                .buttonStyle(.borderless)
-                                .controlSize(.small)
-                            }
-
-                            switch status {
-                            case let .coolingDown(remaining):
-                                Text("Cooling down — ready to confirm in \(CoreGuardFormatters.formatCountdown(remaining))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                            case .readyToConfirm:
-                                Text("Ready to confirm — confirm or cancel whenever ready")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.green)
-                            }
-                        }
-                        .padding(8)
-                        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                    }
-                }
-                .padding(.vertical, 4)
             }
         }
     }
@@ -784,7 +687,7 @@ struct UnifiedDNSView: View {
         }
     }
 
-    // MARK: - Card 4: Advanced & Compatibility
+    // MARK: - Card 3: Advanced & Compatibility
 
     private var advancedAndCompatibilityCard: some View {
         GroupBox {
@@ -887,10 +790,19 @@ struct UnifiedDNSView: View {
     private var dnsEnforcementOptionsCard: some View {
         let dns = viewModel.configuration.dns
         let bh = viewModel.configuration.browserHardening
+        let wf = viewModel.configuration.webFilter
         let upstreamForcesYT = SafeSearchDNSCatalog.forcesUpstreamYouTubeRestriction(dns.provider)
         let splitDNSActive = dns.enforcementEnabled
             && (bh.youtubeMode == .unrestricted || bh.youtubeMode == .moderate)
             && upstreamForcesYT
+            && bh.browserDoHMode == .localProxy
+        let redditBlocked = wf.blockedDomains.contains(where: { SafeSearchDNSCatalog.isRedditDomain($0) })
+            || wf.mixedServiceBlocks.contains(where: { $0.service == .reddit && $0.scope != .appOnly })
+            || (wf.serviceBlocks["reddit"].map { $0 != .appOnly } ?? false)
+            || wf.enabledCategoryPacks.contains(.socialMedia)
+        let redditSplitDNSActive = dns.enforcementEnabled
+            && dns.provider == .cleanBrowsingFamily
+            && !redditBlocked
             && bh.browserDoHMode == .localProxy
         let dohConflict = dns.enforcementEnabled && bh.browserDoHMode != .localProxy
         let dohMode = bh.browserDoHMode
@@ -907,6 +819,14 @@ struct UnifiedDNSView: View {
                                 .font(.subheadline.weight(.semibold))
                             if splitDNSActive {
                                 Text("Split-DNS")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.green)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.14), in: Capsule())
+                            }
+                            if redditSplitDNSActive {
+                                Text("Reddit Split-DNS")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.green)
                                     .padding(.horizontal, 6)
@@ -953,6 +873,30 @@ struct UnifiedDNSView: View {
                             Spacer()
                             Button("Use Local Proxy") {
                                 Task { await viewModel.submit(.setBrowserDoHMode(.localProxy)) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.mini)
+                        }
+                        .padding(7)
+                        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
+                    }
+
+                    let redditBlocked = viewModel.configuration.webFilter.blockedDomains.contains(where: { SafeSearchDNSCatalog.isRedditDomain($0) })
+                        || viewModel.configuration.webFilter.mixedServiceBlocks.contains(where: { $0.service == .reddit && $0.scope != .appOnly })
+                        || (viewModel.configuration.webFilter.serviceBlocks["reddit"].map { $0 != .appOnly } ?? false)
+                        || viewModel.configuration.webFilter.enabledCategoryPacks.contains(.socialMedia)
+                    if dns.provider == .cleanBrowsingFamily && (bh.youtubeMode != .strict || !redditBlocked) {
+                        HStack(alignment: .center, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Text("CleanBrowsing Family forces YouTube Restricted Mode & blocks Reddit server-side. Update the Split-DNS .mobileconfig profile to route YouTube & allowed Reddit via CleanBrowsing Adult while keeping redgifs.com and adult sites blocked.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 6)
+                            Button("Update Split-DNS Profile (.mobileconfig)") {
+                                Task { await viewModel.installMobileConfig(.dns) }
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(.orange)
@@ -1361,13 +1305,6 @@ struct UnifiedDNSView: View {
         } else {
             pendingProviderSwitch = nil
         }
-    }
-
-    private func submitOverride(for change: PendingChange) {
-        let code = overridePasscode
-        overridePasscode = ""
-        overrideTarget = nil
-        Task { await viewModel.overridePendingChange(change.id, passcode: code) }
     }
 
     private func isPresetCurrentlySaved(_ preset: DNSPreset) -> Bool {

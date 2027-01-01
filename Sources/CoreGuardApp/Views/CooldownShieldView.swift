@@ -246,7 +246,7 @@ struct CooldownShieldView: View {
                     systemImage: "hourglass.circle",
                     help: PolicyHelpContent(
                         title: "Cooldown Delay",
-                        summary: "Makes turning any protection OFF or uninstalling CoreGuard wait out a cooldown delay, then stay ready until you confirm (never expires).",
+                        summary: "Makes turning any protection OFF or uninstalling CoreVeto wait out a cooldown delay, then stay ready until you confirm (never expires).",
                         howToUse: "Recommended: 15–30 minutes (under 1 hour) for everyday devices so you stay protected without getting locked out when troubleshooting.",
                         cooldownNote: "Raising your delay applies immediately; lowering it waits out the current delay."
                     )
@@ -1543,7 +1543,7 @@ struct CooldownShieldView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Button("Configure Settings & Element Picker →") {
+                Button("Configure Settings Locks →") {
                     viewModel.settingsLockerSubTab = .presets
                     viewModel.selectedTab = .elementPicker
                 }

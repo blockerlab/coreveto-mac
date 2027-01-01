@@ -851,16 +851,22 @@ public struct DaemonLifecycleManager: Sendable {
 
     public static let intentionalRestartMarkerFilename = "intentional-restart.marker"
 
-    private func writeIntentionalRestartMarker(at now: Date = Date()) {
-        guard environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 else { return }
+    public static func writeIntentionalRestartMarker(in stateDirectoryURL: URL, at now: Date = Date()) {
         let fm = FileManager.default
-        let markerURL = environment.stateDirectoryURL.appendingPathComponent(Self.intentionalRestartMarkerFilename, isDirectory: false)
-        try? fm.createDirectory(at: environment.stateDirectoryURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let markerURL = stateDirectoryURL.appendingPathComponent(intentionalRestartMarkerFilename, isDirectory: false)
+        try? fm.createDirectory(at: stateDirectoryURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let payload = "\(now.timeIntervalSince1970)\n"
         guard let data = payload.data(using: .utf8) else { return }
         try? data.write(to: markerURL, options: [.atomic])
         _ = Darwin.chmod(markerURL.path, 0o600)
-        setRootOwnershipIfApplicable(at: markerURL)
+        if Darwin.geteuid() == 0 {
+            _ = Darwin.chown(markerURL.path, 0, 0)
+        }
+    }
+
+    private func writeIntentionalRestartMarker(at now: Date = Date()) {
+        guard environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 else { return }
+        Self.writeIntentionalRestartMarker(in: environment.stateDirectoryURL, at: now)
     }
 
     private func cleanupRetiredApps(olderThan maxAgeSeconds: TimeInterval = 60) {

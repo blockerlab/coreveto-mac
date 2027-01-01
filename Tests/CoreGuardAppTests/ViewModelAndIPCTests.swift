@@ -1649,7 +1649,7 @@ struct ViewModelAndIPCTests {
         #expect(Set(SidebarTab.primaryTabs).isDisjoint(with: Set(SidebarTab.advancedTabs)))
         #expect(SidebarTab.cooldownShield.displayTitle == "Protection & Cooldown")
         #expect(SidebarTab.webFilter.displayTitle == "Web & Keywords")
-        #expect(SidebarTab.elementPicker.displayTitle == "Settings & Element Picker")
+        #expect(SidebarTab.elementPicker.displayTitle == "Settings Locks")
         #expect(SidebarTab.elementPicker.isAdvancedTool == false)
         #expect(SidebarTab.systemProfiles.isAdvancedTool == false)
         #expect(SidebarTab.protector.isAdvancedTool == true)

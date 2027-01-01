@@ -17,6 +17,7 @@ public struct KeywordWindowMatch: Equatable, Sendable {
     public let contextSnippet: String
     public let isTypedOrSearchInput: Bool
     public let tier1Verdict: ContextBrainVerdict
+    public let isProactive: Bool
 
     public init(
         pid: pid_t,
@@ -28,7 +29,8 @@ public struct KeywordWindowMatch: Equatable, Sendable {
         contextTitle: String = "",
         contextSnippet: String = "",
         isTypedOrSearchInput: Bool = false,
-        tier1Verdict: ContextBrainVerdict = .block
+        tier1Verdict: ContextBrainVerdict = .block,
+        isProactive: Bool = false
     ) {
         self.pid = pid
         self.processName = processName
@@ -40,6 +42,7 @@ public struct KeywordWindowMatch: Equatable, Sendable {
         self.contextSnippet = contextSnippet
         self.isTypedOrSearchInput = isTypedOrSearchInput
         self.tier1Verdict = tier1Verdict
+        self.isProactive = isProactive
     }
 }
 
@@ -4429,7 +4432,7 @@ public enum ContentKeywordScanner {
         strictTopics: [String] = [],
         allowedContextNotes: [String] = []
     ) -> [KeywordWindowMatch] {
-        guard !keywords.isEmpty else { return [] }
+        guard !keywords.isEmpty || enableContextBrain else { return [] }
         let matcher = CompiledKeywordMatcher(
             blockedKeywords: keywords,
             ignoredKeywords: ignoredKeywords,
@@ -4448,7 +4451,8 @@ public enum ContentKeywordScanner {
             scanTypedTextFields: scanTypedTextFields,
             enableContextBrain: enableContextBrain,
             strictTopics: strictTopics,
-            allowedContextNotes: allowedContextNotes
+            allowedContextNotes: allowedContextNotes,
+            allowedWebPatterns: allowedWebPatterns
         )
     }
 
@@ -4482,6 +4486,138 @@ public enum ContentKeywordScanner {
     }
 
     @MainActor
+    private static var lastProactiveScanByPID: [pid_t: (signature: String, checkedAt: Date)] = [:]
+
+    private static let proactiveSkipBundleIDs: Set<String> = [
+        "com.apple.finder", "com.apple.dock", "com.apple.systempreferences",
+        "com.apple.loginwindow", "com.apple.controlcenter", "com.apple.windowserver",
+        "com.apple.systemuiserver", "com.apple.spotlight"
+    ]
+
+    @MainActor
+    private static func isURLAllowedForProactive(
+        url: String?,
+        allowedDomains: Set<String>,
+        allowedWebPatterns: Set<String>
+    ) -> Bool {
+        guard let url, !url.isEmpty,
+              let comps = URLComponents(string: url),
+              let host = comps.host?.lowercased(), !host.isEmpty else {
+            return false
+        }
+        let cleanHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        for domain in allowedDomains {
+            let d = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cleanD = d.hasPrefix("www.") ? String(d.dropFirst(4)) : d
+            if !cleanD.isEmpty && (cleanHost == cleanD || cleanHost.hasSuffix("." + cleanD)) {
+                return true
+            }
+        }
+        let reqPath = comps.path.isEmpty ? "/" : comps.path.lowercased()
+        for rawPattern in allowedWebPatterns {
+            let norm = KeywordMatcher.normalizeWebPattern(rawPattern)
+            guard !norm.isEmpty else { continue }
+            if let slashIdx = norm.firstIndex(of: "/") {
+                let patHostRaw = String(norm[..<slashIdx])
+                let patHost = patHostRaw.hasPrefix("www.") ? String(patHostRaw.dropFirst(4)) : patHostRaw
+                let patPath = String(norm[slashIdx...])
+                guard cleanHost == patHost || cleanHost.hasSuffix("." + patHost) else { continue }
+                if reqPath == patPath || reqPath.hasPrefix(patPath.hasSuffix("/") ? patPath : patPath + "/") {
+                    return true
+                }
+            } else {
+                let patHost = norm.hasPrefix("www.") ? String(norm.dropFirst(4)) : norm
+                if cleanHost == patHost || cleanHost.hasSuffix("." + patHost) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func canonicalSmartShieldRule(for reason: String) -> String {
+        switch reason {
+        case "user_strict_topic", "telegram_user_strict_topic":
+            return "smart-shield:strict-topic"
+        case "proactive_search_intent", "search_query_strict", "typed_input_strict":
+            return "smart-shield:sensitive-search"
+        case "ml_proactive_high_risk", "proactive_high_risk":
+            return "smart-shield:explicit-content"
+        default:
+            return "smart-shield:unsafe-content"
+        }
+    }
+
+    @MainActor
+    private static func evaluateProactiveWindowIfNeeded(
+        pid: pid_t,
+        appName: String,
+        bundleIdentifier: String?,
+        windowTitle: String,
+        url: String?,
+        texts: [String],
+        isFrontmost: Bool,
+        isTypedInput: Bool,
+        enableContextBrain: Bool,
+        strictTopics: [String],
+        allowedContextNotes: [String],
+        allowedDomains: Set<String>,
+        allowedWebPatterns: Set<String>
+    ) -> KeywordWindowMatch? {
+        guard enableContextBrain else { return nil }
+        let lowerBID = (bundleIdentifier ?? "").lowercased()
+        if lowerBID.hasPrefix("com.blockerlab.") || proactiveSkipBundleIDs.contains(lowerBID) {
+            return nil
+        }
+        if isURLAllowedForProactive(url: url, allowedDomains: allowedDomains, allowedWebPatterns: allowedWebPatterns) {
+            return nil
+        }
+        let joinedText = String(texts.joined(separator: " ").prefix(1500))
+        guard !joinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !windowTitle.isEmpty else {
+            return nil
+        }
+        let sig = "\(isTypedInput ? "typed" : "view")|\(windowTitle)|\(url ?? "")|\(joinedText.hashValue)"
+        let now = Date()
+        if let prev = lastProactiveScanByPID[pid],
+           prev.signature == sig,
+           now.timeIntervalSince(prev.checkedAt) < 15.0
+        {
+            return nil
+        }
+        if lastProactiveScanByPID.count > 128 {
+            lastProactiveScanByPID = lastProactiveScanByPID.filter { now.timeIntervalSince($0.value.checkedAt) < 60.0 }
+        }
+        lastProactiveScanByPID[pid] = (sig, now)
+
+        let eval = ContextBrain.evaluateProactiveContext(
+            appName: appName,
+            bundleIdentifier: bundleIdentifier,
+            windowTitle: windowTitle,
+            url: url,
+            text: joinedText,
+            isSearchPage: ContextBrain.isSearchQueryURL(url),
+            isTypedInput: isTypedInput,
+            strictTopics: strictTopics,
+            allowedContextNotes: allowedContextNotes
+        )
+        // Only enforce high-confidence .block hits; Session Risk Memory escalates repeated borderline hits.
+        guard eval.verdict == .block else { return nil }
+        return KeywordWindowMatch(
+            pid: pid,
+            processName: appName,
+            keyword: canonicalSmartShieldRule(for: eval.reason),
+            bundleIdentifier: bundleIdentifier,
+            isFrontmost: isFrontmost,
+            contextURL: url,
+            contextTitle: windowTitle,
+            contextSnippet: String(joinedText.prefix(800)),
+            isTypedOrSearchInput: isTypedInput,
+            tier1Verdict: eval.verdict,
+            isProactive: true
+        )
+    }
+
+    @MainActor
     public static func scanActiveApplications(
         matcher: CompiledKeywordMatcher,
         trustedBundleIdentifiers: Set<String> = [],
@@ -4494,9 +4630,11 @@ public enum ContentKeywordScanner {
         scanTypedTextFields: Bool = true,
         enableContextBrain: Bool = true,
         strictTopics: [String] = [],
-        allowedContextNotes: [String] = []
+        allowedContextNotes: [String] = [],
+        allowedDomains: Set<String> = [],
+        allowedWebPatterns: Set<String> = []
     ) -> [KeywordWindowMatch] {
-        guard isAccessibilityGranted(), !matcher.isEmpty else {
+        guard isAccessibilityGranted(), (!matcher.isEmpty || enableContextBrain) else {
             return []
         }
 
@@ -4662,6 +4800,26 @@ public enum ContentKeywordScanner {
                         )
                     )
                     continue
+                } else if enableContextBrain && !focusedTexts.isEmpty {
+                    if let proactiveTyped = evaluateProactiveWindowIfNeeded(
+                        pid: pid,
+                        appName: appName,
+                        bundleIdentifier: app.bundleIdentifier,
+                        windowTitle: "",
+                        url: activeTabURL,
+                        texts: focusedTexts,
+                        isFrontmost: app.isActive,
+                        isTypedInput: true,
+                        enableContextBrain: enableContextBrain,
+                        strictTopics: strictTopics,
+                        allowedContextNotes: allowedContextNotes,
+                        allowedDomains: allowedDomains,
+                        allowedWebPatterns: allowedWebPatterns
+                    ) {
+                        lastCleanWebContentScanByPID.removeValue(forKey: pid)
+                        matches.append(proactiveTyped)
+                        continue
+                    }
                 }
             }
 
@@ -4754,6 +4912,25 @@ public enum ContentKeywordScanner {
                         matchedWindow = true
                         break
                     } else if nativeDiscoveredWebAreas.isEmpty && !isEmbeddedWebApp {
+                        if let proactiveHit = evaluateProactiveWindowIfNeeded(
+                            pid: pid,
+                            appName: appName,
+                            bundleIdentifier: app.bundleIdentifier,
+                            windowTitle: windowTitle,
+                            url: windowTabURL,
+                            texts: windowTexts,
+                            isFrontmost: app.isActive,
+                            isTypedInput: false,
+                            enableContextBrain: enableContextBrain,
+                            strictTopics: strictTopics,
+                            allowedContextNotes: allowedContextNotes,
+                            allowedDomains: allowedDomains,
+                            allowedWebPatterns: allowedWebPatterns
+                        ) {
+                            matches.append(proactiveHit)
+                            matchedWindow = true
+                            break
+                        }
                         lastCleanNativeContentScanByPID[pid] = (
                             windowTitle,
                             fingerprint,
@@ -4813,6 +4990,29 @@ public enum ContentKeywordScanner {
                     )
                     matchedWindow = true
                     break
+                } else {
+                    var titleRef: CFTypeRef?
+                    _ = AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRef)
+                    let windowTitle = (titleRef as? String) ?? ""
+                    if let proactiveHit = evaluateProactiveWindowIfNeeded(
+                        pid: pid,
+                        appName: appName,
+                        bundleIdentifier: app.bundleIdentifier,
+                        windowTitle: windowTitle,
+                        url: windowTabURL,
+                        texts: windowTexts,
+                        isFrontmost: app.isActive,
+                        isTypedInput: false,
+                        enableContextBrain: enableContextBrain,
+                        strictTopics: strictTopics,
+                        allowedContextNotes: allowedContextNotes,
+                        allowedDomains: allowedDomains,
+                        allowedWebPatterns: allowedWebPatterns
+                    ) {
+                        matches.append(proactiveHit)
+                        matchedWindow = true
+                        break
+                    }
                 }
             }
             guard !matchedWindow else { continue }
@@ -4913,6 +5113,28 @@ public enum ContentKeywordScanner {
                                 tier1Verdict: evaluation.verdict
                             )
                         )
+                        foundWebMatch = true
+                        break
+                    } else if let proactiveHit = evaluateProactiveWindowIfNeeded(
+                        pid: pid,
+                        appName: appName,
+                        bundleIdentifier: app.bundleIdentifier,
+                        windowTitle: {
+                            var titleRef: CFTypeRef?
+                            _ = AXUIElementCopyAttributeValue(firstWindow, kAXTitleAttribute as CFString, &titleRef)
+                            return (titleRef as? String) ?? ""
+                        }(),
+                        url: resolvedURL,
+                        texts: webAreaTexts,
+                        isFrontmost: app.isActive,
+                        isTypedInput: false,
+                        enableContextBrain: enableContextBrain,
+                        strictTopics: strictTopics,
+                        allowedContextNotes: allowedContextNotes,
+                        allowedDomains: allowedDomains,
+                        allowedWebPatterns: allowedWebPatterns
+                    ) {
+                        matches.append(proactiveHit)
                         foundWebMatch = true
                         break
                     }

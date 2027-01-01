@@ -36,31 +36,50 @@
       </div>
 
       <div id="site-controls">
-        <div class="tool-row single">
-          <button id="btn-pick-element" class="btn primary">
-            Pick Element to Hide
-          </button>
+        <div id="platform-shield-card" class="tg-card hidden" style="margin-bottom:10px;">
+          <div class="tg-head">
+            <span id="platform-shield-title" class="section-title" style="margin:0;">Shield Active</span>
+            <span id="platform-shield-pill" class="site-pill managed">Active</span>
+          </div>
+          <div id="platform-shield-desc" class="filters-status" style="margin-top:4px;"></div>
+          <div id="platform-shield-actions" class="tg-actions hidden" style="margin-top:8px;">
+            <button id="btn-platform-shield-action" class="btn primary small-btn" type="button">Enable</button>
+          </div>
         </div>
 
-        <div class="quick-grid">
-          <button id="btn-block-images" class="quick-btn" data-action="blockImagesOnly">
-            Block Images
+        <div class="tool-row">
+          <button id="btn-pick-element" class="btn secondary">
+            Hide Element
           </button>
-          <button id="btn-block-video" class="quick-btn" data-action="blockVideoAndAudio">
-            Block Video/Audio
-          </button>
-          <button id="btn-block-media" class="quick-btn" data-action="blockMedia">
-            Block All Media
-          </button>
-          <button id="btn-block-site" class="quick-btn danger" data-kind="block-site">
+          <button id="btn-block-site" class="btn danger-btn" data-kind="block-site">
             Block This Site
           </button>
         </div>
 
+        <details class="filters-box" id="site-media-tools" style="margin-top:8px;">
+          <summary>Per-Site Media Blocking…</summary>
+          <div class="filters-body">
+            <div class="quick-grid">
+              <button id="btn-block-images" class="quick-btn" data-action="blockImagesOnly">
+                Block Images
+              </button>
+              <button id="btn-block-video" class="quick-btn" data-action="blockVideoAndAudio">
+                Block Video/Audio
+              </button>
+              <button id="btn-block-media" class="quick-btn" data-action="blockMedia" style="grid-column:span 2;">
+                Block All Media on This Site
+              </button>
+            </div>
+          </div>
+        </details>
+
         <div id="telegram-safe-card" class="tg-card hidden">
           <div class="tg-head">
-            <span class="section-title" style="margin:0;">Telegram Safe Chats</span>
-            <span id="tg-lock-pill" class="site-pill">Unlocked</span>
+            <span class="section-title" style="margin:0;">Telegram Guard</span>
+            <span id="tg-lock-pill" class="site-pill managed">Active</span>
+          </div>
+          <div class="filters-status" style="margin-top:4px;">
+            Built-in active: Filter Lock · Anti-Unofficial Viewers · Mini-App Block · Channel Shield
           </div>
           <div class="tg-toggles">
             <label class="tg-check"><input id="tg-hide-global" type="checkbox" /> Hide Global Search</label>
@@ -68,8 +87,9 @@
             <label class="tg-check"><input id="tg-block-video" type="checkbox" /> Block Video Playback</label>
           </div>
           <div class="tg-actions">
-            <button id="btn-tg-scan" class="btn secondary small-btn" type="button">Scan My Chats</button>
-            <button id="btn-tg-lock" class="btn primary small-btn" type="button">Lock to Selected</button>
+            <button id="btn-tg-scan" class="btn secondary small-btn" type="button">Scan Chats</button>
+            <button id="btn-tg-lock" class="btn primary small-btn" type="button">Lock Current Chats</button>
+            <button id="btn-tg-unlock" class="btn secondary small-btn hidden" type="button">Unlock</button>
           </div>
           <div id="tg-chats-groups" class="tg-groups hidden"></div>
           <div id="tg-status" class="filters-status"></div>
@@ -95,7 +115,14 @@
     </section>
 
     <section id="panel-status" class="panel hidden">
-      <div class="grid three-col">
+      <div class="status-pills-grid">
+        <div class="status-pill-item"><span class="pill-label">Smart Shield</span><span id="pill-smart-shield" class="site-pill managed">On</span></div>
+        <div class="status-pill-item"><span class="pill-label">Mixed-Site Shield</span><span id="pill-mixed-shield" class="site-pill managed">On</span></div>
+        <div class="status-pill-item"><span class="pill-label">Telegram Guard</span><span id="pill-tg-shield" class="site-pill managed">On</span></div>
+        <div class="status-pill-item"><span class="pill-label">Visual Shield</span><span id="pill-vis-shield" class="site-pill">Off</span></div>
+      </div>
+
+      <div class="grid three-col" style="margin-top:10px;">
         <div class="stat">
           <div class="stat-label">Blocked Sites</div>
           <div class="stat-value" id="stat-blocked-sites">0</div>
@@ -109,58 +136,28 @@
           <div class="stat-value" id="stat-site-rules">0</div>
         </div>
       </div>
-      <p class="hint" id="sync-hint">
-        Local rules run on this device. Open Settings to manage mixed-site shields, Telegram guard, and backups.
-      </p>
-      <button id="btn-resync" class="btn secondary">Resync Policy</button>
-      <button id="btn-open-options" class="btn secondary" style="margin-top:6px;">Settings &amp; Rules →</button>
 
-      <details class="filters-box" id="guard-controls-box">
-        <summary id="guard-controls-summary">Visual Shield &amp; Controls</summary>
-        <div class="filters-body">
-          <div id="managed-controls-note" class="filters-status hidden">
-            Cooldown delay, SafeSearch, and YouTube controls are managed by CoreVeto App.
-          </div>
-          <div id="standalone-only-controls">
-            <div class="guard-row">
-              <label for="toggle-safesearch">Enforce SafeSearch</label>
-              <input id="toggle-safesearch" type="checkbox" />
-            </div>
-            <div class="guard-row">
-              <label for="select-yt-restrict">YouTube Restricted Mode</label>
-              <select id="select-yt-restrict" class="duration-select">
-                <option value="off">Off</option>
-                <option value="moderate">Moderate</option>
-                <option value="strict">Strict</option>
-              </select>
-            </div>
-            <div class="guard-row">
-              <label for="select-cooldown-delay">Cooldown on loosening</label>
-              <select id="select-cooldown-delay" class="duration-select">
-                <option value="0">Off (immediate)</option>
-                <option value="300">5 minutes</option>
-                <option value="900">15 minutes</option>
-                <option value="3600">1 hour</option>
-                <option value="14400">4 hours</option>
-              </select>
-            </div>
-            <div class="guard-presets" id="guard-presets"></div>
-          </div>
-          <div class="guard-row">
-            <label for="toggle-visual-shield">Local Visual Shield (opt-in)</label>
-            <input id="toggle-visual-shield" type="checkbox" />
-          </div>
-          <div class="guard-row hidden" id="visual-mode-row">
-            <label for="select-visual-mode">Scan Mode</label>
-            <select id="select-visual-mode" class="duration-select">
-              <option value="blur">Fast Scan (blur flagged)</option>
-              <option value="strict">Strict (strip flagged src)</option>
-            </select>
-          </div>
-          <div id="visual-status-text" class="filters-status">Visual Shield off</div>
-          <div id="guard-status" class="filters-status"></div>
+      <div class="tg-card" style="margin-top:10px;">
+        <div class="guard-row">
+          <label for="toggle-visual-shield"><strong>Visual Shield</strong> (on-device image/video)</label>
+          <input id="toggle-visual-shield" type="checkbox" />
         </div>
-      </details>
+        <div class="guard-row hidden" id="visual-sens-row">
+          <label for="select-visual-sens">Sensitivity</label>
+          <select id="select-visual-sens" class="duration-select">
+            <option value="standard">Standard (Explicit)</option>
+            <option value="strict">Strict (Suggestive + Video)</option>
+          </select>
+        </div>
+        <div id="visual-status-text" class="filters-status">Visual Shield off</div>
+        <div id="guard-status" class="filters-status"></div>
+      </div>
+
+      <p class="hint" id="sync-hint">
+        SafeSearch, YouTube mode, cooldown delay, distraction presets, and keywords live in Full Settings.
+      </p>
+      <button id="btn-open-options" class="btn primary">Open Full Settings →</button>
+      <button id="btn-resync" class="btn secondary hidden" style="margin-top:6px;">Resync Policy</button>
     </section>
 
     <section id="panel-verdicts" class="panel hidden">

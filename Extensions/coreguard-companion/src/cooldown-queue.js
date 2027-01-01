@@ -71,6 +71,7 @@ export function createDefaultGuardState(nowMs = Date.now()) {
     visualShield: {
       enabled: false, // Opt-in OFF by default
       mode: "blur", // "blur" (fast default) | "strict" (strip src + session DNR lock)
+      sensitivity: "standard", // "standard" (0.65 explicit) | "strict" (0.38 suggestive/swimwear)
       trustedDomains: []
     },
     mixedSiteNsfw: {
@@ -197,17 +198,22 @@ export function classifyMutation(state, mutation) {
       return mutation.enabled ? "tightening" : "loosening";
 
     case "set_visual_shield": {
-      const cur = state?.visualShield || { enabled: false, mode: "blur", trustedDomains: [] };
+      const cur = state?.visualShield || { enabled: false, mode: "blur", sensitivity: "standard", trustedDomains: [] };
       const curEnabled = Boolean(cur.enabled);
       const nextEnabled = mutation.enabled !== undefined ? Boolean(mutation.enabled) : curEnabled;
       const curMode = cur.mode === "strict" ? "strict" : "blur";
       const nextMode = mutation.mode === "blur" || mutation.mode === "strict" ? mutation.mode : curMode;
+      const curSens = cur.sensitivity === "strict" ? "strict" : "standard";
+      const nextSens = mutation.sensitivity === "standard" || mutation.sensitivity === "strict" ? mutation.sensitivity : curSens;
       // Turning OFF is always loosening; turning ON is always tightening
       if (curEnabled && !nextEnabled) return "loosening";
       if (!curEnabled && nextEnabled) return "tightening";
       // Lowering mode from strict -> blur is loosening; blur -> strict is tightening
       if (curMode === "strict" && nextMode === "blur") return "loosening";
       if (curMode === "blur" && nextMode === "strict") return "tightening";
+      // Lowering sensitivity strict -> standard is loosening; standard -> strict is tightening
+      if (curSens === "strict" && nextSens === "standard") return "loosening";
+      if (curSens === "standard" && nextSens === "strict") return "tightening";
       // Adding trusted skip domains is loosening; removing them is tightening
       if (Array.isArray(mutation.trustedDomains)) {
         const curSet = new Set(cur.trustedDomains || []);
@@ -345,20 +351,35 @@ function applyDirect(state, mutation, nowMs) {
     }
 
     case "set_preset": {
-      const set = new Set(next.standalonePresets);
-      if (mutation.enabled) set.add(mutation.presetId);
-      else set.delete(mutation.presetId);
+      const LEGACY_PRESET_ALIASES = {
+        "yt-home": "youtubeHomeFeed",
+        "yt-shorts": "youtubeShorts",
+        "yt-sidebar": "youtubeSidebarAndEndScreens",
+        "yt-comments": "youtubeComments",
+        "x-feed": "xTwitterHomeFeed",
+        "reddit-feed": "redditHomeFeed",
+        "ig-reels": "instagramReelsAndExplore",
+        "fb-feed": "facebookFeedAndReels",
+        "li-feed": "linkedInFeed"
+      };
+      const canonicalId = LEGACY_PRESET_ALIASES[mutation.presetId] || mutation.presetId;
+      const set = new Set(next.standalonePresets.map((id) => LEGACY_PRESET_ALIASES[id] || id));
+      if (mutation.enabled) set.add(canonicalId);
+      else set.delete(canonicalId);
       next.standalonePresets = Array.from(set).sort();
       break;
     }
 
     case "set_visual_shield": {
       if (!next.visualShield) {
-        next.visualShield = { enabled: false, mode: "blur", trustedDomains: [] };
+        next.visualShield = { enabled: false, mode: "blur", sensitivity: "standard", trustedDomains: [] };
       }
       if (mutation.enabled !== undefined) next.visualShield.enabled = Boolean(mutation.enabled);
       if (mutation.mode === "blur" || mutation.mode === "strict") {
         next.visualShield.mode = mutation.mode;
+      }
+      if (mutation.sensitivity === "standard" || mutation.sensitivity === "strict") {
+        next.visualShield.sensitivity = mutation.sensitivity;
       }
       if (Array.isArray(mutation.trustedDomains)) {
         next.visualShield.trustedDomains = Array.from(

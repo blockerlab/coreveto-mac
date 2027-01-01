@@ -27,17 +27,3 @@ enum CoreGuardFormatters {
         return "\(totalMinutes)m"
     }
 }
-
-struct TierBadge: View {
-    let tier: DelayTier
-
-    var body: some View {
-        Text(tier.displayName)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(tier == .critical ? Color.red.opacity(0.15) : Color.orange.opacity(0.15))
-            .foregroundStyle(tier == .critical ? .red : .orange)
-            .clipShape(Capsule())
-    }
-}

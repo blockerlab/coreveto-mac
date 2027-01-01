@@ -28,4 +28,4 @@ Both the runtime and quantized INT8 model are fetched, SHA-256 verified, and bun
 bash ./scripts/fetch-visual-assets.sh
 ```
 
-See `models/PROVENANCE.txt` and `ort/ORT_LICENSE.txt` for exact provenance and license records. Store packaging (`scripts/package-companion-stores.sh`) automatically excludes `.md` and `.txt` files? No — only `.md` is banned; `ort/` runtime files and `models/nsfw_vit_tiny_384_int8.onnx` are bundled directly inside both the Chromium and Firefox ZIPs.
+See `models/PROVENANCE.txt` and `ort/ORT_LICENSE.txt` for exact provenance and license records. Store packaging (`scripts/package-companion-stores.sh`) bundles `ort/ORT_LICENSE.txt`, `models/PROVENANCE.txt`, the `ort/` runtime files, and `models/nsfw_vit_tiny_384_int8.onnx` directly inside both the Chromium and Firefox ZIPs (excluding `.md` files).

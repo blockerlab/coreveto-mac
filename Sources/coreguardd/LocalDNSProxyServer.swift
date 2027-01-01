@@ -613,6 +613,11 @@ public final class LocalDNSProxyServer: @unchecked Sendable {
         {
             return override
         }
+        if SafeSearchDNSCatalog.isRedditDomain(qname),
+           let override = SafeSearchDNSCatalog.allowedMixedSiteUpstreamOverride(for: provider)
+        {
+            return override
+        }
         return (defaultURL, defaultAddresses)
     }
 

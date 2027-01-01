@@ -62,6 +62,8 @@ copy_extension_files() {
   fi
   mkdir -p "$dest/ort" "$dest/models"
   cp "$EXT_DIR/ort/ort.wasm.min.mjs" "$EXT_DIR/ort/ort-wasm-simd-threaded.mjs" "$EXT_DIR/ort/ort-wasm-simd-threaded.wasm" "$dest/ort/"
+  [[ -f "$EXT_DIR/ort/ORT_LICENSE.txt" ]] && cp "$EXT_DIR/ort/ORT_LICENSE.txt" "$dest/ort/"
+  [[ -f "$EXT_DIR/models/PROVENANCE.txt" ]] && cp "$EXT_DIR/models/PROVENANCE.txt" "$dest/models/"
   find "$EXT_DIR/models" -maxdepth 1 -name '*.onnx' -exec cp {} "$dest/models/" \;
   find "$dest" -name '.DS_Store' -delete
 }

@@ -17,6 +17,60 @@ public struct MobileConfigGenerator: Sendable {
         "youtube-nocookie.com",
         "*.youtube-nocookie.com",
     ]
+    /// Reddit domains for CleanBrowsing Family Split-DNS (routes allowed Reddit through CleanBrowsing Adult
+    /// while NEVER including `redgifs.com` or adult CDN hosts).
+    public static let redditSupplementalMatchDomains: [String] = [
+        "reddit.com",
+        "www.reddit.com",
+        "old.reddit.com",
+        "new.reddit.com",
+        "sh.reddit.com",
+        "redd.it",
+        "i.redd.it",
+        "v.redd.it",
+        "preview.redd.it",
+        "redditstatic.com",
+        "www.redditstatic.com",
+        "redditmedia.com",
+        "styles.redditmedia.com",
+    ]
+
+    public static func splitDNSResolver(
+        for provider: DNSProvider,
+        youtubeMode: YouTubeRestrictionMode,
+        allowRedditSplitDNS: Bool = false
+    ) -> (displayName: String, serverURL: String, serverAddresses: [String], matchDomains: [String])? {
+        var matchDomains: [String] = []
+        var serverURL: String?
+        var serverAddresses: [String]?
+        var labels: [String] = []
+
+        if let yt = youTubeSupplementalResolver(for: provider, youtubeMode: youtubeMode) {
+            serverURL = yt.serverURL
+            serverAddresses = yt.serverAddresses
+            matchDomains.append(contentsOf: youTubeSupplementalMatchDomains)
+            labels.append(youtubeMode == .strict ? "YouTube Strict" : "YouTube")
+        }
+
+        if allowRedditSplitDNS && youtubeMode != .strict,
+           let mixedOverride = SafeSearchDNSCatalog.allowedMixedSiteUpstreamOverride(for: provider)
+        {
+            if serverURL == nil {
+                serverURL = mixedOverride.url
+                serverAddresses = mixedOverride.addresses
+            }
+            matchDomains.append(contentsOf: redditSupplementalMatchDomains)
+            labels.append("Reddit")
+        }
+
+        guard let finalURL = serverURL, let finalAddresses = serverAddresses, !matchDomains.isEmpty else {
+            return nil
+        }
+        let suffix = youtubeMode == .strict && labels == ["YouTube Strict"]
+            ? "YouTube Strict Restricted DNS"
+            : "\(provider.displayName) \(labels.joined(separator: " + ")) Split-DNS"
+        return (suffix, finalURL, finalAddresses, matchDomains)
+    }
 
     public static func youTubeSupplementalResolver(
         for provider: DNSProvider,
@@ -58,6 +112,7 @@ public struct MobileConfigGenerator: Sendable {
     public func generateProfileData(
         for provider: DNSProvider,
         youtubeMode: YouTubeRestrictionMode = .unrestricted,
+        allowRedditSplitDNS: Bool = false,
         profileUUID: UUID = UUID(),
         settingsUUID: UUID = UUID(),
         youtubeSettingsUUID: UUID = UUID(),
@@ -67,6 +122,33 @@ public struct MobileConfigGenerator: Sendable {
         removalPasscode: String? = nil
     ) throws -> Data {
         try provider.validate()
+
+        let splitResolver = Self.splitDNSResolver(
+            for: provider,
+            youtubeMode: youtubeMode,
+            allowRedditSplitDNS: allowRedditSplitDNS
+        )
+
+        var globalOnDemandRules: [[String: Any]] = []
+        if let splitResolver {
+            let neverConnectDomains = splitResolver.matchDomains.map { domain -> String in
+                domain.hasPrefix("*.") ? String(domain.dropFirst(2)) : domain
+            }
+            var seen = Set<String>()
+            let uniqueDomains = neverConnectDomains.filter { seen.insert($0).inserted }
+            if !uniqueDomains.isEmpty {
+                globalOnDemandRules.append([
+                    "Action": "EvaluateConnection",
+                    "ActionParameters": [
+                        [
+                            "Domains": uniqueDomains,
+                            "DomainAction": "NeverConnect",
+                        ] as [String: Any],
+                    ],
+                ])
+            }
+        }
+        globalOnDemandRules.append(["Action": "Connect"])
 
         let dnsSettingsPayload: [String: Any] = [
             "PayloadType": "com.apple.dnsSettings.managed",
@@ -80,27 +162,23 @@ public struct MobileConfigGenerator: Sendable {
                 "ServerURL": provider.serverURL,
                 "ServerAddresses": provider.serverAddresses,
             ],
-            "OnDemandRules": [
-                [
-                    "Action": "Connect",
-                ] as [String: Any],
-            ],
+            "OnDemandRules": globalOnDemandRules,
         ]
 
         var payloads: [[String: Any]] = [dnsSettingsPayload]
-        if let ytResolver = Self.youTubeSupplementalResolver(for: provider, youtubeMode: youtubeMode) {
+        if let splitResolver {
             payloads.append([
                 "PayloadType": "com.apple.dnsSettings.managed",
                 "PayloadVersion": 1,
                 "PayloadIdentifier": Self.youtubeSettingsIdentifier,
                 "PayloadUUID": youtubeSettingsUUID.uuidString,
-                "PayloadDisplayName": ytResolver.displayName,
+                "PayloadDisplayName": splitResolver.displayName,
                 "ProhibitDisablement": prohibitDisablement,
                 "DNSSettings": [
                     "DNSProtocol": "HTTPS",
-                    "ServerURL": ytResolver.serverURL,
-                    "ServerAddresses": ytResolver.serverAddresses,
-                    "SupplementalMatchDomains": Self.youTubeSupplementalMatchDomains,
+                    "ServerURL": splitResolver.serverURL,
+                    "ServerAddresses": splitResolver.serverAddresses,
+                    "SupplementalMatchDomains": splitResolver.matchDomains,
                 ],
                 "OnDemandRules": [
                     [
@@ -400,6 +478,7 @@ public struct MobileConfigGenerator: Sendable {
         enabled: Bool,
         provider: DNSProvider,
         youtubeMode: YouTubeRestrictionMode = .unrestricted,
+        allowRedditSplitDNS: Bool = false,
         removalPasscode: String? = nil,
         in directory: URL
     ) throws -> URL? {
@@ -415,12 +494,14 @@ public struct MobileConfigGenerator: Sendable {
             at: profileURL,
             matching: provider,
             youtubeMode: youtubeMode,
+            allowRedditSplitDNS: allowRedditSplitDNS,
             removalPasscode: removalPasscode
         ) ?? (UUID(), UUID(), UUID(), UUID())
 
         let data = try generateProfileData(
             for: provider,
             youtubeMode: youtubeMode,
+            allowRedditSplitDNS: allowRedditSplitDNS,
             profileUUID: profileUUID,
             settingsUUID: settingsUUID,
             youtubeSettingsUUID: youtubeUUID,
@@ -540,6 +621,7 @@ public struct MobileConfigGenerator: Sendable {
         at url: URL,
         matching provider: DNSProvider,
         youtubeMode: YouTubeRestrictionMode,
+        allowRedditSplitDNS: Bool,
         removalPasscode: String?
     ) -> (UUID, UUID, UUID, UUID)? {
         guard let data = try? Data(contentsOf: url),
@@ -559,17 +641,21 @@ public struct MobileConfigGenerator: Sendable {
             return nil
         }
 
-        let expectedYT = Self.youTubeSupplementalResolver(for: provider, youtubeMode: youtubeMode)
+        let expectedSplit = Self.splitDNSResolver(
+            for: provider,
+            youtubeMode: youtubeMode,
+            allowRedditSplitDNS: allowRedditSplitDNS
+        )
         let existingYTPayload = content.first(where: { ($0["PayloadIdentifier"] as? String) == Self.youtubeSettingsIdentifier })
         let youtubeUUID: UUID
-        if let expectedYT {
+        if let expectedSplit {
             guard let existingYTPayload,
                   let ytUUIDStr = existingYTPayload["PayloadUUID"] as? String,
                   let parsedYTUUID = UUID(uuidString: ytUUIDStr),
                   let ytSettings = existingYTPayload["DNSSettings"] as? [String: Any],
-                  (ytSettings["ServerURL"] as? String) == expectedYT.serverURL,
-                  (ytSettings["ServerAddresses"] as? [String]) == expectedYT.serverAddresses,
-                  (ytSettings["SupplementalMatchDomains"] as? [String]) == Self.youTubeSupplementalMatchDomains
+                  (ytSettings["ServerURL"] as? String) == expectedSplit.serverURL,
+                  (ytSettings["ServerAddresses"] as? [String]) == expectedSplit.serverAddresses,
+                  (ytSettings["SupplementalMatchDomains"] as? [String]) == expectedSplit.matchDomains
             else {
                 return nil
             }

@@ -82,6 +82,19 @@ struct MobileConfigGeneratorTests {
         let cbStrictPayloads = try #require(cbStrictPlist["PayloadContent"] as? [[String: Any]])
         #expect(cbStrictPayloads.count == 1)
 
+        // CleanBrowsing Family + allowRedditSplitDNS adds EvaluateConnection/NeverConnect in Payload 1 and Reddit domains (NEVER redgifs.com) in Payload 2
+        let cbRedditData = try generator.generateProfileData(for: .cleanBrowsingFamily, youtubeMode: .unrestricted, allowRedditSplitDNS: true)
+        let cbRedditPlist = try #require(PropertyListSerialization.propertyList(from: cbRedditData, format: nil) as? [String: Any])
+        let cbRedditPayloads = try #require(cbRedditPlist["PayloadContent"] as? [[String: Any]])
+        #expect(cbRedditPayloads.count == 2)
+        let onDemand = try #require(cbRedditPayloads[0]["OnDemandRules"] as? [[String: Any]])
+        #expect(onDemand.first?["Action"] as? String == "EvaluateConnection")
+        let splitSettings = try #require(cbRedditPayloads[1]["DNSSettings"] as? [String: Any])
+        let splitDomains = try #require(splitSettings["SupplementalMatchDomains"] as? [String])
+        #expect(splitDomains.contains("reddit.com"))
+        #expect(splitDomains.contains("youtube.com"))
+        #expect(!splitDomains.contains("redgifs.com"))
+
         // syncProfile preserves UUIDs for identical provider + youtubeMode, and regenerates when youtubeMode changes
         let u1 = try #require(try generator.syncProfile(enabled: true, provider: .cleanBrowsingFamily, youtubeMode: .unrestricted, in: tempDir))
         let d1 = try Data(contentsOf: u1)

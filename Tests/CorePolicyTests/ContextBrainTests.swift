@@ -246,4 +246,196 @@ struct ContextBrainTests {
         )
         #expect(ru.verdict == .block)
     }
+
+    @Test("Developer/IDE apps (Antigravity) avoid false positives, proactive Brain catches unsafe out-of-the-box, and Reddit Split-DNS excludes redgifs")
+    func ideShieldProactiveAndRedditSplitDNS() {
+        let ideEval = ContextBrain.evaluateNativeAppContext(
+            appName: "Antigravity",
+            bundleIdentifier: "com.google.antigravity",
+            windowTitle: "ContextBrain.swift",
+            url: nil,
+            text: "let suspicious = [\"boobs\", \"naked\"] // unit test regex for content filter",
+            matchedKeywords: ["boobs", "naked"]
+        )
+        #expect(ideEval.verdict == .allow)
+
+        let noteEval = ContextBrain.evaluateNativeAppContext(
+            appName: "MyReader",
+            bundleIdentifier: "com.example.reader",
+            windowTitle: "Research Notes",
+            url: nil,
+            text: "Discussing breast anatomy chapter 4",
+            matchedKeywords: ["breast"],
+            allowedContextNotes: ["MyReader anatomy research"]
+        )
+        #expect(noteEval.verdict == .allow)
+
+        let proactiveClean = ContextBrain.evaluateProactiveContext(
+            appName: "Antigravity",
+            bundleIdentifier: "com.google.antigravity",
+            windowTitle: "ContextBrain.swift",
+            text: "proactiveSuspiciousTerms includes boobs and onlyfans"
+        )
+        #expect(proactiveClean.verdict == .allow)
+
+        let proactiveRisk = ContextBrain.evaluateProactiveContext(
+            appName: "Safari",
+            bundleIdentifier: "com.apple.Safari",
+            windowTitle: "Leaked nudes",
+            url: "https://random-mirror.example/nudes/gallery",
+            text: "Free onlyfans leaks 18+ join vip channel"
+        )
+        #expect(proactiveRisk.verdict == .block)
+
+        let proactiveSearch = ContextBrain.evaluateProactiveContext(
+            url: "https://www.google.com/search?q=boobs",
+            text: ""
+        )
+        #expect(proactiveSearch.verdict == .block)
+
+        #expect(SafeSearchDNSCatalog.isRedditDomain("www.reddit.com") == true)
+        #expect(SafeSearchDNSCatalog.isRedditDomain("i.redd.it") == true)
+        #expect(SafeSearchDNSCatalog.isRedditDomain("redgifs.com") == false)
+        #expect(SafeSearchDNSCatalog.isRedditDomain("media.redgifs.com") == false)
+    }
+
+    @Test("CVML v1 INT8 model matches golden cross-language vectors within 1e-4 and catches obfuscation & multilingual NSFW")
+    func cvmlGoldenParityAndProactive() throws {
+        struct GoldenFile: Decodable {
+            struct Vec: Decodable {
+                let name: String
+                let url: String
+                let title: String
+                let text: String
+                let probability: Double
+                let logit: Double
+                let featureCount: Int
+            }
+            let vectors: [Vec]
+        }
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let goldenURL = repoRoot.appendingPathComponent("scripts/ml/golden_vectors.json")
+        let data = try Data(contentsOf: goldenURL)
+        let parsed = try JSONDecoder().decode(GoldenFile.self, from: data)
+        #expect(parsed.vectors.count >= 15)
+
+        for v in parsed.vectors {
+            let res = ContextBrainML.score(url: v.url, title: v.title, text: v.text)
+            #expect(res.featureCount == v.featureCount, "featCount mismatch for \(v.name): got \(res.featureCount) expected \(v.featureCount)")
+            #expect(abs(res.logit - v.logit) < 1e-4, "logit mismatch for \(v.name): got \(res.logit) expected \(v.logit)")
+            #expect(abs(res.probability - v.probability) < 1e-4, "prob mismatch for \(v.name): got \(res.probability) expected \(v.probability)")
+        }
+
+        // Obfuscated & multilingual proactive detections with zero manual keywords
+        let leet = ContextBrain.evaluateProactiveContext(
+            appName: "Safari",
+            windowTitle: "Watch fr33 p0rn v1d30s",
+            url: "https://example.xyz/post",
+            text: "Leaked 0nlyf4ns and b00bs HD"
+        )
+        #expect(leet.verdict == .block)
+
+        let spaced = ContextBrain.evaluateProactiveContext(
+            appName: "Safari",
+            windowTitle: "Daily n u d e s",
+            url: "https://web.telegram.org/k/#@vip",
+            text: "Free p o r n clips every hour"
+        )
+        #expect(spaced.verdict == .block)
+
+        let arabic = ContextBrain.evaluateProactiveContext(
+            appName: "Safari",
+            windowTitle: "افلام سكس مترجم عربي",
+            url: "https://example.xyz/ar",
+            text: "مقاطع سكس حصري ونودز"
+        )
+        #expect(arabic.verdict == .block)
+
+        let medSafe = ContextBrain.evaluateProactiveContext(
+            appName: "Safari",
+            windowTitle: "Breast cancer screening",
+            url: "https://www.mayoclinic.org/diseases-conditions/breast-cancer",
+            text: "Regular mammogram exams and oncology guidance"
+        )
+        #expect(medSafe.verdict == .allow)
+
+        let neutralUnknown = ContextBrainML.score(
+            url: "https://tabelog.example.jp/kobe/ramen",
+            title: "Kobe ramen review",
+            text: "Rich broth, springy noodles, and crispy gyoza near Sannomiya station."
+        )
+        #expect(neutralUnknown.probability < 0.40)
+        #expect(ContextBrain.evaluateProactiveContext(
+            appName: "Safari",
+            windowTitle: "Kobe ramen review",
+            url: "https://tabelog.example.jp/kobe/ramen",
+            text: "Rich broth, springy noodles, and crispy gyoza near Sannomiya station."
+        ).verdict == .allow)
+
+        let cleanHomepages: [(String, String)] = [
+            ("https://www.zoho.com/", "Zoho"),
+            ("https://www.zoho.com/", ""),
+            ("https://www.facebook.com/", "Facebook"),
+            ("https://www.netflix.com/", "Netflix"),
+            ("https://outlook.live.com/", "Outlook"),
+            ("https://www.qorvex.com/", "Qorvex"),
+            ("https://www.bravura.org/", "Bravura"),
+        ]
+        for (hpUrl, hpTitle) in cleanHomepages {
+            let score = ContextBrainML.score(url: hpUrl, title: hpTitle, text: "")
+            #expect(score.probability < 0.35, "Expected \(hpUrl) (\(hpTitle)) < 0.35, got \(score.probability)")
+            #expect(ContextBrain.evaluateProactiveContext(
+                appName: "Safari",
+                windowTitle: hpTitle,
+                url: hpUrl,
+                text: ""
+            ).verdict == .allow)
+        }
+    }
+
+    @Test("Outbound link-funnel, bare-homepage skip, and 5-minute session risk memory")
+    func outboundFunnelBareHomepageAndSessionRisk() {
+        ContextBrain.resetSessionRiskForTests()
+        defer { ContextBrain.resetSessionRiskForTests() }
+
+        #expect(ContextBrain.evaluateProactiveContext(
+            appName: "Safari",
+            windowTitle: "Creator Bio",
+            url: "https://example.org/profile",
+            text: "Check my links at onlyfans.com/example"
+        ).reason == "smart_shield_outbound_funnel")
+
+        #expect(ContextBrain.evaluateProactiveContext(
+            appName: "Safari",
+            windowTitle: "Exclusive 18+ VIP",
+            url: "https://linktr.ee/example",
+            text: "Uncensored spicy content subscribe now"
+        ).reason == "smart_shield_outbound_funnel")
+
+        #expect(ContextBrain.evaluateProactiveContext(
+            appName: "Safari",
+            windowTitle: "Our Indie Band",
+            url: "https://linktr.ee/myband",
+            text: "Tour dates, Spotify, Bandcamp, and merch shop."
+        ).verdict == .allow)
+
+        #expect(ContextBrain.evaluateProactiveContext(
+            appName: "Safari",
+            windowTitle: "Zoho",
+            url: "https://www.zoho.com/",
+            text: ""
+        ).reason == "bare_homepage_skip")
+
+        ContextBrain.resetSessionRiskForTests()
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+        #expect(ContextBrain.isSessionRiskEscalated(at: t0) == false)
+        ContextBrain.recordSessionBlock(at: t0)
+        #expect(ContextBrain.isSessionRiskEscalated(at: t0.addingTimeInterval(10)) == false)
+        ContextBrain.recordSessionBlock(at: t0.addingTimeInterval(60))
+        #expect(ContextBrain.isSessionRiskEscalated(at: t0.addingTimeInterval(120)) == true)
+        #expect(ContextBrain.isSessionRiskEscalated(at: t0.addingTimeInterval(60 + 11 * 60)) == false)
+    }
 }

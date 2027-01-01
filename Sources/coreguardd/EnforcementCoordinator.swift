@@ -94,6 +94,7 @@ public actor EnforcementCoordinator {
         let enabled: Bool
         let provider: DNSProvider
         let youtubeMode: YouTubeRestrictionMode
+        let allowRedditSplitDNS: Bool
         let removalPasscode: String?
         let directoryPath: String
         let fileStamp: FileStatStamp?
@@ -296,10 +297,16 @@ public actor EnforcementCoordinator {
 
         // Keep root-owned UUIDv4 .mobileconfig artifacts synchronized inside stateDirectory/profiles.
         let dnsProfileURL = environment.mobileConfigDirectory.appendingPathComponent(MobileConfigGenerator.fileName, isDirectory: false)
+        let redditBlocked = config.webFilter.blockedDomains.contains(where: { SafeSearchDNSCatalog.isRedditDomain($0) })
+            || config.webFilter.mixedServiceBlocks.contains(where: { $0.service == .reddit && $0.scope != .appOnly })
+            || (config.webFilter.serviceBlocks["reddit"].map { $0 != .appOnly } ?? false)
+            || config.webFilter.enabledCategoryPacks.contains(.socialMedia)
+        let allowRedditSplitDNS = !redditBlocked
         let dnsProfileKey = DNSProfileCacheKey(
             enabled: config.dns.enforcementEnabled,
             provider: config.dns.provider,
             youtubeMode: config.browserHardening.youtubeMode,
+            allowRedditSplitDNS: allowRedditSplitDNS,
             removalPasscode: dnsRemovalPasscode,
             directoryPath: environment.mobileConfigDirectory.path,
             fileStamp: Self.fileStatStamp(at: dnsProfileURL)
@@ -313,6 +320,7 @@ public actor EnforcementCoordinator {
                     enabled: config.dns.enforcementEnabled,
                     provider: config.dns.provider,
                     youtubeMode: config.browserHardening.youtubeMode,
+                    allowRedditSplitDNS: allowRedditSplitDNS,
                     removalPasscode: dnsRemovalPasscode,
                     in: environment.mobileConfigDirectory
                 )
@@ -322,6 +330,7 @@ public actor EnforcementCoordinator {
                     enabled: config.dns.enforcementEnabled,
                     provider: config.dns.provider,
                     youtubeMode: config.browserHardening.youtubeMode,
+                    allowRedditSplitDNS: allowRedditSplitDNS,
                     removalPasscode: dnsRemovalPasscode,
                     directoryPath: environment.mobileConfigDirectory.path,
                     fileStamp: Self.fileStatStamp(at: dnsProfileURL)

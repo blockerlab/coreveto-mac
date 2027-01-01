@@ -7,6 +7,7 @@ import os
 private struct DaemonLaunchOptions {
     enum Mode {
         case daemon
+        case version
         case install(sourcePath: String?)
         case upgrade(bundlePath: String, signaturePath: String?)
     }
@@ -18,6 +19,7 @@ private struct DaemonLaunchOptions {
     static func parse(arguments: [String], environment: [String: String]) -> DaemonLaunchOptions {
         var socketPath = environment["COREGUARD_SOCKET"] ?? CoreGuardPaths.socketPath
         var stateDir = environment["COREGUARD_STATE_DIR"] ?? CoreGuardPaths.stateDirectoryPath
+        var isVersion = false
         var isInstall = false
         var sourcePath: String?
         var upgradeBundlePath: String?
@@ -26,7 +28,10 @@ private struct DaemonLaunchOptions {
         var index = 1
         while index < arguments.count {
             let arg = arguments[index]
-            if arg == "--install" {
+            if arg == "--version" || arg == "-v" {
+                isVersion = true
+                index += 1
+            } else if arg == "--install" {
                 isInstall = true
                 index += 1
             } else if arg == "--source", index + 1 < arguments.count {
@@ -50,7 +55,9 @@ private struct DaemonLaunchOptions {
         }
 
         let mode: Mode
-        if let upgradeBundlePath {
+        if isVersion {
+            mode = .version
+        } else if let upgradeBundlePath {
             mode = .upgrade(bundlePath: upgradeBundlePath, signaturePath: upgradeSignaturePath)
         } else if isInstall {
             mode = .install(sourcePath: sourcePath)
@@ -105,6 +112,11 @@ struct CoreGuardDaemonMain {
             arguments: CommandLine.arguments,
             environment: ProcessInfo.processInfo.environment
         )
+
+        if case .version = options.mode {
+            print(CoreGuardPaths.daemonVersion)
+            Foundation.exit(EXIT_SUCCESS)
+        }
 
         if case let .install(sourcePath) = options.mode {
             do {
@@ -167,6 +179,12 @@ struct CoreGuardDaemonMain {
                         lifecycle: manager,
                         abortIfTCCResetRequired: abortIfTCCResetRequired
                     )
+                    if isProductionPaths && Darwin.geteuid() == 0 {
+                        DaemonLifecycleManager.writeIntentionalRestartMarker(
+                            in: URL(fileURLWithPath: options.stateDirectoryPath, isDirectory: true),
+                            at: Date()
+                        )
+                    }
                     restartDaemonClosure()
                     return manifest
                 },

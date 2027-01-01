@@ -80,6 +80,7 @@ codesign "${SIGN_FLAGS[@]}" --sign "$SIGN_IDENTITY" "$APP_PATH/Contents/Helpers/
 codesign "${SIGN_FLAGS[@]}" --identifier com.blockerlab.coreguard.native-host --sign "$SIGN_IDENTITY" "$APP_PATH/Contents/Helpers/coreguard-native-host"
 codesign "${SIGN_FLAGS[@]}" --sign "$SIGN_IDENTITY" "$APP_PATH"
 codesign --verify --deep --strict "$APP_PATH"
+xattr -dr com.apple.quarantine "$APP_PATH" 2>/dev/null || true
 
 KEY_FILE="${COREGUARD_RELEASE_KEY_FILE:-$HOME/.config/coreguard-release/ed25519-release-signing.key}"
 PUB_KEY="$(sed -n 's/.*officialPublicKeyBase64 = "\([^"]*\)".*/\1/p' Sources/CorePolicy/ReleaseSignature.swift | head -n 1)"

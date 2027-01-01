@@ -202,10 +202,13 @@
     "carrd.co", "mega.nz", "gofile.io", "t.me"
   ];
   const MIXED_VISUAL_WAKE_HOSTS = [
-    "reddit.com", "x.com", "twitter.com", "bsky.app", "tumblr.com", "deviantart.com",
-    "pixiv.net", "twitch.tv", "web.telegram.org", "webk.telegram.org", "webz.telegram.org",
-    "weba.telegram.org", "imgur.com", "4chan.org", "boards.4chan.org", "vk.com",
-    "pinterest.com", "threads.net"
+    "reddit.com", "x.com", "twitter.com", "instagram.com", "tiktok.com", "facebook.com",
+    "bsky.app", "tumblr.com", "deviantart.com", "pixiv.net", "twitch.tv",
+    "web.telegram.org", "webk.telegram.org", "webz.telegram.org", "weba.telegram.org",
+    "imgur.com", "4chan.org", "boards.4chan.org", "vk.com", "pinterest.com", "threads.net"
+  ];
+  const MAINLINE_VIDEO_HOSTS = [
+    "youtube.com", "youtu.be", "vimeo.com", "netflix.com", "disneyplus.com", "primevideo.com"
   ];
   const SKEPTICAL_TLDS = [
     ".xyz", ".top", ".cam", ".cfd", ".cyou", ".icu", ".vip",
@@ -311,6 +314,10 @@
     if (isHostTrustedForVisual(policy)) return false;
     if (forceVisualWakeForTab) return true;
     const host = currentHost();
+    // Mainline video platforms (e.g. YouTube Shorts) have sparse text + creator Linktree links
+    // and already have dedicated YouTube Restricted Mode / distraction presets; don't wake
+    // the unknown-gallery Visual Shield heuristic unless Brain explicitly forced it.
+    if (MAINLINE_VIDEO_HOSTS.some((d) => hostMatches(d, host))) return false;
     if (isMixedWakeHost(host)) return true;
     if (SKEPTICAL_TLDS.some((tld) => host.endsWith(tld)) || isPublicIpv4(host)) return true;
     if (pageSoftFunnelCount >= 1) return true;
@@ -507,8 +514,13 @@
               priority: 90
             },
             (res) => {
-              if (!chrome.runtime.lastError && res?.decision === "flagged") {
+              if (chrome.runtime.lastError || !res) return;
+              if (res.decision === "flagged") {
+                visualStateMap.set(el, { status: "flagged" });
                 applyVisualFlag(el, visualMode, true);
+              } else if (res.decision === "safe" || res.decision === "trusted") {
+                visualStateMap.set(el, { status: "safe" });
+                clearVisualCloak(el);
               }
             }
           );
@@ -558,6 +570,9 @@
             if (res.decision === "flagged") {
               visualStateMap.set(el, { taskId, status: "flagged" });
               applyVisualFlag(el, visualMode, false);
+            } else if (res.decision === "error" && visualMode === "strict") {
+              visualStateMap.set(el, { taskId, status: "flagged" });
+              applyVisualFlag(el, "strict", false);
             } else {
               visualStateMap.set(el, { taskId, status: "safe" });
               clearVisualCloak(el);
@@ -575,6 +590,9 @@
               visualStateMap.set(el, { taskId, status: "flagged", url: src });
               applyVisualFlag(el, visualMode, false);
               recordGalleryVerdictAndMaybeBlock(activePolicy, "flagged");
+            } else if (res.decision === "error" && visualMode === "strict") {
+              visualStateMap.set(el, { taskId, status: "flagged", url: src });
+              applyVisualFlag(el, "strict", false);
             } else {
               if (res.decision === "safe" || res.decision === "trusted") {
                 rememberVisualUrlVerdict(src, "safe");
@@ -601,6 +619,9 @@
             if (res.decision === "flagged") {
               visualStateMap.set(el, { taskId, status: "flagged", url: m[2] });
               applyVisualFlag(el, visualMode, false);
+            } else if (res.decision === "error" && visualMode === "strict") {
+              visualStateMap.set(el, { taskId, status: "flagged", url: m[2] });
+              applyVisualFlag(el, "strict", false);
             } else {
               visualStateMap.set(el, { taskId, status: "safe", url: m[2] });
               clearVisualCloak(el);
@@ -615,7 +636,7 @@
     const vs = policy?.visualShield;
     const shouldRun = Boolean(vs && vs.enabled && vs.ready && shouldWakeVisualForCurrentPage(policy));
     visualEnabled = shouldRun;
-    visualMode = vs?.mode === "blur" ? "blur" : "strict";
+    visualMode = (vs?.mode === "strict" || vs?.sensitivity === "strict") ? "strict" : "blur";
 
     const existingStyle = document.getElementById(VISUAL_STYLE_ID);
     if (!shouldRun) {
@@ -1134,16 +1155,41 @@
     return parts.join(" ");
   }
 
+  function humanSmartShieldReason(rawReason) {
+    switch (String(rawReason || "").toLowerCase()) {
+      case "ml_proactive_high_risk":
+      case "proactive_high_risk":
+        return "Explicit content detected";
+      case "proactive_search_intent":
+      case "search_query_strict":
+      case "typed_input_strict":
+        return "Sensitive search blocked";
+      case "user_strict_topic":
+      case "telegram_user_strict_topic":
+        return "Blocked topic matched";
+      case "session_risk_escalated":
+        return "High-risk browsing pause";
+      case "unsafe_context":
+      case "telegram_nsfw_signals":
+        return "Unsafe page content";
+      default:
+        return "Explicit content detected";
+    }
+  }
+
   function triggerKeywordRedirect(policy, kw, channel) {
     if (fleeReported) return;
     fleeReported = true;
     const targetUrl = (() => {
       try { return window.top === window ? location.href : (document.referrer || location.href); } catch { return location.href; }
     })();
+    const reasonText = channel === "Smart Shield"
+      ? `Smart Shield blocked this page — ${kw}`
+      : `Blocked keyword (${channel}): ${kw}`;
     chrome.runtime.sendMessage({
       type: "cg_flee_redirect",
       style: policy.blockPageStyle || "standard",
-      reason: `Blocked keyword (${channel}): ${kw}`,
+      reason: reasonText,
       url: targetUrl
     });
   }
@@ -1187,13 +1233,68 @@
     return { meta, headings, bodyText: bodyText.slice(0, 16000) };
   }
 
+  let lastProactiveBrainSig = "";
+  let lastProactiveBrainAt = 0;
+
+  function maybeRunProactiveBrain(policy, options = {}) {
+    if (fleeReported) return;
+    if (policy.mixedSiteNsfw?.contextBrainEnabled === false) return;
+    if (location.protocol !== "http:" && location.protocol !== "https:") return;
+    const host = currentHost();
+    if ((policy.allowedDomains || []).some((d) => hostMatches(d, host))) return;
+
+    const now = Date.now();
+    const title = document.title || "";
+    const typed = options.typedInput ? String(options.typedInput).trim() : "";
+    const phase = typed ? "typed" : (options.includeBody ? "body" : "head");
+    const sig = `${location.href}|${title}|${phase}|${typed.slice(0, 80)}`;
+    if (sig === lastProactiveBrainSig && now - lastProactiveBrainAt < 10000) {
+      return;
+    }
+    lastProactiveBrainSig = sig;
+    lastProactiveBrainAt = now;
+
+    const snippet = typed
+      ? typed.slice(0, 600)
+      : (options.includeBody ? collectPageTextSample().bodyText.slice(0, 1500) : "");
+    const isSearchPage = Boolean(extractDecodedSearchText(location.href));
+
+    chrome.runtime.sendMessage(
+      {
+        type: "cg_evaluate_proactive_brain",
+        url: location.href,
+        title: typed ? "" : title,
+        text: snippet,
+        isSearchPage,
+        isTypedInput: Boolean(typed)
+      },
+      (res) => {
+        if (chrome.runtime.lastError || !res) return;
+        if (res.action === "block") {
+          triggerKeywordRedirect(policy, humanSmartShieldReason(res.reason), "Smart Shield");
+          return;
+        }
+        if (!typed && res.wakeVisualShield && !forceVisualWakeForTab) {
+          forceVisualWakeForTab = true;
+          configureVisualScanner(policy);
+        }
+      }
+    );
+  }
+
   function checkFleeKeywords(policy, options = {}) {
     if (fleeReported) return;
     if (location.protocol !== "http:" && location.protocol !== "https:") return;
     const host = currentHost();
     if ((policy.allowedDomains || []).some((d) => hostMatches(d, host))) return;
 
-    if (!compiledKWMatcher || compiledKWMatcher.fleeCount === 0) return;
+    const hasManualKeywords = Boolean(compiledKWMatcher && compiledKWMatcher.fleeCount > 0);
+    if (!hasManualKeywords) {
+      if (options.typedInput || options.includeBody || Boolean(extractDecodedSearchText(location.href))) {
+        maybeRunProactiveBrain(policy, options);
+      }
+      return;
+    }
 
     const searchText = extractDecodedSearchText(location.href);
     const decodedUrl = safeDecodeKW(location.href);
@@ -1235,6 +1336,8 @@
         }
         return triggerKeywordRedirect(policy, bodyHit.keyword, "page text");
       }
+
+      maybeRunProactiveBrain(policy, options);
     }
   }
 
@@ -1290,7 +1393,11 @@
   function attachBodyKeywordObserver() {
     if (bodyMutationObserver || !document.body || typeof MutationObserver !== "function") return;
     bodyMutationObserver = new MutationObserver(() => {
-      if (!fleeReported && compiledKWMatcher && compiledKWMatcher.fleeCount > 0) {
+      if (
+        !fleeReported &&
+        ((compiledKWMatcher && compiledKWMatcher.fleeCount > 0) ||
+          activePolicy?.mixedSiteNsfw?.contextBrainEnabled !== false)
+      ) {
         scheduleBodyKeywordScan(1000);
       }
     });
@@ -1563,6 +1670,7 @@
   }
 
   function runMixedSiteNsfwGuard(policy) {
+    lockedKeyboardSelector = null;
     const nsfw = policy?.mixedSiteNsfw;
     if (!nsfw || !nsfw.enabled || fleeReported) {
       injectMixedStyle("");
@@ -1601,14 +1709,18 @@
         }
       }
       if (/^\/settings/i.test(location.pathname)) {
-        cssParts.push('faceplate-switch-input[name*="over_18"], faceplate-switch-input[name*="nsfw"] { pointer-events: none !important; opacity: 0.4 !important; }');
+        const sel = 'faceplate-switch-input[name*="over_18"], faceplate-switch-input[name*="nsfw"]';
+        cssParts.push(`${sel} { pointer-events: none !important; opacity: 0.4 !important; }`);
+        enforceKeyboardSettingsLock(sel);
       }
     }
 
     // 2. X / Twitter
     if (nsfw.x && (hostMatches("x.com", host) || hostMatches("twitter.com", host))) {
       if (/^\/settings\/(content_you_see|search)/i.test(location.pathname)) {
-        cssParts.push('[role="switch"], input[type="checkbox"] { pointer-events: none !important; opacity: 0.45 !important; }');
+        const sel = '[role="switch"], input[type="checkbox"]';
+        cssParts.push(`${sel} { pointer-events: none !important; opacity: 0.45 !important; }`);
+        enforceKeyboardSettingsLock(sel);
       }
       const cards = document.querySelectorAll('[data-testid="tweet"], [data-testid="cellInnerDiv"]');
       for (const card of cards) {
@@ -1627,7 +1739,9 @@
     // 3. Bluesky
     if (nsfw.bluesky && hostMatches("bsky.app", host)) {
       if (/^\/moderation/i.test(location.pathname)) {
-        cssParts.push('[role="switch"], input[type="checkbox"] { pointer-events: none !important; opacity: 0.45 !important; }');
+        const sel = '[role="switch"], input[type="checkbox"]';
+        cssParts.push(`${sel} { pointer-events: none !important; opacity: 0.45 !important; }`);
+        enforceKeyboardSettingsLock(sel);
       }
       for (const el of document.querySelectorAll('[data-testid*="contentLabel"], [data-testid*="postText"]')) {
         if (/adult content|nudity|sexually explicit/i.test((el.textContent || "").slice(0, 200))) {
@@ -1669,7 +1783,9 @@
         );
       }
       if (tg.lockContentFilter) {
-        cssParts.push('.row-clickable:has(input[name*="sensitive"]), .Checkbox:has(input[name*="sensitive"]) { pointer-events: none !important; opacity: 0.45 !important; }');
+        const sel = '.row-clickable:has(input[name*="sensitive"]), .Checkbox:has(input[name*="sensitive"])';
+        cssParts.push(`${sel} { pointer-events: none !important; opacity: 0.45 !important; }`);
+        enforceKeyboardSettingsLock('input[name*="sensitive"]');
       }
       if (tg.blockUnapprovedMiniApps) {
         cssParts.push('.popup-web-app iframe, .web-app-iframe, iframe[src*="tgWebApp"] { display: none !important; }');
@@ -1709,6 +1825,35 @@
     injectMixedStyle(cssParts.join("\n"));
   }
 
+  let lockedKeyboardSelector = null;
+  let keyboardLockBound = false;
+  function enforceKeyboardSettingsLock(selector) {
+    lockedKeyboardSelector = selector;
+    try {
+      for (const el of document.querySelectorAll(selector)) {
+        el.setAttribute("tabindex", "-1");
+        el.setAttribute("aria-disabled", "true");
+        if ("disabled" in el) el.disabled = true;
+      }
+    } catch {}
+    if (!keyboardLockBound) {
+      keyboardLockBound = true;
+      const blockInteraction = (ev) => {
+        if (!lockedKeyboardSelector) return;
+        const target = ev.target;
+        if (!target || typeof target.closest !== "function") return;
+        if (!target.closest(lockedKeyboardSelector)) return;
+        if (ev.type === "keydown" && ev.key !== " " && ev.key !== "Spacebar" && ev.key !== "Enter") return;
+        ev.preventDefault();
+        ev.stopPropagation();
+      };
+      document.addEventListener("keydown", blockInteraction, true);
+      document.addEventListener("click", blockInteraction, true);
+    }
+  }
+
+  let tgGuardObserver = null;
+  let tgGuardDebounce = null;
   function runTelegramDynamicChecks(policy) {
     const tg = policy?.telegramGuard;
     if (!tg || !tg.enabled) {
@@ -1919,6 +2064,16 @@
       tgGuardTimer = setInterval(() => {
         if (activePolicy && !fleeReported) runMixedSiteNsfwGuard(activePolicy);
       }, 2500);
+      if (!tgGuardObserver && typeof MutationObserver === "function" && document.documentElement) {
+        tgGuardObserver = new MutationObserver(() => {
+          if (!activePolicy || fleeReported || tgGuardDebounce !== null) return;
+          tgGuardDebounce = setTimeout(() => {
+            tgGuardDebounce = null;
+            if (activePolicy && !fleeReported) runMixedSiteNsfwGuard(activePolicy);
+          }, 150);
+        });
+        tgGuardObserver.observe(document.documentElement, { childList: true, subtree: true });
+      }
     }
   }
 
@@ -1931,7 +2086,10 @@
       visualTabScannedCount = 0;
       visualTabFlaggedCount = 0;
       pageSoftFunnelCount = 0;
+      lastProactiveBrainSig = "";
+      lastProactiveBrainAt = 0;
       applyPolicy(activePolicy, Date.now());
+      scheduleBodyKeywordScan(1200);
     }
   }
 

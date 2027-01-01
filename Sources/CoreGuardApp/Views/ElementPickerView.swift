@@ -3,7 +3,6 @@ import SwiftUI
 
 struct ElementPickerView: View {
     @Bindable var viewModel: CoreGuardViewModel
-    var embedded: Bool = false
 
     @State private var targetInput: String = ""
     @State private var lockedValueInput: String = ""
@@ -14,72 +13,15 @@ struct ElementPickerView: View {
     @State private var hoverCaptureTask: Task<Void, Never>?
 
     var body: some View {
-        Group {
-            if embedded {
-                contentStack
-            } else {
-                ScrollView {
-                    contentStack
-                        .padding()
-                }
-            }
+        VStack(alignment: .leading, spacing: 18) {
+            liveElementLockerCard
+            customRulesCard
         }
         .onDisappear {
             hoverCaptureTask?.cancel()
             hoverCaptureTask = nil
             isCapturingHover = false
             hoverCaptureCountdown = 0
-        }
-    }
-
-    private var contentStack: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            if !embedded {
-                Text("Element Picker")
-                    .font(.title2.bold())
-            }
-
-            statusStripCard
-            liveElementLockerCard
-            customRulesCard
-        }
-    }
-
-    private var statusStripCard: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                SettingsAccessibilityStatusStrip(viewModel: viewModel, style: .compact)
-
-                if !viewModel.configuration.shields.protectSensitiveSettingsPanesWhenLocked {
-                    Divider()
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .foregroundStyle(.orange)
-                        Text("Settings & Element Guard is currently OFF — custom rules below won't enforce until enabled.")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                        Spacer()
-                        Button("Enable Guard") {
-                            Task { await viewModel.submit(.setProtectSensitiveSettingsPanes(true)) }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .controlSize(.small)
-
-                        Button("Open 1-Click Presets") {
-                            if embedded {
-                                viewModel.settingsLockerSubTab = .presets
-                            } else {
-                                viewModel.settingsLockerSubTab = .presets
-                                viewModel.selectedTab = .elementPicker
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-            }
-            .padding(.vertical, 4)
         }
     }
 
@@ -103,8 +45,8 @@ struct ElementPickerView: View {
                     } label: {
                         Label(
                             isCapturingHover
-                                ? "Hover over target in System Settings or any App... (\(hoverCaptureCountdown)s)"
-                                : "Hover & Capture Element / Sub-Pane (3s)",
+                                ? "Hover target now... (\(hoverCaptureCountdown)s)"
+                                : "Hover & Capture (3s)",
                             systemImage: isCapturingHover ? "timer" : "cursorarrow.motionlines"
                         )
                     }
@@ -115,7 +57,7 @@ struct ElementPickerView: View {
                     Button {
                         captureImmediatelyFromOpenSettings()
                     } label: {
-                        Label("Capture Open Sub-Pane / Window", systemImage: "macwindow")
+                        Label("Capture Open Pane", systemImage: "macwindow")
                     }
                     .buttonStyle(.bordered)
                     .disabled(isCapturingHover)
@@ -128,7 +70,7 @@ struct ElementPickerView: View {
                         HStack(spacing: 8) {
                             Image(systemName: detected.isSwitch ? "switch.2" : "hand.tap.fill")
                                 .foregroundStyle(.blue)
-                            Text("Detected in \(detected.appName) (\(detected.roleDescription)):")
+                            Text("\(detected.appName) (\(detected.roleDescription)):")
                                 .font(.caption.weight(.semibold))
                             Text(detected.name)
                                 .font(.caption.monospaced().weight(.bold))
@@ -141,16 +83,17 @@ struct ElementPickerView: View {
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.blue)
                             }
-                            Text("• Suggested: \(detected.suggestedMode.displayName)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                             Spacer()
                         }
+
+                        Text("Suggested: \(detected.suggestedMode.displayName)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
 
                         if detected.alternativeCandidates.count > 1 {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
-                                    Text("Detected hierarchy layers (click to pick):")
+                                    Text("Hierarchy layers:")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                     ForEach(detected.alternativeCandidates) { candidate in
@@ -209,32 +152,50 @@ struct ElementPickerView: View {
                     }
                 }
 
-                HStack(spacing: 14) {
-                    Label("Lock Switch to ON: Blocks turning OFF.", systemImage: "checkmark.circle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.green)
-                    Label("Lock Switch to OFF: Blocks turning ON.", systemImage: "minus.circle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                    Label("Lock Option / Value: Blocks weaker picker or radio choices.", systemImage: "checklist.checked")
-                        .font(.caption2)
-                        .foregroundStyle(.blue)
-                    Label("Block Element / Pane: Blocks clicking or opening completely.", systemImage: "nosign")
-                        .font(.caption2)
-                        .foregroundStyle(.red)
-                }
+                selectedModeHint
             }
             .padding(.vertical, 4)
         }
     }
 
+    private var selectedModeHint: some View {
+        let info: (icon: String, color: Color, text: String) = switch selectedMode {
+        case .lockOn:
+            ("checkmark.circle.fill", .green, "Lock Switch to ON: Prevents turning this switch or toggle OFF.")
+        case .lockOff:
+            ("minus.circle.fill", .orange, "Lock Switch to OFF: Prevents turning this switch or toggle ON.")
+        case .lockValue:
+            ("checklist.checked", .blue, "Lock Option / Value: Blocks weaker dropdown, picker, or radio choices.")
+        case .block:
+            ("nosign", .red, "Block Element / Pane: Blocks clicking this button/control or opening the pane.")
+        case .trapClose:
+            ("xmark.octagon.fill", .purple, "Close App (Trap): Immediately closes the app if this button or control is clicked or opened.")
+        }
+        return Label(info.text, systemImage: info.icon)
+            .font(.caption)
+            .foregroundStyle(info.color)
+    }
+
     private var customRulesCard: some View {
-        let presetPaneIDs = Set(ShieldProtectionPolicy.presetSettingsItems.map(\.id))
+        // Excludes "firewall" intentionally so any legacy whole-pane Firewall lock remains visible & unlockable here.
+        let displayedPresetPaneIDs: Set<String> = [
+            "users & groups",
+            "startup disk",
+            "sharing",
+            "date & time",
+            "device management / profiles",
+            "privacy & security",
+            "touch id & password",
+            "login items & extensions",
+            "screen time",
+            "vpn",
+        ]
         let screenTimeEncodedIDs = Set(ShieldProtectionPolicy.screenTimePresetItems.map(\.encodedRule))
         let presetSwitchIDs = Set(ShieldProtectionPolicy.presetSwitchItems.map(\.id))
         let customRules = viewModel.configuration.shields.parsedSettingsRules.filter { rule in
-            !(rule.mode == .block && presetPaneIDs.contains(rule.target))
+            !(rule.mode == .block && displayedPresetPaneIDs.contains(rule.target))
                 && !((rule.mode == .lockOn || rule.mode == .lockOff) && presetSwitchIDs.contains(rule.target))
+                && !(rule.mode == .lockValue && rule.target == "web content")
                 && !screenTimeEncodedIDs.contains(rule.rawEntry)
         }
 
@@ -252,7 +213,7 @@ struct ElementPickerView: View {
                 )
 
                 if customRules.isEmpty {
-                    Text("No custom Element Picker rules configured yet. Use 'Hover & Capture Element / Sub-Pane (3s)' above to lock any button, switch, option, or pane across System Settings or any app.")
+                    Text("No custom Element Picker rules configured yet. Use 'Hover & Capture (3s)' above to lock any button, switch, option, or pane across System Settings or any app.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
