@@ -215,7 +215,8 @@ public struct BrowserPolicyWriter: Sendable {
                     target: target,
                     config: config,
                     remoteBundle: remoteBundle,
-                    scope: chromiumScope
+                    scope: chromiumScope,
+                    precomputedCompanionPayload: sharedCompanionPayload
                 )
                 if dict.isEmpty {
                     if FileManager.default.fileExists(atPath: plistURL.path) {
@@ -405,7 +406,8 @@ public struct BrowserPolicyWriter: Sendable {
         target: ChromiumBrowserTarget,
         config: PolicyConfiguration,
         remoteBundle: RemoteBlocklistBundle = .empty,
-        scope: ChromiumPolicyScope = .all
+        scope: ChromiumPolicyScope = .all,
+        precomputedCompanionPayload: [String: Any]? = nil
     ) -> [String: Any] {
         var policy: [String: Any] = [:]
         let managed = config.browserHardening.managedBrowsersEnabled
@@ -507,7 +509,8 @@ public struct BrowserPolicyWriter: Sendable {
 
             let companionIDs = Self.companionExtensionIDs(for: config)
             if !companionIDs.isEmpty {
-                let companionPayload = Self.buildCompanionManagedPolicy(for: config, remoteBundle: remoteBundle)
+                let companionPayload = precomputedCompanionPayload
+                    ?? Self.buildCompanionManagedPolicy(for: config, remoteBundle: remoteBundle)
                 let extensionsMap = Dictionary(uniqueKeysWithValues: companionIDs.map { ($0, companionPayload) })
                 policy["3rdparty"] = [
                     "extensions": extensionsMap,
@@ -657,6 +660,7 @@ public struct BrowserPolicyWriter: Sendable {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { kw in
                 guard kw.count >= 6, !kw.contains(" ") else { return false }
+                guard !ContextBrain.ambiguousKeywords.contains(kw) else { return false }
                 if ignored.contains(where: { $0 == kw || $0.contains(kw) || kw.contains($0) }) {
                     return false
                 }
@@ -712,7 +716,10 @@ public struct BrowserPolicyWriter: Sendable {
             : config.webFilter.blockedDomains.sorted()
         appendUnique(userDomainsToInclude, into: &blocks, seen: &seen)
         appendUnique(Self.urlBlocklistSafeKeywords(for: config.webFilter).map { "*://*/*\($0)*" }, into: &blocks, seen: &seen)
-        appendUnique(remoteBundle.urlSubstrings.map { "*://*/*\($0)*" }, into: &blocks, seen: &seen)
+        let safeSubstrings = remoteBundle.urlSubstrings.filter {
+            !ContextBrain.ambiguousKeywords.contains($0) && !RemoteBlocklistParser.noisyRemoteKeywordExclusions.contains($0)
+        }
+        appendUnique(safeSubstrings.map { "*://*/*\($0)*" }, into: &blocks, seen: &seen)
 
         var packDomains = Set<String>()
         for pack in config.webFilter.enabledCategoryPacks {
@@ -927,7 +934,10 @@ public struct BrowserPolicyWriter: Sendable {
             : config.webFilter.blockedDomains.sorted()
         appendFirefoxDomains(userDomainsToInclude)
         appendUnique(Self.urlBlocklistSafeKeywords(for: config.webFilter).map { "*://*/*\($0)*" }, into: &patterns, seen: &seen)
-        appendUnique(remoteBundle.urlSubstrings.map { "*://*/*\($0)*" }, into: &patterns, seen: &seen)
+        let safeFirefoxSubstrings = remoteBundle.urlSubstrings.filter {
+            !ContextBrain.ambiguousKeywords.contains($0) && !RemoteBlocklistParser.noisyRemoteKeywordExclusions.contains($0)
+        }
+        appendUnique(safeFirefoxSubstrings.map { "*://*/*\($0)*" }, into: &patterns, seen: &seen)
 
         var packDomains = Set<String>()
         for pack in config.webFilter.enabledCategoryPacks {

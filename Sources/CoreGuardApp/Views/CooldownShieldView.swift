@@ -28,7 +28,6 @@ struct CooldownShieldView: View {
     @State private var witnessOverrideDraft: Bool = true
     @State private var witnessUninstallDraft: Bool = true
     @State private var commitmentNoteDraft: String = ""
-    @State private var reflectionSecondsDraft: Double = 0
     @State private var showWebhookGuide: Bool = false
     @State private var webhookGuideTab: WebhookGuidePlatform = .ntfy
     @State private var showAPNSGuide: Bool = false
@@ -611,51 +610,6 @@ struct CooldownShieldView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 10) {
-                                Text("Unlock Pause Duration")
-                                    .font(.caption.weight(.medium))
-                                Slider(
-                                    value: $reflectionSecondsDraft,
-                                    in: 0...60,
-                                    step: 5
-                                ) { editing in
-                                    if !editing {
-                                        let target = Int(reflectionSecondsDraft.rounded())
-                                        if target != viewModel.configuration.accountability.cooldownReflectionSeconds {
-                                            Task { await viewModel.submit(.setCooldownReflectionSeconds(target)) }
-                                        }
-                                    }
-                                }
-                                .frame(maxWidth: 220)
-                                Text(Int(reflectionSecondsDraft.rounded()) == 0 ? "Off" : "\(Int(reflectionSecondsDraft.rounded()))s")
-                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                    .frame(width: 34, alignment: .trailing)
-                                    .foregroundStyle(Int(reflectionSecondsDraft.rounded()) == 0 ? .secondary : .primary)
-                                Spacer()
-                            }
-
-                            Picker(
-                                "Unlock Pause Scope",
-                                selection: Binding(
-                                    get: { acc.cooldownReflectionCriticalOnly },
-                                    set: { criticalOnly in
-                                        Task { await viewModel.submit(.setCooldownReflectionCriticalOnly(criticalOnly)) }
-                                    }
-                                )
-                            ) {
-                                Text("Core Shields & Uninstall Only (Recommended)").tag(true)
-                                Text("All Pending Unlocks").tag(false)
-                            }
-                            .pickerStyle(.menu)
-                            .labelsHidden()
-                            .frame(width: 295)
-
-                            Text("Recommended: skips the pause on accidental website, keyword, or app false positives while still pausing before disabling core shields or uninstalling. Typing a note is optional.")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
                     }
                 }
                 .padding(.top, 6)
@@ -687,7 +641,6 @@ struct CooldownShieldView: View {
         witnessOverrideDraft = acc.witnessNotifyOnOverride
         witnessUninstallDraft = acc.witnessNotifyOnUninstall
         commitmentNoteDraft = acc.commitmentNote
-        reflectionSecondsDraft = Double(acc.cooldownReflectionSeconds)
     }
 
     private enum WebhookGuidePlatform: String, CaseIterable, Identifiable {

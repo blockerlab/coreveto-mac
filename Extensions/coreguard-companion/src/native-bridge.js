@@ -315,6 +315,41 @@ export class NativeMessagingBridge {
     return this._sendOneShot("selectors.add", { host, selector, note: note || "" });
   }
 
+  async reportBorderlineAllow({ url, source = "speed_bump", ttlSec = 600 }) {
+    if (!this.isSupported() || this.state.mode !== "daemon" || !url) return { ok: false, skipped: true };
+    try {
+      return await this._sendOneShot("brain.borderline_allow", {
+        url: String(url),
+        source: String(source),
+        ttlSec: Math.max(30, Math.min(600, Number(ttlSec) || 600))
+      });
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async reportBlockEvent({ action = "keyword-redirect", reason, url = "", layer = null, matched = null, mlProbability = null, signals = [] }) {
+    if (!this.isSupported() || this.state.mode !== "daemon" || !reason) return { ok: false, skipped: true };
+    try {
+      const payload = {
+        action: String(action || "keyword-redirect").slice(0, 64),
+        reason: String(reason).slice(0, 240),
+        url: String(url || "").slice(0, 512)
+      };
+      if (layer) payload.layer = String(layer).slice(0, 64);
+      if (matched) payload.matched = String(matched).slice(0, 120);
+      if (typeof mlProbability === "number" && Number.isFinite(mlProbability)) {
+        payload.mlProbability = mlProbability;
+      }
+      if (Array.isArray(signals) && signals.length > 0) {
+        payload.signals = signals.slice(0, 6).map((s) => String(s).slice(0, 80));
+      }
+      return await this._sendOneShot("events.report", payload);
+    } catch {
+      return { ok: false };
+    }
+  }
+
   dispose() {
     this.stopHeartbeat();
     if (this.reconnectTimer !== null) {

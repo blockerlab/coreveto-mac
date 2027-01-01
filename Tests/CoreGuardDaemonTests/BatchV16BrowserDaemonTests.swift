@@ -149,8 +149,10 @@ struct BatchV16BrowserDaemonTests {
         #expect(!blocked.contains("allowed-override.example"))
 
         let keywords = Set(payload["fleeKeywords"] as? [String] ?? [])
+        let softKeywords = Set(payload["softKeywords"] as? [String] ?? [])
         #expect(keywords.contains("localbadword"))
-        #expect(keywords.contains("remotebadword"))
+        #expect(softKeywords.contains("remotebadword"))
+        #expect(keywords.union(softKeywords).contains("remotebadword"))
 
         let urlPatterns = Set(payload["blockedUrlPatterns"] as? [String] ?? [])
         #expect(urlPatterns.contains("bad-path/segment"))

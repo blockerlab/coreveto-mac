@@ -78,6 +78,9 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
     public var exportedAt: String
     public var sourcePlatform: String
     public var blockedSites: [String]
+    /// Subset of `blockedSites` that also blocks any host page embedding, loading, or linking to them.
+    /// `nil` in a legacy v1 file means "leave existing local cascade sites untouched". Never contains `"*"`.
+    public var cascadeBlockedSites: [String]?
     public var allowedSites: [String]
     public var blockedKeywords: [String]
     public var ignoredKeywords: [String]
@@ -97,6 +100,7 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
         exportedAt: String,
         sourcePlatform: String = "macos",
         blockedSites: [String] = [],
+        cascadeBlockedSites: [String]? = nil,
         allowedSites: [String] = [],
         blockedKeywords: [String] = [],
         ignoredKeywords: [String] = [],
@@ -115,6 +119,7 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
         self.exportedAt = exportedAt
         self.sourcePlatform = sourcePlatform
         self.blockedSites = blockedSites
+        self.cascadeBlockedSites = cascadeBlockedSites.map(Self.canonicalCascadeList)
         self.allowedSites = allowedSites
         self.blockedKeywords = blockedKeywords
         self.ignoredKeywords = ignoredKeywords
@@ -135,6 +140,7 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
         case exportedAt
         case sourcePlatform
         case blockedSites
+        case cascadeBlockedSites
         case allowedSites
         case blockedKeywords
         case ignoredKeywords
@@ -149,13 +155,30 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
         case categoryPacks
     }
 
+    private enum LegacyCascadeKeys: String, CodingKey {
+        case fleeHosts
+        case fleeDomains
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let legacy = try decoder.container(keyedBy: LegacyCascadeKeys.self)
         self.format = try c.decodeIfPresent(String.self, forKey: .format) ?? ""
         self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 0
         self.exportedAt = try c.decodeIfPresent(String.self, forKey: .exportedAt) ?? ""
         self.sourcePlatform = try c.decodeIfPresent(String.self, forKey: .sourcePlatform) ?? "unknown"
         self.blockedSites = try c.decodeIfPresent([String].self, forKey: .blockedSites) ?? []
+        if c.contains(.cascadeBlockedSites) {
+            self.cascadeBlockedSites = Self.canonicalCascadeList(
+                try c.decodeIfPresent([String].self, forKey: .cascadeBlockedSites) ?? []
+            )
+        } else if legacy.contains(.fleeHosts) || legacy.contains(.fleeDomains) {
+            let fh = try legacy.decodeIfPresent([String].self, forKey: .fleeHosts) ?? []
+            let fd = try legacy.decodeIfPresent([String].self, forKey: .fleeDomains) ?? []
+            self.cascadeBlockedSites = Self.canonicalCascadeList(fh + fd)
+        } else {
+            self.cascadeBlockedSites = nil
+        }
         self.allowedSites = try c.decodeIfPresent([String].self, forKey: .allowedSites) ?? []
         self.blockedKeywords = try c.decodeIfPresent([String].self, forKey: .blockedKeywords) ?? []
         self.ignoredKeywords = try c.decodeIfPresent([String].self, forKey: .ignoredKeywords) ?? []
@@ -241,12 +264,16 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
         let remote = config.remoteLists
         let formatter = ISO8601DateFormatter()
 
+        let cascade = Self.canonicalCascadeList(config.webFilter.cascadeBlockedSites)
+        let unionBlocked = Self.canonicalList(config.webFilter.blockedDomains.union(cascade))
+
         return PortableWebRulesPayload(
             format: Self.formatIdentifier,
             schemaVersion: Self.currentSchemaVersion,
             exportedAt: formatter.string(from: now),
             sourcePlatform: "macos",
-            blockedSites: Self.canonicalList(config.webFilter.blockedDomains),
+            blockedSites: unionBlocked,
+            cascadeBlockedSites: cascade,
             allowedSites: Self.canonicalList(config.webFilter.allowedWebPatterns),
             blockedKeywords: Self.canonicalList(config.webFilter.blockedKeywords),
             ignoredKeywords: Self.canonicalList(config.webFilter.ignoredKeywords),
@@ -275,7 +302,15 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
     public func applying(onto current: PolicyConfiguration) -> PolicyConfiguration {
         var next = current
 
-        next.webFilter.blockedDomains = Set(Self.canonicalList(blockedSites))
+        let canonicalBlocked = Set(Self.canonicalList(blockedSites))
+        if let importedCascade = cascadeBlockedSites {
+            let cleanCascade = Set(Self.canonicalCascadeList(importedCascade))
+            next.webFilter.cascadeBlockedSites = cleanCascade
+            next.webFilter.blockedDomains = canonicalBlocked.union(cleanCascade)
+        } else {
+            // Legacy v1 file with no cascade key: preserve existing local cascade sites untouched.
+            next.webFilter.blockedDomains = canonicalBlocked
+        }
         next.webFilter.allowedWebPatterns = Set(Self.canonicalList(allowedSites))
         next.webFilter.blockedKeywords = Set(Self.canonicalList(blockedKeywords))
         next.webFilter.ignoredKeywords = Set(Self.canonicalList(ignoredKeywords))
@@ -356,6 +391,19 @@ public struct PortableWebRulesPayload: Codable, Equatable, Sendable {
         }
 
         return next
+    }
+
+    private static func canonicalCascadeList(_ items: some Sequence<String>) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in items {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !trimmed.isEmpty, trimmed != "*", !trimmed.contains(where: \.isWhitespace) else { continue }
+            if seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result.sorted()
     }
 
     private static func canonicalList(_ items: some Sequence<String>) -> [String] {

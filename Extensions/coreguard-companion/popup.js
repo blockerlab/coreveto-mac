@@ -3,8 +3,29 @@
 
 let currentTabId = null;
 let currentHost = "";
+let currentUrl = "";
+let currentSubpathPattern = "";
+let blockConfirmOpen = false;
+let abMode = "block"; // "block" | "allow"
 let allVerdicts = [];
 let latestState = null;
+
+function extractSubpathPattern(rawURL) {
+  try {
+    const parsed = new URL(rawURL);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    const host = extractHost(rawURL);
+    if (!host) return "";
+    const segs = (parsed.pathname || "/").split("/").filter(Boolean);
+    if (segs.length === 0) return "";
+    // For /r/sub/... use 2 segments; otherwise 1 segment keeps section blocks clean
+    const depth = (segs[0].toLowerCase() === "r" || segs[0].toLowerCase() === "channel" || segs[0].toLowerCase() === "c") && segs.length >= 2 ? 2 : 1;
+    const prefix = segs.slice(0, depth).join("/");
+    return `${host}/${prefix}/*`;
+  } catch {
+    return "";
+  }
+}
 
 function extractHost(rawURL) {
   try {
@@ -81,6 +102,74 @@ function buildRequestAllowURL(kind, host) {
   return `coreveto://request-allow?${params.toString()}`;
 }
 
+function maskKeyword(kw) {
+  const chars = Array.from(String(kw || ""));
+  if (chars.length <= 2) return "•".repeat(chars.length);
+  return chars[0] + "•".repeat(chars.length - 2) + chars[chars.length - 1];
+}
+
+function isManagedDesktop() {
+  return Boolean(latestState?.meta?.managed && !latestState?.platform?.isMobile);
+}
+
+function isManagedBlockedHost() {
+  const managed = latestState?.managedPolicy || {};
+  return (managed.blockedDomains || []).some((d) => hostMatches(d, currentHost));
+}
+
+function setAbStatus(text) {
+  const el = document.getElementById("ab-status");
+  if (!el) return;
+  el.textContent = text || "";
+  el.classList.toggle("hidden", !text);
+}
+
+/** Re-labels the shared scope rows + action buttons for Block vs Allow mode. */
+function applyAbModeUI() {
+  const allow = abMode === "allow";
+  const managedDesktop = isManagedDesktop();
+  const byId = (id) => document.getElementById(id);
+  byId("ab-mode-block")?.classList.toggle("active", !allow);
+  byId("ab-mode-allow")?.classList.toggle("active", allow);
+  byId("ab-title").textContent = allow
+    ? (managedDesktop ? "What should be allowed? (opens CoreVeto App)" : "Allow a false-positive keyword")
+    : "Choose what to block";
+  byId("scope-name-subpath").textContent = allow ? "Allow this section" : "This section only";
+  byId("scope-name-site").textContent = allow ? "Allow this whole site" : "Whole domain";
+  byId("scope-name-media").textContent = allow ? "Allow images & video here" : "Media only on this site";
+  byId("scope-name-keyword").textContent = allow ? "Allow (ignore) keyword" : "Block keyword";
+  byId("scope-media-action")?.classList.toggle("hidden", allow);
+  byId("scope-cascade-wrap")?.classList.toggle("hidden", allow);
+
+  // Standalone/mobile has no site exceptions — only keyword allow (and removing rules below).
+  const siteAllowAvailable = !allow || managedDesktop;
+  byId("scope-row-site")?.classList.toggle("hidden", !siteAllowAvailable);
+  byId("scope-row-media")?.classList.toggle("hidden", !siteAllowAvailable);
+  const subRow = byId("scope-row-subpath");
+  if (subRow) subRow.classList.toggle("hidden", !currentSubpathPattern || !siteAllowAvailable);
+
+  byId("btn-confirm-test")?.classList.toggle("hidden", allow);
+  byId("btn-confirm-lock")?.classList.toggle("hidden", allow);
+  const allowBtn = byId("btn-confirm-allow");
+  if (allowBtn) {
+    allowBtn.classList.toggle("hidden", !allow);
+    allowBtn.textContent = managedDesktop ? "Request Allow" : "Allow Keyword";
+  }
+
+  // Keep a visible, valid radio selected after a mode/availability change.
+  const checked = document.querySelector('input[name="block-scope"]:checked');
+  const checkedRow = checked ? checked.closest("label") : null;
+  if (!checked || (checkedRow && checkedRow.classList.contains("hidden"))) {
+    const fallback = document.querySelector(
+      allow && !siteAllowAvailable
+        ? 'input[name="block-scope"][value="keyword"]'
+        : 'input[name="block-scope"][value="block-site"]'
+    );
+    if (fallback) fallback.checked = true;
+  }
+  setAbStatus("");
+}
+
 function formatExpiryBadge(expiresAtEpochMs) {
   if (typeof expiresAtEpochMs !== "number" || !Number.isFinite(expiresAtEpochMs)) return "";
   const mins = Math.max(1, Math.ceil((expiresAtEpochMs - Date.now()) / 60_000));
@@ -133,7 +222,7 @@ function renderSiteTab() {
   controlsEl.classList.remove("hidden");
 
   const managed = (latestState && latestState.managedPolicy) || { mediaRules: [], blockedDomains: [] };
-  const local = (latestState && latestState.localRules) || { blockedHosts: [], mediaRules: [] };
+  const local = (latestState && latestState.localRules) || { blockedHosts: [], mediaRules: [], testRules: [] };
 
   const managedMatching = (managed.mediaRules || []).filter((r) =>
     hostMatches(r.hostPattern, currentHost)
@@ -145,9 +234,12 @@ function renderSiteTab() {
     hostMatches(r.hostPattern, currentHost)
   );
   const localBlocked = (local.blockedHosts || []).includes(currentHost);
+  const testRulesMatching = (local.testRules || []).filter(
+    (t) => t && t.expiresAtEpochMs > Date.now() && hostMatches(t.host, currentHost)
+  );
 
   const hasManaged = managedBlockedSite || managedMatching.length > 0;
-  const hasLocal = localBlocked || localMediaMatching.length > 0;
+  const hasLocal = localBlocked || localMediaMatching.length > 0 || testRulesMatching.length > 0;
   if (managedBlockedSite) {
     pillEl.textContent = "Managed (Blocked)";
     pillEl.className = "site-pill managed";
@@ -155,37 +247,45 @@ function renderSiteTab() {
     pillEl.textContent = "Managed";
     pillEl.className = "site-pill managed";
   } else if (hasLocal) {
-    pillEl.textContent = "Local Rules";
+    pillEl.textContent = testRulesMatching.length > 0 && !localBlocked && localMediaMatching.length === 0 ? "Testing" : "Local Rules";
     pillEl.className = "site-pill local";
   } else {
     pillEl.textContent = "Clean";
     pillEl.className = "site-pill";
   }
 
-  // Update 2x2 quick action buttons
-  const mediaButtons = [
-    { id: "btn-block-images", action: "blockImagesOnly" },
-    { id: "btn-block-video", action: "blockVideoAndAudio" },
-    { id: "btn-block-media", action: "blockMedia" },
-  ];
-  for (const item of mediaButtons) {
-    const btn = document.getElementById(item.id);
-    const isManagedActive = managedMatching.some((r) => r.action === item.action);
-    const isLocalActive = localMediaMatching.some((r) => r.action === item.action);
-    btn.classList.toggle("active", isLocalActive && !isManagedActive);
-    btn.classList.toggle("active-managed", isManagedActive);
-    btn.disabled = isManagedActive;
-    btn.title = isManagedActive ? "Locked by CoreVeto App" : "";
-  }
-
   const blockSiteBtn = document.getElementById("btn-block-site");
-  blockSiteBtn.classList.toggle("active", localBlocked && !managedBlockedSite);
+  blockSiteBtn.classList.toggle("active", blockConfirmOpen || (localBlocked && !managedBlockedSite));
   blockSiteBtn.classList.toggle("active-managed", managedBlockedSite);
-  blockSiteBtn.disabled = managedBlockedSite;
-  blockSiteBtn.textContent = managedBlockedSite
-    ? "Blocked (Managed)"
-    : (localBlocked ? "Site Blocked (Local)" : "Block This Site");
-  blockSiteBtn.title = managedBlockedSite ? "Locked by CoreVeto App" : "";
+  blockSiteBtn.disabled = false;
+  blockSiteBtn.textContent = blockConfirmOpen ? "Close" : "Allow / Block…";
+  blockSiteBtn.title = managedBlockedSite
+    ? "Blocked by CoreVeto App — request an exception or add more rules"
+    : "Block or allow this site, section, media or keyword";
+
+  const confirmPanel = document.getElementById("block-confirm-panel");
+  if (confirmPanel) {
+    confirmPanel.classList.toggle("hidden", !blockConfirmOpen);
+    const domainPrev = document.getElementById("scope-domain-preview");
+    if (domainPrev) domainPrev.textContent = currentHost;
+    const subRow = document.getElementById("scope-row-subpath");
+    const subPrev = document.getElementById("scope-subpath-preview");
+    if (subRow && subPrev) {
+      subRow.classList.toggle("hidden", !currentSubpathPattern);
+      subPrev.textContent = currentSubpathPattern;
+    }
+    const noteEl = document.getElementById("block-cooldown-note");
+    const delaySec = Number(latestState?.effectiveDelaySec || 0);
+    if (noteEl) {
+      if (!latestState?.meta?.managed && delaySec > 0) {
+        noteEl.textContent = `"Block Now" locks behind your ${formatCountdownSec(delaySec)} cooldown. Use "Test 10 min" to preview with instant Undo.`;
+        noteEl.classList.remove("hidden");
+      } else {
+        noteEl.classList.add("hidden");
+      }
+    }
+    applyAbModeUI();
+  }
 
   renderTelegramSafeCard();
 
@@ -194,6 +294,20 @@ function renderSiteTab() {
   listEl.textContent = "";
 
   const entries = [];
+  for (const t of testRulesMatching) {
+    const label = t.kind === "media"
+      ? `Testing ${actionDisplayName(t.mediaAction)}`
+      : (t.kind === "subpath"
+        ? "Testing Section Block"
+        : (t.kind === "keyword" ? "Testing Keyword Block" : "Testing Site Block"));
+    entries.push({
+      source: "test",
+      testId: t.id,
+      label: `${label} · ${formatExpiryBadge(t.expiresAtEpochMs)}`,
+      sub: t.kind === "keyword" ? maskKeyword(t.keyword) : (t.pattern || t.host),
+      copyText: t.kind === "keyword" ? maskKeyword(t.keyword) : (t.pattern || t.host),
+    });
+  }
   if (localBlocked) {
     entries.push({
       source: "local",
@@ -265,7 +379,7 @@ function renderSiteTab() {
 
   for (const entry of entries) {
     const row = document.createElement("div");
-    row.className = "rule-row";
+    row.className = entry.source === "test" ? "rule-row test-rule" : "rule-row";
 
     const main = document.createElement("div");
     main.className = "rule-main";
@@ -282,6 +396,36 @@ function renderSiteTab() {
 
     const actions = document.createElement("div");
     actions.className = "rule-actions";
+
+    if (entry.source === "test") {
+      const undoBtn = document.createElement("button");
+      undoBtn.className = "mini-btn del";
+      undoBtn.textContent = "Undo";
+      undoBtn.title = "Cancel test immediately (no cooldown)";
+      undoBtn.addEventListener("click", () => {
+        chrome.runtime.sendMessage({ type: "cg_cancel_test_rule", id: entry.testId }, (res) => {
+          if (res && res.state) applyPopupState(res.state);
+          else refresh();
+        });
+      });
+      actions.appendChild(undoBtn);
+
+      const lockBtn = document.createElement("button");
+      lockBtn.className = "mini-btn lock";
+      lockBtn.textContent = "Keep & Lock";
+      lockBtn.title = "Commit permanently";
+      lockBtn.addEventListener("click", () => {
+        chrome.runtime.sendMessage({ type: "cg_promote_test_rule", id: entry.testId }, (res) => {
+          if (res && res.state) applyPopupState(res.state);
+          else refresh();
+        });
+      });
+      actions.appendChild(lockBtn);
+
+      row.appendChild(actions);
+      listEl.appendChild(row);
+      continue;
+    }
 
     const copyBtn = document.createElement("button");
     copyBtn.className = "mini-btn";
@@ -363,7 +507,13 @@ function renderVerdicts() {
 
     const url = document.createElement("div");
     url.className = "verdict-url";
-    url.textContent = `${row.action || "blocked"} · ${row.url || ""}`;
+    const metaParts = [row.action || "blocked"];
+    if (row.layer) metaParts.push(row.layer);
+    if (typeof row.mlProbability === "number" && Number.isFinite(row.mlProbability)) {
+      metaParts.push(`CVML ${row.mlProbability.toFixed(2)}`);
+    }
+    metaParts.push(row.url || "");
+    url.textContent = metaParts.join(" · ");
 
     card.appendChild(top);
     card.appendChild(url);
@@ -379,48 +529,49 @@ function applyPopupState(res) {
   const dot = document.getElementById("status-dot");
   const badge = document.getElementById("managed-badge");
   const banner = document.getElementById("incognito-banner");
+  const homeText = document.getElementById("home-bar-text");
+  const homeApp = document.getElementById("btn-home-app");
+  const homeResync = document.getElementById("btn-home-resync");
+  const isMobile = Boolean(res.platform?.isMobile);
 
   if (meta && meta.managed) {
     dot.classList.add("ok");
     badge.classList.add("managed");
-    badge.textContent = res.platform?.isMobile ? "Synced (CoreDPC)" : "Synced";
+    badge.textContent = isMobile ? "Synced (CoreDPC)" : "Synced";
+    if (homeText) {
+      homeText.textContent = isMobile
+        ? "Protected · CoreDPC"
+        : "Protected · CoreVeto App";
+    }
+    if (homeApp) {
+      homeApp.classList.toggle("hidden", isMobile);
+    }
+    if (homeResync) {
+      homeResync.classList.remove("hidden");
+    }
   } else {
     dot.classList.add("ok");
     badge.classList.remove("managed");
-    badge.textContent = res.platform?.isMobile ? "Android" : "Standalone";
+    badge.textContent = isMobile ? "Android" : "Standalone";
+    if (homeText) {
+      const delaySec = Number(res.effectiveDelaySec || 0);
+      homeText.textContent = delaySec > 0
+        ? `Standalone · ${formatCountdownSec(delaySec)} cooldown`
+        : "Standalone · Local rules";
+    }
+    if (homeApp) {
+      homeApp.classList.add("hidden");
+    }
+    if (homeResync) {
+      homeResync.classList.toggle("hidden", isMobile);
+    }
   }
-  const resyncBtn = document.getElementById("btn-resync");
-  const isStandaloneDesktop = !meta?.managed && !res.platform?.isMobile;
-  if (resyncBtn) {
-    resyncBtn.classList.toggle("hidden", !meta?.managed && !isStandaloneDesktop);
-    resyncBtn.textContent = isStandaloneDesktop && !res.nativeStatus?.connected
-      ? "Connect Desktop"
-      : "Resync Policy";
-  }
-
-  // Show "False positive? Allow Site / Allow Media" only when Managed on desktop.
-  const isMobile = Boolean(res.platform?.isMobile);
-  const excBar = document.getElementById("exception-bar");
-  if (excBar) excBar.classList.toggle("hidden", !meta?.managed || isMobile);
 
   if (meta && meta.requireIncognitoNotice && !meta.incognitoAllowed) {
     banner.classList.remove("hidden");
   } else {
     banner.classList.add("hidden");
   }
-
-  const blockedSites = meta
-    ? Number(meta.blockedSiteCount ?? ((meta.managedBlockedDomainCount || 0) + (meta.localBlockedHostCount || 0)))
-    : 0;
-  const blockedKeywords = meta
-    ? Number(meta.blockedKeywordCount ?? (meta.fleeKeywordCount || 0))
-    : 0;
-  const siteRules = meta
-    ? Number((meta.activeMediaRuleCount || 0) + (meta.distractionPresetCount || 0))
-    : 0;
-  document.getElementById("stat-blocked-sites").textContent = blockedSites.toLocaleString();
-  document.getElementById("stat-blocked-keywords").textContent = blockedKeywords.toLocaleString();
-  document.getElementById("stat-site-rules").textContent = String(siteRules);
 
   renderSiteTab();
   renderPendingCooldown(res.pendingChanges || []);
@@ -465,16 +616,16 @@ function describePendingChange(c) {
   if (c.operation === "set_default_delay") return `Cooldown delay → ${formatCountdownSec(c.payload?.delaySec || 0)}`;
   if (c.operation === "set_preset") return `${c.payload?.enabled ? "Enable" : "Disable"} ${c.payload?.presetId}`;
   if (c.operation === "set_visual_shield") {
-    if (c.payload?.enabled === false) return "Visual Shield → Off";
-    if (c.payload?.mode) return `Visual Shield mode → ${c.payload.mode}`;
-    return "Update Visual Shield";
+    if (c.payload?.enabled === false) return "Image & Video Blur → Off";
+    if (c.payload?.mode) return `Image & Video Blur mode → ${c.payload.mode}`;
+    return "Update Image & Video Blur";
   }
-  if (c.operation === "set_mixed_site_nsfw") return "Loosen Mixed-Site NSFW Shield";
+  if (c.operation === "set_mixed_site_nsfw") return "Loosen Social Site NSFW Filter";
   if (c.operation === "add_brain_strict_topics") return `Add ${(c.payload?.topics || []).length} blocked topic(s)`;
   if (c.operation === "remove_brain_strict_topics") return `Remove ${(c.payload?.topics || []).length} blocked topic(s)`;
   if (c.operation === "add_brain_context_notes") return `Add ${(c.payload?.notes || []).length} safe context exception(s)`;
   if (c.operation === "remove_brain_context_notes") return `Remove ${(c.payload?.notes || []).length} safe context exception(s)`;
-  if (c.operation === "set_telegram_guard") return "Loosen Telegram Guard";
+  if (c.operation === "set_telegram_guard") return "Loosen Telegram Web Protection";
   if (c.operation === "set_telegram_allowlist") return c.payload?.enabled ? "Update Telegram Safe Chats" : "Unlock Telegram Safe Chats";
   if (c.operation === "add_telegram_allowed_chats") return `Allow ${(c.payload?.chats || []).length} new Telegram chat(s)`;
   if (c.operation === "remove_telegram_allowed_chats") return `Remove ${(c.payload?.peerIds || []).length} Telegram chat(s)`;
@@ -601,44 +752,55 @@ function proposeGuardChange(mutation) {
   });
 }
 
-function renderGuardControls(res) {
-  const policy = res.policy || {};
+function openOptionsSection(hash) {
+  try {
+    if (chrome.tabs?.create && chrome.runtime?.getURL) {
+      chrome.tabs.create({ url: chrome.runtime.getURL(`options.html${hash || ""}`) });
+      return;
+    }
+  } catch {}
+  if (chrome.runtime?.openOptionsPage) {
+    chrome.runtime.openOptionsPage();
+  }
+}
+
+function renderProtectionsSummary(res) {
+  const policy = res?.policy || {};
   const nsfw = policy.mixedSiteNsfw || {};
   const tg = policy.telegramGuard || {};
-  const vs = policy.visualShield || { enabled: false, mode: "blur", sensitivity: "standard" };
-  const vStat = res.visualStatus || {};
-
+  const vs = policy.visualShield || {};
   const setPill = (id, on, onText = "On", offText = "Off") => {
     const el = document.getElementById(id);
     if (!el) return;
     el.textContent = on ? onText : offText;
     el.className = `site-pill${on ? " managed" : ""}`;
   };
-  setPill("pill-smart-shield", nsfw.contextBrainEnabled !== false);
-  setPill("pill-mixed-shield", nsfw.enabled !== false);
-  setPill("pill-tg-shield", tg.enabled !== false);
-  setPill("pill-vis-shield", Boolean(vs.enabled), vs.sensitivity === "strict" ? "Strict" : "On");
+  const socialOn = nsfw.enabled !== false;
+  const tgOn = tg.enabled !== false;
+  const ctxOn = nsfw.contextBrainEnabled !== false;
+  const visOn = Boolean(vs.enabled);
+  const visLabel = !visOn ? "Off" : (vs.sensitivity === "strict" ? "Strict" : "Standard");
 
-  const visToggle = document.getElementById("toggle-visual-shield");
-  const visSensRow = document.getElementById("visual-sens-row");
-  const visSens = document.getElementById("select-visual-sens");
-  const visText = document.getElementById("visual-status-text");
-  if (visToggle) visToggle.checked = Boolean(vs.enabled);
-  if (visSens) visSens.value = vs.sensitivity === "strict" ? "strict" : "standard";
-  if (visSensRow) visSensRow.classList.toggle("hidden", !vs.enabled);
-  if (visText) {
-    if (!vs.enabled) {
-      visText.textContent = vStat.ready
-        ? "Off — ready on this device (toggle on for image/video checks)."
-        : "Off — local model not bundled.";
-    } else if (vStat.ready) {
-      visText.textContent = vs.sensitivity === "strict"
-        ? "Active — Strict (explicit + suggestive/swimwear, pre-blur + hide tainted video)."
-        : "Active — Standard (explicit nudity, wakes on mixed/social/sketchy pages).";
-    } else {
-      visText.textContent = "Enabled — local model not bundled.";
-    }
+  setPill("sum-pill-social", socialOn);
+  setPill("sum-pill-telegram", tgOn, tg.allowlistEnabled ? `Locked (${(tg.allowedChats || []).length})` : "On");
+  setPill("sum-pill-context", ctxOn);
+  setPill("sum-pill-visual", visOn, visLabel, "Off");
+
+  const summaryLine = document.getElementById("protections-summary-line");
+  if (summaryLine) {
+    const activeNames = [];
+    if (socialOn) activeNames.push("Reddit", "X");
+    if (tgOn) activeNames.push("Telegram");
+    const extraCount = socialOn ? 4 : 0; // Bluesky, Pixiv, Tumblr, Twitch
+    const middle = activeNames.length > 0
+      ? `${activeNames.join(", ")}${extraCount > 0 ? ` +${extraCount}` : ""}`
+      : (ctxOn ? "Context Text" : "Custom");
+    summaryLine.textContent = `Active Protections · ${middle} · Image Blur: ${visLabel}`;
   }
+}
+
+function renderGuardControls(res) {
+  renderProtectionsSummary(res);
   renderPlatformShieldCard();
 }
 
@@ -815,37 +977,68 @@ function refresh() {
 function selectTab(tab) {
   const map = {
     site: ["tab-site", "panel-site"],
-    status: ["tab-status", "panel-status"],
     verdicts: ["tab-verdicts", "panel-verdicts"],
   };
   for (const [key, [tabId, panelId]] of Object.entries(map)) {
     const active = key === tab;
     const tEl = document.getElementById(tabId);
+    if (!tEl) continue;
     tEl.classList.toggle("active", active);
     tEl.setAttribute("aria-selected", active ? "true" : "false");
-    document.getElementById(panelId).classList.toggle("hidden", !active);
+    document.getElementById(panelId)?.classList.toggle("hidden", !active);
   }
 }
 
-function toggleLocalMediaAction(action) {
-  if (!currentHost || !latestState) return;
-  const local = latestState.localRules || { mediaRules: [] };
-  const exists = (local.mediaRules || []).some(
-    (r) => r.hostPattern === currentHost && r.action === action
-  );
-  const type = exists ? "cg_remove_local_rule" : "cg_add_local_rule";
-  chrome.runtime.sendMessage(
-    { type, rule: { kind: "media", host: currentHost, action, durationMinutes: 0 } },
-    (res) => {
-      if (res && res.state) applyPopupState(res.state);
-      else refresh();
-    }
-  );
+function getSelectedBlockScope() {
+  const selected = document.querySelector('input[name="block-scope"]:checked');
+  const value = selected ? selected.value : "block-site";
+  if (value === "keyword") {
+    const keyword = String(document.getElementById("scope-keyword-input")?.value || "").trim().toLowerCase();
+    return { kind: "keyword", host: currentHost, pattern: keyword, keyword };
+  }
+  if (value === "subpath" && currentSubpathPattern) {
+    return { kind: "subpath", host: currentHost, pattern: currentSubpathPattern };
+  }
+  if (value === "media") {
+    const mediaAction = document.getElementById("scope-media-action")?.value || "blockMedia";
+    return { kind: "media", host: currentHost, pattern: currentHost, mediaAction };
+  }
+  const cascade = Boolean(document.getElementById("scope-cascade-toggle")?.checked !== false);
+  return { kind: "block-site", host: currentHost, pattern: currentHost, cascade };
 }
 
 document.getElementById("tab-site").addEventListener("click", () => selectTab("site"));
-document.getElementById("tab-status").addEventListener("click", () => selectTab("status"));
 document.getElementById("tab-verdicts").addEventListener("click", () => selectTab("verdicts"));
+
+document.getElementById("btn-home-resync")?.addEventListener("click", () => {
+  chrome.runtime.sendMessage({ type: "cg_resync" }, () => refresh());
+});
+
+document.getElementById("btn-home-settings")?.addEventListener("click", () => {
+  if (chrome.runtime && chrome.runtime.openOptionsPage) {
+    chrome.runtime.openOptionsPage();
+  } else {
+    openOptionsSection("");
+  }
+});
+
+document.getElementById("btn-home-app")?.addEventListener("click", () => {
+  openDeepLink("coreveto://open-settings?tab=webFilter");
+});
+
+document.getElementById("btn-cfg-social")?.addEventListener("click", () => openOptionsSection("#sec-social"));
+document.getElementById("btn-cfg-telegram")?.addEventListener("click", () => openOptionsSection("#sec-telegram"));
+document.getElementById("btn-cfg-context")?.addEventListener("click", () => {
+  if (isManagedDesktop()) openDeepLink("coreveto://open-settings?tab=keywords");
+  else openOptionsSection("#sec-context");
+});
+document.getElementById("btn-cfg-visual")?.addEventListener("click", () => {
+  if (isManagedDesktop()) {
+    openDeepLink("coreveto://open-settings?tab=keywords");
+  } else {
+    openOptionsSection("#sec-visual");
+  }
+});
 
 document.getElementById("btn-pick-element").addEventListener("click", () => {
   if (!currentTabId) return;
@@ -853,16 +1046,6 @@ document.getElementById("btn-pick-element").addEventListener("click", () => {
     void chrome.runtime.lastError;
     window.close();
   });
-});
-
-document.getElementById("btn-request-allow-site").addEventListener("click", () => {
-  if (!currentHost) return;
-  openDeepLink(buildRequestAllowURL("site", currentHost));
-});
-
-document.getElementById("btn-request-allow-media").addEventListener("click", () => {
-  if (!currentHost) return;
-  openDeepLink(buildRequestAllowURL("media", currentHost));
 });
 
 document.getElementById("tg-hide-global")?.addEventListener("change", (e) => {
@@ -876,9 +1059,10 @@ document.getElementById("tg-block-video")?.addEventListener("change", (e) => {
 });
 document.getElementById("btn-tg-scan")?.addEventListener("click", () => {
   if (!currentTabId) return;
+  const s = document.getElementById("tg-status");
+  if (s) s.textContent = "Scanning all chats…";
   chrome.tabs.sendMessage(currentTabId, { type: "cg_scan_telegram_chats" }, (res) => {
     if (chrome.runtime.lastError || !res?.ok) {
-      const s = document.getElementById("tg-status");
       if (s) s.textContent = "Reload the Telegram tab once to enable chat scanning.";
       return;
     }
@@ -953,17 +1137,128 @@ document.getElementById("btn-tg-unlock")?.addEventListener("click", () => {
   );
 });
 
-document.getElementById("btn-block-images").addEventListener("click", () => toggleLocalMediaAction("blockImagesOnly"));
-document.getElementById("btn-block-video").addEventListener("click", () => toggleLocalMediaAction("blockVideoAndAudio"));
-document.getElementById("btn-block-media").addEventListener("click", () => toggleLocalMediaAction("blockMedia"));
-
 document.getElementById("btn-block-site").addEventListener("click", () => {
   if (!currentHost || !latestState) return;
-  const local = latestState.localRules || { blockedHosts: [] };
-  const exists = (local.blockedHosts || []).includes(currentHost);
-  const type = exists ? "cg_remove_local_rule" : "cg_add_local_rule";
+  blockConfirmOpen = !blockConfirmOpen;
+  if (blockConfirmOpen) {
+    // A site already blocked by the app opens straight into "Allow" (false-positive fix).
+    abMode = isManagedBlockedHost() && isManagedDesktop() ? "allow" : "block";
+    const preferred = currentSubpathPattern ? "subpath" : "block-site";
+    const radio = document.querySelector(`input[name="block-scope"][value="${preferred}"]`);
+    if (radio) radio.checked = true;
+  }
+  renderSiteTab();
+});
+
+document.getElementById("ab-mode-block")?.addEventListener("click", () => {
+  abMode = "block";
+  applyAbModeUI();
+});
+document.getElementById("ab-mode-allow")?.addEventListener("click", () => {
+  abMode = "allow";
+  applyAbModeUI();
+});
+document.getElementById("scope-keyword-input")?.addEventListener("input", () => {
+  const radio = document.querySelector('input[name="block-scope"][value="keyword"]');
+  if (radio) radio.checked = true;
+});
+
+document.getElementById("btn-confirm-allow")?.addEventListener("click", () => {
+  if (!currentHost || !latestState) return;
+  const spec = getSelectedBlockScope();
+  const managedDesktop = isManagedDesktop();
+  if (spec.kind === "keyword") {
+    if (spec.keyword.length < 2) {
+      setAbStatus("Type the word or phrase to allow (2+ characters).");
+      return;
+    }
+    if (managedDesktop) {
+      openDeepLink(`coreveto://request-allow?kind=keyword&keyword=${encodeURIComponent(spec.keyword)}`);
+      setAbStatus("Opened CoreVeto App — confirm there (subject to your cooldown).");
+    } else {
+      chrome.runtime.sendMessage(
+        { type: "cg_add_local_rule", rule: { kind: "ignored-keyword", keyword: spec.keyword } },
+        (res) => {
+          if (res && res.ok === false) {
+            setAbStatus(res.error || "Could not allow that keyword.");
+            return;
+          }
+          blockConfirmOpen = false;
+          if (res && res.state) applyPopupState(res.state);
+          else refresh();
+        }
+      );
+    }
+    return;
+  }
+  if (!managedDesktop) return; // site/section/media allows live in the CoreVeto App
+  if (spec.kind === "subpath") {
+    openDeepLink(`coreveto://request-allow?kind=subpath&pattern=${encodeURIComponent(spec.pattern)}`);
+  } else if (spec.kind === "media") {
+    openDeepLink(buildRequestAllowURL("media", currentHost));
+  } else {
+    openDeepLink(buildRequestAllowURL("site", currentHost));
+  }
+  setAbStatus("Opened CoreVeto App — confirm there (subject to your cooldown).");
+});
+
+document.getElementById("btn-confirm-test")?.addEventListener("click", () => {
+  if (!currentHost || !latestState) return;
+  const spec = getSelectedBlockScope();
+  if (spec.kind === "keyword" && spec.keyword.length < 2) {
+    setAbStatus("Type the word or phrase to block (2+ characters).");
+    return;
+  }
   chrome.runtime.sendMessage(
-    { type, rule: { kind: "block-site", host: currentHost } },
+    {
+      type: "cg_add_test_rule",
+      rule: { ...spec, durationMinutes: 10 }
+    },
+    (res) => {
+      blockConfirmOpen = false;
+      if (res && res.state) applyPopupState(res.state);
+      else refresh();
+    }
+  );
+});
+
+document.getElementById("btn-confirm-lock")?.addEventListener("click", () => {
+  if (!currentHost || !latestState) return;
+  const spec = getSelectedBlockScope();
+  if (spec.kind === "keyword" && spec.keyword.length < 2) {
+    setAbStatus("Type the word or phrase to block (2+ characters).");
+    return;
+  }
+  blockConfirmOpen = false;
+  if (spec.kind === "keyword") {
+    chrome.runtime.sendMessage(
+      { type: "cg_add_local_rule", rule: { kind: "keyword", keyword: spec.keyword } },
+      (res) => {
+        if (res && res.state) applyPopupState(res.state);
+        else refresh();
+      }
+    );
+    return;
+  }
+  if (spec.kind === "media") {
+    chrome.runtime.sendMessage(
+      { type: "cg_add_local_rule", rule: { kind: "media", host: spec.host, action: spec.mediaAction, durationMinutes: 0 } },
+      (res) => {
+        if (res && res.state) applyPopupState(res.state);
+        else refresh();
+      }
+    );
+    return;
+  }
+  if (spec.kind === "subpath") {
+    proposeGuardChange({
+      operation: "add_scoped_rule",
+      rule: { kind: "subpath", target: spec.pattern, schedule: { type: "always" } }
+    });
+    return;
+  }
+  chrome.runtime.sendMessage(
+    { type: "cg_add_local_rule", rule: { kind: "block-site", host: spec.host, cascade: spec.cascade !== false } },
     (res) => {
       if (res && res.state) applyPopupState(res.state);
       else refresh();
@@ -978,43 +1273,13 @@ document.getElementById("btn-clear").addEventListener("click", () => {
     renderVerdicts();
   });
 });
-document.getElementById("btn-resync").addEventListener("click", () => {
-  const isStandaloneDesktop = !latestState?.meta?.managed && !latestState?.platform?.isMobile;
-  if (isStandaloneDesktop && chrome.permissions?.request && !latestState?.nativeStatus?.connected) {
-    chrome.permissions.request({ permissions: ["nativeMessaging"] }, (granted) => {
-      if (granted) {
-        chrome.runtime.sendMessage({ type: "cg_connect_native" }, () => {
-          chrome.runtime.sendMessage({ type: "cg_resync" }, () => refresh());
-        });
-      } else {
-        chrome.runtime.sendMessage({ type: "cg_resync" }, () => refresh());
-      }
-    });
-    return;
-  }
-  chrome.runtime.sendMessage({ type: "cg_resync" }, () => refresh());
-});
-document.getElementById("btn-open-options").addEventListener("click", () => {
-  if (chrome.runtime && chrome.runtime.openOptionsPage) {
-    chrome.runtime.openOptionsPage();
-  }
-});
 
-document.getElementById("toggle-visual-shield")?.addEventListener("change", (e) => {
-  proposeGuardChange({ operation: "set_visual_shield", enabled: e.target.checked });
-});
-document.getElementById("select-visual-sens")?.addEventListener("change", (e) => {
-  const sens = e.target.value === "strict" ? "strict" : "standard";
-  proposeGuardChange({
-    operation: "set_visual_shield",
-    sensitivity: sens,
-    mode: sens === "strict" ? "strict" : "blur"
-  });
-});
 chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
   if (tabs && tabs[0]) {
     currentTabId = tabs[0].id;
-    currentHost = extractHost(tabs[0].url || "");
+    currentUrl = tabs[0].url || "";
+    currentHost = extractHost(currentUrl);
+    currentSubpathPattern = extractSubpathPattern(currentUrl);
   }
   refresh();
 });

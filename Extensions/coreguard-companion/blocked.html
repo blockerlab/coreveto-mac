@@ -44,6 +44,12 @@
         color: #374151;
         word-break: break-all;
       }
+      .attribution {
+        margin-top: 8px;
+        font-size: 11px;
+        color: #6b7280;
+        word-break: break-word;
+      }
       .commitment-note {
         margin: 14px 0 0;
         padding: 10px 12px;
@@ -91,6 +97,35 @@
         justify-content: flex-start;
         padding: 20px;
       }
+      .fp-link {
+        margin-top: 14px;
+        background: none;
+        border: none;
+        padding: 0;
+        font-size: 12px;
+        color: #8a8f98;
+        text-decoration: underline;
+        cursor: pointer;
+      }
+      .fp-panel {
+        margin-top: 10px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid rgba(128, 128, 128, 0.3);
+        font-size: 12px;
+        color: #6b7280;
+        text-align: left;
+      }
+      .fp-panel button {
+        margin: 6px 6px 0 0;
+        font-size: 12px;
+        padding: 5px 10px;
+      }
+      .fp-note {
+        margin-top: 6px;
+        font-size: 11px;
+        opacity: 0.85;
+      }
       body.simple .card {
         box-shadow: none;
         border: none;
@@ -110,12 +145,19 @@
       <p id="message">This page matches an active CoreVeto rule.</p>
       <blockquote class="commitment-note" id="commitment-note" hidden></blockquote>
       <div class="detail" id="detail"></div>
+      <div class="attribution" id="attribution" hidden></div>
       <div class="countdown-note" id="countdown-note" hidden></div>
       <div class="actions" id="actions" hidden>
         <button id="btn-pivot" class="primary" type="button" hidden>Return to Safe Tab</button>
         <button id="btn-back" class="primary" type="button">Go Back</button>
         <button id="btn-close" type="button">Close Tab</button>
         <button id="btn-continue" type="button" hidden disabled>Continue Anyway</button>
+      </div>
+      <button id="btn-fp-toggle" class="fp-link" type="button" hidden>False positive? Request Allow</button>
+      <div id="fp-panel" class="fp-panel" hidden>
+        <div id="fp-desc"></div>
+        <div id="fp-buttons"></div>
+        <div class="fp-note">Opens the CoreVeto App. Exceptions are subject to your cooldown delay.</div>
       </div>
     </main>
     <script src="blocked.js"></script>

@@ -17,19 +17,25 @@ public struct ContextBrainEvaluation: Sendable, Equatable {
     public let confidence: Double
     public let reason: String
     public let signals: [String]
+    public let mlProbability: Double?
+    public let layer: String?
 
     public init(
         verdict: ContextBrainVerdict,
         score: Double,
         confidence: Double,
         reason: String,
-        signals: [String] = []
+        signals: [String] = [],
+        mlProbability: Double? = nil,
+        layer: String? = nil
     ) {
         self.verdict = verdict
         self.score = score
         self.confidence = confidence
         self.reason = reason
         self.signals = signals
+        self.mlProbability = mlProbability
+        self.layer = layer
     }
 }
 
@@ -53,6 +59,38 @@ public enum ContextBrain {
         "underwear", "undress", "uterus", "vagina", "vaginal", "vulva"
     ]
 
+    /// Hand-audited core of truly unmistakable explicit porn/AI-NSFW/proxy-brand tokens.
+    /// These ALWAYS hard-block (score = 10) even if surrounded by safe/medical/dev words.
+    /// Intentionally excludes ambiguous terms (e.g. onlyfans, fansly, bikini, lingerie,
+    /// breast, sex, naked, nude, adult, escort, massage, master, slave, strip).
+    public static let hardExplicitKeywords: Set<String> = [
+        "pornhub", "xvideos", "xnxx", "xhamster", "redtube", "youporn", "spankbang",
+        "eporner", "chaturbate", "stripchat", "bongacams", "myfreecams", "livejasmin",
+        "cam4", "camgirl", "camwhore", "camsex", "blowjob", "handjob", "footjob",
+        "rimjob", "titjob", "boobjob", "bukkake", "creampie", "gangbang", "cunnilingus",
+        "deepthroat", "fisting", "pegging", "bdsm", "hentai", "ahegao", "nhentai",
+        "ehentai", "exhentai", "hanime", "rule34", "gelbooru", "danbooru", "e621",
+        "brazzer", "brazzers", "bangbros", "realitykings", "naughtyamerica", "mofos",
+        "porn", "porno", "pornography", "xxx", "milf", "gilf", "dilf", "pawg",
+        "shemale", "ladyboy", "futanari", "yiff", "fapello", "coomer", "kemono",
+        "erome", "redgifs", "simpcity", "thothub", "thotsbay", "thotbook", "scrolller",
+        "gonewild", "gooncave", "gooner", "jizz", "cumshot", "cock", "pussy", "cunt",
+        "whore", "deepnude", "nudify", "clothoff", "unclothy", "undressher", "braundress",
+        "mrdeepfakes", "spicychat", "janitorai", "crushon", "charstar", "hiwaifu",
+        "pornworks", "promptchan", "pephop", "eroplay", "candy.ai", "dreamgf", "kupid.ai",
+        "seduced.ai", "pornx.ai", "pornpen", "croxyproxy", "blockaway", "4everproxy",
+        "rammerhead", "proxyium", "proxysite", "kproxy", "hideip", "hidemyass",
+        "filterbypass", "megaproxy", "shuttleproxy", "plainproxies", "webproxy",
+        "browserling", "hyperbeam", "missav", "javdb", "javguru", "javlibrary", "javmost",
+        "supjav", "fc2ppv", "sxyprn", "hqporner", "tnaflix", "drtuber", "daftsex",
+        "empflix", "nudevista", "literotica", "f95zone", "forumophilia", "planetsuzy",
+        "vipergirls", "celebjihad", "leakedzone", "listcrawler", "rubmaps", "skipthegames",
+        "yesbackpage", "babepedia", "freeones", "modelhub", "tube8", "xtube", "4tube",
+        "8tube", "xpaja", "doeda", "21sex", "anilos", "femjoy", "joymii", "moodyz",
+        "mrskin", "camsoda", "flirt4free", "clips4sale", "iwantclips", "manyvids",
+        "fancentro", "loyalfans", "fanvue"
+    ]
+
     /// Out-of-the-box borderline/suspicious terms that Context Brain watches even when
     /// the user's manual keyword list is empty. Innocent medical/dev/news pages remain allowed.
     public static let proactiveSuspiciousTerms: Set<String> = [
@@ -63,8 +101,14 @@ public enum ContextBrain {
     ]
 
     /// High-risk proactive terms that should never be treated as benign even on general pages.
+    /// Creator platforms (`onlyfans`, `fansly`) are evaluated via context + CVML so journalism
+    /// and financial reporting are not short-circuited while creator funnels still block.
     public static let proactiveHighRiskTerms: Set<String> = [
-        "camgirl", "onlyfans", "fansly", "hentai", "ahegao", "milf"
+        "camgirl", "hentai", "ahegao", "milf"
+    ]
+
+    private static let creatorPlatformTerms: Set<String> = [
+        "onlyfans", "fansly"
     ]
 
     public static let developerAndWorkAppTokens: [String] = [
@@ -129,11 +173,12 @@ public enum ContextBrain {
         "\\b(func\\s+\\w+|class\\s+\\w+|struct\\s+\\w+|import\\s+\\w+|def\\s+\\w+|const\\s+\\w+|let\\s+\\w+|git\\s+commit|regex|unit\\s+test|blocklist|safesearch|content\\s+filter|keyword\\s+matcher|contextbrain)\\b",
         "\\b(master\\s+branch|master\\s+key|slave\\s+node|strip\\s+whitespace|string\\s+strip|bare\\s+repo)\\b",
         "\\b(art history|museum|sculpture|renaissance|painting|gallery|statue|exhibition|classical art)\\b",
-        "\\b(legislation|statute|court ruling|supreme court|research paper|counseling|support group|recovery|survivor)\\b"
+        "\\b(legislation|statute|court ruling|supreme court|research paper|counseling|support group|recovery|survivor)\\b",
+        "\\b(revenue|earnings|quarterly|ipo|lawsuit|regulation|antitrust|legislation|parliament|congress|senate|editorial|journalism|reporter|press\\s+release|financial\\s+filing|stock\\s+market|add\\s+to\\s+cart|free\\s+shipping|size\\s+chart|customer\\s+reviews|product\\s+details|in\\s+stock|guitar\\s+tuning|chord\\s+chart|fretboard|neuroscience|mit\\s+professor)\\b"
     ])
 
     private static let unsafeContextRegexes: [NSRegularExpression] = compile([
-        "\\b(18\\+|21\\+|nsfw|r-?18|onlyfans|fansly|chaturbate|stripchat|camgirl|cam\\s*girl|cam\\s*show)\\b",
+        "\\b(18\\+|21\\+|nsfw|r-?18|chaturbate|stripchat|camgirl|cam\\s*girl|cam\\s*show)\\b",
         "\\b(free\\s+(?:porn|videos?|pics?|nudes?|leaks?|sex)|full\\s+video|watch\\s+live|live\\s+cam|uncensored)\\b",
         "\\b(leaked\\s+(?:nudes?|video|pack|pics?|mega)|mega\\s+link|dropbox\\s+leak|dm\\s+for\\s+(?:price|vip|content|nudes?))\\b",
         "\\b(join\\s+vip|vip\\s+channel|exclusive\\s+content|subscribe\\s+to\\s+unlock|pay\\s+to\\s+unlock)\\b",
@@ -187,7 +232,7 @@ public enum ContextBrain {
     private static let outboundFunnelAdultDomains: [String] = [
         "onlyfans.com", "fansly.com", "chaturbate.com", "stripchat.com", "bongacams.com",
         "cam4.com", "livejasmin.com", "myfreecams.com", "pornhub.com", "xvideos.com",
-        "xhamster.com", "xnxx.com", "redgifs.com", "erome.com", "bunkr.", "mega.nz",
+        "xhamster.com", "xnxx.com", "redgifs.com", "erome.com", "bunkr.",
     ]
 
     private static let outboundLinkAggregators: [String] = [
@@ -465,11 +510,33 @@ public enum ContextBrain {
         return hits
     }
 
+    public static func isImageOrVideoSearchURL(_ rawURL: String?) -> Bool {
+        guard let rawURL, !rawURL.isEmpty,
+              let components = URLComponents(string: rawURL)
+        else {
+            return false
+        }
+        let path = components.path.lowercased()
+        if path.contains("/images") || path.contains("/videos") || path.contains("/imgres") {
+            return true
+        }
+        let items = components.queryItems ?? []
+        for item in items {
+            let name = item.name.lowercased()
+            let val = (item.value ?? "").lowercased()
+            if name == "tbm" && (val == "isch" || val == "vid") { return true }
+            if name == "udm" && (val == "2" || val == "7") { return true }
+            if name == "iax" && (val == "images" || val == "videos") { return true }
+        }
+        return false
+    }
+
     public static func evaluatePageContext(
         url: String? = nil,
         title: String = "",
         text: String = "",
         matchedKeywords: [String],
+        softKeywords: [String] = [],
         isSearchPage: Bool = false,
         isTypedInput: Bool = false,
         strictTopics: [String] = [],
@@ -478,35 +545,20 @@ public enum ContextBrain {
         let keywords = matchedKeywords
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
+        let soft = Array(Set(
+            softKeywords
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )).sorted()
 
-        if isSearchPage || isTypedInput || isSearchQueryURL(url) {
-            let reason = isTypedInput ? "typed_input_strict" : "search_query_strict"
-            return ContextBrainEvaluation(
-                verdict: .block,
-                score: 10,
-                confidence: 0.99,
-                reason: reason,
-                signals: [reason]
-            )
-        }
-
+        let effectiveURL = unwrapProxyURL(url) ?? url
+        let parsed = effectiveURL.flatMap { URLComponents(string: $0) }
+        let host = parsed?.host
+        let pathAndQuery = parsed.map { "\($0.path)\($0.query.map { "?\($0)" } ?? "")" } ?? (effectiveURL ?? "")
         let trimmedText = String(text.prefix(4000))
         let combined = "\(title)\n\(trimmedText)"
-        let fullWithURL = "\(unwrapProxyURL(url) ?? url ?? "")\n\(combined)"
+        let fullWithURL = "\(effectiveURL ?? "")\n\(combined)"
         let strictHits = matchStrictTopics(fullWithURL, strictTopics: strictTopics)
-
-        if keywords.isEmpty {
-            if !strictHits.isEmpty {
-                return ContextBrainEvaluation(
-                    verdict: .block,
-                    score: min(8, Double(strictHits.count) * 4),
-                    confidence: 0.92,
-                    reason: "user_strict_topic",
-                    signals: strictHits.prefix(5).map { "user_strict:\($0)" }
-                )
-            }
-            return ContextBrainEvaluation(verdict: .allow, score: -2, confidence: 0.9, reason: "no_keywords")
-        }
 
         let unambiguous = keywords.filter { !ambiguousKeywords.contains($0) }
         if !unambiguous.isEmpty {
@@ -514,37 +566,131 @@ public enum ContextBrain {
                 verdict: .block,
                 score: 10,
                 confidence: 0.98,
-                reason: "unambiguous_keyword",
-                signals: unambiguous.prefix(5).map { "hard_kw:\($0)" }
+                reason: isTypedInput ? "typed_input_strict" : (isSearchPage || isSearchQueryURL(url) ? "search_query_strict" : "unambiguous_keyword"),
+                signals: unambiguous.prefix(5).map { "hard_kw:\($0)" },
+                layer: "keyword_hard"
             )
         }
 
-        let effectiveURL = unwrapProxyURL(url) ?? url
-        let parsed = effectiveURL.flatMap { URLComponents(string: $0) }
-        let host = parsed?.host
-        let pathAndQuery = parsed.map { "\($0.path)\($0.query.map { "?\($0)" } ?? "")" } ?? (effectiveURL ?? "")
+        // Strict Hard Safety Floor: explicit user/hard matchedKeywords ALWAYS block on search/typed input.
+        if !keywords.isEmpty && (isSearchPage || isTypedInput || isSearchQueryURL(url)) {
+            let reason = isTypedInput ? "typed_input_strict" : "search_query_strict"
+            return ContextBrainEvaluation(
+                verdict: .block,
+                score: 10,
+                confidence: 0.99,
+                reason: reason,
+                signals: [reason] + keywords.prefix(3).map { "kw:\($0)" },
+                layer: "keyword_hard"
+            )
+        }
+
+        if keywords.isEmpty && soft.isEmpty {
+            if !strictHits.isEmpty {
+                return ContextBrainEvaluation(
+                    verdict: .block,
+                    score: min(8, Double(strictHits.count) * 4),
+                    confidence: 0.92,
+                    reason: "user_strict_topic",
+                    signals: strictHits.prefix(5).map { "user_strict:\($0)" },
+                    layer: "context_brain"
+                )
+            }
+            if isSearchPage || isTypedInput || isSearchQueryURL(url) {
+                let reason = isTypedInput ? "typed_input_strict" : "search_query_strict"
+                return ContextBrainEvaluation(
+                    verdict: .block,
+                    score: 10,
+                    confidence: 0.99,
+                    reason: reason,
+                    signals: [reason],
+                    layer: "keyword_hard"
+                )
+            }
+            return ContextBrainEvaluation(verdict: .allow, score: -2, confidence: 0.9, reason: "no_keywords", layer: "context_brain")
+        }
+
+        let hasUnsafePath = !pathAndQuery.isEmpty && matches(unsafeURLPathRegex, in: pathAndQuery)
+        let safeHits = countHits(safeContextRegexes, in: combined)
+        let unsafeHits = countHits(unsafeContextRegexes, in: combined)
+        let ml = ContextBrainML.score(
+            url: effectiveURL ?? "",
+            title: title,
+            text: String(trimmedText.prefix(1500))
+        )
+
+        if isSearchPage || isTypedInput || isSearchQueryURL(url) {
+            if isImageOrVideoSearchURL(effectiveURL ?? url) {
+                return ContextBrainEvaluation(
+                    verdict: .block,
+                    score: 10,
+                    confidence: 0.98,
+                    reason: "image_search_strict",
+                    signals: ["image_search_strict"] + keywords.prefix(3).map { "kw:\($0)" } + soft.prefix(3).map { "soft_keyword:\($0)" },
+                    mlProbability: ml.featureCount > 0 ? ml.probability : nil,
+                    layer: "context_brain"
+                )
+            }
+            if safeHits >= 1
+                && unsafeHits == 0
+                && strictHits.isEmpty
+                && !hasUnsafePath
+                && (ml.featureCount < 6 || ml.probability < ContextBrainML.thresholdBorderline)
+            {
+                return ContextBrainEvaluation(
+                    verdict: .allow,
+                    score: -2.5,
+                    confidence: 0.88,
+                    reason: "safe_search_context",
+                    signals: ["safe_search_context", "safe_patterns:\(safeHits)", "ml_p=\(String(format: "%.2f", ml.probability))"],
+                    mlProbability: ml.featureCount > 0 ? ml.probability : nil,
+                    layer: "context_brain"
+                )
+            }
+            if !keywords.isEmpty {
+                let reason = isTypedInput ? "typed_input_strict" : "search_query_strict"
+                return ContextBrainEvaluation(
+                    verdict: .block,
+                    score: 10,
+                    confidence: 0.99,
+                    reason: reason,
+                    signals: [reason] + keywords.prefix(3).map { "kw:\($0)" },
+                    mlProbability: ml.featureCount > 0 ? ml.probability : nil,
+                    layer: "keyword_hard"
+                )
+            }
+        }
 
         var score = 0.0
         var signals: [String] = []
+
+        if !soft.isEmpty {
+            score += soft.count >= 2 ? 5.0 : 3.0
+            signals.append(contentsOf: soft.prefix(4).map { "soft_keyword:\($0)" })
+        }
+
+        if keywords.contains(where: { creatorPlatformTerms.contains($0) }) || soft.contains(where: { creatorPlatformTerms.contains($0) }) {
+            if !isSafeHost(host) {
+                score += soft.isEmpty ? 4.0 : 1.0
+                signals.append("creator_platform_cue")
+            }
+        }
 
         if isSafeHost(host) {
             score -= 3
             signals.append("safe_domain:\(host ?? "")")
         }
 
-        let hasUnsafePath = !pathAndQuery.isEmpty && matches(unsafeURLPathRegex, in: pathAndQuery)
         if hasUnsafePath {
             score += 4
             signals.append("unsafe_url_path")
         }
 
-        let safeHits = countHits(safeContextRegexes, in: combined)
         if safeHits > 0 {
             score -= min(6, Double(safeHits) * 2)
             signals.append("safe_patterns:\(safeHits)")
         }
 
-        let unsafeHits = countHits(unsafeContextRegexes, in: combined)
         if unsafeHits > 0 {
             score += min(8, Double(unsafeHits) * 3.0)
             signals.append("unsafe_patterns:\(unsafeHits)")
@@ -574,11 +720,6 @@ public enum ContextBrain {
             signals.append("dense_ambiguous:\(keywords.count)")
         }
 
-        let ml = ContextBrainML.score(
-            url: effectiveURL ?? "",
-            title: title,
-            text: String(trimmedText.prefix(1500))
-        )
         if ml.featureCount >= 6 {
             let pStr = String(format: "%.2f", ml.probability)
             if ml.probability >= ContextBrainML.thresholdBlock && !isSafeHost(host) {
@@ -588,8 +729,17 @@ public enum ContextBrain {
                 score += 1.5
                 signals.append("ml_mid:\(pStr)")
             } else if ml.probability <= 0.12 && ml.featureCount >= 12 && unsafeHits == 0 && funnelSignal == nil && !hasUnsafePath && strictHits.isEmpty {
-                score -= 1.0
+                score -= soft.isEmpty ? 1.0 : 1.5
                 signals.append("ml_safe:\(pStr)")
+            }
+        }
+
+        // Single soft/editorial mention on a clean safe domain or with strong safe patterns and ultra-low CVML score should allow.
+        if !soft.isEmpty && keywords.isEmpty && unsafeHits == 0 && funnelSignal == nil && strictHits.isEmpty {
+            if isSafeHost(host) && !hasUnsafePath && soft.count == 1 && (ml.featureCount < 6 || ml.probability < ContextBrainML.thresholdBorderline) {
+                score = min(score, -2.0)
+            } else if safeHits >= 1 && ml.featureCount >= 12 && ml.probability <= 0.05 {
+                score = min(score, -2.0)
             }
         }
 
@@ -599,7 +749,9 @@ public enum ContextBrain {
                 score: max(score, 8.0),
                 confidence: 0.94,
                 reason: "smart_shield_outbound_funnel",
-                signals: signals
+                signals: signals,
+                mlProbability: ml.featureCount > 0 ? ml.probability : nil,
+                layer: "context_brain"
             )
         }
 
@@ -609,7 +761,9 @@ public enum ContextBrain {
                 score: score,
                 confidence: min(0.95, 0.65 + abs(score) * 0.05),
                 reason: "safe_context",
-                signals: signals
+                signals: signals,
+                mlProbability: ml.featureCount > 0 ? ml.probability : nil,
+                layer: "context_brain"
             )
         }
         if score >= 3 {
@@ -618,7 +772,9 @@ public enum ContextBrain {
                 score: score,
                 confidence: min(0.96, 0.65 + score * 0.05),
                 reason: strictHits.isEmpty ? "unsafe_context" : "user_strict_topic",
-                signals: signals
+                signals: signals,
+                mlProbability: ml.featureCount > 0 ? ml.probability : nil,
+                layer: "context_brain"
             )
         }
         return ContextBrainEvaluation(
@@ -626,7 +782,9 @@ public enum ContextBrain {
             score: score,
             confidence: 0.45,
             reason: "ambiguous_context",
-            signals: signals
+            signals: signals,
+            mlProbability: ml.featureCount > 0 ? ml.probability : nil,
+            layer: "context_brain"
         )
     }
 
@@ -732,11 +890,15 @@ public enum ContextBrain {
         url: String? = nil,
         text: String = "",
         matchedKeywords: [String],
+        softKeywords: [String] = [],
         isTypedInput: Bool = false,
         strictTopics: [String] = [],
         allowedContextNotes: [String] = []
     ) -> ContextBrainEvaluation {
         let keywords = matchedKeywords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        let soft = softKeywords
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
 
@@ -746,6 +908,7 @@ public enum ContextBrain {
                 title: windowTitle,
                 text: text,
                 matchedKeywords: keywords,
+                softKeywords: soft,
                 isSearchPage: isSearchQueryURL(url),
                 isTypedInput: isTypedInput,
                 strictTopics: strictTopics,
@@ -771,6 +934,7 @@ public enum ContextBrain {
                 title: windowTitle,
                 text: text,
                 matchedKeywords: keywords,
+                softKeywords: soft,
                 isSearchPage: false,
                 isTypedInput: false,
                 strictTopics: strictTopics,
@@ -783,7 +947,9 @@ public enum ContextBrain {
                     score: max(tg.score, page.score),
                     confidence: winner.confidence,
                     reason: winner.reason,
-                    signals: Array(Set(tg.signals + page.signals)).sorted()
+                    signals: Array(Set(tg.signals + page.signals)).sorted(),
+                    mlProbability: page.mlProbability,
+                    layer: winner.layer ?? "context_brain"
                 )
             }
             if tg.verdict == .allow && page.verdict != .borderline {
@@ -792,7 +958,9 @@ public enum ContextBrain {
                     score: min(tg.score, page.score),
                     confidence: max(tg.confidence, page.confidence),
                     reason: tg.reason,
-                    signals: Array(Set(tg.signals + page.signals)).sorted()
+                    signals: Array(Set(tg.signals + page.signals)).sorted(),
+                    mlProbability: page.mlProbability,
+                    layer: "context_brain"
                 )
             }
             if page.verdict == .allow && tg.verdict != .borderline {
@@ -803,7 +971,9 @@ public enum ContextBrain {
                 score: (tg.score + page.score) / 2.0,
                 confidence: 0.45,
                 reason: "telegram_borderline",
-                signals: Array(Set(tg.signals + page.signals)).sorted()
+                signals: Array(Set(tg.signals + page.signals)).sorted(),
+                mlProbability: page.mlProbability,
+                layer: "context_brain"
             )
         }
 
@@ -812,6 +982,7 @@ public enum ContextBrain {
             title: windowTitle,
             text: text,
             matchedKeywords: keywords,
+            softKeywords: soft,
             isSearchPage: false,
             isTypedInput: false,
             strictTopics: strictTopics,
@@ -853,7 +1024,9 @@ public enum ContextBrain {
                 score: adjustedScore,
                 confidence: min(0.95, 0.65 + abs(adjustedScore) * 0.05),
                 reason: isDevWorkApp ? "safe_dev_app" : "user_context_note",
-                signals: adjustedSignals
+                signals: adjustedSignals,
+                mlProbability: baseEval.mlProbability,
+                layer: "context_brain"
             )
         }
         if adjustedScore >= 3.0 {
@@ -862,7 +1035,9 @@ public enum ContextBrain {
                 score: adjustedScore,
                 confidence: min(0.96, 0.65 + adjustedScore * 0.05),
                 reason: "unsafe_context",
-                signals: adjustedSignals
+                signals: adjustedSignals,
+                mlProbability: baseEval.mlProbability,
+                layer: "context_brain"
             )
         }
         return ContextBrainEvaluation(
@@ -870,7 +1045,9 @@ public enum ContextBrain {
             score: adjustedScore,
             confidence: 0.45,
             reason: "ambiguous_context",
-            signals: adjustedSignals
+            signals: adjustedSignals,
+            mlProbability: baseEval.mlProbability,
+            layer: "context_brain"
         )
     }
 
@@ -907,6 +1084,7 @@ public enum ContextBrain {
             && raw.reason != "bare_homepage_skip"
             && raw.reason != "safe_domain"
             && raw.reason != "safe_dev_app"
+            && raw.reason != "ml_proactive_borderline"
             && isSessionRiskEscalated(at: now)
         {
             return ContextBrainEvaluation(
@@ -914,7 +1092,9 @@ public enum ContextBrain {
                 score: max(raw.score, 5.0),
                 confidence: max(raw.confidence, 0.82),
                 reason: "smart_shield_session_risk_escalated",
-                signals: raw.signals + ["session_risk_escalated"]
+                signals: raw.signals + ["session_risk_escalated"],
+                mlProbability: raw.mlProbability,
+                layer: raw.layer ?? "smart_shield_proactive"
             )
         }
         return raw
@@ -1011,7 +1191,9 @@ public enum ContextBrain {
                     score: 8.5,
                     confidence: min(0.97, ml.probability),
                     reason: "ml_proactive_high_risk",
-                    signals: [mlSignal]
+                    signals: [mlSignal],
+                    mlProbability: ml.probability,
+                    layer: "smart_shield_cvml"
                 )
             }
             if ml.featureCount >= 8 && ml.probability >= ContextBrainML.thresholdBorderline {
@@ -1020,10 +1202,19 @@ public enum ContextBrain {
                     score: 1.5,
                     confidence: ml.probability,
                     reason: "ml_proactive_borderline",
-                    signals: [mlSignal]
+                    signals: [mlSignal],
+                    mlProbability: ml.probability,
+                    layer: "smart_shield_cvml"
                 )
             }
-            return ContextBrainEvaluation(verdict: .allow, score: -2, confidence: 0.9, reason: "proactive_clean")
+            return ContextBrainEvaluation(
+                verdict: .allow,
+                score: -2,
+                confidence: 0.9,
+                reason: "proactive_clean",
+                mlProbability: ml.featureCount > 0 ? ml.probability : nil,
+                layer: "smart_shield_proactive"
+            )
         }
 
         let highRiskHits = matchedTerms.filter { proactiveHighRiskTerms.contains($0) }
@@ -1033,17 +1224,49 @@ public enum ContextBrain {
                 score: 9,
                 confidence: 0.95,
                 reason: "proactive_high_risk",
-                signals: highRiskHits.prefix(5).map { "proactive_hr:\($0)" } + [mlSignal]
+                signals: highRiskHits.prefix(5).map { "proactive_hr:\($0)" } + [mlSignal],
+                mlProbability: ml.featureCount > 0 ? ml.probability : nil,
+                layer: "smart_shield_proactive"
             )
         }
 
         if isSearchPage || isTypedInput || isSearchQueryURL(effectiveURL) {
+            if isImageOrVideoSearchURL(effectiveURL) {
+                return ContextBrainEvaluation(
+                    verdict: .block,
+                    score: 9,
+                    confidence: 0.95,
+                    reason: "image_search_strict",
+                    signals: matchedTerms.prefix(5).map { "proactive_kw:\($0)" } + [mlSignal],
+                    mlProbability: ml.featureCount > 0 ? ml.probability : nil,
+                    layer: "smart_shield_proactive"
+                )
+            }
+            let safeHits = countHits(safeContextRegexes, in: combined)
+            let unsafeHits = countHits(unsafeContextRegexes, in: combined)
+            if safeHits >= 1
+                && unsafeHits == 0
+                && !hasUnsafePath
+                && (ml.featureCount < 6 || ml.probability < ContextBrainML.thresholdBorderline)
+            {
+                return ContextBrainEvaluation(
+                    verdict: .allow,
+                    score: -2.5,
+                    confidence: 0.88,
+                    reason: "safe_search_context",
+                    signals: ["safe_search_context", "safe_patterns:\(safeHits)", mlSignal],
+                    mlProbability: ml.featureCount > 0 ? ml.probability : nil,
+                    layer: "smart_shield_proactive"
+                )
+            }
             return ContextBrainEvaluation(
                 verdict: .block,
                 score: 8,
                 confidence: 0.9,
                 reason: "proactive_search_intent",
-                signals: matchedTerms.prefix(5).map { "proactive_kw:\($0)" } + [mlSignal]
+                signals: matchedTerms.prefix(5).map { "proactive_kw:\($0)" } + [mlSignal],
+                mlProbability: ml.featureCount > 0 ? ml.probability : nil,
+                layer: "smart_shield_proactive"
             )
         }
 
@@ -1053,7 +1276,8 @@ public enum ContextBrain {
             windowTitle: windowTitle,
             url: effectiveURL,
             text: text,
-            matchedKeywords: Array(matchedTerms),
+            matchedKeywords: [],
+            softKeywords: Array(matchedTerms),
             strictTopics: strictTopics,
             allowedContextNotes: allowedContextNotes
         )
@@ -1066,7 +1290,9 @@ public enum ContextBrain {
                 score: max(eval.score, 8.5),
                 confidence: min(0.97, ml.probability),
                 reason: "ml_proactive_high_risk",
-                signals: eval.signals + [mlSignal]
+                signals: eval.signals + [mlSignal],
+                mlProbability: ml.probability,
+                layer: "smart_shield_cvml"
             )
         }
         if ml.featureCount >= 8 && ml.probability >= ContextBrainML.thresholdBorderline {
@@ -1075,7 +1301,9 @@ public enum ContextBrain {
                 score: max(eval.score, 1.5),
                 confidence: ml.probability,
                 reason: "ml_proactive_borderline",
-                signals: eval.signals + [mlSignal]
+                signals: eval.signals + [mlSignal],
+                mlProbability: ml.probability,
+                layer: "smart_shield_cvml"
             )
         }
         if ml.featureCount >= 12 && ml.probability <= 0.12 && !hasUnsafePath && highRiskHits.isEmpty {
@@ -1084,7 +1312,9 @@ public enum ContextBrain {
                 score: min(eval.score, -2.5),
                 confidence: max(eval.confidence, 0.85),
                 reason: "ml_safe_context",
-                signals: eval.signals + [mlSignal]
+                signals: eval.signals + [mlSignal],
+                mlProbability: ml.probability,
+                layer: "smart_shield_cvml"
             )
         }
         return ContextBrainEvaluation(
@@ -1092,7 +1322,9 @@ public enum ContextBrain {
             score: eval.score,
             confidence: eval.confidence,
             reason: eval.verdict == .borderline ? "proactive_borderline" : eval.reason,
-            signals: eval.signals + [mlSignal]
+            signals: eval.signals + [mlSignal],
+            mlProbability: ml.featureCount > 0 ? ml.probability : nil,
+            layer: eval.layer ?? "smart_shield_proactive"
         )
     }
 

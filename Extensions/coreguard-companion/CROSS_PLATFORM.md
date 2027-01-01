@@ -22,7 +22,8 @@ All platforms push the same JSON object matching `managed_schema.json`:
 - `blockedDomains` (`string[]`, concrete hosts, spared by `allowedDomains`)
 - `blockedUrlPatterns` (`string[]`, subpath patterns)
 - `fleeKeywords` (`string[]`, up to 1,500), `ignoredKeywords` (`string[]`, up to 500)
-- `allowedDomains` (`string[]`, up to 500)
+- `allowedDomains` (`string[]`, up to 500), `allowedUrlPatterns` (`string[]`, up to 500)
+- `keywordScannedDomains` (`string[]`, up to 500, optional) & `keywordScannedUrlPatterns` (`string[]`, up to 500, optional) — unblocked sites/subpaths that bypass DNR/hosts blocking while keeping keyword scanning, Context Brain, and Visual Shield active.
 - `mediaRules` (per-site only — wildcard `"*"` rejected everywhere)
 - `safeSearch` (`boolean`), `youtubeRestrictedMode` (`"off" | "moderate" | "strict"`)
 - `visualShield` (`{ enabled: boolean, mode: "strict" | "blur", trustedDomains: string[] }`, **OFF by default**)

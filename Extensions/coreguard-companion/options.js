@@ -107,10 +107,11 @@ function renderLocalRules(state) {
 
   const entries = [];
   for (const host of local.blockedHosts || []) {
+    const isCascade = Array.isArray(local.cascadeBlockedSites) && local.cascadeBlockedSites.includes(host);
     entries.push({
       title: `Block Website: ${host}`,
-      sub: "local · site",
-      deepLink: `coreveto://add-rule?kind=block-site&host=${encodeURIComponent(host)}`,
+      sub: isCascade ? "local · cascade (blocks host pages too)" : "local · direct only",
+      deepLink: `coreveto://add-rule?kind=block-site&host=${encodeURIComponent(host)}${isCascade ? "&cascade=1" : ""}`,
       onRemove: () => sendMsg({ type: "cg_remove_local_rule", rule: { kind: "block-site", host } })
     });
   }
@@ -246,6 +247,22 @@ async function refresh() {
   pillMode.className = `pill${isManaged ? " managed" : ""}`;
   const managedNote = document.getElementById("managed-options-note");
   if (managedNote) managedNote.classList.toggle("hidden", !isManaged);
+  const openAppBtn = document.getElementById("btn-opt-open-app");
+  if (openAppBtn) openAppBtn.classList.toggle("hidden", !isManaged || Boolean(res.platform?.isMobile));
+
+  // Desktop + CoreVeto App: the app is the single home for blocklists, sites, keywords, distractions,
+  // Context Text Filter and Image & Video Blur. Only browser-specific filters stay editable here.
+  const desktopManaged = isManaged && !res.platform?.isMobile;
+  for (const id of ["core-protections-card", "sec-context", "site-rules-editor", "keywords-editor"]) {
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle("hidden", desktopManaged);
+  }
+  const noteText = document.getElementById("managed-options-note-text");
+  if (noteText) {
+    noteText.textContent = desktopManaged
+      ? "CoreVeto App manages your blocklists, sites, keywords, distractions, Context Text Filter and Image & Video Blur. Only browser-specific filters are shown below."
+      : "Desktop-wide rules (SafeSearch, YouTube, Cooldown, Domains, Keywords) are managed in the CoreVeto App. Browser-specific filters (Reddit, X, Telegram Web, Element Filters) can be configured right here.";
+  }
 
   // Sync Core Protections & Visual Shield (moved from cramped popup)
   const coreStandalone = document.getElementById("standalone-core-controls");
@@ -271,8 +288,8 @@ async function refresh() {
   }
   if (coreNote) {
     coreNote.textContent = isManaged
-      ? "SafeSearch, YouTube mode, cooldown delay, and presets are managed by CoreVeto App. Visual Shield can still be configured below."
-      : "Global search, YouTube, cooldown delay, visual scanning, and distraction presets.";
+      ? "SafeSearch, YouTube mode, cooldown delay, presets, and desktop-enforced shields are managed by the CoreVeto App."
+      : "Global search, YouTube, cooldown delay, image/video blur, and distraction presets.";
   }
   if (presetsDetails) presetsDetails.classList.toggle("hidden", isManaged);
   const presetsGrid = document.getElementById("opt-presets-grid");
@@ -310,14 +327,20 @@ async function refresh() {
   const visChk = document.getElementById("opt-visual-enabled");
   const visSens = document.getElementById("opt-visual-sens");
   const visStatEl = document.getElementById("opt-visual-status");
-  if (visChk) visChk.checked = Boolean(vs.enabled);
-  if (visSens) { visSens.value = vs.sensitivity === "strict" ? "strict" : "standard"; visSens.disabled = !vs.enabled; }
+  if (visChk) {
+    visChk.checked = Boolean(vs.enabled);
+    visChk.disabled = Boolean(isManaged && res.managedPolicy?.visualShield?.enabled);
+  }
+  if (visSens) {
+    visSens.value = vs.sensitivity === "strict" ? "strict" : "standard";
+    visSens.disabled = !vs.enabled || Boolean(isManaged && res.managedPolicy?.visualShield?.enabled && res.managedPolicy?.visualShield?.sensitivity === "strict");
+  }
   if (visStatEl) {
     visStatEl.textContent = !vs.enabled
-      ? (res.visualStatus?.ready ? "Off — local model ready." : "Off.")
+      ? (res.visualStatus?.ready ? "Off by default — local model ready." : "Off by default.")
       : (vs.sensitivity === "strict"
-          ? "Active — Strict (explicit + suggestive/swimwear, pre-blur + hide tainted video)."
-          : "Active — Standard (explicit nudity, wakes on Instagram/TikTok/Reddit/X/Telegram/sketchy sites).");
+          ? "Active — Strict (explicit + suggestive/swimwear, pre-blur)."
+          : "Active — Standard (explicit nudity on mixed/social sites).");
   }
 
   const siteCount = (res.managedPolicy?.blockedDomains || []).length + (res.localRules?.blockedHosts || []).length;
@@ -448,6 +471,14 @@ document.getElementById("btn-test-kw").addEventListener("click", async () => {
 
 // ── Add Rules ────────────────────────────────────────────────────────────────
 
+function syncAddCascadeVisibility() {
+  const kind = document.getElementById("add-kind")?.value || "block-site";
+  const wrap = document.getElementById("add-cascade-wrap");
+  if (wrap) wrap.classList.toggle("hidden", kind !== "block-site");
+}
+document.getElementById("add-kind")?.addEventListener("change", syncAddCascadeVisibility);
+syncAddCascadeVisibility();
+
 document.getElementById("btn-add-site-rule").addEventListener("click", async () => {
   const kind = document.getElementById("add-kind").value;
   const target = document.getElementById("add-target").value.trim();
@@ -470,7 +501,8 @@ document.getElementById("btn-add-site-rule").addEventListener("click", async () 
 
   let res;
   if (kind === "block-site" && !whenRaw && priorityOffset === 0) {
-    res = await sendMsg({ type: "cg_add_local_rule", rule: { kind: "block-site", host: target } });
+    const cascade = Boolean(document.getElementById("add-cascade")?.checked !== false) && target !== "*";
+    res = await sendMsg({ type: "cg_add_local_rule", rule: { kind: "block-site", host: target, cascade } });
   } else if ((kind === "media-images" || kind === "media-video" || kind === "media-all") && !whenRaw && priorityOffset === 0) {
     const action = kind === "media-images" ? "blockImagesOnly" : kind === "media-video" ? "blockVideoAndAudio" : "blockMedia";
     res = await sendMsg({ type: "cg_add_local_rule", rule: { kind: "media", host: target, action } });
@@ -600,7 +632,7 @@ document.getElementById("opt-visual-enabled")?.addEventListener("change", async 
 });
 document.getElementById("opt-visual-sens")?.addEventListener("change", async (e) => {
   const sens = e.target.value === "strict" ? "strict" : "standard";
-  const res = await sendMsg({ type: "cg_propose_guard_change", mutation: { operation: "set_visual_shield", sensitivity: sens, mode: sens === "strict" ? "strict" : "blur" } });
+  const res = await sendMsg({ type: "cg_propose_guard_change", mutation: { operation: "set_visual_shield", sensitivity: sens } });
   toast(res?.outcome?.status === "cooling_down" ? "Change queued in cooldown." : "Updated.");
   await refresh();
 });
@@ -730,4 +762,28 @@ document.getElementById("btn-import-filters")?.addEventListener("click", async (
   }
 });
 
-refresh();
+document.getElementById("btn-opt-open-app")?.addEventListener("click", () => {
+  if (chrome.tabs?.create) {
+    chrome.tabs.create({ url: "coreveto://open-settings?tab=webFilter" });
+  } else {
+    window.open("coreveto://open-settings?tab=webFilter", "_blank");
+  }
+});
+
+function highlightHashSection() {
+  const hash = location.hash || "";
+  if (!/^#sec-[a-z]+$/.test(hash)) return;
+  const target = document.getElementById(hash.slice(1));
+  if (!target) return;
+  target.scrollIntoView({ behavior: "smooth", block: "center" });
+  const prevOutline = target.style.outline;
+  const prevRadius = target.style.borderRadius;
+  target.style.outline = "2px solid #2563eb";
+  target.style.borderRadius = "8px";
+  setTimeout(() => {
+    target.style.outline = prevOutline;
+    target.style.borderRadius = prevRadius;
+  }, 1800);
+}
+
+refresh().then(() => highlightHashSection());

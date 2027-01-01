@@ -120,6 +120,7 @@ struct PolicyToggleRow: View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Toggle(title, isOn: $isOn)
+                    .tint(.green)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .font(.caption)

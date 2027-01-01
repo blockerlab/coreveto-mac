@@ -98,6 +98,7 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
     public let availableAppUpdate: AppUpdateStatus?
     public let forcedExtensionStatuses: [ForcedExtensionBrowserStatus]
     public let recentlyDismissedInboxApps: [BlockedOrQuarantinedAppEntry]
+    public let extensionBorderlineAllows: [String: Date]
 
     public init(
         daemonVersion: String,
@@ -126,7 +127,8 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         recoveryLockDisarmAuthorizedAt: Date? = nil,
         availableAppUpdate: AppUpdateStatus? = nil,
         forcedExtensionStatuses: [ForcedExtensionBrowserStatus] = [],
-        recentlyDismissedInboxApps: [BlockedOrQuarantinedAppEntry]? = nil
+        recentlyDismissedInboxApps: [BlockedOrQuarantinedAppEntry]? = nil,
+        extensionBorderlineAllows: [String: Date] = [:]
     ) {
         self.daemonVersion = daemonVersion
         self.pid = pid
@@ -163,6 +165,7 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.availableAppUpdate = availableAppUpdate
         self.forcedExtensionStatuses = forcedExtensionStatuses
         self.recentlyDismissedInboxApps = recentlyDismissedInboxApps ?? engine.recentlyDismissedInboxApps
+        self.extensionBorderlineAllows = extensionBorderlineAllows
     }
 
     public init(from decoder: Decoder) throws {
@@ -202,6 +205,7 @@ public struct DaemonSnapshot: Codable, Equatable, Sendable {
         self.availableAppUpdate = try container.decodeIfPresent(AppUpdateStatus.self, forKey: .availableAppUpdate)
         self.forcedExtensionStatuses = try container.decodeIfPresent([ForcedExtensionBrowserStatus].self, forKey: .forcedExtensionStatuses) ?? []
         self.recentlyDismissedInboxApps = try container.decodeIfPresent([BlockedOrQuarantinedAppEntry].self, forKey: .recentlyDismissedInboxApps) ?? []
+        self.extensionBorderlineAllows = try container.decodeIfPresent([String: Date].self, forKey: .extensionBorderlineAllows) ?? [:]
     }
 }
 
@@ -284,6 +288,20 @@ public enum DaemonRequest: Codable, Equatable, Sendable {
         dnrRuleCount: Int,
         incognitoAllowed: Bool,
         policyDigest: String
+    )
+    case recordExtensionBorderlineAllow(
+        url: String,
+        source: String,
+        ttlSeconds: Int
+    )
+    case reportExtensionBlockEvent(
+        action: String,
+        reason: String,
+        url: String,
+        layer: String?,
+        matched: String?,
+        mlProbability: Double?,
+        signals: [String]
     )
     case addExtensionCosmeticSelector(host: String, selector: String)
     case reportProcessLaunchCheck(pid: Int32)
@@ -391,6 +409,8 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case removeAllowedDomains([String])
     case addBlockedDomains([String])
     case removeBlockedDomains([String])
+    case addCascadeBlockedSites([String])
+    case removeCascadeBlockedSites([String])
     case addAllowedWebPatterns([String])
     case removeAllowedWebPatterns([String])
     case addBlockedKeywords([String])
@@ -404,8 +424,13 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case removeBrainAllowedContextNotes([String])
     case setAllowlistExemptsKeywords(Bool)
     case setAutoTrustSafeAppleApps(Bool)
+    case setAutoTrustedAppleAppExcluded(bundleID: String, excluded: Bool)
     case addTrustedScannerApps([String])
     case removeTrustedScannerApps([String])
+    case addExtraScannedApps([String])
+    case removeExtraScannedApps([String])
+    case addTrustedScannerBinaries([WebFilterPolicy.TrustedScannerBinaryRule])
+    case removeTrustedScannerBinaries([String])
     case setSafeSearchEnforced(Bool)
     case setHostsProtectionEnabled(Bool)
     case setCategoryPack(BlocklistCategoryPack, enabled: Bool)
@@ -462,6 +487,9 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
     case setBrowserBlockPageStyle(BrowserBlockPageStyle)
     case setExtensionTamperWatchdogEnabled(Bool)
     case setCompanionExtensionID(String)
+    case setExtensionVisualShieldEnabled(Bool)
+    case setExtensionVisualShieldMode(String)
+    case setExtensionVisualShieldSensitivity(String)
     case setFocusModeEnabled(Bool)
     case addAlwaysBlockedApps([String])
     case removeAlwaysBlockedApps([String])
@@ -554,6 +582,8 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .removeAllowedDomains(value): self = .removeAllowedDomains(value)
         case let .addBlockedDomains(value): self = .addBlockedDomains(value)
         case let .removeBlockedDomains(value): self = .removeBlockedDomains(value)
+        case let .addCascadeBlockedSites(value): self = .addCascadeBlockedSites(value)
+        case let .removeCascadeBlockedSites(value): self = .removeCascadeBlockedSites(value)
         case let .addAllowedWebPatterns(value): self = .addAllowedWebPatterns(value)
         case let .removeAllowedWebPatterns(value): self = .removeAllowedWebPatterns(value)
         case let .addBlockedKeywords(value): self = .addBlockedKeywords(value)
@@ -567,8 +597,13 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .removeBrainAllowedContextNotes(value): self = .removeBrainAllowedContextNotes(value)
         case let .setAllowlistExemptsKeywords(value): self = .setAllowlistExemptsKeywords(value)
         case let .setAutoTrustSafeAppleApps(value): self = .setAutoTrustSafeAppleApps(value)
+        case let .setAutoTrustedAppleAppExcluded(bundleID, excluded): self = .setAutoTrustedAppleAppExcluded(bundleID: bundleID, excluded: excluded)
         case let .addTrustedScannerApps(value): self = .addTrustedScannerApps(value)
         case let .removeTrustedScannerApps(value): self = .removeTrustedScannerApps(value)
+        case let .addExtraScannedApps(value): self = .addExtraScannedApps(value)
+        case let .removeExtraScannedApps(value): self = .removeExtraScannedApps(value)
+        case let .addTrustedScannerBinaries(value): self = .addTrustedScannerBinaries(value)
+        case let .removeTrustedScannerBinaries(value): self = .removeTrustedScannerBinaries(value)
         case let .setSafeSearchEnforced(value): self = .setSafeSearchEnforced(value)
         case let .setHostsProtectionEnabled(value): self = .setHostsProtectionEnabled(value)
         case let .setCategoryPack(pack, enabled): self = .setCategoryPack(pack, enabled: enabled)
@@ -625,6 +660,9 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .setBrowserBlockPageStyle(style): self = .setBrowserBlockPageStyle(style)
         case let .setExtensionTamperWatchdogEnabled(value): self = .setExtensionTamperWatchdogEnabled(value)
         case let .setCompanionExtensionID(value): self = .setCompanionExtensionID(value)
+        case let .setExtensionVisualShieldEnabled(value): self = .setExtensionVisualShieldEnabled(value)
+        case let .setExtensionVisualShieldMode(value): self = .setExtensionVisualShieldMode(value)
+        case let .setExtensionVisualShieldSensitivity(value): self = .setExtensionVisualShieldSensitivity(value)
         case let .setFocusModeEnabled(value): self = .setFocusModeEnabled(value)
         case let .addAlwaysBlockedApps(value): self = .addAlwaysBlockedApps(value)
         case let .removeAlwaysBlockedApps(value): self = .removeAlwaysBlockedApps(value)
@@ -760,6 +798,8 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .removeAllowedDomains(value): return .removeAllowedDomains(value)
         case let .addBlockedDomains(value): return .addBlockedDomains(value)
         case let .removeBlockedDomains(value): return .removeBlockedDomains(value)
+        case let .addCascadeBlockedSites(value): return .addCascadeBlockedSites(value)
+        case let .removeCascadeBlockedSites(value): return .removeCascadeBlockedSites(value)
         case let .addAllowedWebPatterns(value): return .addAllowedWebPatterns(value)
         case let .removeAllowedWebPatterns(value): return .removeAllowedWebPatterns(value)
         case let .addBlockedKeywords(value): return .addBlockedKeywords(value)
@@ -773,8 +813,13 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .removeBrainAllowedContextNotes(value): return .removeBrainAllowedContextNotes(value)
         case let .setAllowlistExemptsKeywords(value): return .setAllowlistExemptsKeywords(value)
         case let .setAutoTrustSafeAppleApps(value): return .setAutoTrustSafeAppleApps(value)
+        case let .setAutoTrustedAppleAppExcluded(bundleID, excluded): return .setAutoTrustedAppleAppExcluded(bundleID: bundleID, excluded: excluded)
         case let .addTrustedScannerApps(value): return .addTrustedScannerApps(value)
         case let .removeTrustedScannerApps(value): return .removeTrustedScannerApps(value)
+        case let .addExtraScannedApps(value): return .addExtraScannedApps(value)
+        case let .removeExtraScannedApps(value): return .removeExtraScannedApps(value)
+        case let .addTrustedScannerBinaries(value): return .addTrustedScannerBinaries(value)
+        case let .removeTrustedScannerBinaries(value): return .removeTrustedScannerBinaries(value)
         case let .setSafeSearchEnforced(value): return .setSafeSearchEnforced(value)
         case let .setHostsProtectionEnabled(value): return .setHostsProtectionEnabled(value)
         case let .setCategoryPack(pack, enabled): return .setCategoryPack(pack, enabled: enabled)
@@ -831,6 +876,9 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
         case let .setBrowserBlockPageStyle(style): return .setBrowserBlockPageStyle(style)
         case let .setExtensionTamperWatchdogEnabled(value): return .setExtensionTamperWatchdogEnabled(value)
         case let .setCompanionExtensionID(value): return .setCompanionExtensionID(value)
+        case let .setExtensionVisualShieldEnabled(value): return .setExtensionVisualShieldEnabled(value)
+        case let .setExtensionVisualShieldMode(value): return .setExtensionVisualShieldMode(value)
+        case let .setExtensionVisualShieldSensitivity(value): return .setExtensionVisualShieldSensitivity(value)
         case let .setFocusModeEnabled(value): return .setFocusModeEnabled(value)
         case let .addAlwaysBlockedApps(value): return .addAlwaysBlockedApps(value)
         case let .removeAlwaysBlockedApps(value): return .removeAlwaysBlockedApps(value)
@@ -947,6 +995,7 @@ public enum PolicyActionDTO: Codable, Equatable, Sendable {
 /// Typed IPC responses returned by `coreguardd`.
 public enum DaemonResponse: Codable, Equatable, Sendable {
     case pong(version: String)
+    case extensionHeartbeatAck(version: String, policyRevision: Int)
     case ok
     case snapshot(DaemonSnapshot)
     case actionApplied(message: String, snapshot: DaemonSnapshot)

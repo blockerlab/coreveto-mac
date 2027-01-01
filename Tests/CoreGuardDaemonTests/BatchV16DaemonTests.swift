@@ -185,7 +185,7 @@ struct BatchV16DaemonTests {
             enableFileTamperWatcher: false
         )
         _ = await stateActor.handle(.submitAction(PolicyActionDTO(.setPasscode(newPasscode: "Pass123456!", currentPasscode: nil))))
-        _ = await stateActor.handle(.submitAction(PolicyActionDTO(.setKeywordScope(.browsersAndWindowContent))))
+        _ = await stateActor.handle(.submitAction(PolicyActionDTO(.setKeywordScope(.allApps))))
 
         let accepted = await stateActor.handle(.reportBrowserKeywordRedirected(
             pid: 999,

@@ -113,7 +113,11 @@ public enum RuleEvaluator {
                 blockingReasons.append("Remote Feed Domain: matches '\(remoteDomain)'")
             } else if let communityDomain = remoteBundle.communityDNSDomains.first(where: { host == $0 || host.hasSuffix(".\($0)") }) {
                 blockingReasons.append("Community DNS List: matches '\(communityDomain)'")
-            } else if let subMatch = remoteBundle.urlSubstrings.first(where: { normalizedURL.contains($0) }) {
+            } else if let subMatch = remoteBundle.urlSubstrings.first(where: { sub in
+                !ContextBrain.ambiguousKeywords.contains(sub)
+                    && !RemoteBlocklistParser.noisyRemoteKeywordExclusions.contains(sub)
+                    && normalizedURL.contains(sub)
+            }) {
                 blockingReasons.append("Browser URLBlocklist (URL Substring Feed): matches '*://*/*\(subMatch)*'")
             }
 
@@ -127,16 +131,57 @@ public enum RuleEvaluator {
             }
         }
 
-        let combinedKeywords = configuration.webFilter.blockedKeywords.union(remoteBundle.keywords)
+        let hardRemoteKeywords = Set(remoteBundle.keywords.filter { ContextBrain.hardExplicitKeywords.contains($0) })
+        let hardKeywords = configuration.webFilter.blockedKeywords.union(hardRemoteKeywords)
+        let softKeywords = Set(remoteBundle.keywords).subtracting(hardKeywords)
         let keywordScanURL = cleaned.contains("://") ? cleaned : "https://" + normalizedURL
         if let kwHit = KeywordMatcher.findMatch(
             in: [keywordScanURL],
-            blockedKeywords: combinedKeywords,
+            blockedKeywords: hardKeywords,
             ignoredKeywords: configuration.webFilter.ignoredKeywords,
             allowedWebPatterns: configuration.webFilter.effectiveKeywordExemptAllowedPatterns,
             allowlistExemptsKeywords: configuration.webFilter.allowlistExemptsKeywords
         ) {
-            blockingReasons.append("Keyword Matcher: matches word-boundary keyword '\(kwHit)'")
+            if configuration.webFilter.contextBrainEnabled {
+                let eval = ContextBrain.evaluatePageContext(
+                    url: keywordScanURL,
+                    title: "",
+                    text: "",
+                    matchedKeywords: [kwHit],
+                    isSearchPage: ContextBrain.isSearchQueryURL(keywordScanURL),
+                    strictTopics: Array(configuration.webFilter.brainStrictTopics),
+                    allowedContextNotes: Array(configuration.webFilter.brainAllowedContextNotes)
+                )
+                if eval.verdict != .allow {
+                    blockingReasons.append("Keyword Matcher: matches word-boundary keyword '\(kwHit)'")
+                }
+            } else {
+                blockingReasons.append("Keyword Matcher: matches word-boundary keyword '\(kwHit)'")
+            }
+        } else if let softHit = KeywordMatcher.findMatch(
+            in: [keywordScanURL],
+            blockedKeywords: softKeywords,
+            ignoredKeywords: configuration.webFilter.ignoredKeywords,
+            allowedWebPatterns: configuration.webFilter.effectiveKeywordExemptAllowedPatterns,
+            allowlistExemptsKeywords: configuration.webFilter.allowlistExemptsKeywords
+        ) {
+            if configuration.webFilter.contextBrainEnabled {
+                let eval = ContextBrain.evaluatePageContext(
+                    url: keywordScanURL,
+                    title: "",
+                    text: "",
+                    matchedKeywords: [],
+                    softKeywords: [softHit],
+                    isSearchPage: ContextBrain.isSearchQueryURL(keywordScanURL),
+                    strictTopics: Array(configuration.webFilter.brainStrictTopics),
+                    allowedContextNotes: Array(configuration.webFilter.brainAllowedContextNotes)
+                )
+                if eval.verdict != .allow {
+                    blockingReasons.append("Smart Shield (Keyword Soft): matches '\(softHit)'")
+                }
+            } else {
+                blockingReasons.append("Keyword Matcher: matches word-boundary keyword '\(softHit)'")
+            }
         }
 
         if blockingReasons.isEmpty {

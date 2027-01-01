@@ -15,13 +15,21 @@
       <span class="badge" id="managed-badge">Standalone</span>
     </header>
 
+    <div class="home-bar" id="home-bar">
+      <span class="home-bar-text" id="home-bar-text">Standalone</span>
+      <div class="home-bar-actions">
+        <button id="btn-home-resync" class="home-bar-btn hidden" type="button" title="Resync policy">↻</button>
+        <button id="btn-home-settings" class="home-bar-btn" type="button">Settings ⚙</button>
+        <button id="btn-home-app" class="home-bar-btn hidden" type="button">App ↗</button>
+      </div>
+    </div>
+
     <div id="incognito-banner" class="banner hidden">
       Allow in Incognito / InPrivate to keep rules active in private windows.
     </div>
 
     <nav class="tabs" role="tablist">
       <button id="tab-site" class="tab active" role="tab" aria-selected="true">This Site</button>
-      <button id="tab-status" class="tab" role="tab" aria-selected="false">Status</button>
       <button id="tab-verdicts" class="tab" role="tab" aria-selected="false">Activity</button>
     </nav>
 
@@ -38,48 +46,84 @@
       <div id="site-controls">
         <div id="platform-shield-card" class="tg-card hidden" style="margin-bottom:10px;">
           <div class="tg-head">
-            <span id="platform-shield-title" class="section-title" style="margin:0;">Shield Active</span>
+            <span id="platform-shield-title" class="section-title" style="margin:0;">Protection Active</span>
             <span id="platform-shield-pill" class="site-pill managed">Active</span>
           </div>
           <div id="platform-shield-desc" class="filters-status" style="margin-top:4px;"></div>
           <div id="platform-shield-actions" class="tg-actions hidden" style="margin-top:8px;">
-            <button id="btn-platform-shield-action" class="btn primary small-btn" type="button">Enable</button>
+            <button id="btn-platform-shield-action" class="btn primary small-btn" type="button">Manage</button>
           </div>
         </div>
 
         <div class="tool-row">
-          <button id="btn-pick-element" class="btn secondary">
+          <button id="btn-pick-element" class="btn secondary" type="button">
             Hide Element
           </button>
-          <button id="btn-block-site" class="btn danger-btn" data-kind="block-site">
-            Block This Site
+          <button id="btn-block-site" class="btn danger-btn" type="button">
+            Allow / Block…
           </button>
         </div>
 
-        <details class="filters-box" id="site-media-tools" style="margin-top:8px;">
-          <summary>Per-Site Media Blocking…</summary>
-          <div class="filters-body">
-            <div class="quick-grid">
-              <button id="btn-block-images" class="quick-btn" data-action="blockImagesOnly">
-                Block Images
-              </button>
-              <button id="btn-block-video" class="quick-btn" data-action="blockVideoAndAudio">
-                Block Video/Audio
-              </button>
-              <button id="btn-block-media" class="quick-btn" data-action="blockMedia" style="grid-column:span 2;">
-                Block All Media on This Site
-              </button>
-            </div>
+        <div id="block-confirm-panel" class="confirm-panel hidden">
+          <div class="mode-switch" role="group" aria-label="Allow or block">
+            <button id="ab-mode-block" class="mode-pill active" type="button">Block</button>
+            <button id="ab-mode-allow" class="mode-pill" type="button">Allow</button>
           </div>
-        </details>
+          <div id="ab-title" class="confirm-title">Choose what to block</div>
+          <div class="confirm-scopes">
+            <label id="scope-row-subpath" class="scope-row hidden">
+              <input type="radio" name="block-scope" value="subpath" />
+              <div class="scope-meta">
+                <span id="scope-name-subpath" class="scope-name">This section only</span>
+                <code id="scope-subpath-preview" class="scope-preview"></code>
+              </div>
+            </label>
+            <label id="scope-row-site" class="scope-row">
+              <input type="radio" name="block-scope" value="block-site" checked />
+              <div class="scope-meta">
+                <span id="scope-name-site" class="scope-name">Whole domain</span>
+                <code id="scope-domain-preview" class="scope-preview"></code>
+                <label id="scope-cascade-wrap" class="cascade-opt" style="display:flex;align-items:flex-start;gap:5px;margin-top:5px;font-size:11px;cursor:pointer;">
+                  <input id="scope-cascade-toggle" type="checkbox" checked />
+                  <span><strong>Cascade Block</strong> — also block host pages that embed, load, or link to this domain (Recommended).</span>
+                </label>
+              </div>
+            </label>
+            <label id="scope-row-media" class="scope-row">
+              <input type="radio" name="block-scope" value="media" />
+              <div class="scope-meta">
+                <span id="scope-name-media" class="scope-name">Media only on this site</span>
+                <select id="scope-media-action" class="duration-select" style="margin-top:3px;">
+                  <option value="blockMedia">All Media (Images + Video/Audio)</option>
+                  <option value="blockImagesOnly">Images Only</option>
+                  <option value="blockVideoAndAudio">Video &amp; Audio Only</option>
+                </select>
+              </div>
+            </label>
+            <label id="scope-row-keyword" class="scope-row">
+              <input type="radio" name="block-scope" value="keyword" />
+              <div class="scope-meta">
+                <span id="scope-name-keyword" class="scope-name">Keyword</span>
+                <input id="scope-keyword-input" class="kw-input" type="text" placeholder="word or phrase" maxlength="80" autocomplete="off" spellcheck="false" />
+              </div>
+            </label>
+          </div>
+          <div id="block-cooldown-note" class="confirm-note hidden"></div>
+          <div id="ab-status" class="confirm-note hidden"></div>
+          <div class="confirm-actions">
+            <button id="btn-confirm-test" class="btn secondary small-btn" type="button">Test 10 min</button>
+            <button id="btn-confirm-lock" class="btn danger-btn small-btn" type="button">Block Now</button>
+            <button id="btn-confirm-allow" class="btn secondary small-btn hidden" type="button">Request Allow</button>
+          </div>
+        </div>
 
         <div id="telegram-safe-card" class="tg-card hidden">
           <div class="tg-head">
-            <span class="section-title" style="margin:0;">Telegram Guard</span>
+            <span class="section-title" style="margin:0;">Telegram Web Protection</span>
             <span id="tg-lock-pill" class="site-pill managed">Active</span>
           </div>
           <div class="filters-status" style="margin-top:4px;">
-            Built-in active: Filter Lock · Anti-Unofficial Viewers · Mini-App Block · Channel Shield
+            Built-in: Filter Lock · Anti-Unofficial Viewers · Mini-App Block · Channel Shield
           </div>
           <div class="tg-toggles">
             <label class="tg-check"><input id="tg-hide-global" type="checkbox" /> Hide Global Search</label>
@@ -105,59 +149,53 @@
           <div id="pending-cooldown-list" class="cooldown-list"></div>
         </div>
 
-        <div id="exception-bar" class="exception-bar hidden">
-          <span class="exception-label">False positive?</span>
-          <button id="btn-request-allow-site" class="link-btn">Allow Site</button>
-          <span class="sep">·</span>
-          <button id="btn-request-allow-media" class="link-btn">Allow Media</button>
-        </div>
-      </div>
-    </section>
-
-    <section id="panel-status" class="panel hidden">
-      <div class="status-pills-grid">
-        <div class="status-pill-item"><span class="pill-label">Smart Shield</span><span id="pill-smart-shield" class="site-pill managed">On</span></div>
-        <div class="status-pill-item"><span class="pill-label">Mixed-Site Shield</span><span id="pill-mixed-shield" class="site-pill managed">On</span></div>
-        <div class="status-pill-item"><span class="pill-label">Telegram Guard</span><span id="pill-tg-shield" class="site-pill managed">On</span></div>
-        <div class="status-pill-item"><span class="pill-label">Visual Shield</span><span id="pill-vis-shield" class="site-pill">Off</span></div>
       </div>
 
-      <div class="grid three-col" style="margin-top:10px;">
-        <div class="stat">
-          <div class="stat-label">Blocked Sites</div>
-          <div class="stat-value" id="stat-blocked-sites">0</div>
+      <details id="protections-summary" class="filters-box" style="margin-top:10px;">
+        <summary id="protections-summary-line">Active Protections · Reddit, X, Telegram +4 · Image Blur: Off</summary>
+        <div class="prot-summary-list">
+          <div class="prot-summary-row">
+            <div class="prot-summary-main">
+              <div class="prot-summary-head">
+                <span class="prot-summary-name">Social Sites (Reddit, X, Bluesky, Pixiv, Tumblr, Twitch)</span>
+                <span id="sum-pill-social" class="site-pill managed">On</span>
+              </div>
+              <div class="prot-summary-desc">Blocks 18+ communities, posts &amp; gates</div>
+            </div>
+            <button id="btn-cfg-social" class="mini-btn" type="button">Configure</button>
+          </div>
+          <div class="prot-summary-row">
+            <div class="prot-summary-main">
+              <div class="prot-summary-head">
+                <span class="prot-summary-name">Telegram Web</span>
+                <span id="sum-pill-telegram" class="site-pill managed">On</span>
+              </div>
+              <div class="prot-summary-desc">Filter lock, anti-unofficial viewers, channel shield &amp; Safe Chats</div>
+            </div>
+            <button id="btn-cfg-telegram" class="mini-btn" type="button">Configure</button>
+          </div>
+          <div class="prot-summary-row">
+            <div class="prot-summary-main">
+              <div class="prot-summary-head">
+                <span class="prot-summary-name">Context Text Filter</span>
+                <span id="sum-pill-context" class="site-pill managed">On</span>
+              </div>
+              <div class="prot-summary-desc">Reads page text locally to catch explicit content while allowing news/medical pages</div>
+            </div>
+            <button id="btn-cfg-context" class="mini-btn" type="button">Configure</button>
+          </div>
+          <div class="prot-summary-row">
+            <div class="prot-summary-main">
+              <div class="prot-summary-head">
+                <span class="prot-summary-name">Browser Extension Image &amp; Video Blur</span>
+                <span id="sum-pill-visual" class="site-pill">Off</span>
+              </div>
+              <div class="prot-summary-desc">On-device browser AI scan (off by default)</div>
+            </div>
+            <button id="btn-cfg-visual" class="mini-btn" type="button">Configure</button>
+          </div>
         </div>
-        <div class="stat">
-          <div class="stat-label">Keywords</div>
-          <div class="stat-value" id="stat-blocked-keywords">0</div>
-        </div>
-        <div class="stat">
-          <div class="stat-label">Site Rules</div>
-          <div class="stat-value" id="stat-site-rules">0</div>
-        </div>
-      </div>
-
-      <div class="tg-card" style="margin-top:10px;">
-        <div class="guard-row">
-          <label for="toggle-visual-shield"><strong>Visual Shield</strong> (on-device image/video)</label>
-          <input id="toggle-visual-shield" type="checkbox" />
-        </div>
-        <div class="guard-row hidden" id="visual-sens-row">
-          <label for="select-visual-sens">Sensitivity</label>
-          <select id="select-visual-sens" class="duration-select">
-            <option value="standard">Standard (Explicit)</option>
-            <option value="strict">Strict (Suggestive + Video)</option>
-          </select>
-        </div>
-        <div id="visual-status-text" class="filters-status">Visual Shield off</div>
-        <div id="guard-status" class="filters-status"></div>
-      </div>
-
-      <p class="hint" id="sync-hint">
-        SafeSearch, YouTube mode, cooldown delay, distraction presets, and keywords live in Full Settings.
-      </p>
-      <button id="btn-open-options" class="btn primary">Open Full Settings →</button>
-      <button id="btn-resync" class="btn secondary hidden" style="margin-top:6px;">Resync Policy</button>
+      </details>
     </section>
 
     <section id="panel-verdicts" class="panel hidden">
@@ -166,7 +204,7 @@
           <input type="checkbox" id="filter-this-tab" />
           <span>This Tab</span>
         </label>
-        <button id="btn-clear" class="link-btn">Clear</button>
+        <button id="btn-clear" class="link-btn" type="button">Clear</button>
       </div>
       <div id="verdicts-list" class="verdicts-list">
         <div class="empty">No blocked activity recorded yet.</div>

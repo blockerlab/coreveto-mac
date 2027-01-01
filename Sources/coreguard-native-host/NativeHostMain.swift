@@ -50,19 +50,69 @@ private enum NativeHostSocketClient {
     }
 }
 
+private enum NativeHostFatalError: Error {
+    case retiredOrUnauthorized(String)
+}
+
+private final class FatalRejectionState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reason: String?
+
+    func record(_ message: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        reason = message
+    }
+
+    func currentReason() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return reason
+    }
+}
+
+private func currentLiveExecutablePath() -> String? {
+    var buffer = [CChar](repeating: 0, count: 4096)
+    let len = Darwin.proc_pidpath(Darwin.getpid(), &buffer, UInt32(buffer.count))
+    guard len > 0 else { return nil }
+    return String(decoding: buffer.prefix(Int(len)).map(UInt8.init(bitPattern:)), as: UTF8.self)
+}
+
 @main
 struct CoreGuardNativeHostMain {
     static func main() async {
         Darwin.signal(SIGPIPE, SIG_IGN)
+        if let livePath = currentLiveExecutablePath(),
+           NativeMessagingDispatcher.isRetiredExecutablePath(livePath)
+        {
+            fputs("coreguard-native-host exiting: running from retired bundle path (\(livePath))\n", stderr)
+            return
+        }
+
         let socketPath = ProcessInfo.processInfo.environment["COREGUARD_SOCKET"] ?? CoreGuardPaths.socketPath
+        let fatalState = FatalRejectionState()
         let dispatcher = NativeMessagingDispatcher { req in
-            try NativeHostSocketClient.send(req, socketPath: socketPath)
+            let resp = try NativeHostSocketClient.send(req, socketPath: socketPath)
+            if case let .error(msg) = resp,
+               NativeMessagingDispatcher.isRetiredOrUnauthorizedDaemonError(msg)
+            {
+                fatalState.record(msg)
+                throw NativeHostFatalError.retiredOrUnauthorized(msg)
+            }
+            return resp
         }
 
         let stdinHandle = FileHandle.standardInput
         let stdoutHandle = FileHandle.standardOutput
 
         while true {
+            if let livePath = currentLiveExecutablePath(),
+               NativeMessagingDispatcher.isRetiredExecutablePath(livePath)
+            {
+                fputs("coreguard-native-host exiting: bundle was retired (\(livePath))\n", stderr)
+                break
+            }
+
             let payload: Data?
             do {
                 payload = try NativeMessagingFraming.readFrame(from: stdinHandle)
@@ -84,6 +134,11 @@ struct CoreGuardNativeHostMain {
                     "error": error.localizedDescription,
                 ]
                 responseData = (try? JSONSerialization.data(withJSONObject: errDict)) ?? Data("{}".utf8)
+            }
+
+            if let reason = fatalState.currentReason() {
+                fputs("coreguard-native-host exiting after unauthorized IPC rejection: \(reason)\n", stderr)
+                break
             }
 
             do {

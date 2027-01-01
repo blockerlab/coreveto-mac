@@ -118,7 +118,7 @@ struct Phase2BrowserAndSafeAppTests {
 
         // With active window keyword scanning + blocked keywords: turning OFF auto-trust is immediate;
         // turning ON auto-trust queues Standard Delay.
-        _ = try engine.submit(.setKeywordScope(.browsersAndWindowContent), at: start)
+        _ = try engine.submit(.setKeywordScope(.allApps), at: start)
         _ = try engine.submit(.addBlockedKeywords(["distraction"]), at: start)
 
         let r5 = try engine.submit(.setAutoTrustSafeAppleApps(false), at: start)
@@ -168,7 +168,9 @@ struct Phase2BrowserAndSafeAppTests {
         #expect(!safeIDs.contains("com.apple.terminal"))
 
         let now = Date(timeIntervalSince1970: 1_760_200_000)
-        var engine = PolicyEngine(configuration: .default, cooldown: try CooldownSettings(), passcodeDigest: nil)
+        var inactiveConfig = PolicyConfiguration.default
+        inactiveConfig.webFilter.contextBrainEnabled = false
+        var engine = PolicyEngine(configuration: inactiveConfig, cooldown: try CooldownSettings(), passcodeDigest: nil)
         let outcome = try engine.submit(
             .addTrustedScannerApps(["com.apple.Safari", "com.microsoft.edgemac", "md.obsidian"]),
             at: now
@@ -209,7 +211,7 @@ struct Phase2BrowserAndSafeAppTests {
 
         let now = Date(timeIntervalSince1970: 1_760_250_000)
         var config = PolicyConfiguration.default
-        config.webFilter.keywordScope = .browsersAndWindowContent
+        config.webFilter.keywordScope = .allApps
         config.webFilter.blockedKeywords = ["examplebadterm"]
         var engine = PolicyEngine(configuration: config, cooldown: try CooldownSettings(standardDelay: 120), passcodeDigest: nil)
         let outcome = try engine.submit(

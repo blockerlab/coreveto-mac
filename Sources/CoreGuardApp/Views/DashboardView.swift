@@ -236,6 +236,24 @@ struct DashboardView: View {
                     }
 
                     Button {
+                        Task { await viewModel.checkForUpdates() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: viewModel.isCheckingForUpdates ? "hourglass" : "arrow.triangle.2.circlepath")
+                                .foregroundStyle(.secondary)
+                            Text(viewModel.isCheckingForUpdates ? "Checking…" : "Check for Updates")
+                                .foregroundStyle(.primary)
+                        }
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.isCheckingForUpdates)
+                    .help("Check for verified CoreVeto updates")
+
+                    Button {
                         showHealthCheckSheet = true
                     } label: {
                         HStack(spacing: 4) {
@@ -570,6 +588,11 @@ struct DashboardView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(viewModel.isCheckingForUpdates)
+                Button("Dismiss") {
+                    viewModel.dismissAppUpdateMessage()
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
             }
         }
     }

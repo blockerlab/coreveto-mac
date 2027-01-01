@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // 2-Stage Visual Classification Cascade for CoreVeto.
-// Stage 1: fast quantized INT8 MobileNetV3 classifier (~25ms).
-// Stage 2: compact quantized INT8 object detector invoked ONLY on borderline scores [0.35, 0.75)
-// to drastically reduce false positives on normal portraits, hands, beaches, and medical charts.
+// Stage 1: quantized INT8 ViT-Tiny 384 classifier (Marqo/nsfw-image-detection-384, Apache-2.0).
+// Stage 2: optional compact object detector invoked ONLY on borderline scores [0.35, 0.75)
+// when a Stage 2 model is bundled; otherwise falls back cleanly to single-stage thresholds.
 
 import { TASK_PRIORITY } from "./inference-queue.js";
 
 export const STAGE1_LOW_THRESHOLD = 0.35;
-export const STAGE1_HIGH_THRESHOLD = 0.75;
-export const STAGE1_SINGLE_STAGE_THRESHOLD = 0.65;
-export const STAGE1_STRICT_THRESHOLD = 0.38;
+export const STAGE1_HIGH_THRESHOLD = 0.85;
+export const STAGE1_SINGLE_STAGE_THRESHOLD = 0.82;
+export const STAGE1_SINGLE_STAGE_ELEVATED_THRESHOLD = 0.68;
+export const STAGE1_STRICT_THRESHOLD = 0.62;
+export const STAGE1_STRICT_ELEVATED_THRESHOLD = 0.48;
 export const STAGE2_BOX_THRESHOLD = 0.45;
+export const STAGE2_STRICT_BOX_THRESHOLD = 0.38;
 export const STAGE2_MIN_AREA_RATIO = 0.005;
 
 export const BENIGN_REGION_LABELS = new Set([
@@ -112,6 +115,7 @@ export class VisualCascadeEngine {
   constructor(options = {}) {
     this.stage1Runner = options.stage1Runner || null;
     this.stage2Runner = options.stage2Runner || null;
+    this.fastPassFilter = typeof options.fastPassFilter === "function" ? options.fastPassFilter : null;
     this.cache = options.cache || null;
     this.queue = options.queue || null;
 
@@ -119,12 +123,19 @@ export class VisualCascadeEngine {
     this.highThreshold = options.thresholds?.stage1High ?? STAGE1_HIGH_THRESHOLD;
     this.singleStageThreshold =
       options.thresholds?.stage1SingleStage ?? STAGE1_SINGLE_STAGE_THRESHOLD;
+    this.singleStageElevatedThreshold =
+      options.thresholds?.stage1SingleStageElevated ?? STAGE1_SINGLE_STAGE_ELEVATED_THRESHOLD;
+    this.strictThreshold =
+      options.thresholds?.stage1Strict ?? STAGE1_STRICT_THRESHOLD;
+    this.strictElevatedThreshold =
+      options.thresholds?.stage1StrictElevated ?? STAGE1_STRICT_ELEVATED_THRESHOLD;
     this.stage2BoxThreshold = options.thresholds?.stage2Box ?? STAGE2_BOX_THRESHOLD;
+    this.stage2StrictBoxThreshold = options.thresholds?.stage2StrictBox ?? STAGE2_STRICT_BOX_THRESHOLD;
     this.stage2MinAreaRatio = options.thresholds?.stage2MinAreaRatio ?? STAGE2_MIN_AREA_RATIO;
   }
 
   /**
-   * Run cached, priority-queued 2-stage classification.
+   * Run cached, priority-queued 2-stage classification (with Context Brain risk gating).
    */
   async classify({
     taskId = "",
@@ -132,13 +143,14 @@ export class VisualCascadeEngine {
     cacheKey = "",
     priority = TASK_PRIORITY.IN_VIEWPORT,
     sensitivity = "standard",
+    contextRisk = "low",
     getInput,
     nowMs = Date.now()
   }) {
     const isStrictSensitivity = sensitivity === "strict";
-    const effectiveCacheKey = cacheKey
-      ? (isStrictSensitivity ? `strict:${cacheKey}` : cacheKey)
-      : "";
+    const riskBand = contextRisk === "elevated" ? "elevated" : "low";
+    const modePrefix = isStrictSensitivity ? "strict" : "std";
+    const effectiveCacheKey = cacheKey ? `${modePrefix}:${riskBand}:${cacheKey}` : "";
     if (effectiveCacheKey && this.cache) {
       const hit = this.cache.get(effectiveCacheKey, nowMs);
       if (hit) {
@@ -150,11 +162,11 @@ export class VisualCascadeEngine {
       return { decision: "unavailable", stage: 0, score: 0, reason: "Model runner not initialized." };
     }
 
-    const execute = async (isCanceled = () => false) => {
+    const execute = async (isCanceled = () => false, abortSignal = null) => {
       if (isCanceled()) return { decision: "canceled", canceled: true };
 
-      const input = await getInput();
-      if (isCanceled()) return { decision: "canceled", canceled: true };
+      const input = await getInput(abortSignal);
+      if (isCanceled() || input?.aborted) return { decision: "canceled", canceled: true };
       if (!input) {
         return { decision: "error", stage: 0, score: 0, reason: "Unable to decode media input." };
       }
@@ -166,24 +178,46 @@ export class VisualCascadeEngine {
         return { ...skippedVerdict, cached: false };
       }
 
+      if (!isStrictSensitivity && this.fastPassFilter && this.fastPassFilter(input)) {
+        const fastSafe = {
+          decision: "safe",
+          stage: 0,
+          score: 0,
+          reason: "Fast-pass non-skin colorful graphic"
+        };
+        if (effectiveCacheKey && this.cache && !isCanceled()) {
+          this.cache.set(effectiveCacheKey, fastSafe, Date.now());
+        }
+        return { ...fastSafe, cached: false };
+      }
+
       const s1 = await this.stage1Runner(input);
       if (isCanceled()) return { decision: "canceled", canceled: true };
       const score = Number(s1?.score) || 0;
-      const singleThreshold = isStrictSensitivity ? STAGE1_STRICT_THRESHOLD : this.singleStageThreshold;
+      const hasStage2 = typeof this.stage2Runner === "function";
+      const singleThreshold = isStrictSensitivity
+        ? (riskBand === "elevated" ? this.strictElevatedThreshold : this.strictThreshold)
+        : (riskBand === "elevated" ? this.singleStageElevatedThreshold : this.singleStageThreshold);
 
       let verdict;
-      if (isStrictSensitivity && score >= STAGE1_STRICT_THRESHOLD) {
+      if (!hasStage2) {
+        // Single-stage fallback (do NOT let STAGE1_HIGH_THRESHOLD undercut elevated/standard thresholds).
+        const flagged = score >= singleThreshold;
         verdict = {
-          decision: "flagged",
+          decision: flagged ? "flagged" : "safe",
           stage: 1,
           score,
-          reason: `Strict Visual Shield flagged (${score.toFixed(2)} >= ${STAGE1_STRICT_THRESHOLD})`
+          contextRisk: riskBand,
+          reason: flagged
+            ? `Stage 1 (${isStrictSensitivity ? "strict" : "standard"}, ${riskBand} risk) flagged (${score.toFixed(2)} >= ${singleThreshold})`
+            : `Stage 1 (${isStrictSensitivity ? "strict" : "standard"}, ${riskBand} risk) safe (${score.toFixed(2)} < ${singleThreshold})`
         };
       } else if (score < this.lowThreshold) {
         verdict = {
           decision: "safe",
           stage: 1,
           score,
+          contextRisk: riskBand,
           reason: `Stage 1 safe (${score.toFixed(2)} < ${this.lowThreshold})`
         };
       } else if (score >= this.highThreshold) {
@@ -191,33 +225,25 @@ export class VisualCascadeEngine {
           decision: "flagged",
           stage: 1,
           score,
+          contextRisk: riskBand,
           reason: `Stage 1 flagged (${score.toFixed(2)} >= ${this.highThreshold})`
         };
-      } else if (typeof this.stage2Runner === "function") {
-        // Borderline band [0.35, 0.75): invoke Stage 2 object detector to suppress false positives
+      } else {
+        // Borderline band [lowThreshold, highThreshold): invoke Stage 2 object detector to suppress benign portraits/faces/arms.
         const s2 = await this.stage2Runner(input);
         if (isCanceled()) return { decision: "canceled", canceled: true };
+        const boxThreshold = isStrictSensitivity ? this.stage2StrictBoxThreshold : this.stage2BoxThreshold;
         const evaluated = evaluateStage2Detections(s2?.detections || s2, {
-          boxThreshold: this.stage2BoxThreshold,
+          boxThreshold,
           minAreaRatio: this.stage2MinAreaRatio
         });
         verdict = {
           decision: evaluated.flagged ? "flagged" : "safe",
           stage: 2,
           score,
+          contextRisk: riskBand,
           stage2: evaluated,
           reason: evaluated.reason
-        };
-      } else {
-        // Single-stage fallback if Stage 2 detector model is not bundled
-        const flagged = score >= singleThreshold;
-        verdict = {
-          decision: flagged ? "flagged" : "safe",
-          stage: 1,
-          score,
-          reason: flagged
-            ? `Stage 1 single-stage flagged (${score.toFixed(2)} >= ${singleThreshold})`
-            : `Stage 1 single-stage safe (${score.toFixed(2)} < ${singleThreshold})`
         };
       }
 

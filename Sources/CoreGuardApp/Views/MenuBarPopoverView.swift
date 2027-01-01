@@ -2,14 +2,14 @@ import AppKit
 import CorePolicy
 import SwiftUI
 
-/// Compact Control Center-style Menu Bar popover with consolidated status & 2-column quick actions.
+/// Minimal Control Center-style Menu Bar popover: status header, Needs Attention (when any), and 2 core actions.
 struct MenuBarPopoverView: View {
     @Bindable var viewModel: CoreGuardViewModel
     let openDashboard: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Header
+            // Compact 1-line status header
             HStack(spacing: 8) {
                 Image(systemName: statusIconName)
                     .font(.title3)
@@ -33,52 +33,50 @@ struct MenuBarPopoverView: View {
                 .help("Refresh daemon status")
             }
 
-            // Single consolidated attention strip (highest priority first)
-            if let alert = topAttentionItem {
+            if viewModel.isAwaitingInitialDaemonSnapshot {
                 HStack(spacing: 8) {
-                    Image(systemName: alert.icon)
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Reconnecting to CoreVeto service…")
                         .font(.caption)
-                        .foregroundStyle(alert.color)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(alert.title)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(alert.color)
-                        Text(alert.detail)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    Spacer(minLength: 4)
-                    Button(alert.buttonTitle, action: alert.action)
-                        .buttonStyle(.borderedProminent)
-                        .tint(alert.color)
-                        .controlSize(.mini)
+                        .foregroundStyle(.secondary)
+                    Spacer()
                 }
                 .padding(8)
-                .background(alert.color.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
             }
 
-            // 3-tile compact status grid
-            let dns = viewModel.configuration.dns
-            HStack(spacing: 6) {
-                metricTile(
-                    label: "Shields",
-                    value: "\(viewModel.activeShieldCount)/\(viewModel.totalShieldCount)",
-                    color: viewModel.activeShieldCount > 0 ? .green : .secondary
-                )
-                metricTile(
-                    label: "DNS",
-                    value: dns.enforcementEnabled ? dns.provider.displayName : "Off",
-                    color: dns.enforcementEnabled ? .primary : .secondary
-                )
-                metricTile(
-                    label: "Cooldowns",
-                    value: "\(viewModel.pendingChanges.count)",
-                    color: viewModel.pendingChanges.isEmpty ? .secondary : .orange
-                )
+            // Needs Attention (hidden when empty)
+            let items = attentionItems
+            if !items.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(items) { alert in
+                        HStack(spacing: 8) {
+                            Image(systemName: alert.icon)
+                                .font(.caption)
+                                .foregroundStyle(alert.color)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(alert.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(alert.color)
+                                Text(alert.detail)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            Spacer(minLength: 4)
+                            Button(alert.buttonTitle, action: alert.action)
+                                .buttonStyle(.borderedProminent)
+                                .tint(alert.color)
+                                .controlSize(.mini)
+                        }
+                        .padding(8)
+                        .background(alert.color.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
             }
 
-            // Pending Cooldown Queue (max 3)
+            // Pending Cooldown Queue (hidden when empty, max 3)
             if !viewModel.pendingChanges.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(viewModel.pendingChanges.prefix(3)) { change in
@@ -97,10 +95,10 @@ struct MenuBarPopoverView: View {
 
             Divider()
 
-            // 2-column quick action grid
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+            // Clean 2-button footer
+            HStack(spacing: 8) {
                 if !viewModel.configuration.appBlocker.focusModeEnabled {
-                    quickActionButton(title: "Focus Mode", systemImage: "moon.stars.fill", prominent: true) {
+                    quickActionButton(title: "Start Focus", systemImage: "moon.stars.fill", prominent: true) {
                         Task { await viewModel.submit(.setFocusModeEnabled(true)) }
                     }
                 } else {
@@ -110,39 +108,17 @@ struct MenuBarPopoverView: View {
                     }
                 }
 
-                quickActionButton(title: "Dashboard", systemImage: "macwindow", prominent: false) {
+                quickActionButton(title: "Open CoreVeto", systemImage: "macwindow", prominent: false) {
                     openDashboard()
-                }
-
-                if viewModel.isConnectedToDaemon {
-                    let hasUpdate = viewModel.appUpdateStatus?.updateAvailable == true
-                    quickActionButton(
-                        title: hasUpdate ? "Update Ready" : (viewModel.isCheckingForUpdates ? "Checking…" : "Check Updates"),
-                        systemImage: hasUpdate ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath",
-                        prominent: false
-                    ) {
-                        if hasUpdate {
-                            viewModel.selectedTab = .dashboard
-                            openDashboard()
-                        } else {
-                            Task { await viewModel.checkForUpdates() }
-                        }
-                    }
-                }
-
-                quickActionButton(title: "Hide Window", systemImage: "eye.slash", prominent: false) {
-                    for window in NSApplication.shared.windows where window.canBecomeMain {
-                        window.close()
-                    }
-                    NSApplication.shared.setActivationPolicy(.accessory)
                 }
             }
         }
         .padding(12)
-        .frame(width: 316)
+        .frame(width: 308)
     }
 
-    private struct AttentionItem {
+    private struct AttentionItem: Identifiable {
+        let id: String
         let icon: String
         let color: Color
         let title: String
@@ -151,9 +127,12 @@ struct MenuBarPopoverView: View {
         let action: () -> Void
     }
 
-    private var topAttentionItem: AttentionItem? {
+    private var attentionItems: [AttentionItem] {
+        var result: [AttentionItem] = []
+
         if case let .disconnected(reason) = viewModel.connectionMode {
-            return AttentionItem(
+            result.append(AttentionItem(
+                id: "disconnected",
                 icon: "exclamationmark.octagon.fill",
                 color: .red,
                 title: "Service Disconnected",
@@ -166,41 +145,46 @@ struct MenuBarPopoverView: View {
                         Task { await viewModel.retryDaemonConnection() }
                     }
                 }
-            )
+            ))
+            return result
         }
         if viewModel.bootCircuitBreakerTripped {
-            return AttentionItem(
+            result.append(AttentionItem(
+                id: "circuit-breaker",
                 icon: "bolt.trianglebadge.exclamationmark.fill",
                 color: .orange,
                 title: "Safety Recovery Active",
                 detail: "Boot circuit breaker paused strict shields.",
                 buttonTitle: "Re-arm",
                 action: { Task { await viewModel.rearmBootCircuitBreaker() } }
-            )
+            ))
         }
         if viewModel.isConnectedToDaemon && !viewModel.accessibilityGranted {
-            return AttentionItem(
+            result.append(AttentionItem(
+                id: "accessibility",
                 icon: "hand.raised.fill",
                 color: .orange,
                 title: "Accessibility Needed",
                 detail: "Grant access for window keyword scanning.",
                 buttonTitle: "Open",
                 action: { viewModel.openAccessibilitySettings() }
-            )
+            ))
         }
         if viewModel.isConnectedToDaemon && (!viewModel.daemonHasFullDiskAccess || !viewModel.resourceProtectorErrors.isEmpty) {
-            return AttentionItem(
+            result.append(AttentionItem(
+                id: "fda",
                 icon: "lock.trianglebadge.exclamationmark.fill",
                 color: .orange,
                 title: "Full Disk Access",
                 detail: "Required to lock browser profiles & files.",
                 buttonTitle: "Open",
                 action: { viewModel.openFullDiskAccessSettings() }
-            )
+            ))
         }
         let actionableInboxCount = viewModel.appInbox.filter(\.isReversibleViaAllow).count
         if actionableInboxCount > 0 {
-            return AttentionItem(
+            result.append(AttentionItem(
+                id: "inbox",
                 icon: "tray.full.fill",
                 color: .blue,
                 title: "\(actionableInboxCount) App\(actionableInboxCount == 1 ? "" : "s") in Inbox",
@@ -210,25 +194,34 @@ struct MenuBarPopoverView: View {
                     viewModel.selectedTab = .appBlocker
                     openDashboard()
                 }
-            )
+            ))
         }
-        return nil
-    }
-
-    private func metricTile(label: String, value: String, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(color)
-                .lineLimit(1)
+        if let newVer = viewModel.pendingAppRelaunchVersion {
+            result.append(AttentionItem(
+                id: "relaunch-update",
+                icon: "checkmark.circle.fill",
+                color: .green,
+                title: "Update Installed (v\(newVer))",
+                detail: "Relaunch CoreVeto to finish updating.",
+                buttonTitle: "Relaunch",
+                action: { viewModel.relaunchInstalledApp() }
+            ))
+        } else if viewModel.appUpdateStatus?.updateAvailable == true {
+            let latest = viewModel.appUpdateStatus?.latestVersion ?? ""
+            result.append(AttentionItem(
+                id: "update-ready",
+                icon: "arrow.down.circle.fill",
+                color: .blue,
+                title: latest.isEmpty ? "Update Ready" : "Update Ready (v\(latest))",
+                detail: "Open Dashboard to install verified update.",
+                buttonTitle: "View",
+                action: {
+                    viewModel.selectedTab = .dashboard
+                    openDashboard()
+                }
+            ))
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+        return result
     }
 
     private func quickActionButton(title: String, systemImage: String, prominent: Bool, action: @escaping () -> Void) -> some View {

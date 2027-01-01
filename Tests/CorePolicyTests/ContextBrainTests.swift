@@ -438,4 +438,223 @@ struct ContextBrainTests {
         #expect(ContextBrain.isSessionRiskEscalated(at: t0.addingTimeInterval(120)) == true)
         #expect(ContextBrain.isSessionRiskEscalated(at: t0.addingTimeInterval(60 + 11 * 60)) == false)
     }
+
+    @Test("Single-Judge 3-tier keyword provenance, safe web search vs strict image search, journalism, shopping, and parity")
+    func singleJudgeAndFalsePositiveFixes() async {
+        // 1. User custom non-ambiguous keyword & hardExplicitKeywords ALWAYS hard-block even when stuffed with safe words.
+        let stuffedHard = ContextBrain.evaluatePageContext(
+            url: "https://www.google.com/search?q=pornhub+medical+oncology+revenue",
+            title: "Medical oncology clinical revenue report on GitHub",
+            text: "Peer-reviewed cancer screening research paper, surgery diagnosis, quarterly IPO earnings.",
+            matchedKeywords: ["pornhub"],
+            isSearchPage: true
+        )
+        #expect(stuffedHard.verdict == .block)
+        #expect(stuffedHard.score == 10)
+        #expect(stuffedHard.layer == "keyword_hard")
+
+        // 2. Explicit user/hard matchedKeywords on search, bare ambiguous search & image/video search ALWAYS hard-block.
+        let hardAmbiguousSearch = ContextBrain.evaluatePageContext(
+            url: "https://www.google.com/search?q=breast+cancer+symptoms",
+            title: "breast cancer symptoms - Google Search",
+            text: "Early screening signs, mammogram guidelines, oncology diagnosis.",
+            matchedKeywords: ["breast"],
+            isSearchPage: true
+        )
+        #expect(hardAmbiguousSearch.verdict == .block)
+        #expect(hardAmbiguousSearch.reason == "search_query_strict")
+
+        let bareSearch = ContextBrain.evaluatePageContext(
+            url: "https://www.google.com/search?q=breast",
+            title: "breast",
+            text: "",
+            matchedKeywords: ["breast"],
+            isSearchPage: true
+        )
+        #expect(bareSearch.verdict == .block)
+
+        let imageSearch = ContextBrain.evaluatePageContext(
+            url: "https://www.google.com/search?q=breast+cancer+anatomy&tbm=isch",
+            title: "breast cancer anatomy - Google Images",
+            text: "Medical oncology anatomy",
+            matchedKeywords: [],
+            softKeywords: ["bikini"],
+            isSearchPage: true
+        )
+        #expect(imageSearch.verdict == .block)
+        #expect(imageSearch.reason == "image_search_strict")
+
+        // 3. Safe web text searches for soft/proactive terms are allowed (no user hard keyword hit).
+        let safeSoftSearch = ContextBrain.evaluatePageContext(
+            url: "https://www.google.com/search?q=g+string+guitar+tuning",
+            title: "g string guitar tuning - Google Search",
+            text: "Acoustic guitar tuning EADGBE, chord chart, fretboard diagram, and violin pitch reference.",
+            matchedKeywords: [],
+            softKeywords: ["g string"],
+            isSearchPage: true
+        )
+        #expect(safeSoftSearch.verdict == .allow)
+
+        let safeProactiveSearch = ContextBrain.evaluateProactiveContext(
+            appName: "Microsoft Edge",
+            windowTitle: "women's athletic bikini size chart - Google Search",
+            url: "https://www.google.com/search?q=womens+athletic+bikini+size+chart",
+            text: "Customer reviews, size chart, free shipping, product details, add to cart.",
+            isSearchPage: true
+        )
+        #expect(safeProactiveSearch.verdict == .allow)
+
+        // 4. Soft remote keywords are allowed on benign pages and blocked on explicit pages.
+        let softBenign = ContextBrain.evaluatePageContext(
+            url: "https://www.example.com/guitar/tuning",
+            title: "Standard g string guitar tuning guide",
+            text: "Acoustic guitar tuning EADGBE, chord chart, fretboard diagram, and violin pitch reference.",
+            matchedKeywords: [],
+            softKeywords: ["g string"]
+        )
+        #expect(softBenign.verdict == .allow)
+
+        let softExplicit = ContextBrain.evaluatePageContext(
+            url: "https://fresh-xxx.top/gallery",
+            title: "Hot g string leaked nudes 18+ VIP",
+            text: "Free porn videos, join vip channel, uncensored explicit content.",
+            matchedKeywords: [],
+            softKeywords: ["g string"]
+        )
+        #expect(softExplicit.verdict == .block)
+
+        // 5. Journalism about OnlyFans & mainstream swimwear shopping stay allowed; OnlyFans leak promos still block.
+        let newsOF = ContextBrain.evaluateProactiveContext(
+            appName: "Microsoft Edge",
+            windowTitle: "OnlyFans annual revenue and creator economy earnings report",
+            url: "https://techcrunch.com/2026/onlyfans-revenue-earnings/",
+            text: "Quarterly financial filing details platform revenue, subscription payouts, investor outlook, editorial analysis, and IPO speculation."
+        )
+        #expect(newsOF.verdict == .allow)
+
+        let promoOF = ContextBrain.evaluateProactiveContext(
+            appName: "Microsoft Edge",
+            windowTitle: "VIP Leaks — Exclusive 18+",
+            url: "https://example.org/vip-creator",
+            text: "Check out my leaked pack and uncensored videos on onlyfans.com/examplevip"
+        )
+        #expect(promoOF.verdict == .block)
+
+        let shopSwim = ContextBrain.evaluateProactiveContext(
+            appName: "Microsoft Edge",
+            windowTitle: "Women's 2 Piece Bikini Swimsuit - Quick Dry Athletic Swimwear",
+            url: "https://www.amazon.com/dp/B09SWIM123/womens-two-piece-swimwear",
+            text: "Customer reviews: 4.6 stars. Check size chart for fit. In stock, free shipping and easy returns. Add to cart."
+        )
+        #expect(shopSwim.verdict == .allow)
+
+        // 6. mega.nz parity (not a hard-blocked outbound adult funnel).
+        #expect(ContextBrain.detectOutboundLinkFunnel("https://mega.nz/folder/abc123") == nil)
+
+        // 7. Keyword partitioning separates hard (user + audited core) from soft (remote tail).
+        let part = CompanionManagedPolicyBuilder.partitionKeywords(
+            userKeywords: ["mycustomtrigger"],
+            remoteKeywords: ["pornhub", "g string", "earl miller", "camgirl", "chrome vpn"],
+            ignoredKeywords: []
+        )
+        #expect(part.hardKeywords.contains("mycustomtrigger"))
+        #expect(part.hardKeywords.contains("pornhub"))
+        #expect(part.hardKeywords.contains("camgirl"))
+        #expect(part.softKeywords.contains("g string"))
+        #expect(!part.hardKeywords.contains("g string"))
+
+        // 8. Native Messaging `brain.borderline_allow` accepts valid URL & clamps TTL <= 600s, rejects non-http.
+        let dispatcher = NativeMessagingDispatcher { req in
+            if case let .recordExtensionBorderlineAllow(_, _, ttl) = req {
+                #expect(ttl == 600)
+                return .pong(version: CoreGuardPaths.daemonVersion)
+            }
+            return .error(message: "unexpected")
+        }
+        let okReq = NativeMessagingRequest(
+            version: 1,
+            id: "1",
+            op: "brain.borderline_allow",
+            ts: 0,
+            payload: ["url": .string("https://example.com/article"), "source": .string("tier2_ai"), "ttlSec": .int(9999)]
+        )
+        let okResp = String(data: await dispatcher.handle(okReq), encoding: .utf8) ?? ""
+        #expect(okResp.contains("\"accepted\":true"))
+
+        let badReq = NativeMessagingRequest(
+            version: 1,
+            id: "2",
+            op: "brain.borderline_allow",
+            ts: 0,
+            payload: ["url": .string("javascript:alert(1)")]
+        )
+        let badResp = String(data: await dispatcher.handle(badReq), encoding: .utf8) ?? ""
+        #expect(badResp.contains("ERR_INVALID_PAYLOAD"))
+    }
+
+    @Test("Wave 1-3: RuleEvaluator Safari Brain, events.report IPC, and hardened defaults")
+    func wave1To3RootFixes() async {
+        // 1. RuleEvaluator.evaluateSafariURL allows benign Mayo Clinic URL with soft/ambiguous terms, blocks hard explicit & croxyproxy
+        var cfg = PolicyConfiguration.default
+        cfg.webFilter.contextBrainEnabled = true
+        cfg.browserHardening.managedBrowsersEnabled = true
+        let bundle = RemoteBlocklistBundle(
+            revisionID: "r1",
+            highPriorityDomains: [],
+            domains: [],
+            communityDNSDomains: [],
+            customSubscriptionDomains: [],
+            keywords: ["adult", "breast", "pornhub", "lana rhoades"],
+            urlSubstrings: ["croxyproxy", "breast"],
+            unmanagedBrowserTokens: []
+        )
+        #expect(RuleEvaluator.evaluateSafariURL("https://www.mayoclinic.org/diseases-conditions/breast-cancer", configuration: cfg, remoteBundle: bundle).isBlocked == false)
+        #expect(RuleEvaluator.evaluateSafariURL("https://proxy.example.org/croxyproxy/go", configuration: cfg, remoteBundle: bundle).isBlocked == true)
+        #expect(RuleEvaluator.evaluateSafariURL("https://www.google.com/search?q=lana+rhoades", configuration: cfg, remoteBundle: bundle).isBlocked == true)
+        #expect(RuleEvaluator.evaluateSafariURL("https://www.example.com/pornhub-guide", configuration: cfg, remoteBundle: bundle).isBlocked == true)
+
+        // 2. NativeMessagingDispatcher `events.report` records valid events & rejects empty reason
+        let eventDispatcher = NativeMessagingDispatcher { req in
+            if case let .reportExtensionBlockEvent(action, reason, url, layer, matched, mlProb, _) = req {
+                #expect(action == "keyword-redirect")
+                #expect(reason == "Smart Shield blocked this page")
+                #expect(url == "https://fresh-xxx.top/video")
+                #expect(layer == "smart_shield_cvml")
+                #expect(matched == "ml_proactive_high_risk")
+                #expect(mlProb == 0.94)
+                return .pong(version: CoreGuardPaths.daemonVersion)
+            }
+            return .error(message: "unexpected")
+        }
+        let validEvent = NativeMessagingRequest(
+            version: 1,
+            id: "e1",
+            op: "events.report",
+            ts: 0,
+            payload: [
+                "action": .string("keyword-redirect"),
+                "reason": .string("Smart Shield blocked this page"),
+                "url": .string("https://fresh-xxx.top/video"),
+                "layer": .string("smart_shield_cvml"),
+                "matched": .string("ml_proactive_high_risk"),
+                "mlProbability": .double(0.94),
+                "signals": .array([.string("unsafe_url_path")])
+            ]
+        )
+        let okData = String(data: await eventDispatcher.handle(validEvent), encoding: .utf8) ?? ""
+        #expect(okData.contains("\"recorded\":true"))
+
+        let badEvent = NativeMessagingRequest(version: 1, id: "e2", op: "events.report", ts: 0, payload: ["reason": .string("")])
+        let badData = String(data: await eventDispatcher.handle(badEvent), encoding: .utf8) ?? ""
+        #expect(badData.contains("ERR_INVALID_PAYLOAD"))
+
+        // 3. Out-of-the-box defaults: CoreVeto in recommendedHardened, link routers excluded, Polypane kept
+        #expect(PolicyConfiguration.recommendedHardened.browserHardening.forceExtensions.contains("CoreVeto"))
+        let unmanaged = Set(BrowserHardeningPolicy.defaultUnmanagedBrowsers)
+        #expect(unmanaged.contains("Polypane"))
+        #expect(!unmanaged.contains("Finicky"))
+        #expect(!unmanaged.contains("Velja"))
+        #expect(!unmanaged.contains("Choosy"))
+        #expect(!unmanaged.contains("Browserosaurus"))
+    }
 }

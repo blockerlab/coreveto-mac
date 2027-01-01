@@ -352,7 +352,7 @@ public struct RemoteBlocklistsPolicy: Codable, Equatable, Sendable {
         enabled: Bool = false,
         baseURL: String = RemoteBlocklistFeed.defaultBaseURL,
         autoSyncEnabled: Bool = true,
-        autoSyncIntervalHours: Int = 6,
+        autoSyncIntervalHours: Int = 24,
         syncAdultFeeds: Bool = true,
         syncProxyFeeds: Bool = true,
         syncAINSFWFeeds: Bool = true,
@@ -382,7 +382,7 @@ public struct RemoteBlocklistsPolicy: Codable, Equatable, Sendable {
         let rawBase = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? RemoteBlocklistFeed.defaultBaseURL
         self.baseURL = Self.sanitizeBaseURL(rawBase)
         self.autoSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSyncEnabled) ?? true
-        let hours = try c.decodeIfPresent(Int.self, forKey: .autoSyncIntervalHours) ?? 6
+        let hours = try c.decodeIfPresent(Int.self, forKey: .autoSyncIntervalHours) ?? 24
         self.autoSyncIntervalHours = max(1, min(168, hours))
         self.syncAdultFeeds = try c.decodeIfPresent(Bool.self, forKey: .syncAdultFeeds) ?? true
         self.syncProxyFeeds = try c.decodeIfPresent(Bool.self, forKey: .syncProxyFeeds) ?? true
@@ -585,6 +585,9 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
     public let keywords: [String]
     public let urlSubstrings: [String]
     public let unmanagedBrowserTokens: [String]
+    /// Strictly adult + AI-NSFW hosts (never proxies/search/social/ad feeds). Used by the companion
+    /// extension to flee a page that embeds or links to these hosts.
+    public let fleeAdultDomains: [String]
 
     public static let empty = RemoteBlocklistBundle(
         revisionID: "empty",
@@ -595,7 +598,8 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
         customBlockedIPRanges: [],
         keywords: [],
         urlSubstrings: [],
-        unmanagedBrowserTokens: []
+        unmanagedBrowserTokens: [],
+        fleeAdultDomains: []
     )
 
     public init(
@@ -607,7 +611,8 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
         customBlockedIPRanges: [String] = [],
         keywords: [String],
         urlSubstrings: [String],
-        unmanagedBrowserTokens: [String]
+        unmanagedBrowserTokens: [String],
+        fleeAdultDomains: [String] = []
     ) {
         self.revisionID = revisionID
         self.highPriorityDomains = highPriorityDomains
@@ -618,6 +623,7 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
         self.keywords = keywords
         self.urlSubstrings = urlSubstrings
         self.unmanagedBrowserTokens = unmanagedBrowserTokens
+        self.fleeAdultDomains = fleeAdultDomains
     }
 
     public init(from decoder: Decoder) throws {
@@ -631,6 +637,7 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
         self.keywords = try c.decode([String].self, forKey: .keywords)
         self.urlSubstrings = try c.decode([String].self, forKey: .urlSubstrings)
         self.unmanagedBrowserTokens = try c.decode([String].self, forKey: .unmanagedBrowserTokens)
+        self.fleeAdultDomains = try c.decodeIfPresent([String].self, forKey: .fleeAdultDomains) ?? []
     }
 
     public var isEmpty: Bool {
@@ -642,6 +649,7 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
             && keywords.isEmpty
             && urlSubstrings.isEmpty
             && unmanagedBrowserTokens.isEmpty
+            && fleeAdultDomains.isEmpty
     }
 
     /// Builds a deterministic bundle from per-feed raw entries filtered by `policy`.
@@ -664,9 +672,13 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
         var keywordSet = Set<String>()
         var substringSet = Set<String>()
         var browserRaw: [String] = []
+        var fleeAdultSet = Set<String>()
 
         for feed in active {
             let entries = entriesByFeed[feed] ?? []
+            if feed == .adultDomains || feed == .aiNSFWDomains {
+                fleeAdultSet.formUnion(entries)
+            }
             switch feed.entryKind {
             case .highPriorityDomain:
                 highPrioritySet.formUnion(entries)
@@ -703,6 +715,7 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
         let sortedKeywords = keywordSet.sorted()
         let sortedSubstrings = substringSet.sorted()
         let browserTokens = UnmanagedBrowserPackageMapper.macOSTokens(from: browserRaw)
+        let sortedFleeAdult = fleeAdultSet.sorted()
 
         var hasher = SHA256()
         for group in [
@@ -714,6 +727,7 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
             sortedKeywords,
             sortedSubstrings,
             browserTokens,
+            sortedFleeAdult,
         ] {
             hasher.update(data: Data(group.joined(separator: "\n").utf8))
             hasher.update(data: Data([0x1E]))
@@ -730,7 +744,8 @@ public struct RemoteBlocklistBundle: Codable, Equatable, Sendable {
             customBlockedIPRanges: sortedCustomIPs,
             keywords: sortedKeywords,
             urlSubstrings: sortedSubstrings,
-            unmanagedBrowserTokens: browserTokens
+            unmanagedBrowserTokens: browserTokens,
+            fleeAdultDomains: sortedFleeAdult
         )
     }
 }
@@ -746,6 +761,27 @@ public enum RemoteBlocklistParser {
         "la perla",
         "laperla",
         "perla",
+        "g string",
+        "v string",
+        "earl miller",
+        "pablo ferrari",
+        "octagon girl",
+        "wacoal lingerie",
+        "nacc addiction",
+        "2 piece bikini",
+        "2 piece swimsuit",
+        "amazon bikini",
+        "amazon lingerie",
+        "beach bikini",
+        "bikini area",
+        "bikini athlete",
+        "bikini barista",
+        "r bikini",
+        "x-art",
+        "ferr-art",
+        "hotclub",
+        "chrome vpn",
+        "residential vpn",
     ]
 
     public static func parseEntries(from data: Data, feed: RemoteBlocklistFeed) -> [String] {
@@ -780,7 +816,11 @@ public enum RemoteBlocklistParser {
                 }
             } else if feed.entryKind == .urlSubstring {
                 line = line.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !line.isEmpty, !line.contains(" ") else { continue }
+                guard !line.isEmpty,
+                      !line.contains(" "),
+                      !noisyRemoteKeywordExclusions.contains(line),
+                      !ContextBrain.ambiguousKeywords.contains(line)
+                else { continue }
             } else {
                 line = line.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
                 guard line.count >= 3, !noisyRemoteKeywordExclusions.contains(line) else { continue }

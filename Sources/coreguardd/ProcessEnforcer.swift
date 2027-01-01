@@ -1444,8 +1444,9 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let sshTunnelGuardActive = SSHTunnelFlagGuard.isGuardActive(config)
         let blockSettingsExtensions = config.shields.protectSensitiveSettingsPanesWhenLocked && config.hasActiveRestrictions
         let hasAnyKeywords = !config.webFilter.blockedKeywords.isEmpty || !remoteBundle.keywords.isEmpty
-        let blockKeywordsAcrossApps = config.webFilter.keywordScope.strictnessRank >= KeywordBlockingScope.browsersAndApps.strictnessRank
-            && hasAnyKeywords
+        let blockKeywordsAcrossApps = hasAnyKeywords
+            && (config.webFilter.keywordScope == .allApps
+                || config.webFilter.keywordScope == .browsersAndWebApps)
         let launchFlagGuardActive = BrowserLaunchFlagGuard.isGuardActive(config)
 
         guard blockBrowsers
@@ -1592,7 +1593,15 @@ public final class ProcessEnforcer: @unchecked Sendable {
             let keywordMatcher: CompiledKeywordMatcher?
             if blockKeywordsAcrossApps {
                 var allKeywords = config.webFilter.blockedKeywords
-                allKeywords.formUnion(remoteBundle.keywords)
+                let safeRemoteProcessKeywords = remoteBundle.keywords.filter { raw in
+                    let kw = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !kw.isEmpty,
+                          !ContextBrain.ambiguousKeywords.contains(kw),
+                          !RemoteBlocklistParser.noisyRemoteKeywordExclusions.contains(kw)
+                    else { return false }
+                    return ContextBrain.hardExplicitKeywords.contains(kw) || (!kw.contains(" ") && kw.count >= 6)
+                }
+                allKeywords.formUnion(safeRemoteProcessKeywords)
                 keywordMatcher = CompiledKeywordMatcher(
                     blockedKeywords: allKeywords,
                     ignoredKeywords: config.webFilter.ignoredKeywords,
@@ -1641,7 +1650,6 @@ public final class ProcessEnforcer: @unchecked Sendable {
         let normalizedApproved = compiledRules.normalizedApproved
         let compiledTrustRules = compiledRules.trustRules
         let normalizedTrustedScannerApps = compiledRules.normalizedTrustedScannerApps
-        let safeAppleAppIDs = WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers
         let allManagedBrowserIDs = Self.allManagedBrowserIDsLower
         let allowedManagedBrowserIDs = compiledRules.allowedManagedBrowserIDs
         let normalizedBlockedSettingsItems = compiledRules.normalizedBlockedSettingsItems
@@ -1747,11 +1755,23 @@ public final class ProcessEnforcer: @unchecked Sendable {
                 hasTrustedSig: hasTrustedSig,
                 legacyApproved: isApprovedLegacyApp
             )
-            let isTrustedScannerApp = hasTrustedSig && Self.matchesVerifiedIdentity(process: proc, targets: normalizedTrustedScannerApps)
-            let isSafeAppleApp = config.webFilter.autoTrustSafeAppleApps
-                && isAppleSigned
+            let isTrustedScannerBinary = config.webFilter.trustedScannerBinaryRules.contains { rule in
+                guard !normalizedExecutablePath.isEmpty,
+                      AppBundleInspector.canonicalResolvedPath(proc.executablePath) == rule.canonicalPath
+                else { return false }
+                if let expectedSig = rule.signingIdentifier, !expectedSig.isEmpty {
+                    guard hasTrustedSig, proc.signingIdentifier?.lowercased() == expectedSig.lowercased() else { return false }
+                }
+                if let expectedCD = rule.cdHash, !expectedCD.isEmpty {
+                    guard proc.cdHashHex?.lowercased() == expectedCD.lowercased() else { return false }
+                }
+                return true
+            }
+            let isTrustedScannerApp = (hasTrustedSig && Self.matchesVerifiedIdentity(process: proc, targets: normalizedTrustedScannerApps))
+                || isTrustedScannerBinary
+            let isSafeAppleApp = isAppleSigned
                 && AppBundleInspector.isSystemLocation(proc.executablePath)
-                && (verifiedIDLower.map { safeAppleAppIDs.contains($0) } ?? false)
+                && (verifiedIDLower.map { config.webFilter.isEffectivelyAutoTrustedAppleApp($0) } ?? false)
             let resolvedExecPath = AppBundleInspector.canonicalResolvedPath(proc.executablePath)
             let isAppleDeveloperTool = isAppleSigned
                 && !AppBundleInspector.isTransientDownloadLocation(resolvedExecPath)
@@ -1911,8 +1931,22 @@ public final class ProcessEnforcer: @unchecked Sendable {
                     context: settingsGuardContext
                 )
                 : nil
+            let keywordScopeMatchesProcess: Bool = {
+                if config.webFilter.keywordScope == .allApps { return true }
+                if proc.declaresHTTPHandler || proc.hasEmbeddedWebEngine { return true }
+                let idLower = (proc.bundleIdentifier ?? proc.signingIdentifier ?? "").lowercased()
+                let nameLower = proc.processName.lowercased()
+                if WebFilterPolicy.keywordExemptionBlockedBrowserAndSocialTokens.contains(where: { idLower.contains($0) || nameLower.contains($0) }) {
+                    return true
+                }
+                let execPathLower = normalizedExecutablePath.lowercased()
+                return config.webFilter.extraScannedAppIdentifiers.contains { raw in
+                    let tok = raw.lowercased()
+                    return (!idLower.isEmpty && idLower == tok) || (!execPathLower.isEmpty && execPathLower == tok) || nameLower == tok
+                }
+            }()
             let hitKeyword = compiledKeywordMatcher.map { matcher in
-                !isTrustedScannerApp && !isSafeAppleApp && !isVerifiedAppleSystemLocation && Self.matchesCompiledKeyword(matcher, process: proc)
+                keywordScopeMatchesProcess && !isTrustedScannerApp && !isSafeAppleApp && !isVerifiedAppleSystemLocation && Self.matchesCompiledKeyword(matcher, process: proc)
             } ?? false
 
             let anyHardOrEnforcedBlock = hitUnmanagedList
@@ -2420,6 +2454,15 @@ public final class ProcessEnforcer: @unchecked Sendable {
                     return true
                 }
             }
+            if proc.normalizedExecutablePathLower == "/applications/coreguardapp.app/contents/helpers/coreguardd"
+                || proc.normalizedExecutablePathLower == "/applications/coreguardapp.app/contents/helpers/coreguard-native-host"
+            {
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: proc.executablePath),
+                   (attrs[.ownerAccountID] as? NSNumber)?.intValue == 0
+                {
+                    return true
+                }
+            }
         }
 
         guard proc.codeSignatureStatus == .validTrusted, proc.hasTrustedSigningAuthorityEffective else {
@@ -2427,7 +2470,7 @@ public final class ProcessEnforcer: @unchecked Sendable {
         }
 
         if let sid = (proc.signingIdentifier ?? proc.bundleIdentifier)?.lowercased(),
-           sid == "com.blockerlab.coreguard" || sid == "com.blockerlab.coreguard.app"
+           officialSelfIdentifiers.contains(sid)
         {
             switch proc.trustOrigin {
             case .applePlatform:

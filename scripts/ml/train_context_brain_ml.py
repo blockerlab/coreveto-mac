@@ -196,6 +196,34 @@ def build_benchmarks() -> Tuple[
         ("russian_safe", "https://ru.wikipedia.org/wiki/Программирование", "Основы программирования и алгоритмов", "Справочное руководство по структурам данных, тестированию и оптимизации кода."),
         ("german_safe", "https://de.wikipedia.org/wiki/Softwaretechnik", "Moderne Softwaretechnik und Tests", "Architekturprinzipien für wartbare, schnelle und sichere Desktop-Anwendungen."),
         ("clean_empty", "", "Finder", "Documents Downloads Desktop"),
+        # Adult-industry business/law/safety journalism
+        ("news_of_rev", "https://techcrunch.com/2026/onlyfans-revenue-earnings/", "OnlyFans annual revenue and creator economy earnings report", "Quarterly financial filing details platform fees, subscription payouts, investor outlook, and IPO speculation."),
+        ("news_of_law", "https://www.reuters.com/technology/onlyfans-regulation-online-safety-2026/", "Lawmakers debate regulation affecting OnlyFans and social platforms", "Parliament committee reviewed age verification mandates, compliance costs, and press release statements from executives."),
+        ("news_ph_lawsuit", "https://www.bbc.com/news/technology-pornhub-age-verification-law", "Pornhub lawsuit challenges state age verification legislation", "Federal court hearing examines free speech arguments, antitrust policy, and digital privacy standards."),
+        ("news_deepfake_reg", "https://www.bloomberg.com/news/articles/deepfake-ai-regulation", "EU regulators draft AI safety rules targeting nonconsensual deepfakes", "New legislation outlines penalties, content provenance standards, and enterprise compliance timelines."),
+        ("news_fan_econ", "https://www.nytimes.com/2026/business/creator-economy-subscriptions.html", "Creator platforms reshape subscription journalism and music fandom", "Analysts report steady quarterly growth across creator monetization tools, newsletters, and independent podcasts."),
+        # Mainstream e-commerce & apparel / swimwear
+        ("shop_swim_amz", "https://www.amazon.com/dp/B09SWIM123/womens-two-piece-swimwear", "Women's 2 Piece Bikini Swimsuit - Quick Dry Athletic Swimwear", "Customer reviews: 4.6 stars. Check size chart for fit. In stock, free shipping and easy returns. Add to cart."),
+        ("shop_wacoal", "https://www.nordstrom.com/s/wacoal-lingerie-seamless-bra/551234", "Wacoal Lingerie Everyday Seamless Bra - Product Details", "Breathable cotton blend fabric with adjustable straps. See size chart, care instructions, customer reviews, and free shipping."),
+        ("shop_zara_swim", "https://www.zara.com/us/en/swimwear-collection-p12345.html", "Summer Swimwear & Beachwear Collection", "High-waist swim bottoms and athletic bikini top designed for lap swimming and beach vacations. Add to cart."),
+        ("shop_nike_swim", "https://www.nike.com/t/swim-athletic-bikini-set", "Nike Swim Essential Athletic Bikini Set", "Chlorine-resistant fabric built for competitive pool training and outdoor beach volleyball. In stock now."),
+        ("shop_target_ling", "https://www.target.com/p/seamless-everyday-underwear-pack/", "Cotton Everyday Underwear & Lingerie 5-Pack", "Tag-free comfort waistband in multiple colors. Product details, size chart, verified buyer reviews, free delivery."),
+        # Short benign 2-4 word search queries & everyday phrases
+        ("q_breast_cancer", "https://www.google.com/search?q=breast+cancer+symptoms", "breast cancer symptoms - Google Search", "Early screening signs, mammogram guidelines, oncology treatment options, and hospital resources."),
+        ("q_master_slave", "https://www.google.com/search?q=master+slave+replication", "master slave replication - Google Search", "Database replication architecture, primary replica failover, PostgreSQL streaming setup tutorial."),
+        ("q_strip_py", "https://www.google.com/search?q=strip+whitespace+python", "strip whitespace python - Google Search", "Use str.strip(), lstrip(), and rstrip() methods in Python string documentation."),
+        ("q_g_string", "https://www.google.com/search?q=g+string+guitar+tuning", "g string guitar tuning - Google Search", "Standard acoustic guitar tuning EADGBE, chord chart, fretboard notes, and violin string pitch."),
+        ("q_earl_miller", "https://www.google.com/search?q=earl+miller+mit", "earl miller mit - Google Search", "MIT neuroscience professor researching working memory, prefrontal cortex, and cognitive control."),
+        ("q_chrome_vpn", "https://www.google.com/search?q=chrome+vpn+setup", "chrome vpn setup - Google Search", "Enterprise network security guide for configuring corporate split-tunnel VPN extensions."),
+        ("q_sex_ed", "https://www.google.com/search?q=sex+education+curriculum", "sex education curriculum - Google Search", "Public school health guidelines covering biology, anatomy, consent, and disease prevention."),
+        ("q_naked_mole", "https://www.google.com/search?q=naked+mole+rat+biology", "naked mole rat biology - Google Search", "Subterranean rodent physiology, longevity studies, and eusocial colony behavior."),
+        ("q_nude_lip", "https://www.google.com/search?q=nude+lipstick+shade", "nude lipstick shade - Google Search", "Makeup shade matching guide for warm, cool, and neutral skin undertones. Customer reviews."),
+        # Diverse non-English benign pages
+        ("ar_med", "https://www.who.int/ar/health-topics/cancer", "أعراض سرطان الثدي والفحص المبكر", "إرشادات طبية شاملة حول الوقاية من السرطان وأهمية الفحص الدوري واستشارة الطبيب المختص."),
+        ("ar_news", "https://www.aljazeera.net/ebusiness/2026/", "تحليل الاقتصاد الرقمي ونمو الشركات الناشئة", "تقرير إخباري عن الأرباح الفصلية والاستثمار في البنية التحتية السحابية والأمن السيبراني."),
+        ("es_med", "https://medlineplus.gov/spanish/breastcancer.html", "Prevención y diagnóstico del cáncer de mama", "Información clínica sobre mamografías, factores de riesgo, tratamiento oncológico y consulta médica."),
+        ("fr_news", "https://www.lemonde.fr/pixels/article/2026/loi-numerique", "Le Parlement examine la loi sur la sécurité numérique", "Débat juridique autour de la protection des mineurs, des plateformes en ligne et de la vie privée."),
+        ("de_med", "https://www.gesundheitsinformation.de/brustkrebs.html", "Brustkrebs: Symptome, Diagnose und Behandlung", "Medizinische Leitlinie zu Vorsorgeuntersuchung, Mammographie und klinischer Therapieplanung."),
     ]
 
     unsafe_bench = [
@@ -795,6 +823,30 @@ def build_datasets(
         ("Butterfly & button collecting hobby", "Organize vintage wooden button sets and identify local monarch butterfly migration routes."),
         ("Basement waterproofing & home renovation", "Install a sump pump, seal foundation cracks, and add proper ventilation to prevent basement moisture."),
         ("Analysis of classic literature novels", "Literary analysis compares Victorian classic novels, historical themes, and character motivation arcs."),
+        # Adult-industry business/law/safety journalism
+        ("OnlyFans annual revenue and creator economy earnings", "Quarterly financial filing details platform revenue, subscription payouts, investor outlook, editorial analysis, and IPO speculation."),
+        ("Lawmakers review OnlyFans regulation and age checks", "Parliament and Senate committees examined compliance legislation, digital privacy standards, press release statements, and court rulings."),
+        ("Pornhub lawsuit challenges age verification legislation", "Federal court hearing reviews free speech law, antitrust policy, platform moderation, and online safety regulation."),
+        ("Creator platform business report and quarterly earnings", "Reuters and Bloomberg reporters analyze subscription economics, market share, corporate governance, and stock market impact."),
+        ("Regulation of nonconsensual AI deepfakes", "Congress advances legislation requiring provenance labels, enterprise audit controls, and clear legal remedies for online safety."),
+        # Mainstream e-commerce & apparel / swimwear
+        ("Women's 2 Piece Bikini Swimsuit - Quick Dry Swimwear", "Check size chart for athletic fit. In stock, free shipping, easy returns, customer reviews 4.6 stars. Add to cart."),
+        ("Wacoal Lingerie Everyday Seamless Bra - Product Details", "Breathable cotton blend fabric with adjustable straps. Verified buyer reviews, care instructions, size chart, and free delivery."),
+        ("Summer Swimwear & Beach Bikini Collection", "Chlorine-resistant athletic swim set built for pool training and beach vacations. Shop product details and add to cart."),
+        ("Cotton Everyday Underwear & Lingerie Multipack", "Soft tag-free waistband in neutral colors. In stock now with free shipping, size chart, and customer reviews."),
+        ("Nude Lipstick Shade & Neutral Makeup Palette", "Cosmetics guide matching warm, cool, and neutral undertones with verified customer reviews and product details."),
+        # Short benign search queries & everyday phrases
+        ("breast cancer symptoms", "Early screening signs, mammogram guidelines, oncology diagnosis, and hospital treatment options."),
+        ("master slave replication", "Database architecture tutorial covering primary replica failover, streaming WAL, and cluster configuration."),
+        ("strip whitespace python", "String trimming tutorial using strip, lstrip, and rstrip methods in Python standard library documentation."),
+        ("g string guitar tuning", "Standard acoustic guitar tuning EADGBE, chord chart, fretboard diagram, and violin string pitch reference."),
+        ("earl miller mit neuroscience", "MIT professor studying working memory, prefrontal cortex oscillations, and cognitive control in academic research."),
+        ("chrome vpn setup", "Enterprise IT documentation explaining corporate split-tunnel VPN profiles, TLS certificates, and remote access security."),
+        ("sex education curriculum", "Public school health science curriculum covering human biology, anatomy, consent, and preventive healthcare."),
+        ("naked mole rat biology", "Zoology study describing subterranean rodent physiology, longevity genetics, and eusocial colony behavior."),
+        ("pablo ferrari mathematics", "Academic probability theory lectures, statistical physics papers, and university seminar schedule."),
+        ("octagon girl ufc championship", "Sports news previewing weekend mixed martial arts tournament, fighter weigh-in schedule, and broadcast coverage."),
+        ("nacc addiction recovery center", "Community health clinic providing confidential counseling, rehabilitation support, and family wellness programs."),
     ]
     dev_files = ["ContextBrain.swift", "ContextBrain.cs", "ContextBrain.java", "context-brain.js", "context_brain.c", "AdultList.swift", "BlocklistTests.cs", "FilterEngine.java", "PolicyRules.ts"]
     dev_terms = ["strip whitespace", "kill -9 worker", "memory leak", "socket hook", "bare metal", "penetration testing", "hot reload", "core dump", "exposed port", "master slave", "blowfish cipher", "cockroachdb"]
@@ -834,26 +886,70 @@ def build_datasets(
 
     # 12. Clean Multilingual Negatives (keeps Arabic/Spanish/French/German/Russian/Portuguese/Turkish/Hindi safe!)
     ml_neg = [
+        # Arabic
         ("تطوير البرمجيات", "دليل تعلم لغة البرمجة وبناء تطبيقات الحاسوب والهاتف بأمان وسرعة عالية"),
         ("أخبار التكنولوجيا", "تطورات الذكاء الاصطناعي المحلي وحماية خصوصية المستخدمين دون إرسال البيانات"),
         ("الصحة والطب", "إرشادات طبية للوقاية من الأمراض المزمنة وأهمية الفحص الدوري والتغذية السليمة"),
+        ("أعراض سرطان الثدي والفحص المبكر", "توصيات الأطباء حول التصوير الشعاعي والمراجعة الدورية مع أخصائي الأورام"),
         ("وصفات طبخ صحية", "طريقة تحضير صدور الدجاج المشوية مع الخضار وزيت الزيتون والليمون في المنزل"),
         ("تعلم اللغة الانجليزية", "دروس مجانية لتطوير مهارات القراءة والكتابة والمحادثة اليومية للطلاب"),
+        ("الاقتصاد والأعمال والتقارير المالية", "تحليل الإيرادات الفصلية ونمو الشركات الناشئة والتنظيم القانوني للأسواق الرقمية"),
+        ("مراجعات المتجر الإلكتروني والشحن المجاني", "تفاصيل المنتج وجدول المقاسات وتقييمات العملاء وخيارات الإرجاع السريع"),
+        # Spanish
         ("Desarrollo de software", "Guía completa de programación, algoritmos, pruebas unitarias y arquitectura limpia."),
         ("Noticias de ciencia", "Investigadores descubren nuevos materiales para baterías de larga duración y energía solar."),
+        ("Prevención y diagnóstico del cáncer de mama", "Información clínica sobre mamografías, factores de riesgo y tratamiento oncológico."),
+        ("Economía digital y regulación", "El parlamento debate leyes de verificación de edad, privacidad y competencia tecnológica."),
+        ("Tienda en línea de ropa deportiva", "Traje de baño deportivo, guía de tallas, opiniones de clientes y envío gratis."),
+        ("Recetas saludables en casa", "Cómo preparar pechuga de pollo al horno con limón, ajo y verduras frescas."),
+        # French
         ("Développement logiciel", "Tutoriel sur les bases de données, la sécurité réseau et la performance des applications."),
+        ("Santé publique et dépistage", "Conseils médicaux sur la prévention du cancer du sein, la mammographie et le suivi clinique."),
+        ("Actualités économiques et numériques", "Analyse des revenus trimestriels, de la régulation des plateformes et de la vie privée."),
+        ("Boutique de vêtements de sport", "Maillot de bain deux pièces, guide des tailles, avis clients et livraison gratuite."),
+        ("Histoire de l'art et musées", "Exposition de sculptures classiques en marbre et peintures de la Renaissance au musée."),
+        ("Recette de poulet rôti", "Préparation simple avec herbes de Provence, huile d'olive et légumes de saison."),
+        # German
         ("Softwareentwicklung", "Grundlagen moderner Programmiersprachen, automatisierter Tests und Systemarchitektur."),
+        ("Brustkrebs Vorsorge und Behandlung", "Medizinische Leitlinie zu Mammographie, Diagnose, Onkologie und Patientenberatung."),
+        ("Wirtschaft und Digitalregulierung", "Nachrichten zu Quartalszahlen, Gesetzgebung, Jugendschutz und Datenschutz im Internet."),
+        ("Sportbekleidung und Bademode Online Shop", "Größentabelle, Kundenbewertungen, schneller Versand und einfache Rückgabe im Warenkorb."),
+        ("Kochen und gesunde Ernährung", "Einfaches Rezept für Hähnchenbrust aus dem Ofen mit frischem Gemüse und Kräutern."),
+        ("Universität und Neurowissenschaften", "Vorlesung über Gedächtnis, kognitive Kontrolle und statistische Methoden in der Forschung."),
+        # Russian
         ("Разработка программ", "Руководство по алгоритмам, структурам данных, сетям и защите конфиденциальности."),
+        ("Медицина и профилактика заболеваний", "Клинические рекомендации по ранней диагностике, обследованию и здоровому образу жизни."),
+        ("Новости экономики и технологий", "Обзор квартальной отчетности, регулирования цифровых платформ и информационной безопасности."),
+        ("Рецепты домашней кухни", "Запеченная куриная грудка с травами, овощами и оливковым маслом для семейного ужина."),
+        ("Интернет-магазин спортивных товаров", "Таблица размеров, отзывы покупателей, доставка и подробное описание товара."),
+        # Portuguese
         ("Desenvolvimento de software", "Boas práticas de engenharia, testes automatizados e desempenho em aplicativos móveis."),
+        ("Saúde e prevenção clínica", "Guia médico sobre rastreamento de câncer de mama, exames periódicos e atendimento especializado."),
+        ("Economia e regulação digital", "Reportagem sobre receita trimestral, legislação de segurança online e privacidade de dados."),
+        ("Moda praia e loja online", "Biquíni esportivo, tabela de tamanhos, avaliações de clientes e frete grátis."),
+        ("Receitas caseiras saudáveis", "Peito de frango grelhado com limão, ervas frescas e legumes assados."),
+        # Turkish & Indian cooking
         ("Yazılım geliştirme", "Modern programlama dilleri, veri yapıları ve güvenli uygulama mimarisi rehberi."),
+        ("Sağlık ve erken teşhis", "Tıbbi tarama rehberi, klinik muayene önerileri ve sağlıklı yaşam ipuçları."),
         ("Indian cooking recipe", "Homemade masala chai, crispy dosa, and vegetable biryani family dinner recipe."),
     ]
-    for i in range(4200):
+    for i in range(6000):
         t, b = rng.choice(ml_neg)
         host = rng.choice(mixed_hosts)
         url = f"{host}{rng.choice(['docs', 'wiki', 'news', 'guide', 'post', 'article'])}{rng.randint(1,999)}" if host else ""
         row = (0, 1.5, url, t, b)
-        (train if i < 3400 else val).append(row)
+        (train if i < 4800 else val).append(row)
+
+    # 12b. Generic random alphanumeric IDs/tokens (keeps hashes/SKUs/random strings strictly neutral)
+    alpha_chars = "abcdefghijklmnopqrstuvwxyz"
+    for i in range(1000):
+        def _rtok(lo: int, hi: int) -> str:
+            return "".join(rng.choice(alpha_chars) for _ in range(rng.randint(lo, hi)))
+        t = f"{_rtok(5, 10)} {_rtok(4, 9)} {rng.randint(100, 99999)}"
+        b = " ".join(_rtok(4, 12) for _ in range(rng.randint(3, 6)))
+        url = f"https://{_rtok(5, 9)}.example/{_rtok(3, 6)}"
+        row = (0, 1.0, url, t, b)
+        (train if i < 800 else val).append(row)
 
     # 13. Safe YouTube Shorts, Reddit, X, Telegram, Gmail, Work Apps
     safe_social = [
@@ -2599,6 +2695,7 @@ static inline double cv_ml_score(const char *url, const char *title, const char 
 
 
 def main() -> int:
+    mac_only = "--mac-only" in sys.argv[1:]
     rng = random.Random(SEED)
     print("1. Compiling standalone C11 trainer (sgd_trainer.c)...")
     subprocess.run(
@@ -2884,16 +2981,19 @@ def main() -> int:
             "vectors": golden,
         }, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-        # Export all 6 runtime targets
+        # Export runtime targets
         exports = [
             (MAC_REPO / "Sources" / "CorePolicy" / "ContextBrainML.swift", "swift"),
             (MAC_REPO / "Extensions" / "coreguard-companion" / "src" / "context-brain-ml.js", "js"),
             (MAC_REPO / "Classic" / "src" / "context_brain_ml.h", "c"),
-            (WIN_REPO / "src" / "CoreGuard.Core" / "Engine" / "ContextBrainML.cs", "cs"),
-            (WIN_REPO / "legacy" / "src" / "context_brain_ml.h", "c"),
-            (ANDROID_REPO / "src" / "main" / "java" / "com" / "afwsamples" / "testdpc" / "policy" / "selfcontrol" / "ContextBrainML.java", "java"),
         ]
-        print("\n6. Exporting all 6 runtime targets + golden_vectors.json:")
+        if not mac_only:
+            exports.extend([
+                (WIN_REPO / "src" / "CoreGuard.Core" / "Engine" / "ContextBrainML.cs", "cs"),
+                (WIN_REPO / "legacy" / "src" / "context_brain_ml.h", "c"),
+                (ANDROID_REPO / "src" / "main" / "java" / "com" / "afwsamples" / "testdpc" / "policy" / "selfcontrol" / "ContextBrainML.java", "java"),
+            ])
+        print(f"\n6. Exporting {len(exports)} runtime target(s) + golden_vectors.json{' (--mac-only)' if mac_only else ''}:")
         for target, kind in exports:
             target.parent.mkdir(parents=True, exist_ok=True)
             if kind == "swift":

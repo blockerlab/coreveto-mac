@@ -161,13 +161,41 @@ struct RemoteBlocklistSyncTests {
                 signingIdentifier: "com.example.viewer",
                 hasValidCodeSignature: true
             ),
+            RunningProcessInfo(
+                pid: 904,
+                executablePath: "/Applications/MasterNotes.app/Contents/MacOS/MasterNotes",
+                bundleName: "MasterNotes",
+                bundleIdentifier: "com.example.masternotes",
+                signingIdentifier: "com.example.masternotes",
+                hasValidCodeSignature: true
+            ),
+            RunningProcessInfo(
+                pid: 905,
+                executablePath: "/Applications/EarlMillerStudio.app/Contents/MacOS/EarlMillerStudio",
+                bundleName: "Earl Miller Studio",
+                bundleIdentifier: "com.example.earlmiller",
+                signingIdentifier: "com.example.earlmiller",
+                hasValidCodeSignature: true
+            ),
         ]
         var procConfig = config
-        procConfig.webFilter.keywordScope = .browsersAndApps
+        procConfig.webFilter.keywordScope = .allApps
+        let safeBundle = RemoteBlocklistBundle(
+            revisionID: remoteBundle.revisionID,
+            highPriorityDomains: remoteBundle.highPriorityDomains,
+            domains: remoteBundle.domains,
+            communityDNSDomains: remoteBundle.communityDNSDomains,
+            customSubscriptionDomains: remoteBundle.customSubscriptionDomains,
+            keywords: remoteBundle.keywords + ["master", "earl miller"],
+            urlSubstrings: remoteBundle.urlSubstrings,
+            unmanagedBrowserTokens: remoteBundle.unmanagedBrowserTokens
+        )
         let enforcer = ProcessEnforcer(controller: controller, selfPID: 999, gracePeriod: 2.0)
-        let outcome = enforcer.enforce(with: procConfig, remoteBundle: remoteBundle, at: Date())
+        let outcome = enforcer.enforce(with: procConfig, remoteBundle: safeBundle, at: Date())
         #expect(Set(outcome.sentSIGTERM) == Set([901, 903]))
         #expect(!outcome.sentSIGTERM.contains(902))
+        #expect(!outcome.sentSIGTERM.contains(904))
+        #expect(!outcome.sentSIGTERM.contains(905))
     }
 
     @Test("DaemonStateActor fetches GitLab feeds over IPC, serves GetRemoteBlocklistBundle, and accepts remote keyword violation reports")
@@ -214,7 +242,7 @@ struct RemoteBlocklistSyncTests {
         )
 
         _ = await actor.handle(.submitAction(.setRemoteListsEnabled(true)))
-        _ = await actor.handle(.submitAction(.setKeywordScope(.browsersAndWindowContent)))
+        _ = await actor.handle(.submitAction(.setKeywordScope(.allApps)))
         _ = await actor.syncRemoteBlocklistsNow()
 
         let bundleResp = await actor.handle(.getRemoteBlocklistBundle)

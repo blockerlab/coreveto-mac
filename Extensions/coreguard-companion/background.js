@@ -57,7 +57,7 @@ import { isTrustedVisualDomain } from "./src/visual/trusted-domains.js";
 import { VisualVerdictCache } from "./src/visual/lru-cache.js";
 import { PriorityInferenceQueue, TASK_PRIORITY } from "./src/visual/inference-queue.js";
 import { VisualCascadeEngine } from "./src/visual/cascade-engine.js";
-import { OnnxRuntimeAdapter } from "./src/visual/onnx-runtime-adapter.js";
+import { OnnxRuntimeAdapter, isClearlyNonSkinColorfulGraphic } from "./src/visual/onnx-runtime-adapter.js";
 import { InferenceHost } from "./src/visual/inference-host.js";
 
 const MAX_VERDICTS = 100;
@@ -78,8 +78,14 @@ const DEFAULT_POLICY = {
   distractionPresets: [],
   mediaRules: [],
   fleeKeywords: [],
+  softKeywords: [],
   ignoredKeywords: [],
   allowedDomains: [],
+  allowedUrlPatterns: [],
+  keywordScannedDomains: [],
+  keywordScannedUrlPatterns: [],
+  cascadeBlockedSites: [],
+  fleeAdultDomains: [],
   blockedDomains: [],
   blockedUrlPatterns: [],
   safeSearch: false,
@@ -93,9 +99,11 @@ const DEFAULT_POLICY = {
 
 const DEFAULT_LOCAL_RULES = {
   blockedHosts: [],
+  cascadeBlockedSites: [],
   mediaRules: [],
   blockedKeywords: [],
-  ignoredKeywords: []
+  ignoredKeywords: [],
+  testRules: []
 };
 
 const BLOCKING_MEDIA_ACTIONS = new Set([
@@ -108,6 +116,28 @@ let isApplyingLocalRule = false;
 let lastDnrRuleCount = 0;
 let cachedPolicyDigest = "";
 let cachedRevision = 0;
+let cachedMergedPolicy = null;
+const tabContextRisk = new Map();
+
+function markTabContextRisk(tabId, elevated) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  if (elevated) {
+    tabContextRisk.set(tabId, { elevated: true, updatedAt: nowMs() });
+  } else {
+    tabContextRisk.delete(tabId);
+  }
+}
+
+function isTabRiskElevated(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return false;
+  const entry = tabContextRisk.get(tabId);
+  if (!entry) return false;
+  if (nowMs() - entry.updatedAt > 10 * 60 * 1000) {
+    tabContextRisk.delete(tabId);
+    return false;
+  }
+  return Boolean(entry.elevated);
+}
 let supportsResponseHeadersCache = null;
 let nativeBridge = null;
 let inferenceHost = null;
@@ -190,6 +220,14 @@ function normalizeManagedPolicy(items, managedSource) {
     fleeKeywords: Array.isArray(items.fleeKeywords) ? items.fleeKeywords : [],
     ignoredKeywords: Array.isArray(items.ignoredKeywords) ? items.ignoredKeywords : [],
     allowedDomains: Array.isArray(items.allowedDomains) ? items.allowedDomains : [],
+    allowedUrlPatterns: normalizeStringList(items.allowedUrlPatterns, 500, (v) => v.replace(/^https?:\/\//, "").replace(/^www\./, "")),
+    keywordScannedDomains: normalizeStringList(items.keywordScannedDomains, 500, (v) => normalizeHost(v)),
+    keywordScannedUrlPatterns: normalizeStringList(items.keywordScannedUrlPatterns, 500, (v) => v.replace(/^https?:\/\//, "").replace(/^www\./, "")),
+    cascadeBlockedSites: normalizeStringList(items.cascadeBlockedSites, 2000, (v) => {
+      const h = normalizeHost(v);
+      return h && h !== "*" ? h : "";
+    }),
+    fleeAdultDomains: normalizeStringList(items.fleeAdultDomains, 4000, (v) => normalizeHost(v)),
     blockedDomains: Array.isArray(items.blockedDomains) ? items.blockedDomains : [],
     blockedUrlPatterns: Array.isArray(items.blockedUrlPatterns) ? items.blockedUrlPatterns : [],
     safeSearch: Boolean(items.safeSearch),
@@ -202,11 +240,12 @@ function normalizeManagedPolicy(items, managedSource) {
         ? {
             enabled: Boolean(items.visualShield.enabled),
             mode: items.visualShield.mode === "strict" ? "strict" : "blur",
+            sensitivity: items.visualShield.sensitivity === "strict" ? "strict" : "standard",
             trustedDomains: Array.isArray(items.visualShield.trustedDomains)
               ? items.visualShield.trustedDomains
               : []
           }
-        : { enabled: false, mode: "blur", trustedDomains: [] },
+        : { enabled: false, mode: "blur", sensitivity: "standard", trustedDomains: [] },
     mixedSiteNsfw:
       items.mixedSiteNsfw && typeof items.mixedSiteNsfw === "object"
         ? {
@@ -329,6 +368,9 @@ async function loadLocalRules() {
     const blockedHosts = Array.isArray(raw.blockedHosts)
       ? Array.from(new Set(raw.blockedHosts.map(sanitizeConcreteHost).filter(Boolean))).sort()
       : [];
+    const cascadeBlockedSites = Array.isArray(raw.cascadeBlockedSites)
+      ? Array.from(new Set(raw.cascadeBlockedSites.map(sanitizeConcreteHost).filter((h) => h && h !== "*"))).sort()
+      : [];
     const mediaRules = Array.isArray(raw.mediaRules)
       ? raw.mediaRules
           .filter((r) => r && typeof r === "object")
@@ -371,13 +413,38 @@ async function loadLocalRules() {
     const ignoredKeywords = Array.isArray(raw.ignoredKeywords)
       ? Array.from(new Set(raw.ignoredKeywords.map((k) => String(k || "").trim().toLowerCase()).filter(Boolean))).sort()
       : [];
-    return { blockedHosts, mediaRules, blockedKeywords, ignoredKeywords };
+    const testRules = Array.isArray(raw.testRules)
+      ? raw.testRules
+          .filter((r) => r && typeof r === "object" && typeof r.id === "string" && typeof r.expiresAtEpochMs === "number")
+          .map((r) => {
+            const host = sanitizeConcreteHost(r.host);
+            if (!host) return null;
+            const kind = r.kind === "subpath" || r.kind === "media" || r.kind === "keyword" ? r.kind : "block-site";
+            const mediaAction = BLOCKING_MEDIA_ACTIONS.has(r.mediaAction) ? r.mediaAction : "blockMedia";
+            const pattern = typeof r.pattern === "string" ? r.pattern.trim() : host;
+            const keyword = kind === "keyword" ? String(r.keyword || "").trim().toLowerCase() : "";
+            if (kind === "keyword" && keyword.length < 2) return null;
+            return {
+              id: r.id,
+              kind,
+              host,
+              pattern,
+              mediaAction,
+              ...(kind === "keyword" ? { keyword } : {}),
+              ...(kind === "block-site" ? { cascade: r.cascade !== false } : {}),
+              expiresAtEpochMs: r.expiresAtEpochMs
+            };
+          })
+          .filter(Boolean)
+      : [];
+    return { blockedHosts, cascadeBlockedSites, mediaRules, blockedKeywords, ignoredKeywords, testRules };
   } catch {
     return { ...DEFAULT_LOCAL_RULES };
   }
 }
 
 async function saveLocalRules(rules) {
+  cachedMergedPolicy = null;
   await chrome.storage.local.set({ [STORAGE_KEY_LOCAL_RULES]: rules });
 }
 
@@ -397,15 +464,118 @@ async function loadGuardState() {
 }
 
 async function saveGuardState(state) {
+  cachedMergedPolicy = null;
   await chrome.storage.local.set({ [STORAGE_KEY_GUARD_STATE]: state });
 }
 
 const YT_RESTRICT_RANK = { off: 0, moderate: 1, strict: 2 };
 
+/** Trim, lowercase, map, drop empties, dedupe and cap a managed string list. */
+function normalizeStringList(value, cap, mapFn = (v) => v) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of value) {
+    const v = mapFn(String(raw || "").trim().toLowerCase());
+    if (!v || seen.has(v)) continue;
+    seen.add(v);
+    out.push(v);
+    if (out.length >= cap) break;
+  }
+  return out;
+}
+
+/** True when `rawUrl` falls under a managed allowed sub-path exception (`host/path`, optional trailing `*`). */
+function urlMatchesAllowedPatterns(rawUrl, patterns) {
+  if (!Array.isArray(patterns) || patterns.length === 0) return false;
+  const target = parseHttpUrl(rawUrl || "");
+  if (!target) return false;
+  const host = String(target.host || "").replace(/^www\./, "");
+  const path = String(target.pathname || "/").toLowerCase();
+  for (const raw of patterns) {
+    let pat = String(raw || "").trim().toLowerCase();
+    const wildcard = pat.endsWith("*");
+    pat = pat.replace(/\*+$/, "").replace(/\/+$/, "");
+    const slash = pat.indexOf("/");
+    if (slash <= 0) continue;
+    const ph = pat.slice(0, slash);
+    const pp = pat.slice(slash);
+    if (!(host === ph || host.endsWith(`.${ph}`))) continue;
+    if (path === pp || path.startsWith(`${pp}/`) || (wildcard && path.startsWith(pp))) return true;
+  }
+  return false;
+}
+
+/** `policy.allowedDomains`, plus the page host when the URL sits under an allowed sub-path exception. */
+function allowedDomainsForUrl(policy, rawUrl) {
+  const base = policy.allowedDomains || [];
+  if (!urlMatchesAllowedPatterns(rawUrl, policy.allowedUrlPatterns)) return base;
+  const parsed = parseHttpUrl(rawUrl || "");
+  return parsed ? [...base, parsed.host] : base;
+}
+
+/**
+ * Domains considered exempt from keyword scanning, Context Brain, and Visual Shield for `rawUrl`.
+ * Excludes unblocked (`scanKeywords: true`) sites listed in `keywordScannedDomains` / `keywordScannedUrlPatterns`
+ * so "Unblock Site" overrides domain blocking without silently disabling content filters.
+ */
+function keywordExemptDomainsForUrl(policy, rawUrl) {
+  const parsed = parseHttpUrl(rawUrl || "");
+  const host = parsed ? parsed.host : "";
+  const scannedHosts = Array.isArray(policy.keywordScannedDomains) ? policy.keywordScannedDomains : [];
+  const scannedPatterns = Array.isArray(policy.keywordScannedUrlPatterns) ? policy.keywordScannedUrlPatterns : [];
+  if (host && scannedHosts.some((d) => {
+    const nd = normalizeHost(d);
+    return nd && (host === nd || host.endsWith(`.${nd}`));
+  })) {
+    return (policy.allowedDomains || []).filter((d) => {
+      const nd = normalizeHost(d);
+      return nd && !(host === nd || host.endsWith(`.${nd}`));
+    });
+  }
+  if (rawUrl && scannedPatterns.length > 0 && urlMatchesAllowedPatterns(rawUrl, scannedPatterns)) {
+    return (policy.allowedDomains || []).filter((d) => {
+      const nd = normalizeHost(d);
+      return nd && !(host === nd || host.endsWith(`.${nd}`));
+    });
+  }
+  return allowedDomainsForUrl(policy, rawUrl);
+}
+
 function mergeAllPolicies(managed, local, guardState) {
+  const currentTime = nowMs();
+  const activeTestRules = (Array.isArray(local.testRules) ? local.testRules : []).filter(
+    (t) => t && typeof t.expiresAtEpochMs === "number" && t.expiresAtEpochMs > currentTime
+  );
+  const testBlockedHosts = activeTestRules.filter((t) => t.kind === "block-site").map((t) => t.host);
+  const testCascadeHosts = activeTestRules
+    .filter((t) => t.kind === "block-site" && t.cascade !== false)
+    .map((t) => t.host);
+  const testUrlPatterns = activeTestRules
+    .filter((t) => t.kind === "subpath" && t.pattern)
+    .map((t) => t.pattern);
+  const testKeywords = activeTestRules
+    .filter((t) => t.kind === "keyword" && t.keyword)
+    .map((t) => t.keyword);
+  const testMediaRules = activeTestRules
+    .filter((t) => t.kind === "media" && BLOCKING_MEDIA_ACTIONS.has(t.mediaAction))
+    .map((t) => ({
+      id: `test-${t.id}`,
+      hostPattern: t.host,
+      action: t.mediaAction,
+      cssSelectors: [],
+      source: "test",
+      expiresAtEpochMs: t.expiresAtEpochMs
+    }));
+
   const managedMedia = (managed.mediaRules || []).map((r) => ({ ...r, source: "managed" }));
   const localMedia = (local.mediaRules || []).map((r) => ({ ...r, source: "local" }));
-  const blockedHosts = Array.isArray(local.blockedHosts) ? local.blockedHosts : [];
+  const blockedHosts = Array.from(
+    new Set([...(Array.isArray(local.blockedHosts) ? local.blockedHosts : []), ...testBlockedHosts])
+  );
+  const mergedUrlPatterns = Array.from(
+    new Set([...(Array.isArray(managed.blockedUrlPatterns) ? managed.blockedUrlPatterns : []), ...testUrlPatterns])
+  );
 
   const presets = Array.from(
     new Set([...(managed.distractionPresets || []), ...(guardState?.standalonePresets || [])])
@@ -421,12 +591,15 @@ function mergeAllPolicies(managed, local, guardState) {
     ...(guardState?.scopedRules || [])
   ];
 
-  const mVis = managed.visualShield || { enabled: false, mode: "blur", trustedDomains: [] };
-  const gVis = guardState?.visualShield || { enabled: false, mode: "blur", trustedDomains: [] };
+  const mVis = managed.visualShield || { enabled: false, mode: "blur", sensitivity: "standard", trustedDomains: [] };
+  const gVis = guardState?.visualShield || { enabled: false, mode: "blur", sensitivity: "standard", trustedDomains: [] };
   const visEnabled = Boolean(mVis.enabled) || Boolean(gVis.enabled);
   const visMode = (mVis.enabled && mVis.mode === "strict") || (gVis.enabled && gVis.mode === "strict")
     ? "strict"
     : "blur";
+  const visSensitivity = (mVis.enabled && mVis.sensitivity === "strict") || (gVis.enabled && gVis.sensitivity === "strict")
+    ? "strict"
+    : "standard";
   const visTrusted = Array.from(new Set([...(mVis.trustedDomains || []), ...(gVis.trustedDomains || [])]));
 
   const mNsfw = managed.managed && managed.mixedSiteNsfw ? managed.mixedSiteNsfw : null;
@@ -486,26 +659,49 @@ function mergeAllPolicies(managed, local, guardState) {
   };
 
   const mergedFleeKeywords = Array.from(
-    new Set([...(managed.fleeKeywords || []), ...(local.blockedKeywords || [])])
+    new Set([...(managed.fleeKeywords || []), ...(local.blockedKeywords || []), ...testKeywords])
+  );
+  const hardSet = new Set(mergedFleeKeywords);
+  const mergedSoftKeywords = Array.from(
+    new Set((Array.isArray(managed.softKeywords) ? managed.softKeywords : []).filter((k) => k && !hardSet.has(k)))
   );
   const mergedIgnoredKeywords = Array.from(
     new Set([...(managed.ignoredKeywords || []), ...(local.ignoredKeywords || [])])
   );
 
+  const allowedHostSet = new Set((managed.allowedDomains || []).map((d) => normalizeHost(d)).filter(Boolean));
+  const mergedCascadeSites = Array.from(
+    new Set([
+      ...(Array.isArray(managed.cascadeBlockedSites) ? managed.cascadeBlockedSites : []),
+      ...(Array.isArray(local.cascadeBlockedSites) ? local.cascadeBlockedSites : []),
+      ...testCascadeHosts
+    ].map((d) => normalizeHost(d)).filter((d) => d && d !== "*" && !allowedHostSet.has(d)))
+  ).sort();
+  const mergedFleeAdultDomains = Array.from(
+    new Set([
+      ...mergedCascadeSites,
+      ...(Array.isArray(managed.fleeAdultDomains) ? managed.fleeAdultDomains : [])
+    ].map((d) => normalizeHost(d)).filter((d) => d && d !== "*" && !allowedHostSet.has(d)))
+  );
+
   return {
     ...managed,
+    cascadeBlockedSites: mergedCascadeSites,
+    fleeAdultDomains: mergedFleeAdultDomains,
     distractionPresets: presets,
-    mediaRules: [...managedMedia, ...localMedia],
+    mediaRules: [...managedMedia, ...localMedia, ...testMediaRules],
     fleeKeywords: mergedFleeKeywords,
+    softKeywords: mergedSoftKeywords,
     ignoredKeywords: mergedIgnoredKeywords,
     localBlockedHosts: blockedHosts,
+    blockedUrlPatterns: mergedUrlPatterns,
     safeSearch,
     youtubeRestrictedMode,
     scopedRules,
     visualShield: {
       enabled: visEnabled,
       mode: visMode,
-      sensitivity: gVis.sensitivity === "strict" ? "strict" : "standard",
+      sensitivity: visSensitivity,
       trustedDomains: visTrusted,
       ready: Boolean(visualReadyCache.ready)
     },
@@ -535,7 +731,12 @@ async function checkRedditSubredditNsfw(rawSub) {
       headers: { Accept: "application/json" }
     });
     if (!resp.ok) {
-      return { subreddit: sub, over18: resp.status === 403, status: resp.status, cached: false };
+      let over18 = false;
+      if (resp.status === 403) {
+        const body = await resp.json().catch(() => null);
+        over18 = Boolean(body?.reason === "quarantined" || body?.data?.over18 === true);
+      }
+      return { subreddit: sub, over18, status: resp.status, cached: false };
     }
     const json = await resp.json();
     const over18 = Boolean(json?.data?.over18 || json?.data?.subreddit_type === "archived_nsfw");
@@ -642,7 +843,12 @@ function scheduleAlarms(guardState, policy, currentTimeMs) {
   });
 
   chrome.alarms.clear(EXPIRY_ALARM_NAME, () => {
-    const soonestMs = computeNextTransition(guardState, policy.mediaRules || [], currentTimeMs);
+    let soonestMs = computeNextTransition(guardState, policy.mediaRules || [], currentTimeMs);
+    for (const r of policy.mediaRules || []) {
+      if (typeof r?.expiresAtEpochMs === "number" && r.expiresAtEpochMs > currentTimeMs) {
+        if (soonestMs === null || r.expiresAtEpochMs < soonestMs) soonestMs = r.expiresAtEpochMs;
+      }
+    }
     if (soonestMs !== null) {
       chrome.alarms.create(EXPIRY_ALARM_NAME, {
         when: Math.max(currentTimeMs + 1000, soonestMs + 250)
@@ -656,14 +862,27 @@ async function appendVerdict(entry) {
     const store = chrome.storage.session || chrome.storage.local;
     const data = await store.get(STORAGE_KEY_VERDICTS);
     const list = Array.isArray(data[STORAGE_KEY_VERDICTS]) ? data[STORAGE_KEY_VERDICTS] : [];
-    list.unshift({
+    const row = {
       timestamp: nowMs(),
       tabId: typeof entry.tabId === "number" ? entry.tabId : -1,
       action: entry.action || "blocked",
       reason: entry.reason || "Rule match",
       url: entry.url || "",
       resourceType: entry.resourceType || "page"
-    });
+    };
+    if (entry.layer) row.layer = String(entry.layer);
+    if (entry.matched) row.matched = String(entry.matched);
+    if (typeof entry.mlProbability === "number" && Number.isFinite(entry.mlProbability)) {
+      row.mlProbability = entry.mlProbability;
+    }
+    if (typeof entry.brainScore === "number" && Number.isFinite(entry.brainScore)) {
+      row.brainScore = entry.brainScore;
+    }
+    if (typeof entry.tier === "number") row.tier = entry.tier;
+    if (Array.isArray(entry.signals) && entry.signals.length > 0) {
+      row.signals = entry.signals.slice(0, 6).map(String);
+    }
+    list.unshift(row);
     if (list.length > MAX_VERDICTS) list.length = MAX_VERDICTS;
     await store.set({ [STORAGE_KEY_VERDICTS]: list });
   } catch {
@@ -705,13 +924,16 @@ async function syncPolicyAndRules() {
     await saveGuardState(guardState);
   }
 
-  // Prune expired timed local media rules
+  // Prune expired timed local media rules & temporary test rules
   const prunedMedia = (rawLocal.mediaRules || []).filter((r) => isRuleActive(r, currentTimeMs));
-  const local =
-    prunedMedia.length !== (rawLocal.mediaRules || []).length
-      ? { ...rawLocal, mediaRules: prunedMedia }
-      : rawLocal;
-  if (local !== rawLocal) {
+  const prunedTestRules = (rawLocal.testRules || []).filter((r) => r && r.expiresAtEpochMs > currentTimeMs);
+  const localChanged =
+    prunedMedia.length !== (rawLocal.mediaRules || []).length ||
+    prunedTestRules.length !== (rawLocal.testRules || []).length;
+  const local = localChanged
+    ? { ...rawLocal, mediaRules: prunedMedia, testRules: prunedTestRules }
+    : rawLocal;
+  if (localChanged) {
     isApplyingLocalRule = true;
     try {
       await saveLocalRules(local);
@@ -725,6 +947,7 @@ async function syncPolicyAndRules() {
     await refreshVisualReadiness();
     policy.visualShield.ready = Boolean(visualReadyCache.ready);
   }
+  cachedMergedPolicy = policy;
   const maxDynamicRules = getMaxDynamicRules();
   const supportsResponseHeaders = detectResponseHeadersSupport();
 
@@ -813,10 +1036,10 @@ function ensureInferenceHost() {
   if (usesOffscreen) {
     inferenceHost = new InferenceHost({ chromeApi: chrome });
   } else {
-    // Firefox MV3 Event Page hosts DOM/Canvas/WebGPU directly without chrome.offscreen
+    // Firefox MV3 Event Page hosts DOM/Canvas/WASM directly without chrome.offscreen
     const adapter = new OnnxRuntimeAdapter();
     const cache = new VisualVerdictCache({ maxEntries: 2000, ttlMs: 30 * 60 * 1000 });
-    const queue = new PriorityInferenceQueue({ maxConcurrency: 2 });
+    const queue = new PriorityInferenceQueue({ maxConcurrency: 2, maxQueueSize: 24 });
     isMobileEnvironment().then((mobile) => {
       if (mobile) {
         queue.maxConcurrency = 1;
@@ -825,10 +1048,14 @@ function ensureInferenceHost() {
     });
     const engine = new VisualCascadeEngine({
       stage1Runner: (rgba) => adapter.runStage1(rgba),
-      stage2Runner: (rgba) => adapter.runStage2(rgba),
+      stage2Runner: null,
+      fastPassFilter: (rgba) => isClearlyNonSkinColorfulGraphic(rgba),
       cache,
       queue
     });
+    adapter.checkAssetReadiness().then((r) => {
+      if (r?.stage2Available) engine.stage2Runner = (rgba) => adapter.runStage2(rgba);
+    }).catch(() => {});
     inferenceHost = new InferenceHost({
       chromeApi: chrome,
       inProcessAdapter: adapter,
@@ -939,6 +1166,9 @@ async function applyRemoveLocalRuleDirect(payload) {
     const host = sanitizeConcreteHost(payload.host);
     if (kind === "block-site") {
       local.blockedHosts = local.blockedHosts.filter((h) => h !== host);
+      local.cascadeBlockedSites = (local.cascadeBlockedSites || []).filter((h) => h !== host);
+    } else if (kind === "cascade-only") {
+      local.cascadeBlockedSites = (local.cascadeBlockedSites || []).filter((h) => h !== host);
     } else if (kind === "media") {
       const action = String(payload.action || "").trim();
       local.mediaRules = local.mediaRules.filter(
@@ -1003,6 +1233,26 @@ async function addLocalRule(payload) {
     if (!local.blockedHosts.includes(host)) {
       local.blockedHosts.push(host);
       local.blockedHosts.sort();
+    }
+    const useCascade = payload.cascade !== false && host !== "*";
+    if (useCascade) {
+      if (!Array.isArray(local.cascadeBlockedSites)) local.cascadeBlockedSites = [];
+      if (!local.cascadeBlockedSites.includes(host)) {
+        local.cascadeBlockedSites.push(host);
+        local.cascadeBlockedSites.sort();
+      }
+    }
+  } else if (kind === "cascade-upgrade") {
+    if (host !== "*") {
+      if (!local.blockedHosts.includes(host)) {
+        local.blockedHosts.push(host);
+        local.blockedHosts.sort();
+      }
+      if (!Array.isArray(local.cascadeBlockedSites)) local.cascadeBlockedSites = [];
+      if (!local.cascadeBlockedSites.includes(host)) {
+        local.cascadeBlockedSites.push(host);
+        local.cascadeBlockedSites.sort();
+      }
     }
   } else if (kind === "media") {
     const action = String(payload.action || "").trim();
@@ -1146,6 +1396,7 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === "managed") {
+    cachedMergedPolicy = null;
     syncPolicyAndRules();
   } else if (
     areaName === "local" &&
@@ -1153,6 +1404,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     changes &&
     Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY_LOCAL_RULES)
   ) {
+    cachedMergedPolicy = null;
     syncPolicyAndRules();
   }
 });
@@ -1165,6 +1417,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 if (chrome.tabs && chrome.tabs.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
+    tabContextRisk.delete(tabId);
     ensureInferenceHost().cancelTab(tabId);
     loadSpeedBumpAllows().then((allows) => {
       const next = removeSpeedBumpAllowsForTab(allows, tabId);
@@ -1181,6 +1434,129 @@ if (chrome.tabs && chrome.tabs.onActivated) {
     lastTabReconcileAt = t;
     syncPolicyAndRules();
   });
+}
+
+async function addTestRule(payload) {
+  if (!payload || typeof payload !== "object") throw new Error("Invalid test rule payload");
+  const host = sanitizeConcreteHost(payload.host);
+  if (!host) throw new Error("Invalid host for test rule");
+  const kind = payload.kind === "subpath" || payload.kind === "media" || payload.kind === "keyword"
+    ? payload.kind
+    : "block-site";
+  const mediaAction = BLOCKING_MEDIA_ACTIONS.has(payload.mediaAction) ? payload.mediaAction : "blockMedia";
+  const durationMinutes = Math.max(1, Math.min(60, Number(payload.durationMinutes) || 10));
+  const rawPattern = typeof payload.pattern === "string" ? payload.pattern.trim() : "";
+  const keyword = kind === "keyword" ? String(payload.keyword || "").trim().toLowerCase() : "";
+  if (kind === "keyword" && keyword.length < 2) throw new Error("Keyword must be at least 2 characters.");
+  const pattern = kind === "keyword" ? keyword : (kind === "subpath" ? (rawPattern || `${host}/*`) : host);
+  const expiresAtEpochMs = nowMs() + durationMinutes * 60 * 1000;
+  const id = `tr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+  const local = await loadLocalRules();
+  const nextTestRules = (local.testRules || []).filter((t) => !(t.kind === kind && t.host === host && t.pattern === pattern && t.mediaAction === mediaAction));
+  const cascadeFlag = kind === "block-site" ? payload.cascade !== false : undefined;
+  nextTestRules.push({
+    id,
+    kind,
+    host,
+    pattern,
+    mediaAction,
+    ...(kind === "keyword" ? { keyword } : {}),
+    ...(kind === "block-site" ? { cascade: cascadeFlag } : {}),
+    expiresAtEpochMs
+  });
+  local.testRules = nextTestRules;
+
+  isApplyingLocalRule = true;
+  try {
+    await saveLocalRules(local);
+    await syncPolicyAndRules();
+  } finally {
+    isApplyingLocalRule = false;
+  }
+  return { ok: true, id, expiresAtEpochMs, state: await getPopupState() };
+}
+
+async function cancelTestRule(testRuleId) {
+  const local = await loadLocalRules();
+  local.testRules = (local.testRules || []).filter((t) => t.id !== testRuleId);
+  isApplyingLocalRule = true;
+  try {
+    await saveLocalRules(local);
+    await syncPolicyAndRules();
+  } finally {
+    isApplyingLocalRule = false;
+  }
+  return { ok: true, state: await getPopupState() };
+}
+
+async function promoteTestRule(testRuleId) {
+  const local = await loadLocalRules();
+  const target = (local.testRules || []).find((t) => t.id === testRuleId);
+  if (!target) throw new Error("Test rule not found");
+  local.testRules = (local.testRules || []).filter((t) => t.id !== testRuleId);
+
+  if (target.kind === "block-site") {
+    isApplyingLocalRule = true;
+    try {
+      await saveLocalRules(local);
+    } finally {
+      isApplyingLocalRule = false;
+    }
+    return addLocalRule({ kind: "block-site", host: target.host, cascade: target.cascade !== false });
+  }
+  if (target.kind === "media") {
+    isApplyingLocalRule = true;
+    try {
+      await saveLocalRules(local);
+    } finally {
+      isApplyingLocalRule = false;
+    }
+    return addLocalRule({ kind: "media", host: target.host, action: target.mediaAction });
+  }
+  if (target.kind === "keyword") {
+    isApplyingLocalRule = true;
+    try {
+      await saveLocalRules(local);
+    } finally {
+      isApplyingLocalRule = false;
+    }
+    return addLocalRule({ kind: "keyword", keyword: target.keyword });
+  }
+  // Subpath rule -> commit via standalone guardState scopedRules
+  isApplyingLocalRule = true;
+  try {
+    await saveLocalRules(local);
+  } finally {
+    isApplyingLocalRule = false;
+  }
+  const guardState = await loadGuardState();
+  const { state: nextGuard } = proposeChange(
+    guardState,
+    {
+      operation: "add_scoped_rule",
+      rule: {
+        kind: "subpath",
+        target: target.pattern,
+        schedule: { type: "always" }
+      }
+    },
+    nowMs()
+  );
+  await saveGuardState(nextGuard);
+  await syncPolicyAndRules();
+  return getPopupState();
+}
+
+async function getMergedPolicyFast() {
+  if (cachedMergedPolicy) return cachedMergedPolicy;
+  const [managed, local, guardState] = await Promise.all([
+    loadManagedPolicy(),
+    loadLocalRules(),
+    loadGuardState()
+  ]);
+  cachedMergedPolicy = mergeAllPolicies(managed, local, guardState);
+  return cachedMergedPolicy;
 }
 
 if (chrome.declarativeNetRequest && chrome.declarativeNetRequest.onRuleMatchedDebug) {
@@ -1244,6 +1620,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const style = message.style || "standard";
     const reason = message.reason || "Keyword match";
     const targetURL = message.url || sender?.tab?.url || "";
+    const attribution = message.attribution && typeof message.attribution === "object"
+      ? message.attribution
+      : null;
     const blockId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     Promise.all([
       appendVerdict({
@@ -1251,11 +1630,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         action: "keyword-redirect",
         reason,
         url: targetURL,
-        resourceType: "main_frame"
+        resourceType: "main_frame",
+        layer: attribution?.layer,
+        matched: attribution?.matched,
+        mlProbability: attribution?.mlProbability,
+        brainScore: attribution?.brainScore,
+        tier: attribution?.tier,
+        signals: attribution?.signals
       }),
       appendSessionRisk("hard_block"),
-      saveBlockDetail(blockId, { reason, url: targetURL, style, mode: "block", createdAt: nowMs() })
+      saveBlockDetail(blockId, { reason, url: targetURL, style, mode: "block", createdAt: nowMs(), attribution })
     ]).then(() => {
+      if (nativeBridge && typeof nativeBridge.reportBlockEvent === "function") {
+        nativeBridge.reportBlockEvent({
+          action: "keyword-redirect",
+          reason,
+          url: targetURL,
+          layer: attribution?.layer,
+          matched: attribution?.matched,
+          mlProbability: attribution?.mlProbability,
+          signals: attribution?.signals
+        });
+      }
       if (typeof tabId === "number") {
         chrome.tabs.update(tabId, { url: getBlockedRedirectURL(style, reason, targetURL, blockId) });
       }
@@ -1288,6 +1684,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         riskScore: typeof message.riskScore === "number" ? message.riskScore : 0
       })
     ]).then(() => {
+      if (nativeBridge && typeof nativeBridge.reportBlockEvent === "function") {
+        nativeBridge.reportBlockEvent({
+          action: "borderline-pause",
+          reason,
+          url: targetURL,
+          layer: "context_brain"
+        });
+      }
       if (typeof tabId === "number") {
         chrome.tabs.update(tabId, { url: getBlockedRedirectURL("standard", reason, targetURL, blockId, "borderline") });
       }
@@ -1326,6 +1730,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const allows = await loadSpeedBumpAllows();
         await saveSpeedBumpAllows(addSpeedBumpAllow(allows, tabId, target.normalizedUrl, nowMs()));
         await appendSessionRisk("speed_bump_continue");
+        if (nativeBridge && typeof nativeBridge.reportBorderlineAllow === "function") {
+          nativeBridge.reportBorderlineAllow({ url: target.normalizedUrl, source: "speed_bump", ttlSec: 600 });
+        }
         chrome.tabs.update(tabId, { url: target.normalizedUrl });
       }
       sendResponse({ ok: true });
@@ -1398,8 +1805,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       store.get(STORAGE_KEY_BLOCK_DETAILS).catch(() => null),
       loadManagedPolicy().catch(() => ({})),
       loadLocalRules().catch(() => ({})),
-      loadGuardState().catch(() => ({}))
-    ]).then(([wrap, managed, local, guardState]) => {
+      loadGuardState().catch(() => ({})),
+      store.get(STORAGE_KEY_POLICY_META).catch(() => null),
+      detectRuntimeCapabilities(chrome).catch(() => ({}))
+    ]).then(([wrap, managed, local, guardState, metaWrap, platform]) => {
       const map = wrap && wrap[STORAGE_KEY_BLOCK_DETAILS];
       const detail = map && message.id ? map[message.id] || null : null;
       const policy = mergeAllPolicies(managed, local, guardState);
@@ -1407,6 +1816,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ok: Boolean(detail),
         detail,
         commitmentNote: typeof policy?.commitmentNote === "string" ? policy.commitmentNote : "",
+        managed: Boolean(metaWrap && metaWrap[STORAGE_KEY_POLICY_META] && metaWrap[STORAGE_KEY_POLICY_META].managed),
+        isMobile: Boolean(platform && platform.isMobile),
         nowMs: nowMs()
       });
     }).catch(() => sendResponse({ ok: false, detail: null, commitmentNote: "" }));
@@ -1501,7 +1912,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           metaDescription: message.metaDescription || "",
           bodySample: message.bodySample || "",
           typedInput: message.typedInput || "",
-          allowedDomains: policy.allowedDomains || [],
+          allowedDomains: keywordExemptDomainsForUrl(policy, effectiveUrl),
           fleeKeywords: policy.fleeKeywords || [],
           ignoredKeywords: policy.ignoredKeywords || []
         });
@@ -1571,7 +1982,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const pageUrl = message.url || sender?.tab?.url || "";
         const parsed = parseHttpUrl(pageUrl);
         const host = parsed ? parsed.host : "";
-        if (host && (policy.allowedDomains || []).some((d) => {
+        if (host && keywordExemptDomainsForUrl(policy, pageUrl).some((d) => {
           const nd = normalizeHost(d);
           return nd && (host === nd || host.endsWith(`.${nd}`));
         })) {
@@ -1591,7 +2002,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         });
         if (tier1.verdict === "block") {
           await appendSessionRisk("hard_block");
-          sendResponse({ action: "block", verdict: "block", reason: tier1.reason, signals: tier1.signals, tier: 1 });
+          sendResponse({
+            action: "block",
+            verdict: "block",
+            reason: tier1.reason,
+            signals: tier1.signals,
+            mlProbability: tier1.mlProbability ?? null,
+            brainScore: tier1.score,
+            layer: tier1.layer || "smart_shield_proactive",
+            tier: 1
+          });
           return;
         }
         if (tier1.verdict === "borderline") {
@@ -1607,22 +2027,57 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             });
             if (aiVerdict?.verdict === "block") {
               await appendSessionRisk("hard_block");
-              sendResponse({ action: "block", verdict: "block", reason: aiVerdict.reason || "browser_ai", tier: 2 });
+              sendResponse({
+                action: "block",
+                verdict: "block",
+                reason: aiVerdict.reason || "browser_ai",
+                mlProbability: tier1.mlProbability ?? null,
+                layer: "browser_ai_tier2",
+                tier: 2
+              });
               return;
+            }
+            if (aiVerdict?.verdict === "allow" && nativeBridge && typeof nativeBridge.reportBorderlineAllow === "function") {
+              nativeBridge.reportBorderlineAllow({ url: pageUrl, source: "tier2_ai", ttlSec: 600 });
             }
           }
           if (tier1.reason !== "ml_proactive_borderline") {
             const riskEvents = await loadSessionRiskEvents();
             if (shouldEscalateBorderline(riskEvents, nowMs())) {
               await appendSessionRisk("borderline");
-              sendResponse({ action: "block", verdict: "block", reason: "session_risk_escalated", tier: 1 });
+              sendResponse({
+                action: "block",
+                verdict: "block",
+                reason: "session_risk_escalated",
+                mlProbability: tier1.mlProbability ?? null,
+                layer: "session_risk",
+                tier: 1
+              });
               return;
             }
           }
-          sendResponse({ action: "allow", verdict: "borderline", borderline: true, wakeVisualShield: true, tier: 1 });
+          markTabContextRisk(sender?.tab?.id ?? -1, true);
+          sendResponse({
+            action: "allow",
+            verdict: "borderline",
+            borderline: true,
+            wakeVisualShield: true,
+            mlProbability: tier1.mlProbability ?? null,
+            layer: tier1.layer || "smart_shield_proactive",
+            tier: 1
+          });
           return;
         }
-        sendResponse({ action: "allow", verdict: "allow", tier: 1 });
+        if ((tier1.mlProbability ?? 0) >= 0.45) {
+          markTabContextRisk(sender?.tab?.id ?? -1, true);
+        }
+        sendResponse({
+          action: "allow",
+          verdict: "allow",
+          mlProbability: tier1.mlProbability ?? null,
+          layer: tier1.layer || "smart_shield_proactive",
+          tier: 1
+        });
       }
     );
     return true;
@@ -1649,6 +2104,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               title: message.title || "",
               text: message.snippet || "",
               matchedKeywords: message.matchedKeywords || [],
+              softKeywords: Array.isArray(message.softKeywords) ? message.softKeywords : [],
               isSearchPage: Boolean(message.isSearchPage),
               isTypedInput: Boolean(message.isTypedInput),
               strictTopics,
@@ -1672,8 +2128,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (aiVerdict) {
             if (aiVerdict.verdict === "block") {
               await appendSessionRisk("hard_block");
+            } else if (aiVerdict.verdict === "allow" && nativeBridge && typeof nativeBridge.reportBorderlineAllow === "function") {
+              nativeBridge.reportBorderlineAllow({ url: pageUrl, source: "tier2_ai", ttlSec: 600 });
             }
-            sendResponse({ ...aiVerdict, tier: 2, tier1 });
+            sendResponse({ ...aiVerdict, tier: 2, tier1, layer: "browser_ai_tier2", mlProbability: tier1.mlProbability ?? null });
             return;
           }
         }
@@ -1773,6 +2231,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           guardState,
           localExtras: {
             blockedHosts: local.blockedHosts || [],
+            cascadeBlockedSites: local.cascadeBlockedSites || [],
             allowedPatterns,
             blockedKeywords: local.blockedKeywords || [],
             ignoredKeywords: local.ignoredKeywords || []
@@ -1789,9 +2248,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         mixedSiteNsfw: guardState.mixedSiteNsfw,
         exportedAt: nowMs()
       });
-      // Include local blockedHosts/keywords/ignoredKeywords as optional portable extras
+      // Include local blockedHosts/cascadeBlockedSites/keywords/ignoredKeywords as optional portable extras
       payload.localExtras = {
         blockedHosts: local.blockedHosts || [],
+        cascadeBlockedSites: local.cascadeBlockedSites || [],
         allowedPatterns,
         blockedKeywords: local.blockedKeywords || [],
         ignoredKeywords: local.ignoredKeywords || []
@@ -1825,8 +2285,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       // Merge imported local media rules + optional blocked hosts/keywords (tightening-only additions)
       const imp = message.payload?.localExtras || result.importedExtras || {};
+      const impCascade = Array.isArray(imp.cascadeBlockedSites)
+        ? imp.cascadeBlockedSites.filter((h) => h && h !== "*")
+        : null;
       const nextLocal = {
-        blockedHosts: Array.from(new Set([...(local.blockedHosts || []), ...(imp.blockedHosts || [])])).filter((h) => h && h !== "*").sort(),
+        blockedHosts: Array.from(new Set([...(local.blockedHosts || []), ...(imp.blockedHosts || []), ...(impCascade || [])])).filter((h) => h && h !== "*").sort(),
+        cascadeBlockedSites: impCascade !== null
+          ? Array.from(new Set([...(local.cascadeBlockedSites || []), ...impCascade])).filter((h) => h && h !== "*").sort()
+          : (local.cascadeBlockedSites || []),
         allowedPatterns: Array.from(new Set([...(local.allowedPatterns || []), ...(imp.allowedPatterns || [])])).filter(Boolean).sort(),
         blockedKeywords: Array.from(new Set([...(local.blockedKeywords || []), ...(imp.blockedKeywords || [])])).sort(),
         ignoredKeywords: Array.from(new Set([...(local.ignoredKeywords || []), ...(imp.ignoredKeywords || [])])).sort(),
@@ -1840,59 +2306,93 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "cg_add_test_rule") {
+    addTestRule(message.rule)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (message.type === "cg_cancel_test_rule") {
+    cancelTestRule(message.id)
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (message.type === "cg_promote_test_rule") {
+    promoteTestRule(message.id)
+      .then((state) => sendResponse({ ok: true, state }))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
   if (message.type === "cg_visual_cancel") {
     ensureInferenceHost().cancelTask(message.taskId).then(() => sendResponse({ ok: true }));
     return true;
+  }
+
+  if (message.type === "cg_visual_cancel_tab") {
+    const tabId = sender?.tab ? sender.tab.id : message.tabId;
+    if (typeof tabId === "number") {
+      ensureInferenceHost().cancelTab(tabId).then(() => sendResponse({ ok: true }));
+      return true;
+    }
+    sendResponse({ ok: false });
+    return false;
   }
 
   if (message.type === "cg_visual_classify_url") {
     const tabId = sender?.tab ? sender.tab.id : -1;
     const pageUrl = message.pageUrl || sender?.tab?.url || "";
     const parsedPage = parseHttpUrl(pageUrl);
-    Promise.all([loadManagedPolicy(), loadLocalRules(), loadGuardState()]).then(
-      async ([managed, local, guardState]) => {
-        const policy = mergeAllPolicies(managed, local, guardState);
-        if (!policy.visualShield?.enabled) {
-          sendResponse({ decision: "skipped", reason: "Visual Shield disabled." });
-          return;
-        }
-        if (
-          parsedPage &&
-          isTrustedVisualDomain(
-            parsedPage.host,
-            policy.allowedDomains || [],
-            policy.visualShield.trustedDomains || []
-          )
-        ) {
-          sendResponse({ decision: "trusted", reason: "Trusted domain skipped." });
-          return;
-        }
-        const host = ensureInferenceHost();
-        const verdict = await host.classifyUrl({
-          taskId: message.taskId || "",
-          tabId,
-          url: message.url,
-          priority: message.priority ?? TASK_PRIORITY.IN_VIEWPORT,
-          sensitivity: policy.visualShield.sensitivity === "strict" ? "strict" : "standard"
-        });
-        if (verdict?.decision === "flagged") {
-          if (policy.visualShield.mode === "strict") {
-            await host.lockFlaggedUrlInSessionDnr(message.url);
-          }
-          await Promise.all([
-            appendSessionRisk("visual_flag"),
-            appendVerdict({
-              tabId,
-              action: policy.visualShield.mode === "strict" ? "visual-blocked" : "visual-blurred",
-              reason: verdict.reason || "Visual classifier match",
-              url: message.url,
-              resourceType: "image"
-            })
-          ]);
-        }
-        sendResponse(verdict);
+    getMergedPolicyFast().then(async (policy) => {
+      if (!policy.visualShield?.enabled) {
+        sendResponse({ decision: "skipped", reason: "Visual Shield disabled." });
+        return;
       }
-    );
+      if (
+        parsedPage &&
+        isTrustedVisualDomain(
+          parsedPage.host,
+          keywordExemptDomainsForUrl(policy, pageUrl),
+          policy.visualShield.trustedDomains || []
+        )
+      ) {
+        sendResponse({ decision: "trusted", reason: "Trusted domain skipped." });
+        return;
+      }
+      const riskEvents = await loadSessionRiskEvents();
+      const effectiveContextRisk =
+        message.contextRisk === "elevated" || isTabRiskElevated(tabId) || computeRiskScore(riskEvents, nowMs()) >= 1
+          ? "elevated"
+          : "low";
+      const host = ensureInferenceHost();
+      const verdict = await host.classifyUrl({
+        taskId: message.taskId || "",
+        tabId,
+        url: message.url,
+        priority: message.priority ?? TASK_PRIORITY.IN_VIEWPORT,
+        sensitivity: policy.visualShield.sensitivity === "strict" ? "strict" : "standard",
+        contextRisk: effectiveContextRisk
+      });
+      if (verdict?.decision === "flagged") {
+        if (policy.visualShield.mode === "strict" && !String(message.url || "").startsWith("data:")) {
+          await host.lockFlaggedUrlInSessionDnr(message.url);
+        }
+        await Promise.all([
+          appendSessionRisk("visual_flag"),
+          appendVerdict({
+            tabId,
+            action: policy.visualShield.mode === "strict" ? "visual-blocked" : "visual-blurred",
+            reason: verdict.reason || "Visual classifier match",
+            url: String(message.url || "").startsWith("data:") ? pageUrl : message.url,
+            resourceType: message.resourceType || "image"
+          })
+        ]);
+      }
+      sendResponse(verdict);
+    });
     return true;
   }
 
@@ -1900,47 +2400,50 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const tabId = sender?.tab ? sender.tab.id : -1;
     const pageUrl = message.pageUrl || sender?.tab?.url || "";
     const parsedPage = parseHttpUrl(pageUrl);
-    Promise.all([loadManagedPolicy(), loadLocalRules(), loadGuardState()]).then(
-      async ([managed, local, guardState]) => {
-        const policy = mergeAllPolicies(managed, local, guardState);
-        if (!policy.visualShield?.enabled) {
-          sendResponse({ decision: "skipped", reason: "Visual Shield disabled." });
-          return;
-        }
-        if (
-          parsedPage &&
-          isTrustedVisualDomain(
-            parsedPage.host,
-            policy.allowedDomains || [],
-            policy.visualShield.trustedDomains || []
-          )
-        ) {
-          sendResponse({ decision: "trusted", reason: "Trusted domain skipped." });
-          return;
-        }
-        const verdict = await ensureInferenceHost().classifyPixels({
-          taskId: message.taskId || "",
-          tabId,
-          pixels: message.pixels,
-          cacheKey: message.cacheKey || "",
-          priority: message.priority ?? TASK_PRIORITY.IN_VIEWPORT,
-          sensitivity: policy.visualShield.sensitivity === "strict" ? "strict" : "standard"
-        });
-        if (verdict?.decision === "flagged") {
-          await Promise.all([
-            appendSessionRisk("visual_flag"),
-            appendVerdict({
-              tabId,
-              action: policy.visualShield.mode === "strict" ? "visual-blocked" : "visual-blurred",
-              reason: verdict.reason || "Visual classifier match",
-              url: pageUrl,
-              resourceType: message.resourceType || "image"
-            })
-          ]);
-        }
-        sendResponse(verdict);
+    getMergedPolicyFast().then(async (policy) => {
+      if (!policy.visualShield?.enabled) {
+        sendResponse({ decision: "skipped", reason: "Visual Shield disabled." });
+        return;
       }
-    );
+      if (
+        parsedPage &&
+        isTrustedVisualDomain(
+          parsedPage.host,
+          keywordExemptDomainsForUrl(policy, pageUrl),
+          policy.visualShield.trustedDomains || []
+        )
+      ) {
+        sendResponse({ decision: "trusted", reason: "Trusted domain skipped." });
+        return;
+      }
+      const riskEvents = await loadSessionRiskEvents();
+      const effectiveContextRisk =
+        message.contextRisk === "elevated" || isTabRiskElevated(tabId) || computeRiskScore(riskEvents, nowMs()) >= 1
+          ? "elevated"
+          : "low";
+      const verdict = await ensureInferenceHost().classifyPixels({
+        taskId: message.taskId || "",
+        tabId,
+        pixels: message.pixels,
+        cacheKey: message.cacheKey || "",
+        priority: message.priority ?? TASK_PRIORITY.IN_VIEWPORT,
+        sensitivity: policy.visualShield.sensitivity === "strict" ? "strict" : "standard",
+        contextRisk: effectiveContextRisk
+      });
+      if (verdict?.decision === "flagged") {
+        await Promise.all([
+          appendSessionRisk("visual_flag"),
+          appendVerdict({
+            tabId,
+            action: policy.visualShield.mode === "strict" ? "visual-blocked" : "visual-blurred",
+            reason: verdict.reason || "Visual classifier match",
+            url: pageUrl,
+            resourceType: message.resourceType || "image"
+          })
+        ]);
+      }
+      sendResponse(verdict);
+    });
     return true;
   }
 

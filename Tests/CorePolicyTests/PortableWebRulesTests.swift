@@ -128,4 +128,48 @@ struct PortableWebRulesTests {
         #expect(legacyMerged.webFilter.contextBrainEnabled == true)
         #expect(legacyMerged.webFilter.brainStrictTopics == ["keep-me"])
     }
+
+    @Test func cascadeBlockedSitesRoundTripUnionLegacyAliasesAndPreservation() throws {
+        // 1. Export: schemaVersion stays 1, blockedSites is canonical union of direct + cascade, "*" excluded from cascade.
+        var config = PolicyConfiguration.default
+        config.webFilter.blockedDomains = ["*", "direct-only.example"]
+        config.webFilter.cascadeBlockedSites = ["cascade-one.example", "*"]
+        let exported = PortableWebRulesPayload.export(from: config)
+        #expect(exported.schemaVersion == 1)
+        #expect(exported.cascadeBlockedSites == ["cascade-one.example"])
+        #expect(exported.blockedSites.contains("cascade-one.example"))
+        #expect(exported.blockedSites.contains("direct-only.example"))
+        #expect(exported.blockedSites.contains("*"))
+
+        let data = try exported.encodedPrettyData()
+        let decoded = try PortableWebRulesPayload.decode(data)
+        #expect(decoded.schemaVersion == 1)
+        #expect(decoded.cascadeBlockedSites == ["cascade-one.example"])
+        let applied = decoded.applying(onto: PolicyConfiguration.default)
+        #expect(applied.webFilter.cascadeBlockedSites == Set(["cascade-one.example"]))
+        #expect(applied.webFilter.blockedDomains.contains("cascade-one.example"))
+        #expect(applied.webFilter.blockedDomains.contains("direct-only.example"))
+        #expect(applied.webFilter.blockedDomains.contains("*"))
+
+        // 2. Backwards-compatible aliases: fleeHosts / fleeDomains (strips "*").
+        let aliasJSON = Data(
+            #"{"format":"coreveto-web-rules","schemaVersion":1,"exportedAt":"2027-01-01T00:00:00Z","blockedSites":["a.example"],"fleeHosts":["b.example","*"],"fleeDomains":["c.example"]}"#.utf8
+        )
+        let aliasDecoded = try PortableWebRulesPayload.decode(aliasJSON)
+        #expect(aliasDecoded.cascadeBlockedSites == ["b.example", "c.example"])
+        let aliasApplied = aliasDecoded.applying(onto: PolicyConfiguration.default)
+        #expect(aliasApplied.webFilter.cascadeBlockedSites == Set(["b.example", "c.example"]))
+        #expect(aliasApplied.webFilter.blockedDomains == Set(["a.example", "b.example", "c.example"]))
+
+        // 3. Legacy v1 JSON without any cascade key leaves existing local cascade sites untouched.
+        let legacyJSON = Data(
+            #"{"format":"coreveto-web-rules","schemaVersion":1,"exportedAt":"2026-12-30T00:00:00Z","blockedSites":["keep-direct.example"]}"#.utf8
+        )
+        let legacyDecoded = try PortableWebRulesPayload.decode(legacyJSON)
+        #expect(legacyDecoded.cascadeBlockedSites == nil)
+        var baseline = PolicyConfiguration.default
+        baseline.webFilter.cascadeBlockedSites = ["existing-cascade.example"]
+        let legacyApplied = legacyDecoded.applying(onto: baseline)
+        #expect(legacyApplied.webFilter.cascadeBlockedSites == Set(["existing-cascade.example"]))
+    }
 }

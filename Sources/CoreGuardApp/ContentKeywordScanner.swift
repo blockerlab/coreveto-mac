@@ -18,6 +18,10 @@ public struct KeywordWindowMatch: Equatable, Sendable {
     public let isTypedOrSearchInput: Bool
     public let tier1Verdict: ContextBrainVerdict
     public let isProactive: Bool
+    public let isSoftKeyword: Bool
+    public let layer: String?
+    public let mlProbability: Double?
+    public let brainSignals: [String]
 
     public init(
         pid: pid_t,
@@ -30,7 +34,11 @@ public struct KeywordWindowMatch: Equatable, Sendable {
         contextSnippet: String = "",
         isTypedOrSearchInput: Bool = false,
         tier1Verdict: ContextBrainVerdict = .block,
-        isProactive: Bool = false
+        isProactive: Bool = false,
+        isSoftKeyword: Bool = false,
+        layer: String? = nil,
+        mlProbability: Double? = nil,
+        brainSignals: [String] = []
     ) {
         self.pid = pid
         self.processName = processName
@@ -43,6 +51,10 @@ public struct KeywordWindowMatch: Equatable, Sendable {
         self.isTypedOrSearchInput = isTypedOrSearchInput
         self.tier1Verdict = tier1Verdict
         self.isProactive = isProactive
+        self.isSoftKeyword = isSoftKeyword
+        self.layer = layer
+        self.mlProbability = mlProbability
+        self.brainSignals = brainSignals
     }
 }
 
@@ -215,17 +227,46 @@ public enum ContentKeywordScanner {
         "com.mitchellh.ghostty",
         "org.alacritty",
         "net.kovidgoyal.kitty",
-        "com.microsoft.vscode",
-        "com.microsoft.vscodeinsiders",
-        "com.todesktop.230313mzl4w4u92",
         "dev.zed.zed",
-        "com.google.antigravity",
         "com.jetbrains.intellij",
         "com.jetbrains.pycharm",
         "com.jetbrains.webstorm",
         "com.jetbrains.goland",
         "com.jetbrains.clion",
     ]
+
+    /// Developer IDEs that bundle an embedded Chromium browser: code editor / terminal text stays
+    /// exempt from keyword kills, while public HTTP(S) `AXWebArea` browser views are still scanned.
+    internal static let developerIDEsWithEmbeddedBrowserBundleIDs: Set<String> = [
+        "com.google.antigravity",
+        "com.microsoft.vscode",
+        "com.microsoft.vscodeinsiders",
+        "com.todesktop.230313mzl4w4u92",
+    ]
+
+    internal static func shouldScanEmbeddedBrowserWebArea(
+        bundleIdentifier: String?,
+        webAreaURL: String?
+    ) -> Bool {
+        guard let bid = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              developerIDEsWithEmbeddedBrowserBundleIDs.contains(bid)
+        else {
+            return false
+        }
+        guard let raw = webAreaURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let comps = URLComponents(string: raw),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = comps.host?.lowercased(),
+              !host.isEmpty
+        else {
+            return false
+        }
+        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" || host.hasSuffix(".local") {
+            return false
+        }
+        return true
+    }
 
     /// Returns true for CoreVeto's own extension UI pages (`blocked.html`, `options.html`, `popup.html`)
     /// and safe browser extension/settings management pages so the AX scanner never self-flees or kills
@@ -517,7 +558,8 @@ public enum ContentKeywordScanner {
         allowPrivacyPermissionsPanes: Bool = false,
         allowAccessibilityPane: Bool = false,
         blockedSettingsItems: Set<String> = ShieldProtectionPolicy.defaultBlockedSettingsItems,
-        allowAuthPopups: Bool = false
+        allowAuthPopups: Bool = false,
+        preloadedHeaderCandidates: [String]? = nil
     ) -> SettingsPaneTamperMatch? {
         guard isAccessibilityGranted(),
               let settingsApp = runningSystemSettingsApp()
@@ -553,7 +595,8 @@ public enum ContentKeywordScanner {
                 return SettingsPaneTamperMatch(pid: pid, paneName: matchedPane)
             }
 
-            let headerCandidates = collectSettingsWindowHeaderCandidates(from: window)
+            let headerCandidates = (window == windowsToCheck.first ? preloadedHeaderCandidates : nil)
+                ?? collectSettingsWindowHeaderCandidates(from: window)
             let (detailSampleRoots, appexRoots) = collectExtensionAndDetailRoots(for: window)
             let combinedExtensionRoots = detailSampleRoots + appexRoots
             let normalizedParsedRules = normalizedBlocked.compactMap(ShieldProtectionPolicy.parseSettingsRule)
@@ -1131,7 +1174,8 @@ public enum ContentKeywordScanner {
     public static func cancelTamperSecurityAgentPopupIfNeeded(
         allowAuthPopups: Bool,
         allowProfilesPane: Bool = true,
-        blockedSettingsItems: Set<String> = ShieldProtectionPolicy.defaultBlockedSettingsItems
+        blockedSettingsItems: Set<String> = ShieldProtectionPolicy.defaultBlockedSettingsItems,
+        outHeaderCandidates: inout [String]?
     ) -> String? {
         guard !allowAuthPopups, isAccessibilityGranted() else {
             return nil
@@ -1150,6 +1194,7 @@ public enum ContentKeywordScanner {
         var settingsHeaders: [String] = []
         if let axSettings, let firstWin = allSettingsWindows(for: axSettings).first {
             settingsHeaders = collectSettingsWindowHeaderCandidates(from: firstWin)
+            outHeaderCandidates = settingsHeaders
         }
         let normalizedBlocked = Set(blockedSettingsItems.map(ShieldProtectionPolicy.normalizeSettingsItem).filter { !$0.isEmpty })
 
@@ -3957,6 +4002,8 @@ public enum ContentKeywordScanner {
             && role != (kAXTextAreaRole as String)
     }
 
+    private static let linkedWebKitCache = OSAllocatedUnfairLock<[String: Bool]>(initialState: [:])
+
     internal static func hasEmbeddedWebEngineFramework(bundleURL: URL?) -> Bool {
         guard let bundleURL else { return false }
         let frameworksURL = bundleURL
@@ -3966,6 +4013,83 @@ public enum ContentKeywordScanner {
             return false
         }
         return items.contains { BrowserHardeningPolicy.embeddedWebEngineFrameworkNames.contains($0) }
+    }
+
+    /// Lightweight cached check for embedded `WebKit.framework` / `WKWebView` usage inside an app bundle.
+    public static func hasLinkedWebKitFramework(bundleURL: URL?) -> Bool {
+        guard let bundleURL else { return false }
+        let path = bundleURL.standardizedFileURL.path
+        if let cached = linkedWebKitCache.withLock({ $0[path] }) {
+            return cached
+        }
+        var found = false
+        let bundle = Bundle(url: bundleURL)
+        let executableURL = bundle?.executableURL
+        if let executableURL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: executableURL.path),
+           let size = attrs[.size] as? Int,
+           size > 0, size <= 80 * 1024 * 1024,
+           let data = try? Data(contentsOf: executableURL, options: [.mappedIfSafe])
+        {
+            let needle = Data("/System/Library/Frameworks/WebKit.framework".utf8)
+            found = data.range(of: needle) != nil
+        }
+        if !found {
+            let frameworksURL = bundleURL.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+            if let items = try? FileManager.default.contentsOfDirectory(atPath: frameworksURL.path) {
+                found = items.contains { $0.localizedCaseInsensitiveContains("WebKit") }
+            }
+        }
+        let resolved = found
+        linkedWebKitCache.withLock { $0[path] = resolved }
+        return resolved
+    }
+
+    /// Reads canonical path + optional code-signing identifier & CDHash for a standalone executable binary.
+    public static func inspectExecutableSignature(at url: URL) -> (canonicalPath: String, signingIdentifier: String?, cdHash: String?) {
+        let canonical = url.resolvingSymlinksInPath().standardizedFileURL.path
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: canonical) as CFURL, SecCSFlags(), &staticCode) == errSecSuccess,
+              let staticCode
+        else {
+            return (canonical, nil, nil)
+        }
+        var infoRef: CFDictionary?
+        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoRef) == errSecSuccess,
+              let info = infoRef as? [String: Any]
+        else {
+            return (canonical, nil, nil)
+        }
+        let sigID = (info[kSecCodeInfoIdentifier as String] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cdHashData = info[kSecCodeInfoUnique as String] as? Data
+        let cdHash = cdHashData?.map { String(format: "%02x", $0) }.joined()
+        return (canonical, (sigID?.isEmpty == false ? sigID : nil), cdHash)
+    }
+
+    private static func matchesTrustedScannerBinaryRule(
+        _ app: NSRunningApplication,
+        rules: Set<WebFilterPolicy.TrustedScannerBinaryRule>
+    ) -> Bool {
+        guard !rules.isEmpty, let execURL = app.executableURL else { return false }
+        let canonical = execURL.resolvingSymlinksInPath().standardizedFileURL.path
+        guard let matchingRule = rules.first(where: { $0.canonicalPath == canonical }) else {
+            return false
+        }
+        if matchingRule.isUnsafeUnsignedTempPath { return false }
+        if matchingRule.signingIdentifier != nil || matchingRule.cdHash != nil {
+            let info = inspectExecutableSignature(at: URL(fileURLWithPath: canonical))
+            if let expectedSig = matchingRule.signingIdentifier,
+               info.signingIdentifier?.lowercased() != expectedSig.lowercased()
+            {
+                return false
+            }
+            if let expectedCD = matchingRule.cdHash,
+               info.cdHash?.lowercased() != expectedCD.lowercased()
+            {
+                return false
+            }
+        }
+        return true
     }
 
     @MainActor
@@ -3998,7 +4122,10 @@ public enum ContentKeywordScanner {
         else {
             return false
         }
-        if chromiumBrowserBundleIDsLower.contains(raw) {
+        if chromiumBrowserBundleIDsLower.contains(raw)
+            || raw == "com.google.chrome.for.testing"
+            || raw == "org.chromium.chromium"
+        {
             return true
         }
         return chromiumAppShimPrefixesLower.contains { raw.hasPrefix($0) }
@@ -4406,12 +4533,13 @@ public enum ContentKeywordScanner {
     public static func isSafeAppleAppExempt(
         bundleIdentifier: String,
         isVerifiedAppleSigned: Bool,
-        autoTrustSafeAppleApps: Bool
+        autoTrustSafeAppleApps: Bool,
+        excludedBundleIdentifiers: Set<String> = []
     ) -> Bool {
         guard autoTrustSafeAppleApps, isVerifiedAppleSigned else { return false }
-        return WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers.contains(
-            bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        )
+        let lower = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers.contains(lower) else { return false }
+        return !excludedBundleIdentifiers.contains { $0.lowercased() == lower }
     }
 
     @MainActor
@@ -4458,6 +4586,7 @@ public enum ContentKeywordScanner {
 
     private static func evaluateMatchWithContextBrain(
         matchedKeyword: String,
+        isSoftKeyword: Bool = false,
         appName: String,
         bundleIdentifier: String?,
         windowTitle: String,
@@ -4469,7 +4598,13 @@ public enum ContentKeywordScanner {
         allowedContextNotes: [String]
     ) -> ContextBrainEvaluation {
         if !enableContextBrain {
-            return ContextBrainEvaluation(verdict: .block, score: 10, confidence: 1.0, reason: "brain_disabled")
+            return ContextBrainEvaluation(
+                verdict: .block,
+                score: 10,
+                confidence: 1.0,
+                reason: "brain_disabled",
+                layer: isSoftKeyword ? "keyword_soft" : "keyword_hard"
+            )
         }
         let joinedText = String(texts.joined(separator: "\n").prefix(4000))
         return ContextBrain.evaluateNativeAppContext(
@@ -4478,7 +4613,8 @@ public enum ContentKeywordScanner {
             windowTitle: windowTitle,
             url: url,
             text: joinedText,
-            matchedKeywords: [matchedKeyword],
+            matchedKeywords: isSoftKeyword ? [] : [matchedKeyword],
+            softKeywords: isSoftKeyword ? [matchedKeyword] : [],
             isTypedInput: isTypedInput,
             strictTopics: strictTopics,
             allowedContextNotes: allowedContextNotes
@@ -4613,28 +4749,37 @@ public enum ContentKeywordScanner {
             contextSnippet: String(joinedText.prefix(800)),
             isTypedOrSearchInput: isTypedInput,
             tier1Verdict: eval.verdict,
-            isProactive: true
+            isProactive: true,
+            isSoftKeyword: false,
+            layer: eval.layer ?? "smart_shield_proactive",
+            mlProbability: eval.mlProbability,
+            brainSignals: eval.signals
         )
     }
 
     @MainActor
     public static func scanActiveApplications(
         matcher: CompiledKeywordMatcher,
+        softMatcher: CompiledKeywordMatcher? = nil,
         trustedBundleIdentifiers: Set<String> = [],
         autoTrustSafeAppleApps: Bool = true,
+        excludedAutoTrustedAppleBundleIDs: Set<String> = [],
+        trustedScannerBinaryRules: Set<WebFilterPolicy.TrustedScannerBinaryRule> = [],
+        extraScannedAppIdentifiers: Set<String> = [],
+        keywordScope: KeywordBlockingScope = .allApps,
         selfPID: pid_t = ProcessInfo.processInfo.processIdentifier,
         onlyFrontmostAndManagedBrowsers: Bool = false,
         maxNodesPerWindow: Int = 60,
         maxDepthPerWindow: Int = 4,
         scanActiveBrowserWebContent: Bool = false,
-        scanTypedTextFields: Bool = true,
+        scanTypedTextFields: Bool = false,
         enableContextBrain: Bool = true,
         strictTopics: [String] = [],
         allowedContextNotes: [String] = [],
         allowedDomains: Set<String> = [],
         allowedWebPatterns: Set<String> = []
     ) -> [KeywordWindowMatch] {
-        guard isAccessibilityGranted(), (!matcher.isEmpty || enableContextBrain) else {
+        guard isAccessibilityGranted(), (!matcher.isEmpty || !(softMatcher?.isEmpty ?? true) || enableContextBrain) else {
             return []
         }
 
@@ -4665,10 +4810,15 @@ public enum ContentKeywordScanner {
         }
 
         let normalizedTrusted = Set(trustedBundleIdentifiers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let normalizedExtraScanned = Set(extraScannedAppIdentifiers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let normalizedExcludedApple = Set(excludedAutoTrustedAppleBundleIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
         var matches: [KeywordWindowMatch] = []
         for app in candidateApps {
             let pid = app.processIdentifier
             guard pid > 1, pid != selfPID else {
+                continue
+            }
+            if matchesTrustedScannerBinaryRule(app, rules: trustedScannerBinaryRules) {
                 continue
             }
             if let bid = app.bundleIdentifier?.lowercased() {
@@ -4686,15 +4836,19 @@ public enum ContentKeywordScanner {
                         continue
                     }
                 }
-                if defaultDeveloperToolExemptBundleIDs.contains(bid) {
+                if defaultDeveloperToolExemptBundleIDs.contains(bid),
+                   AppProcessTrustInspector.isTrustedSignedApp(app, expectedBundleIdentifier: bid)
+                {
                     continue
                 }
                 if autoTrustSafeAppleApps
                     && WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers.contains(bid)
+                    && !normalizedExcludedApple.contains(bid)
                     && isSafeAppleAppExempt(
                         bundleIdentifier: bid,
                         isVerifiedAppleSigned: isVerifiedAppleSignedBundle(at: app.bundleURL, expectedBundleIdentifier: bid),
-                        autoTrustSafeAppleApps: autoTrustSafeAppleApps
+                        autoTrustSafeAppleApps: autoTrustSafeAppleApps,
+                        excludedBundleIdentifiers: normalizedExcludedApple
                     )
                 {
                     continue
@@ -4704,12 +4858,40 @@ public enum ContentKeywordScanner {
             let appName = app.localizedName ?? "PID \(pid)"
             let isManagedBrowser = isManagedBrowserBundleID(app.bundleIdentifier)
             let canScanWebContent = canScanWebAreaContent(bundleIdentifier: app.bundleIdentifier)
-            let isEmbeddedWebApp = !isManagedBrowser && !canScanWebContent && isEmbeddedWebEngineApp(app)
+            let isDevIDEWithEmbeddedBrowser = app.bundleIdentifier.map {
+                developerIDEsWithEmbeddedBrowserBundleIDs.contains($0.lowercased())
+            } ?? false
+            let isEmbeddedWebApp = !isManagedBrowser && !canScanWebContent && !isDevIDEWithEmbeddedBrowser
+                && (isEmbeddedWebEngineApp(app) || hasLinkedWebKitFramework(bundleURL: app.bundleURL))
+            let isSocialChatApp = isHighRiskSocialOrChatApp(bundleIdentifier: app.bundleIdentifier, processName: appName)
+            let isExtraScannedApp: Bool = {
+                if let bid = app.bundleIdentifier?.lowercased(), normalizedExtraScanned.contains(bid) {
+                    return true
+                }
+                if let execPath = app.executableURL?.resolvingSymlinksInPath().standardizedFileURL.path.lowercased(),
+                   normalizedExtraScanned.contains(execPath)
+                {
+                    return true
+                }
+                return normalizedExtraScanned.contains(appName.lowercased())
+            }()
+            // In Browsers & In-App Web Apps mode, only scan full windows for browsers, embedded web-engine/WKWebView apps,
+            // social/chat apps, and user-added extra apps. Other active native apps are probed dynamically for AXWebArea only.
+            let webAreaOnlyDynamicProbe = (keywordScope == .browsersAndWebApps)
+                && !isManagedBrowser
+                && !canScanWebContent
+                && !isDevIDEWithEmbeddedBrowser
+                && !isEmbeddedWebApp
+                && !isSocialChatApp
+                && !isExtraScannedApp
+            if webAreaOnlyDynamicProbe && !scanActiveBrowserWebContent {
+                continue
+            }
             let isAXManualBrowser = isChromiumBrowserOrShimBundleID(app.bundleIdentifier)
                 || app.bundleIdentifier?.lowercased() == "org.mozilla.firefox"
             let axApp = AXUIElementCreateApplication(pid)
 
-            if scanActiveBrowserWebContent && app.isActive && ((canScanWebContent && isAXManualBrowser) || isEmbeddedWebApp) && !manualAXEnabledPIDs.contains(pid) {
+            if scanActiveBrowserWebContent && app.isActive && ((canScanWebContent && isAXManualBrowser) || isEmbeddedWebApp || isDevIDEWithEmbeddedBrowser) && !manualAXEnabledPIDs.contains(pid) {
                 _ = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
             }
 
@@ -4762,7 +4944,7 @@ public enum ContentKeywordScanner {
                 ? windowsToScan.first.flatMap { extractActiveBrowserTabURL(from: $0, webArea: activeWebArea) }
                 : nil
 
-            if !isManagedBrowser || app.isActive {
+            if !isDevIDEWithEmbeddedBrowser && (!isManagedBrowser || app.isActive) {
                 if isCoreVetoOrSafeBrowserUIURL(activeTabURL) {
                     // Never self-flee or kill the browser on CoreVeto's own UI or safe browser settings pages.
                     continue
@@ -4786,6 +4968,22 @@ public enum ContentKeywordScanner {
                     browserTabURL: activeTabURL,
                     restrictAllowlistToBrowserURL: true
                 ) {
+                    let evaluation = evaluateMatchWithContextBrain(
+                        matchedKeyword: matchedKeyword,
+                        isSoftKeyword: false,
+                        appName: appName,
+                        bundleIdentifier: app.bundleIdentifier,
+                        windowTitle: "",
+                        url: activeTabURL,
+                        texts: focusedTexts,
+                        isTypedInput: true,
+                        enableContextBrain: enableContextBrain,
+                        strictTopics: strictTopics,
+                        allowedContextNotes: allowedContextNotes
+                    )
+                    if evaluation.verdict == .allow {
+                        continue
+                    }
                     lastCleanWebContentScanByPID.removeValue(forKey: pid)
                     matches.append(
                         KeywordWindowMatch(
@@ -4795,11 +4993,55 @@ public enum ContentKeywordScanner {
                             bundleIdentifier: app.bundleIdentifier,
                             isFrontmost: app.isActive,
                             contextURL: activeTabURL,
+                            contextSnippet: String(focusedTexts.joined(separator: " ").prefix(400)),
                             isTypedOrSearchInput: true,
-                            tier1Verdict: .block
+                            tier1Verdict: evaluation.verdict,
+                            isSoftKeyword: false,
+                            layer: evaluation.layer ?? "keyword_hard",
+                            mlProbability: evaluation.mlProbability,
+                            brainSignals: evaluation.signals
                         )
                     )
                     continue
+                } else if let softMatch = softMatcher?.findMatch(
+                    in: focusedTexts,
+                    browserTabURL: activeTabURL,
+                    restrictAllowlistToBrowserURL: true
+                ) {
+                    let evaluation = evaluateMatchWithContextBrain(
+                        matchedKeyword: softMatch,
+                        isSoftKeyword: true,
+                        appName: appName,
+                        bundleIdentifier: app.bundleIdentifier,
+                        windowTitle: "",
+                        url: activeTabURL,
+                        texts: focusedTexts,
+                        isTypedInput: true,
+                        enableContextBrain: enableContextBrain,
+                        strictTopics: strictTopics,
+                        allowedContextNotes: allowedContextNotes
+                    )
+                    if evaluation.verdict != .allow {
+                        lastCleanWebContentScanByPID.removeValue(forKey: pid)
+                        matches.append(
+                            KeywordWindowMatch(
+                                pid: pid,
+                                processName: appName,
+                                keyword: softMatch,
+                                bundleIdentifier: app.bundleIdentifier,
+                                isFrontmost: app.isActive,
+                                contextURL: activeTabURL,
+                                contextSnippet: String(focusedTexts.joined(separator: " ").prefix(400)),
+                                isTypedOrSearchInput: true,
+                                tier1Verdict: evaluation.verdict,
+                                isSoftKeyword: true,
+                                layer: evaluation.layer ?? "context_brain",
+                                mlProbability: evaluation.mlProbability,
+                                brainSignals: evaluation.signals
+                            )
+                        )
+                        continue
+                    }
                 } else if enableContextBrain && !focusedTexts.isEmpty {
                     if let proactiveTyped = evaluateProactiveWindowIfNeeded(
                         pid: pid,
@@ -4826,6 +5068,11 @@ public enum ContentKeywordScanner {
             var matchedWindow = false
             var nativeDiscoveredWebAreas: [AXUIElement] = []
             for (idx, window) in windowsToScan.enumerated() {
+                if isDevIDEWithEmbeddedBrowser || webAreaOnlyDynamicProbe {
+                    // Never scan code editors, diffs, or unrelated native app text;
+                    // only embedded browser AXWebAreas are scanned below.
+                    break
+                }
                 var windowTexts: [String] = []
                 let windowTabURL: String?
                 if isManagedBrowser {
@@ -4872,6 +5119,7 @@ public enum ContentKeywordScanner {
                     ) {
                         let evaluation = evaluateMatchWithContextBrain(
                             matchedKeyword: matchedKeyword,
+                            isSoftKeyword: false,
                             appName: appName,
                             bundleIdentifier: app.bundleIdentifier,
                             windowTitle: windowTitle,
@@ -4906,11 +5154,66 @@ public enum ContentKeywordScanner {
                                 contextTitle: windowTitle,
                                 contextSnippet: snippet,
                                 isTypedOrSearchInput: false,
-                                tier1Verdict: evaluation.verdict
+                                tier1Verdict: evaluation.verdict,
+                                isSoftKeyword: false,
+                                layer: evaluation.layer ?? "keyword_hard",
+                                mlProbability: evaluation.mlProbability,
+                                brainSignals: evaluation.signals
                             )
                         )
                         matchedWindow = true
                         break
+                    } else if let softMatch = softMatcher?.findMatch(
+                        in: windowTexts,
+                        browserTabURL: windowTabURL,
+                        restrictAllowlistToBrowserURL: true
+                    ) {
+                        let evaluation = evaluateMatchWithContextBrain(
+                            matchedKeyword: softMatch,
+                            isSoftKeyword: true,
+                            appName: appName,
+                            bundleIdentifier: app.bundleIdentifier,
+                            windowTitle: windowTitle,
+                            url: windowTabURL,
+                            texts: windowTexts,
+                            isTypedInput: false,
+                            enableContextBrain: enableContextBrain,
+                            strictTopics: strictTopics,
+                            allowedContextNotes: allowedContextNotes
+                        )
+                        if evaluation.verdict != .allow {
+                            lastCleanNativeContentScanByPID.removeValue(forKey: pid)
+                            lastCleanWebContentScanByPID.removeValue(forKey: pid)
+                            let snippet = String(windowTexts.joined(separator: " ").prefix(800))
+                            matches.append(
+                                KeywordWindowMatch(
+                                    pid: pid,
+                                    processName: appName,
+                                    keyword: softMatch,
+                                    bundleIdentifier: app.bundleIdentifier,
+                                    isFrontmost: app.isActive,
+                                    contextURL: windowTabURL,
+                                    contextTitle: windowTitle,
+                                    contextSnippet: snippet,
+                                    isTypedOrSearchInput: false,
+                                    tier1Verdict: evaluation.verdict,
+                                    isSoftKeyword: true,
+                                    layer: evaluation.layer ?? "context_brain",
+                                    mlProbability: evaluation.mlProbability,
+                                    brainSignals: evaluation.signals
+                                )
+                            )
+                            matchedWindow = true
+                            break
+                        }
+                        if nativeDiscoveredWebAreas.isEmpty && !isEmbeddedWebApp {
+                            lastCleanNativeContentScanByPID[pid] = (
+                                windowTitle,
+                                fingerprint,
+                                matcher.contentFingerprint
+                            )
+                        }
+                        continue
                     } else if nativeDiscoveredWebAreas.isEmpty && !isEmbeddedWebApp {
                         if let proactiveHit = evaluateProactiveWindowIfNeeded(
                             pid: pid,
@@ -4958,6 +5261,7 @@ public enum ContentKeywordScanner {
                     let windowTitle = (titleRef as? String) ?? ""
                     let evaluation = evaluateMatchWithContextBrain(
                         matchedKeyword: matchedKeyword,
+                        isSoftKeyword: false,
                         appName: appName,
                         bundleIdentifier: app.bundleIdentifier,
                         windowTitle: windowTitle,
@@ -4985,11 +5289,61 @@ public enum ContentKeywordScanner {
                             contextTitle: windowTitle,
                             contextSnippet: snippet,
                             isTypedOrSearchInput: false,
-                            tier1Verdict: evaluation.verdict
+                            tier1Verdict: evaluation.verdict,
+                            isSoftKeyword: false,
+                            layer: evaluation.layer ?? "keyword_hard",
+                            mlProbability: evaluation.mlProbability,
+                            brainSignals: evaluation.signals
                         )
                     )
                     matchedWindow = true
                     break
+                } else if let softMatch = softMatcher?.findMatch(
+                    in: windowTexts,
+                    browserTabURL: windowTabURL,
+                    restrictAllowlistToBrowserURL: true
+                ) {
+                    var titleRef: CFTypeRef?
+                    _ = AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRef)
+                    let windowTitle = (titleRef as? String) ?? ""
+                    let evaluation = evaluateMatchWithContextBrain(
+                        matchedKeyword: softMatch,
+                        isSoftKeyword: true,
+                        appName: appName,
+                        bundleIdentifier: app.bundleIdentifier,
+                        windowTitle: windowTitle,
+                        url: windowTabURL,
+                        texts: windowTexts,
+                        isTypedInput: false,
+                        enableContextBrain: enableContextBrain,
+                        strictTopics: strictTopics,
+                        allowedContextNotes: allowedContextNotes
+                    )
+                    if evaluation.verdict != .allow {
+                        lastCleanWebContentScanByPID.removeValue(forKey: pid)
+                        lastCleanNativeContentScanByPID.removeValue(forKey: pid)
+                        let snippet = String(windowTexts.joined(separator: " ").prefix(800))
+                        matches.append(
+                            KeywordWindowMatch(
+                                pid: pid,
+                                processName: appName,
+                                keyword: softMatch,
+                                bundleIdentifier: app.bundleIdentifier,
+                                isFrontmost: app.isActive,
+                                contextURL: windowTabURL,
+                                contextTitle: windowTitle,
+                                contextSnippet: snippet,
+                                isTypedOrSearchInput: false,
+                                tier1Verdict: evaluation.verdict,
+                                isSoftKeyword: true,
+                                layer: evaluation.layer ?? "context_brain",
+                                mlProbability: evaluation.mlProbability,
+                                brainSignals: evaluation.signals
+                            )
+                        )
+                        matchedWindow = true
+                        break
+                    }
                 } else {
                     var titleRef: CFTypeRef?
                     _ = AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRef)
@@ -5019,7 +5373,7 @@ public enum ContentKeywordScanner {
 
             if scanActiveBrowserWebContent,
                app.isActive,
-               (canScanWebContent || !nativeDiscoveredWebAreas.isEmpty || isEmbeddedWebApp),
+               (canScanWebContent || !nativeDiscoveredWebAreas.isEmpty || isEmbeddedWebApp || isDevIDEWithEmbeddedBrowser || webAreaOnlyDynamicProbe),
                let firstWindow = windowsToScan.first
             {
                 let webAreas: [AXUIElement]
@@ -5036,22 +5390,41 @@ public enum ContentKeywordScanner {
 
                 for (waIndex, webArea) in webAreas.enumerated() {
                     let resolvedURL = extractActiveBrowserTabURL(from: firstWindow, webArea: webArea) ?? activeTabURL
+                    if isDevIDEWithEmbeddedBrowser
+                        && !shouldScanEmbeddedBrowserWebArea(bundleIdentifier: app.bundleIdentifier, webAreaURL: resolvedURL)
+                    {
+                        continue
+                    }
                     if isCoreVetoOrSafeBrowserUIURL(resolvedURL) {
                         continue
                     }
-                    let useWholeDocMarker = shouldUseWholeDocumentTextMarker(
+                    let useWholeDocMarkerBase = shouldUseWholeDocumentTextMarker(
                         isRealBrowserWebContent: canScanWebContent,
                         isEmbeddedWebApp: isEmbeddedWebApp,
                         webAreaURL: resolvedURL,
                         bundleIdentifier: app.bundleIdentifier,
                         processName: appName
                     )
+                    // Avoid dumping Shadow-DOM recent-search dropdowns when focused on an empty search box
+                    // on a clean page; structured BFS still scans visible page content and typing triggers immediately.
+                    let focusedIsEmptySearch: Bool = {
+                        guard let focusedElem, !ContextBrain.isSearchQueryURL(resolvedURL) else { return false }
+                        let snap = readWebNodeSnapshot(of: focusedElem)
+                        return isEmptySearchInputElement(
+                            role: snap.role,
+                            subrole: snap.subrole,
+                            value: snap.value,
+                            title: snap.title,
+                            description: snap.description
+                        )
+                    }()
+                    let useWholeDocMarker = useWholeDocMarkerBase && !focusedIsEmptySearch
                     let extractedTexts = collectWebAreaTexts(
                         from: webArea,
                         focusedElement: focusedElem,
                         includeTextInputValues: scanTypedTextFields,
                         allowWholeDocumentTextMarker: useWholeDocMarker,
-                        strictVisibleOnly: !useWholeDocMarker
+                        strictVisibleOnly: !useWholeDocMarkerBase
                     )
                     if !extractedTexts.isEmpty {
                         extractedAnyWebText = true
@@ -5083,6 +5456,7 @@ public enum ContentKeywordScanner {
                         let windowTitle = (titleRef as? String) ?? ""
                         let evaluation = evaluateMatchWithContextBrain(
                             matchedKeyword: matchedKeyword,
+                            isSoftKeyword: false,
                             appName: appName,
                             bundleIdentifier: app.bundleIdentifier,
                             windowTitle: windowTitle,
@@ -5110,11 +5484,61 @@ public enum ContentKeywordScanner {
                                 contextTitle: windowTitle,
                                 contextSnippet: snippet,
                                 isTypedOrSearchInput: false,
-                                tier1Verdict: evaluation.verdict
+                                tier1Verdict: evaluation.verdict,
+                                isSoftKeyword: false,
+                                layer: evaluation.layer ?? "keyword_hard",
+                                mlProbability: evaluation.mlProbability,
+                                brainSignals: evaluation.signals
                             )
                         )
                         foundWebMatch = true
                         break
+                    } else if let softMatch = softMatcher?.findMatch(
+                        in: webAreaTexts,
+                        browserTabURL: resolvedURL,
+                        restrictAllowlistToBrowserURL: true
+                    ) {
+                        var titleRef: CFTypeRef?
+                        _ = AXUIElementCopyAttributeValue(firstWindow, kAXTitleAttribute as CFString, &titleRef)
+                        let windowTitle = (titleRef as? String) ?? ""
+                        let evaluation = evaluateMatchWithContextBrain(
+                            matchedKeyword: softMatch,
+                            isSoftKeyword: true,
+                            appName: appName,
+                            bundleIdentifier: app.bundleIdentifier,
+                            windowTitle: windowTitle,
+                            url: resolvedURL,
+                            texts: webAreaTexts,
+                            isTypedInput: false,
+                            enableContextBrain: enableContextBrain,
+                            strictTopics: strictTopics,
+                            allowedContextNotes: allowedContextNotes
+                        )
+                        if evaluation.verdict != .allow {
+                            lastCleanWebContentScanByPID.removeValue(forKey: pid)
+                            lastCleanNativeContentScanByPID.removeValue(forKey: pid)
+                            let snippet = String(webAreaTexts.joined(separator: " ").prefix(800))
+                            matches.append(
+                                KeywordWindowMatch(
+                                    pid: pid,
+                                    processName: appName,
+                                    keyword: softMatch,
+                                    bundleIdentifier: app.bundleIdentifier,
+                                    isFrontmost: app.isActive,
+                                    contextURL: resolvedURL,
+                                    contextTitle: windowTitle,
+                                    contextSnippet: snippet,
+                                    isTypedOrSearchInput: false,
+                                    tier1Verdict: evaluation.verdict,
+                                    isSoftKeyword: true,
+                                    layer: evaluation.layer ?? "context_brain",
+                                    mlProbability: evaluation.mlProbability,
+                                    brainSignals: evaluation.signals
+                                )
+                            )
+                            foundWebMatch = true
+                            break
+                        }
                     } else if let proactiveHit = evaluateProactiveWindowIfNeeded(
                         pid: pid,
                         appName: appName,
@@ -5159,10 +5583,6 @@ public enum ContentKeywordScanner {
         }
 
         return matches
-    }
-
-    private static func findWebArea(in window: AXUIElement, axApp: AXUIElement? = nil) -> AXUIElement? {
-        findWebAreas(in: window, axApp: axApp, focusedElement: nil).first
     }
 
     private static func readRawAXURLString(from element: AXUIElement) -> String? {
@@ -5466,6 +5886,61 @@ public enum ContentKeywordScanner {
         return bestContainer
     }
 
+    internal static func isSearchSuggestionOrRecentSearchContainer(
+        role: String?,
+        subrole: String?,
+        title: String?,
+        description: String?
+    ) -> Bool {
+        if subrole == "AXListBox" || role == "AXMenu" || role == "AXMenuBar" {
+            return true
+        }
+        guard let role,
+              role == "AXList"
+                || role == "AXOutline"
+                || role == "AXGroup"
+                || role == "AXPopUpButton"
+                || role == "AXComboBox"
+                || role == "AXScrollArea"
+        else {
+            return false
+        }
+        let combined = "\(title ?? "") \(description ?? "")".lowercased()
+        let markers = [
+            "recent search",
+            "recent searches",
+            "search suggestion",
+            "search suggestions",
+            "search history",
+            "autocomplete",
+            "typeahead",
+        ]
+        return markers.contains { combined.contains($0) }
+    }
+
+    internal static func isEmptySearchInputElement(
+        role: String?,
+        subrole: String?,
+        value: String?,
+        title: String?,
+        description: String?
+    ) -> Bool {
+        guard let role,
+              role == "AXSearchField" || role == "AXTextField" || role == "AXComboBox"
+        else {
+            return false
+        }
+        guard (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        if role == "AXSearchField" || subrole == "AXSearchField" {
+            return true
+        }
+        let combined = "\(title ?? "") \(description ?? "")".lowercased()
+        guard combined.contains("search") else { return false }
+        return !combined.contains("search results")
+    }
+
     private static func collectWebAreaTexts(
         from webArea: AXUIElement,
         focusedElement: AXUIElement? = nil,
@@ -5541,7 +6016,15 @@ public enum ContentKeywordScanner {
                 continue
             }
             let role = snapshot.role
-            if let role, role == "AXMenu" || role == "AXMenuBar" || role == "AXScrollBar" {
+            if let role, role == "AXScrollBar" {
+                continue
+            }
+            if isSearchSuggestionOrRecentSearchContainer(
+                role: role,
+                subrole: snapshot.subrole,
+                title: snapshot.title,
+                description: snapshot.description
+            ) {
                 continue
             }
             let subrole = snapshot.subrole
@@ -5892,7 +6375,15 @@ public enum ContentKeywordScanner {
                 continue
             }
             let role = snapshot.role
-            if let role, role == "AXMenu" || role == "AXMenuBar" || role == "AXScrollBar" {
+            if let role, role == "AXScrollBar" {
+                continue
+            }
+            if isSearchSuggestionOrRecentSearchContainer(
+                role: role,
+                subrole: snapshot.subrole,
+                title: snapshot.title,
+                description: snapshot.description
+            ) {
                 continue
             }
 

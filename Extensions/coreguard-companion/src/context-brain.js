@@ -31,6 +31,34 @@ export const AMBIGUOUS_KEYWORDS = new Set([
   "underwear", "undress", "uterus", "vagina", "vaginal", "vulva"
 ]);
 
+export const HARD_EXPLICIT_KEYWORDS = new Set([
+  "pornhub", "xvideos", "xnxx", "xhamster", "redtube", "youporn", "spankbang",
+  "eporner", "chaturbate", "stripchat", "bongacams", "myfreecams", "livejasmin",
+  "cam4", "camgirl", "camwhore", "camsex", "blowjob", "handjob", "footjob",
+  "rimjob", "titjob", "boobjob", "bukkake", "creampie", "gangbang", "cunnilingus",
+  "deepthroat", "fisting", "pegging", "bdsm", "hentai", "ahegao", "nhentai",
+  "ehentai", "exhentai", "hanime", "rule34", "gelbooru", "danbooru", "e621",
+  "brazzer", "brazzers", "bangbros", "realitykings", "naughtyamerica", "mofos",
+  "porn", "porno", "pornography", "xxx", "milf", "gilf", "dilf", "pawg",
+  "shemale", "ladyboy", "futanari", "yiff", "fapello", "coomer", "kemono",
+  "erome", "redgifs", "simpcity", "thothub", "thotsbay", "thotbook", "scrolller",
+  "gonewild", "gooncave", "gooner", "jizz", "cumshot", "cock", "pussy", "cunt",
+  "whore", "deepnude", "nudify", "clothoff", "unclothy", "undressher", "braundress",
+  "mrdeepfakes", "spicychat", "janitorai", "crushon", "charstar", "hiwaifu",
+  "pornworks", "promptchan", "pephop", "eroplay", "candy.ai", "dreamgf", "kupid.ai",
+  "seduced.ai", "pornx.ai", "pornpen", "croxyproxy", "blockaway", "4everproxy",
+  "rammerhead", "proxyium", "proxysite", "kproxy", "hideip", "hidemyass",
+  "filterbypass", "megaproxy", "shuttleproxy", "plainproxies", "webproxy",
+  "browserling", "hyperbeam", "missav", "javdb", "javguru", "javlibrary", "javmost",
+  "supjav", "fc2ppv", "sxyprn", "hqporner", "tnaflix", "drtuber", "daftsex",
+  "empflix", "nudevista", "literotica", "f95zone", "forumophilia", "planetsuzy",
+  "vipergirls", "celebjihad", "leakedzone", "listcrawler", "rubmaps", "skipthegames",
+  "yesbackpage", "babepedia", "freeones", "modelhub", "tube8", "xtube", "4tube",
+  "8tube", "xpaja", "doeda", "21sex", "anilos", "femjoy", "joymii", "moodyz",
+  "mrskin", "camsoda", "flirt4free", "clips4sale", "iwantclips", "manyvids",
+  "fancentro", "loyalfans", "fanvue"
+]);
+
 export const PROACTIVE_SUSPICIOUS_TERMS = new Set([
   "boob", "boobs", "tits", "titty", "cleavage", "bikini", "panties", "underwear",
   "camgirl", "onlyfans", "fansly", "nsfw", "r18", "lewd", "ecchi", "ahegao",
@@ -39,8 +67,34 @@ export const PROACTIVE_SUSPICIOUS_TERMS = new Set([
 ]);
 
 export const PROACTIVE_HIGH_RISK_TERMS = new Set([
-  "camgirl", "onlyfans", "fansly", "hentai", "ahegao", "milf"
+  "camgirl", "hentai", "ahegao", "milf"
 ]);
+
+const CREATOR_PLATFORM_TERMS = new Set([
+  "onlyfans", "fansly"
+]);
+
+export function isImageOrVideoSearchURL(rawUrl) {
+  const parsed = parseHttpUrl(rawUrl);
+  if (!parsed) return false;
+  const path = String(parsed.pathname || "").toLowerCase();
+  if (path.includes("/images") || path.includes("/videos") || path.includes("/imgres")) {
+    return true;
+  }
+  const q = String(parsed.search || "");
+  if (!q) return false;
+  const rawQuery = q.startsWith("?") ? q.slice(1) : q;
+  for (const pair of rawQuery.split("&")) {
+    const eq = pair.indexOf("=");
+    if (eq === -1) continue;
+    const key = pair.slice(0, eq).toLowerCase();
+    const val = pair.slice(eq + 1).toLowerCase();
+    if (key === "tbm" && (val === "isch" || val === "vid")) return true;
+    if (key === "udm" && (val === "2" || val === "7")) return true;
+    if (key === "iax" && (val === "images" || val === "videos")) return true;
+  }
+  return false;
+}
 
 const SAFE_DOMAINS = [
   "wikipedia.org", "wikimedia.org", "britannica.com", "merriam-webster.com",
@@ -62,11 +116,12 @@ const SAFE_CONTEXT_PATTERNS = [
   /\b(func\s+\w+|class\s+\w+|struct\s+\w+|import\s+\w+|def\s+\w+|const\s+\w+|let\s+\w+|git\s+commit|regex|unit\s+test|blocklist|safesearch|content\s+filter|keyword\s+matcher|contextbrain)\b/i,
   /\b(master\s+branch|master\s+key|slave\s+node|strip\s+whitespace|string\s+strip|bare\s+repo)\b/i,
   /\b(art history|museum|sculpture|renaissance|painting|gallery|statue|exhibition|classical art)\b/i,
-  /\b(legislation|statute|court ruling|supreme court|research paper|counseling|support group|recovery|survivor)\b/i
+  /\b(legislation|statute|court ruling|supreme court|research paper|counseling|support group|recovery|survivor)\b/i,
+  /\b(revenue|earnings|quarterly|ipo|lawsuit|regulation|antitrust|legislation|parliament|congress|senate|editorial|journalism|reporter|press\s+release|financial\s+filing|stock\s+market|add\s+to\s+cart|free\s+shipping|size\s+chart|customer\s+reviews|product\s+details|in\s+stock|guitar\s+tuning|chord\s+chart|fretboard|neuroscience|mit\s+professor)\b/i
 ];
 
 const UNSAFE_CONTEXT_PATTERNS = [
-  /\b(18\+|21\+|nsfw|r-?18|onlyfans|fansly|chaturbate|stripchat|camgirl|cam\s*girl|cam\s*show)\b/i,
+  /\b(18\+|21\+|nsfw|r-?18|chaturbate|stripchat|camgirl|cam\s*girl|cam\s*show)\b/i,
   /\b(free\s+(?:porn|videos?|pics?|nudes?|leaks?|sex)|full\s+video|watch\s+live|live\s+cam|uncensored)\b/i,
   /\b(leaked\s+(?:nudes?|video|pack|pics?|mega)|mega\s+link|dropbox\s+leak|dm\s+for\s+(?:price|vip|content|nudes?))\b/i,
   /\b(join\s+vip|vip\s+channel|exclusive\s+content|subscribe\s+to\s+unlock|pay\s+to\s+unlock)\b/i,
@@ -191,6 +246,7 @@ export function evaluatePageContext({
   title = "",
   text = "",
   matchedKeywords = [],
+  softKeywords = [],
   isSearchPage = false,
   isTypedInput = false,
   strictTopics = [],
@@ -199,17 +255,11 @@ export function evaluatePageContext({
   const keywords = (Array.isArray(matchedKeywords) ? matchedKeywords : [matchedKeywords])
     .map(normalizeKeywordToken)
     .filter(Boolean);
-
-  // Never soften search queries or typed input with context heuristics.
-  if (isSearchPage || isTypedInput) {
-    return {
-      verdict: "block",
-      score: 10,
-      confidence: 0.99,
-      reason: isSearchPage ? "search_query_strict" : "typed_input_strict",
-      signals: [isSearchPage ? "isSearchPage" : "isTypedInput"]
-    };
-  }
+  const soft = Array.from(new Set(
+    (Array.isArray(softKeywords) ? softKeywords : [softKeywords])
+      .map(normalizeKeywordToken)
+      .filter(Boolean)
+  )).sort();
 
   const unwrapped = unwrapProxyUrl(url);
   const effectiveUrl = unwrapped ? unwrapped.unwrappedUrl : url;
@@ -220,14 +270,50 @@ export function evaluatePageContext({
   const fullWithUrl = `${effectiveUrl}\n${combined}`;
   const strictHits = matchStrictTopics(fullWithUrl, strictTopics);
 
-  if (keywords.length === 0) {
+  const unambiguous = keywords.filter((kw) => !AMBIGUOUS_KEYWORDS.has(kw));
+  if (unambiguous.length > 0) {
+    return {
+      verdict: "block",
+      score: 10,
+      confidence: 0.98,
+      reason: isTypedInput ? "typed_input_strict" : (isSearchPage ? "search_query_strict" : "unambiguous_keyword"),
+      signals: unambiguous.slice(0, 5).map((kw) => `hard_kw:${kw}`),
+      layer: "keyword_hard"
+    };
+  }
+
+  // Strict Hard Safety Floor: explicit user/hard matchedKeywords ALWAYS block on search/typed input.
+  if (keywords.length > 0 && (isSearchPage || isTypedInput)) {
+    const reason = isTypedInput ? "typed_input_strict" : "search_query_strict";
+    return {
+      verdict: "block",
+      score: 10,
+      confidence: 0.99,
+      reason,
+      signals: [reason, ...keywords.slice(0, 3).map((kw) => `kw:${kw}`)],
+      layer: "keyword_hard"
+    };
+  }
+
+  if (keywords.length === 0 && soft.length === 0) {
     if (strictHits.length > 0) {
       return {
         verdict: "block",
         score: Math.min(8, strictHits.length * 4),
         confidence: 0.92,
         reason: "user_strict_topic",
-        signals: strictHits.slice(0, 5).map((t) => `user_strict:${t}`)
+        signals: strictHits.slice(0, 5).map((t) => `user_strict:${t}`),
+        layer: "context_brain"
+      };
+    }
+    if (isSearchPage || isTypedInput) {
+      return {
+        verdict: "block",
+        score: 10,
+        confidence: 0.99,
+        reason: isSearchPage ? "search_query_strict" : "typed_input_strict",
+        signals: [isSearchPage ? "isSearchPage" : "isTypedInput"],
+        layer: "keyword_hard"
       };
     }
     return {
@@ -235,42 +321,93 @@ export function evaluatePageContext({
       score: -2,
       confidence: 0.9,
       reason: "no_keywords",
-      signals: []
+      signals: [],
+      layer: "context_brain"
     };
   }
 
-  const unambiguous = keywords.filter((kw) => !AMBIGUOUS_KEYWORDS.has(kw));
-  if (unambiguous.length > 0) {
-    return {
-      verdict: "block",
-      score: 10,
-      confidence: 0.98,
-      reason: "unambiguous_keyword",
-      signals: unambiguous.slice(0, 5).map((kw) => `hard_kw:${kw}`)
-    };
+  const hasUnsafeUrlPath = UNSAFE_URL_PATH_RE.test(pathAndQuery);
+  const safeHits = countPatternHits(combined, SAFE_CONTEXT_PATTERNS);
+  const unsafeHits = countPatternHits(combined, UNSAFE_CONTEXT_PATTERNS);
+  const ml = scoreContextBrainML({
+    url: effectiveUrl || "",
+    title,
+    text: String(text || "").slice(0, 1500)
+  });
+  const mlProb = ml.featureCount > 0 ? ml.probability : null;
+
+  if (isSearchPage || isTypedInput) {
+    if (isImageOrVideoSearchURL(effectiveUrl)) {
+      return {
+        verdict: "block",
+        score: 10,
+        confidence: 0.98,
+        reason: "image_search_strict",
+        signals: ["image_search_strict", ...keywords.slice(0, 3).map((kw) => `kw:${kw}`), ...soft.slice(0, 3).map((kw) => `soft_keyword:${kw}`)],
+        mlProbability: mlProb,
+        layer: "context_brain"
+      };
+    }
+    if (
+      safeHits >= 1 &&
+      unsafeHits === 0 &&
+      strictHits.length === 0 &&
+      !hasUnsafeUrlPath &&
+      (ml.featureCount < 6 || ml.probability < ML_THRESHOLD_BORDERLINE)
+    ) {
+      return {
+        verdict: "allow",
+        score: -2.5,
+        confidence: 0.88,
+        reason: "safe_search_context",
+        signals: ["safe_search_context", `safe_patterns:${safeHits}`, `ml_p=${ml.probability.toFixed(2)}`],
+        mlProbability: mlProb,
+        layer: "context_brain"
+      };
+    }
+    if (keywords.length > 0) {
+      return {
+        verdict: "block",
+        score: 10,
+        confidence: 0.99,
+        reason: isTypedInput ? "typed_input_strict" : "search_query_strict",
+        signals: [isTypedInput ? "typed_input_strict" : "search_query_strict", ...keywords.slice(0, 3).map((kw) => `kw:${kw}`)],
+        mlProbability: mlProb,
+        layer: "keyword_hard"
+      };
+    }
   }
 
   let score = 0;
   const signals = [];
+
+  if (soft.length > 0) {
+    score += soft.length >= 2 ? 5 : 3;
+    signals.push(...soft.slice(0, 4).map((kw) => `soft_keyword:${kw}`));
+  }
+
+  if (keywords.some((kw) => CREATOR_PLATFORM_TERMS.has(kw)) || soft.some((kw) => CREATOR_PLATFORM_TERMS.has(kw))) {
+    if (!isSafeHost(host)) {
+      score += soft.length === 0 ? 4 : 1;
+      signals.push("creator_platform_cue");
+    }
+  }
 
   if (isSafeHost(host)) {
     score -= 3;
     signals.push(`safe_domain:${host}`);
   }
 
-  const hasUnsafeUrlPath = UNSAFE_URL_PATH_RE.test(pathAndQuery);
   if (hasUnsafeUrlPath) {
     score += 4;
     signals.push("unsafe_url_path");
   }
 
-  const safeHits = countPatternHits(combined, SAFE_CONTEXT_PATTERNS);
   if (safeHits > 0) {
     score -= Math.min(6, safeHits * 2);
     signals.push(`safe_patterns:${safeHits}`);
   }
 
-  const unsafeHits = countPatternHits(combined, UNSAFE_CONTEXT_PATTERNS);
   if (unsafeHits > 0) {
     score += Math.min(8, unsafeHits * 3);
     signals.push(`unsafe_patterns:${unsafeHits}`);
@@ -296,11 +433,6 @@ export function evaluatePageContext({
     signals.push(`dense_ambiguous:${keywords.length}`);
   }
 
-  const ml = scoreContextBrainML({
-    url: effectiveUrl || "",
-    title,
-    text: String(text || "").slice(0, 1500)
-  });
   if (ml.featureCount >= 6) {
     const pStr = ml.probability.toFixed(2);
     if (ml.probability >= ML_THRESHOLD_BLOCK && !isSafeHost(host)) {
@@ -310,8 +442,16 @@ export function evaluatePageContext({
       score += 1.5;
       signals.push(`ml_mid:${pStr}`);
     } else if (ml.probability <= 0.12 && ml.featureCount >= 12 && unsafeHits === 0 && !hasUnsafeUrlPath && strictHits.length === 0) {
-      score -= 1;
+      score -= soft.length > 0 ? 1.5 : 1;
       signals.push(`ml_safe:${pStr}`);
+    }
+  }
+
+  if (soft.length > 0 && keywords.length === 0 && unsafeHits === 0 && strictHits.length === 0) {
+    if (isSafeHost(host) && !hasUnsafeUrlPath && soft.length === 1 && (ml.featureCount < 6 || ml.probability < ML_THRESHOLD_BORDERLINE)) {
+      score = Math.min(score, -2);
+    } else if (safeHits >= 1 && ml.featureCount >= 12 && ml.probability <= 0.05) {
+      score = Math.min(score, -2);
     }
   }
 
@@ -321,7 +461,9 @@ export function evaluatePageContext({
       score,
       confidence: Math.min(0.95, 0.65 + Math.abs(score) * 0.05),
       reason: "safe_context",
-      signals
+      signals,
+      mlProbability: mlProb,
+      layer: "context_brain"
     };
   }
   if (score >= 3) {
@@ -330,7 +472,9 @@ export function evaluatePageContext({
       score,
       confidence: Math.min(0.96, 0.65 + score * 0.05),
       reason: strictHits.length > 0 ? "user_strict_topic" : "unsafe_context",
-      signals
+      signals,
+      mlProbability: mlProb,
+      layer: "context_brain"
     };
   }
   return {
@@ -727,6 +871,7 @@ export function evaluateProactiveContext({
     text: String(text || "").slice(0, 1500)
   });
   const mlSignal = `ml_p=${ml.probability.toFixed(3)}`;
+  const mlProb = ml.featureCount > 0 ? ml.probability : null;
 
   if (matchedTerms.length === 0) {
     if (ml.featureCount >= 6 && ml.probability >= ML_THRESHOLD_BLOCK) {
@@ -735,7 +880,9 @@ export function evaluateProactiveContext({
         score: 8.5,
         confidence: Math.min(0.97, ml.probability),
         reason: "ml_proactive_high_risk",
-        signals: [mlSignal]
+        signals: [mlSignal],
+        mlProbability: mlProb,
+        layer: "smart_shield_cvml"
       };
     }
     if (ml.featureCount >= 8 && ml.probability >= ML_THRESHOLD_BORDERLINE) {
@@ -744,10 +891,20 @@ export function evaluateProactiveContext({
         score: 1.5,
         confidence: ml.probability,
         reason: "ml_proactive_borderline",
-        signals: [mlSignal]
+        signals: [mlSignal],
+        mlProbability: mlProb,
+        layer: "smart_shield_cvml"
       };
     }
-    return { verdict: "allow", score: -2, confidence: 0.9, reason: "proactive_clean", signals: [] };
+    return {
+      verdict: "allow",
+      score: -2,
+      confidence: 0.9,
+      reason: "proactive_clean",
+      signals: [],
+      mlProbability: mlProb,
+      layer: "smart_shield_proactive"
+    };
   }
 
   const highRisk = matchedTerms.filter((t) => PROACTIVE_HIGH_RISK_TERMS.has(t));
@@ -757,23 +914,57 @@ export function evaluateProactiveContext({
       score: 9,
       confidence: 0.95,
       reason: "proactive_high_risk",
-      signals: [...highRisk.slice(0, 5).map((t) => `proactive_hr:${t}`), mlSignal]
+      signals: [...highRisk.slice(0, 5).map((t) => `proactive_hr:${t}`), mlSignal],
+      mlProbability: mlProb,
+      layer: "smart_shield_proactive"
     };
   }
   if (isSearchPage || isTypedInput) {
+    if (isImageOrVideoSearchURL(effectiveUrl)) {
+      return {
+        verdict: "block",
+        score: 9,
+        confidence: 0.95,
+        reason: "image_search_strict",
+        signals: [...matchedTerms.slice(0, 5).map((t) => `proactive_kw:${t}`), mlSignal],
+        mlProbability: mlProb,
+        layer: "smart_shield_proactive"
+      };
+    }
+    const safeHits = countPatternHits(combined, SAFE_CONTEXT_PATTERNS);
+    const unsafeHits = countPatternHits(combined, UNSAFE_CONTEXT_PATTERNS);
+    if (
+      safeHits >= 1 &&
+      unsafeHits === 0 &&
+      !hasUnsafePath &&
+      (ml.featureCount < 6 || ml.probability < ML_THRESHOLD_BORDERLINE)
+    ) {
+      return {
+        verdict: "allow",
+        score: -2.5,
+        confidence: 0.88,
+        reason: "safe_search_context",
+        signals: ["safe_search_context", `safe_patterns:${safeHits}`, mlSignal],
+        mlProbability: mlProb,
+        layer: "smart_shield_proactive"
+      };
+    }
     return {
       verdict: "block",
       score: 8,
       confidence: 0.9,
       reason: "proactive_search_intent",
-      signals: [...matchedTerms.slice(0, 5).map((t) => `proactive_kw:${t}`), mlSignal]
+      signals: [...matchedTerms.slice(0, 5).map((t) => `proactive_kw:${t}`), mlSignal],
+      mlProbability: mlProb,
+      layer: "smart_shield_proactive"
     };
   }
   const pageEval = evaluatePageContext({
     url: effectiveUrl,
     title,
     text,
-    matchedKeywords: matchedTerms,
+    matchedKeywords: [],
+    softKeywords: matchedTerms,
     isSearchPage,
     strictTopics,
     allowedContextNotes
@@ -785,7 +976,9 @@ export function evaluateProactiveContext({
       score: Math.max(pageEval.score, 8.5),
       confidence: Math.min(0.97, ml.probability),
       reason: "ml_proactive_high_risk",
-      signals: [...pageEval.signals, mlSignal]
+      signals: [...pageEval.signals, mlSignal],
+      mlProbability: mlProb,
+      layer: "smart_shield_cvml"
     };
   }
   if (ml.featureCount >= 8 && ml.probability >= ML_THRESHOLD_BORDERLINE) {
@@ -794,7 +987,9 @@ export function evaluateProactiveContext({
       score: Math.max(pageEval.score, 1.5),
       confidence: ml.probability,
       reason: "ml_proactive_borderline",
-      signals: [...pageEval.signals, mlSignal]
+      signals: [...pageEval.signals, mlSignal],
+      mlProbability: mlProb,
+      layer: "smart_shield_cvml"
     };
   }
   if (ml.featureCount >= 12 && ml.probability <= 0.12 && !hasUnsafePath && highRisk.length === 0) {
@@ -803,7 +998,9 @@ export function evaluateProactiveContext({
       score: Math.min(pageEval.score, -2.5),
       confidence: Math.max(pageEval.confidence, 0.85),
       reason: "ml_safe_context",
-      signals: [...pageEval.signals, mlSignal]
+      signals: [...pageEval.signals, mlSignal],
+      mlProbability: mlProb,
+      layer: "smart_shield_cvml"
     };
   }
   return pageEval;

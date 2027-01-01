@@ -735,6 +735,8 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .removeAllowedDomains(Array(configuration.dns.allowedDomains.subtracting(target.dns.allowedDomains))),
             .addBlockedDomains(Array(target.webFilter.blockedDomains.subtracting(configuration.webFilter.blockedDomains))),
             .removeBlockedDomains(Array(configuration.webFilter.blockedDomains.subtracting(target.webFilter.blockedDomains))),
+            .addCascadeBlockedSites(Array(target.webFilter.cascadeBlockedSites.subtracting(configuration.webFilter.cascadeBlockedSites))),
+            .removeCascadeBlockedSites(Array(configuration.webFilter.cascadeBlockedSites.subtracting(target.webFilter.cascadeBlockedSites))),
             .addAllowedWebPatterns(Array(target.webFilter.allowedWebPatterns.subtracting(configuration.webFilter.allowedWebPatterns))),
             .removeAllowedWebPatterns(Array(configuration.webFilter.allowedWebPatterns.subtracting(target.webFilter.allowedWebPatterns))),
             .addBlockedKeywords(Array(target.webFilter.blockedKeywords.subtracting(configuration.webFilter.blockedKeywords))),
@@ -750,6 +752,10 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .setAutoTrustSafeAppleApps(target.webFilter.autoTrustSafeAppleApps),
             .addTrustedScannerApps(Array(target.webFilter.trustedScannerAppBundleIdentifiers.subtracting(configuration.webFilter.trustedScannerAppBundleIdentifiers))),
             .removeTrustedScannerApps(Array(configuration.webFilter.trustedScannerAppBundleIdentifiers.subtracting(target.webFilter.trustedScannerAppBundleIdentifiers))),
+            .addExtraScannedApps(Array(target.webFilter.extraScannedAppIdentifiers.subtracting(configuration.webFilter.extraScannedAppIdentifiers))),
+            .removeExtraScannedApps(Array(configuration.webFilter.extraScannedAppIdentifiers.subtracting(target.webFilter.extraScannedAppIdentifiers))),
+            .addTrustedScannerBinaries(Array(target.webFilter.trustedScannerBinaryRules.subtracting(configuration.webFilter.trustedScannerBinaryRules))),
+            .removeTrustedScannerBinaries(Array(configuration.webFilter.trustedScannerBinaryRules.subtracting(target.webFilter.trustedScannerBinaryRules).map(\.canonicalPath))),
             .setSafeSearchEnforced(target.webFilter.safeSearchEnforced),
             .setHostsProtectionEnabled(target.webFilter.hostsProtectionEnabled),
             .setKeywordScope(target.webFilter.keywordScope),
@@ -785,6 +791,9 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             .setBrowserBlockPageStyle(target.browserHardening.blockPageStyle),
             .setExtensionTamperWatchdogEnabled(target.browserHardening.extensionTamperWatchdogEnabled),
             .setCompanionExtensionID(target.browserHardening.companionExtensionID),
+            .setExtensionVisualShieldEnabled(target.browserHardening.extensionVisualShieldEnabled),
+            .setExtensionVisualShieldMode(target.browserHardening.extensionVisualShieldMode),
+            .setExtensionVisualShieldSensitivity(target.browserHardening.extensionVisualShieldSensitivity),
             .setBlockUnapprovedExtensions(target.browserHardening.blockUnapprovedExtensions),
             .setProtectForcedExtensionSettingsOnDisk(target.browserHardening.protectForcedExtensionSettingsOnDisk),
             .setLockBrowserProxyDirect(target.browserHardening.lockBrowserProxyDirect),
@@ -816,6 +825,12 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
         }
 
         var allActions = candidateActions
+        for bid in target.webFilter.excludedAutoTrustedAppleBundleIDs.subtracting(configuration.webFilter.excludedAutoTrustedAppleBundleIDs).sorted() {
+            allActions.append(.setAutoTrustedAppleAppExcluded(bundleID: bid, excluded: true))
+        }
+        for bid in configuration.webFilter.excludedAutoTrustedAppleBundleIDs.subtracting(target.webFilter.excludedAutoTrustedAppleBundleIDs).sorted() {
+            allActions.append(.setAutoTrustedAppleAppExcluded(bundleID: bid, excluded: false))
+        }
         // Apply trust rules BEFORE protectionMode/newAppGuardMode so backups with .lockCompletely / .strictLockdown do not drop trust rules.
         for rule in target.appBlocker.appTrustRules {
             allActions.append(.addAppTrustRule(rule))
@@ -1400,9 +1415,27 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
 
         case let .removeBlockedDomains(rawDomains):
             let tokens = Self.normalizeLowercaseDomains(rawDomains)
-            let removals = tokens.intersection(configuration.webFilter.blockedDomains).sorted()
+            let existing = configuration.webFilter.blockedDomains.union(configuration.webFilter.cascadeBlockedSites)
+            let removals = tokens.intersection(existing).sorted()
             guard !removals.isEmpty else { return .noOp }
             return .loosening(tier: .standard, mutation: .removeBlockedDomains(removals))
+
+        case let .addCascadeBlockedSites(rawDomains):
+            let tokens = Self.normalizeLowercaseDomains(rawDomains).filter { $0 != "*" && !$0.contains(where: \.isWhitespace) }
+            let additions = tokens.subtracting(configuration.webFilter.cascadeBlockedSites)
+            let directAdditions = tokens.subtracting(configuration.webFilter.blockedDomains)
+            guard !additions.isEmpty || !directAdditions.isEmpty else { return .noOp }
+            return .immediate(summary: "Cascade-blocked domains: \(tokens.sorted().joined(separator: ", "))") {
+                $0.configuration.webFilter.cascadeBlockedSites.formUnion(tokens)
+                $0.configuration.webFilter.blockedDomains.formUnion(tokens)
+                $0.configuration.browserHardening.managedBrowsersEnabled = true
+            }
+
+        case let .removeCascadeBlockedSites(rawDomains):
+            let tokens = Self.normalizeLowercaseDomains(rawDomains).filter { $0 != "*" }
+            let removals = tokens.intersection(configuration.webFilter.cascadeBlockedSites).sorted()
+            guard !removals.isEmpty else { return .noOp }
+            return .loosening(tier: .standard, mutation: .removeCascadeBlockedSites(removals))
 
         case let .addAllowedWebPatterns(rawPatterns):
             let tokens = Self.normalizeWebPatterns(rawPatterns)
@@ -1528,8 +1561,9 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                     $0.configuration.webFilter.autoTrustSafeAppleApps = false
                 }
             }
-            if configuration.webFilter.keywordScope == .browsersAndWindowContent
-                && (!configuration.webFilter.blockedKeywords.isEmpty || configuration.remoteLists.hasActiveRestrictions)
+            if !configuration.webFilter.blockedKeywords.isEmpty
+                || configuration.remoteLists.hasActiveRestrictions
+                || configuration.webFilter.contextBrainEnabled
             {
                 return .loosening(tier: .standard, mutation: .setAutoTrustSafeAppleApps(true))
             }
@@ -1537,13 +1571,37 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                 $0.configuration.webFilter.autoTrustSafeAppleApps = true
             }
 
+        case let .setAutoTrustedAppleAppExcluded(bundleID, excluded):
+            let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers.contains(lower) else { return .noOp }
+            let alreadyExcluded = configuration.webFilter.excludedAutoTrustedAppleBundleIDs.contains { $0.lowercased() == lower }
+            guard alreadyExcluded != excluded else { return .noOp }
+            let name = WebFilterPolicy.autoTrustedSafeAppleAppCatalog.first(where: { $0.bundleIdentifier.lowercased() == lower })?.displayName ?? lower
+            if excluded {
+                return .immediate(summary: "Enabled keyword scanning for Apple app '\(name)'") {
+                    $0.configuration.webFilter.excludedAutoTrustedAppleBundleIDs.insert(lower)
+                    $0.cancelPendingChanges(matchingKey: "webFilter.appleAppExcluded:\(lower)", at: now)
+                }
+            }
+            if configuration.webFilter.autoTrustSafeAppleApps
+                && (!configuration.webFilter.blockedKeywords.isEmpty
+                    || configuration.remoteLists.hasActiveRestrictions
+                    || configuration.webFilter.contextBrainEnabled)
+            {
+                return .loosening(tier: .standard, mutation: .setAutoTrustedAppleAppExcluded(bundleID: lower, excluded: false))
+            }
+            return .immediate(summary: "Exempted Apple app '\(name)' from keyword scanning") {
+                $0.configuration.webFilter.excludedAutoTrustedAppleBundleIDs.remove(lower)
+            }
+
         case let .addTrustedScannerApps(rawApps):
             let tokens = Self.normalizeTrimmedTokens(rawApps)
             let filtered = Set(tokens.filter { !WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier($0) })
             let additions = filtered.subtracting(configuration.webFilter.trustedScannerAppBundleIdentifiers).sorted()
             guard !additions.isEmpty else { return .noOp }
-            if configuration.webFilter.keywordScope == .browsersAndWindowContent
-                && (!configuration.webFilter.blockedKeywords.isEmpty || configuration.remoteLists.hasActiveRestrictions)
+            if !configuration.webFilter.blockedKeywords.isEmpty
+                || configuration.remoteLists.hasActiveRestrictions
+                || configuration.webFilter.contextBrainEnabled
             {
                 return .loosening(tier: .standard, mutation: .addTrustedScannerApps(additions))
             }
@@ -1557,6 +1615,60 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             guard !removals.isEmpty else { return .noOp }
             return .immediate(summary: "Removed scanner trust for: \(removals.sorted().joined(separator: ", "))") {
                 $0.configuration.webFilter.trustedScannerAppBundleIdentifiers.subtract(removals)
+            }
+
+        case let .addExtraScannedApps(rawApps):
+            let tokens = Self.normalizeTrimmedTokens(rawApps)
+            let additions = tokens.subtracting(configuration.webFilter.extraScannedAppIdentifiers).sorted()
+            guard !additions.isEmpty else { return .noOp }
+            return .immediate(summary: "Added extra apps to keyword scanning: \(additions.joined(separator: ", "))") {
+                $0.configuration.webFilter.extraScannedAppIdentifiers.formUnion(additions)
+                $0.cancelPendingChanges(matchingKey: "web.removeExtraScanned:\(additions.joined(separator: ","))", at: now)
+            }
+
+        case let .removeExtraScannedApps(rawApps):
+            let tokens = Self.normalizeTrimmedTokens(rawApps)
+            let removals = tokens.intersection(configuration.webFilter.extraScannedAppIdentifiers).sorted()
+            guard !removals.isEmpty else { return .noOp }
+            if !configuration.webFilter.blockedKeywords.isEmpty
+                || configuration.remoteLists.hasActiveRestrictions
+                || configuration.webFilter.contextBrainEnabled
+            {
+                return .loosening(tier: .standard, mutation: .removeExtraScannedApps(removals))
+            }
+            return .immediate(summary: "Removed extra keyword scanning for: \(removals.joined(separator: ", "))") {
+                $0.configuration.webFilter.extraScannedAppIdentifiers.subtract(removals)
+            }
+
+        case let .addTrustedScannerBinaries(rawRules):
+            let validRules = rawRules.filter { rule in
+                guard rule.canonicalPath.hasPrefix("/"),
+                      !rule.isUnsafeUnsignedTempPath,
+                      !WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier(rule.displayName),
+                      !WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier(URL(fileURLWithPath: rule.canonicalPath).lastPathComponent)
+                else { return false }
+                return true
+            }
+            let existingPaths = Set(configuration.webFilter.trustedScannerBinaryRules.map(\.canonicalPath))
+            let additions = validRules.filter { !existingPaths.contains($0.canonicalPath) }
+                .sorted { $0.canonicalPath < $1.canonicalPath }
+            guard !additions.isEmpty else { return .noOp }
+            if !configuration.webFilter.blockedKeywords.isEmpty
+                || configuration.remoteLists.hasActiveRestrictions
+                || configuration.webFilter.contextBrainEnabled
+            {
+                return .loosening(tier: .standard, mutation: .addTrustedScannerBinaries(additions))
+            }
+            return .immediate(summary: "Exempted verified binaries: \(additions.map(\.displayName).joined(separator: ", "))") {
+                $0.configuration.webFilter.trustedScannerBinaryRules.formUnion(additions)
+            }
+
+        case let .removeTrustedScannerBinaries(rawPaths):
+            let normalizedPaths = Set(rawPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+            let kept = configuration.webFilter.trustedScannerBinaryRules.filter { !normalizedPaths.contains($0.canonicalPath) }
+            guard kept.count != configuration.webFilter.trustedScannerBinaryRules.count else { return .noOp }
+            return .immediate(summary: "Removed scanner trust for \(configuration.webFilter.trustedScannerBinaryRules.count - kept.count) binary rule(s)") {
+                $0.configuration.webFilter.trustedScannerBinaryRules = kept
             }
 
         case let .setSafeSearchEnforced(enabled):
@@ -1709,7 +1821,11 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                     $0.cancelPendingChanges(matchingKey: "web.allowedKeywordScan:\(norm)", at: now)
                 }
             }
-            if configuration.webFilter.allowlistExemptsKeywords && !configuration.webFilter.blockedKeywords.isEmpty {
+            if configuration.webFilter.allowlistExemptsKeywords
+                && (!configuration.webFilter.blockedKeywords.isEmpty
+                    || configuration.remoteLists.hasActiveRestrictions
+                    || configuration.webFilter.contextBrainEnabled)
+            {
                 return .loosening(tier: .standard, mutation: .setAllowedPatternKeywordScan(pattern: norm, scanKeywords: false))
             }
             return .immediate(summary: "Skipped keyword scanning on allowed site '\(norm)'") {
@@ -2431,6 +2547,42 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
                     $0.configuration.browserHardening.managedBrowsersEnabled = true
                 }
                 $0.cancelPendingChanges(matchingKey: "browser.companionExtensionID", at: now)
+            }
+
+        case let .setExtensionVisualShieldEnabled(enabled):
+            return evaluateBooleanShield(
+                current: configuration.browserHardening.extensionVisualShieldEnabled,
+                target: enabled,
+                tightenIsTrue: true,
+                tier: .standard,
+                immediateSummary: "Enabled extension on-device image & video blur",
+                mutation: .setExtensionVisualShieldEnabled(enabled)
+            ) {
+                $0.configuration.browserHardening.extensionVisualShieldEnabled = enabled
+            }
+
+        case let .setExtensionVisualShieldMode(rawMode):
+            let normalized = rawMode == "strict" ? "strict" : "blur"
+            let current = configuration.browserHardening.extensionVisualShieldMode
+            if current == normalized { return .noOp }
+            if current == "strict" && normalized != "strict" && configuration.browserHardening.extensionVisualShieldEnabled {
+                return .loosening(tier: .standard, mutation: .setExtensionVisualShieldMode(normalized))
+            }
+            return .immediate(summary: normalized == "strict" ? "Set extension image/video blur to Strict pre-blur" : "Set extension image/video blur to Fast blur") {
+                $0.configuration.browserHardening.extensionVisualShieldMode = normalized
+                $0.cancelPendingChanges(matchingKey: "browser.extensionVisualShieldMode", at: now)
+            }
+
+        case let .setExtensionVisualShieldSensitivity(rawSens):
+            let normalized = rawSens == "strict" ? "strict" : "standard"
+            let current = configuration.browserHardening.extensionVisualShieldSensitivity
+            if current == normalized { return .noOp }
+            if current == "strict" && normalized != "strict" && configuration.browserHardening.extensionVisualShieldEnabled {
+                return .loosening(tier: .standard, mutation: .setExtensionVisualShieldSensitivity(normalized))
+            }
+            return .immediate(summary: normalized == "strict" ? "Set extension image/video sensitivity to Strict" : "Set extension image/video sensitivity to Standard") {
+                $0.configuration.browserHardening.extensionVisualShieldSensitivity = normalized
+                $0.cancelPendingChanges(matchingKey: "browser.extensionVisualShieldSensitivity", at: now)
             }
 
         case let .setFocusModeEnabled(enabled):
@@ -3720,6 +3872,10 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.dns.allowedDomains.formUnion(domains)
         case let .removeBlockedDomains(domains):
             configuration.webFilter.blockedDomains.subtract(domains)
+            configuration.webFilter.cascadeBlockedSites.subtract(domains)
+        case let .removeCascadeBlockedSites(domains):
+            // Downgrades Cascade -> Direct while keeping direct blocking active.
+            configuration.webFilter.cascadeBlockedSites.subtract(domains)
         case let .addAllowedWebPatterns(patterns):
             configuration.webFilter.allowedWebPatterns.formUnion(patterns)
         case let .removeBlockedKeywords(keywords):
@@ -3740,8 +3896,19 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.webFilter.allowlistExemptsKeywords = exempts
         case let .setAutoTrustSafeAppleApps(enabled):
             configuration.webFilter.autoTrustSafeAppleApps = enabled
+        case let .setAutoTrustedAppleAppExcluded(bundleID, excluded):
+            let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if excluded {
+                configuration.webFilter.excludedAutoTrustedAppleBundleIDs.insert(lower)
+            } else {
+                configuration.webFilter.excludedAutoTrustedAppleBundleIDs.remove(lower)
+            }
         case let .addTrustedScannerApps(apps):
             configuration.webFilter.trustedScannerAppBundleIdentifiers.formUnion(apps)
+        case let .removeExtraScannedApps(apps):
+            configuration.webFilter.extraScannedAppIdentifiers.subtract(apps)
+        case let .addTrustedScannerBinaries(rules):
+            configuration.webFilter.trustedScannerBinaryRules.formUnion(rules)
         case let .setSafeSearchEnforced(enabled):
             configuration.webFilter.safeSearchEnforced = enabled
         case let .setHostsProtectionEnabled(enabled):
@@ -3904,6 +4071,12 @@ public struct PolicyEngine: Codable, Equatable, Sendable {
             configuration.browserHardening.extensionTamperWatchdogEnabled = enabled
         case let .setCompanionExtensionID(rawID):
             configuration.browserHardening.companionExtensionID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        case let .setExtensionVisualShieldEnabled(enabled):
+            configuration.browserHardening.extensionVisualShieldEnabled = enabled
+        case let .setExtensionVisualShieldMode(mode):
+            configuration.browserHardening.extensionVisualShieldMode = mode == "strict" ? "strict" : "blur"
+        case let .setExtensionVisualShieldSensitivity(sens):
+            configuration.browserHardening.extensionVisualShieldSensitivity = sens == "strict" ? "strict" : "standard"
         case let .setFocusModeEnabled(enabled):
             configuration.appBlocker.focusModeEnabled = enabled
         case let .removeAlwaysBlockedApps(apps):

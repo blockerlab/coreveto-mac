@@ -160,8 +160,8 @@ struct AuditLogView: View {
         panel.canCreateDirectories = true
         panel.allowedContentTypes = [.plainText, .json]
         panel.nameFieldStringValue = selectedTab == .blockedEvents
-            ? "coreguard-blocked-events.txt"
-            : "coreguard-audit-log.txt"
+            ? "coreveto-blocked-events.txt"
+            : "coreveto-audit-log.txt"
         guard panel.runModal() == .OK, let destinationURL = panel.url else { return }
 
         do {
@@ -365,6 +365,19 @@ struct AuditLogView: View {
 
                             let lowerTarget = event.target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                             if event.kind == .keywordMatch,
+                               (lowerTarget.hasPrefix("http://") || lowerTarget.hasPrefix("https://")),
+                               let host = WebFilterPolicy.extractHost(from: event.target)
+                            {
+                                let alreadyAllowed = viewModel.configuration.webFilter.allowedWebPatterns.contains {
+                                    $0.caseInsensitiveCompare(host) == .orderedSame
+                                }
+                                Button(alreadyAllowed ? "Website Allowed" : "Allow Website") {
+                                    Task { await viewModel.submit(.addAllowedWebPatterns([host])) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(alreadyAllowed)
+                            } else if event.kind == .keywordMatch,
                                !lowerTarget.hasPrefix("http://"),
                                !lowerTarget.hasPrefix("https://")
                             {

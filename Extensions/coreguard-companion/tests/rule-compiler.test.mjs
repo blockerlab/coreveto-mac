@@ -251,6 +251,25 @@ export function runRuleCompilerTests({ test, assert, assertEqual, assertDeepEqua
     assertEqual(vOtherPath.decision, "allow");
   });
 
+  test("rule-compiler: allowedUrlPatterns sub-path exception outranks a site block on the same host", () => {
+    const p = basePolicy();
+    p.blockedDomains = ["reddit.com"];
+    p.allowedUrlPatterns = ["reddit.com/r/swift"];
+
+    const vAllowed = explainVerdict(p, { url: "https://reddit.com/r/swift/comments/1", resourceType: "main_frame", nowMs: BASE_NOW });
+    assertEqual(vAllowed.decision, "allow");
+    assertEqual(vAllowed.winningRule.id, "managed-allow-url-0");
+    const vBlocked = explainVerdict(p, { url: "https://reddit.com/r/other", resourceType: "main_frame", nowMs: BASE_NOW });
+    assertEqual(vBlocked.decision, "block");
+
+    const { rules } = compileCoreVetoDnrRules(p, { nowMs: BASE_NOW });
+    const allowRule = rules.find((r) => r.action.type === "allow" && r.condition.regexFilter && new RegExp(r.condition.regexFilter).test("https://reddit.com/r/swift/comments/1"));
+    assert(Boolean(allowRule), "expected a DNR allow rule for the allowed sub-path");
+    const blockRules = rules.filter((r) => r.action.type !== "allow" && r.condition.requestDomains?.includes("reddit.com"));
+    assert(blockRules.length > 0, "expected site block rules for reddit.com");
+    for (const b of blockRules) assert(allowRule.priority > b.priority, "allow sub-path must outrank the site block");
+  });
+
   test("schedule-engine: parses `when` strings and evaluates midnight wrap", () => {
     const night = parseWhenString("22:00-06:00");
     assert(Boolean(night));

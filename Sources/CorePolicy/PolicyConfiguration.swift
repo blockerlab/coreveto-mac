@@ -404,27 +404,50 @@ public struct MixedServiceBlock: Codable, Equatable, Hashable, Sendable {
 
 /// Scope controlling where blocked keywords are enforced.
 public enum KeywordBlockingScope: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
-    case browsersOnly
-    case browsersAndApps
-    case browsersAndWindowContent
+    case browsersAndWebApps
+    case allApps
 
     public var displayName: String {
         switch self {
-        case .browsersOnly:
-            return "Browsers Only (URLs)"
-        case .browsersAndApps:
-            return "Browsers & App Names"
-        case .browsersAndWindowContent:
-            return "Browsers + Live App Window Content (AX)"
+        case .browsersAndWebApps:
+            return "Browsers & In-App Web Apps (Recommended)"
+        case .allApps:
+            return "All Apps (System-Wide)"
+        }
+    }
+
+    public var shortDisplayName: String {
+        switch self {
+        case .browsersAndWebApps:
+            return "Browsers & In-App Web Apps"
+        case .allApps:
+            return "All Apps (System-Wide)"
         }
     }
 
     public var strictnessRank: Int {
         switch self {
-        case .browsersOnly: return 0
-        case .browsersAndApps: return 1
-        case .browsersAndWindowContent: return 2
+        case .browsersAndWebApps: return 1
+        case .allApps: return 2
         }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        switch raw {
+        case "browsersOnly", "browsersOnlyURLs", "browsersAndApps", "browsersAndWebApps":
+            self = .browsersAndWebApps
+        case "browsersAndWindowContent", "allApps":
+            self = .allApps
+        default:
+            self = .browsersAndWebApps
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
     }
 }
 
@@ -686,6 +709,9 @@ public struct DNSPolicy: Codable, Equatable, Sendable {
 /// Domain, keyword, SafeSearch, exceptions, search-engine control, category packs, and hosts filtering configuration.
 public struct WebFilterPolicy: Codable, Equatable, Sendable {
     public var blockedDomains: Set<String>
+    /// Concrete domains/patterns where CoreVeto also blocks any host page that embeds, loads, or links to them.
+    /// Never contains standalone `"*"`. Every entry is also enforced directly via `effectiveBlockedDomains`.
+    public var cascadeBlockedSites: Set<String>
     public var allowedWebPatterns: Set<String>
     public var blockedKeywords: Set<String>
     public var ignoredKeywords: Set<String>
@@ -714,6 +740,44 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
     public var brainStrictTopics: Set<String>
     /// User-added study/work context notes (cooldown-locked loosening) that can never override hard-blocked keywords/searches/NSFW.
     public var brainAllowedContextNotes: Set<String>
+
+    /// User-added extra apps or canonical binary paths to scan in Browsers & In-App Web Apps mode.
+    public var extraScannedAppIdentifiers: Set<String>
+    /// Verified offline Apple app bundle IDs explicitly unchecked by the user (so they remain scanned).
+    public var excludedAutoTrustedAppleBundleIDs: Set<String>
+    /// Standalone executable binaries exempted from keyword scanning, pinned by canonical path and code signature.
+    public var trustedScannerBinaryRules: Set<TrustedScannerBinaryRule>
+
+    public struct TrustedScannerBinaryRule: Codable, Hashable, Sendable, Identifiable {
+        public let canonicalPath: String
+        public let displayName: String
+        public let signingIdentifier: String?
+        public let cdHash: String?
+        public var id: String { canonicalPath }
+
+        public init(
+            canonicalPath: String,
+            displayName: String,
+            signingIdentifier: String? = nil,
+            cdHash: String? = nil
+        ) {
+            let cleanPath = URL(fileURLWithPath: canonicalPath).standardizedFileURL.path
+            self.canonicalPath = cleanPath
+            let cleanName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.displayName = cleanName.isEmpty ? URL(fileURLWithPath: cleanPath).lastPathComponent : cleanName
+            let cleanSig = signingIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.signingIdentifier = (cleanSig?.isEmpty == false) ? cleanSig : nil
+            let cleanCD = cdHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            self.cdHash = (cleanCD?.isEmpty == false) ? cleanCD : nil
+        }
+
+        public var isUnsafeUnsignedTempPath: Bool {
+            let hasSig = (signingIdentifier != nil || cdHash != nil)
+            if hasSig { return false }
+            let lower = canonicalPath.lowercased()
+            return lower.hasPrefix("/tmp/") || lower.hasPrefix("/var/tmp/") || lower.hasPrefix("/private/tmp/")
+        }
+    }
 
     public struct SafeAppleAppEntry: Identifiable, Hashable, Sendable {
         public let bundleIdentifier: String
@@ -773,11 +837,9 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
     )
 
     /// Apple Info.plist `LSApplicationCategoryType` UTIs considered offline/innocent app categories
-    /// when suggesting safe installed apps to exempt from keyword scanning.
+    /// (never utilities or developer-tools, which include VMs, terminals, and remote-desktop clients).
     public static let safeKeywordExemptionCategoryUTIs: Set<String> = [
         "public.app-category.productivity",
-        "public.app-category.utilities",
-        "public.app-category.developer-tools",
         "public.app-category.education",
         "public.app-category.finance",
         "public.app-category.business",
@@ -790,6 +852,46 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         "public.app-category.healthcare-fitness",
         "public.app-category.medical",
     ]
+
+    /// VMs, containers, emulators, remote-desktop clients, terminals, IDEs, and AI agent apps
+    /// that must never be suggested as safe keyword exemptions.
+    public static let vmRemoteAndAIAgentDisallowedTokens: Set<String> = [
+        "utm", "parallels", "vmware", "virtualbox", "orbstack", "docker", "colima", "lima",
+        "qemu", "tart", "crossover", "whisky", "wine", "bluestacks", "emulator",
+        "anydesk", "teamviewer", "rustdesk", "parsec", "remotedesktop", "windowsapp",
+        "jumpdesktop", "screens", "vnc", "moonlight", "sunshine", "splashtop", "logmein",
+        "nomachine", "screensharing",
+        "antigravity", "cursor", "vscode", "visual studio code", "windsurf", "claude",
+        "chatgpt", "zed", "xcode", "jetbrains", "intellij", "pycharm", "webstorm",
+        "warp", "iterm", "terminal", "ghostty", "alacritty", "kitty", "lmstudio",
+        "ollama", "openwebui", "perplexity", "poe",
+    ]
+
+    public static func isVMRemoteOrAIAgentToken(bundleIdentifier: String, name: String) -> Bool {
+        let lowerID = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let combinedParts = Set(
+            (lowerID + " " + lowerName)
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+        )
+        return vmRemoteAndAIAgentDisallowedTokens.contains { token in
+            if token.contains(" ") {
+                return lowerName.contains(token) || lowerID.contains(token)
+            }
+            if token.count <= 4 {
+                return combinedParts.contains(token)
+            }
+            return lowerID.contains(token) || lowerName.contains(token)
+        }
+    }
+
+    public func isEffectivelyAutoTrustedAppleApp(_ bundleID: String) -> Bool {
+        guard autoTrustSafeAppleApps else { return false }
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard Self.autoTrustedSafeAppleBundleIdentifiers.contains(lower) else { return false }
+        return !excludedAutoTrustedAppleBundleIDs.contains { $0.lowercased() == lower }
+    }
 
     /// Communication, browser, store, and social app tokens excluded from safe-app keyword exemptions.
     public static let keywordExemptionBlockedBrowserAndSocialTokens: Set<String> = [
@@ -852,16 +954,17 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
 
     public init(
         blockedDomains: Set<String> = [],
+        cascadeBlockedSites: Set<String> = [],
         allowedWebPatterns: Set<String> = [],
         blockedKeywords: Set<String> = [],
         ignoredKeywords: Set<String> = [],
         allowlistExemptsKeywords: Bool = true,
         trustedScannerAppBundleIdentifiers: Set<String> = [],
         safeSearchEnforced: Bool = false,
-        hostsProtectionEnabled: Bool = false,
+        hostsProtectionEnabled: Bool = true,
         enabledCategoryPacks: Set<BlocklistCategoryPack> = [],
-        keywordScope: KeywordBlockingScope = .browsersAndApps,
-        scanTypedTextFields: Bool = true,
+        keywordScope: KeywordBlockingScope = .browsersAndWebApps,
+        scanTypedTextFields: Bool = false,
         nonBrowserKeywordAction: NonBrowserKeywordAction = .gracePeriodThenClose,
         searchEngineMode: SearchEngineEnforcementMode = .unrestricted,
         approvedSearchEngineIDs: Set<String> = SearchEngineCatalog.defaultApprovedEngineIDs,
@@ -872,9 +975,17 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         blockAlternativeMirrors: Bool = false,
         contextBrainEnabled: Bool = true,
         brainStrictTopics: Set<String> = [],
-        brainAllowedContextNotes: Set<String> = []
+        brainAllowedContextNotes: Set<String> = [],
+        extraScannedAppIdentifiers: Set<String> = [],
+        excludedAutoTrustedAppleBundleIDs: Set<String> = [],
+        trustedScannerBinaryRules: Set<TrustedScannerBinaryRule> = []
     ) {
         self.blockedDomains = blockedDomains
+        self.cascadeBlockedSites = Set(
+            cascadeBlockedSites
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty && $0 != "*" && !$0.contains(where: \.isWhitespace) }
+        )
         self.allowedWebPatterns = allowedWebPatterns
         self.blockedKeywords = blockedKeywords
         self.ignoredKeywords = ignoredKeywords
@@ -896,11 +1007,23 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         self.contextBrainEnabled = contextBrainEnabled
         self.brainStrictTopics = brainStrictTopics
         self.brainAllowedContextNotes = brainAllowedContextNotes
+        self.extraScannedAppIdentifiers = Set(
+            extraScannedAppIdentifiers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        )
+        self.excludedAutoTrustedAppleBundleIDs = Set(
+            excludedAutoTrustedAppleBundleIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        )
+        self.trustedScannerBinaryRules = trustedScannerBinaryRules
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.blockedDomains = try c.decode(Set<String>.self, forKey: .blockedDomains)
+        self.cascadeBlockedSites = Set(
+            (try c.decodeIfPresent(Set<String>.self, forKey: .cascadeBlockedSites) ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty && $0 != "*" && !$0.contains(where: \.isWhitespace) }
+        )
         self.allowedWebPatterns = try c.decodeIfPresent(Set<String>.self, forKey: .allowedWebPatterns) ?? []
         self.blockedKeywords = try c.decode(Set<String>.self, forKey: .blockedKeywords)
         self.ignoredKeywords = try c.decodeIfPresent(Set<String>.self, forKey: .ignoredKeywords) ?? []
@@ -908,10 +1031,10 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         self.autoTrustSafeAppleApps = try c.decodeIfPresent(Bool.self, forKey: .autoTrustSafeAppleApps) ?? true
         self.trustedScannerAppBundleIdentifiers = try c.decodeIfPresent(Set<String>.self, forKey: .trustedScannerAppBundleIdentifiers) ?? []
         self.safeSearchEnforced = try c.decode(Bool.self, forKey: .safeSearchEnforced)
-        self.hostsProtectionEnabled = try c.decode(Bool.self, forKey: .hostsProtectionEnabled)
+        self.hostsProtectionEnabled = try c.decodeIfPresent(Bool.self, forKey: .hostsProtectionEnabled) ?? true
         self.enabledCategoryPacks = try c.decode(Set<BlocklistCategoryPack>.self, forKey: .enabledCategoryPacks)
-        self.keywordScope = try c.decode(KeywordBlockingScope.self, forKey: .keywordScope)
-        self.scanTypedTextFields = try c.decodeIfPresent(Bool.self, forKey: .scanTypedTextFields) ?? true
+        self.keywordScope = try c.decodeIfPresent(KeywordBlockingScope.self, forKey: .keywordScope) ?? .browsersAndWebApps
+        self.scanTypedTextFields = try c.decodeIfPresent(Bool.self, forKey: .scanTypedTextFields) ?? false
         self.nonBrowserKeywordAction = try c.decodeIfPresent(NonBrowserKeywordAction.self, forKey: .nonBrowserKeywordAction) ?? .gracePeriodThenClose
         self.searchEngineMode = try c.decodeIfPresent(SearchEngineEnforcementMode.self, forKey: .searchEngineMode) ?? .unrestricted
         self.approvedSearchEngineIDs = try c.decodeIfPresent(Set<String>.self, forKey: .approvedSearchEngineIDs) ?? SearchEngineCatalog.defaultApprovedEngineIDs
@@ -922,6 +1045,17 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
         self.contextBrainEnabled = try c.decodeIfPresent(Bool.self, forKey: .contextBrainEnabled) ?? true
         self.brainStrictTopics = try c.decodeIfPresent(Set<String>.self, forKey: .brainStrictTopics) ?? []
         self.brainAllowedContextNotes = try c.decodeIfPresent(Set<String>.self, forKey: .brainAllowedContextNotes) ?? []
+        self.extraScannedAppIdentifiers = Set(
+            (try c.decodeIfPresent(Set<String>.self, forKey: .extraScannedAppIdentifiers) ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        self.excludedAutoTrustedAppleBundleIDs = Set(
+            (try c.decodeIfPresent(Set<String>.self, forKey: .excludedAutoTrustedAppleBundleIDs) ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        self.trustedScannerBinaryRules = try c.decodeIfPresent(Set<TrustedScannerBinaryRule>.self, forKey: .trustedScannerBinaryRules) ?? []
     }
 
     /// Effective scope of a catalog service across `serviceBlocks`, legacy `mixedServiceBlocks`, and legacy `enabledCategoryPacks`.
@@ -1032,6 +1166,7 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
 
     public var effectiveBlockedDomains: Set<String> {
         var result = blockedDomains
+        result.formUnion(cascadeBlockedSites.filter { $0 != "*" })
         for pack in enabledCategoryPacks {
             result.formUnion(pack.domains)
         }
@@ -1084,12 +1219,13 @@ public struct WebFilterPolicy: Codable, Equatable, Sendable {
 
     public var hasActiveRestrictions: Bool {
         !blockedDomains.isEmpty
+            || !cascadeBlockedSites.isEmpty
             || !blockedKeywords.isEmpty
             || !enabledCategoryPacks.isEmpty
             || !mixedServiceBlocks.isEmpty
             || !serviceBlocks.isEmpty
             || safeSearchEnforced
-            || hostsProtectionEnabled
+            || (hostsProtectionEnabled && !effectiveHostBlockedDomains.isEmpty)
             || searchEngineMode != .unrestricted
     }
 }
@@ -1272,10 +1408,6 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
         "Shift",
         "Biscuit",
         "Polypane",
-        "Finicky",
-        "Velja",
-        "Choosy",
-        "Browserosaurus",
         "Cromite",
     ]
 
@@ -1324,6 +1456,9 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
     public var blockPageStyle: BrowserBlockPageStyle
     public var extensionTamperWatchdogEnabled: Bool
     public var companionExtensionID: String
+    public var extensionVisualShieldEnabled: Bool
+    public var extensionVisualShieldMode: String
+    public var extensionVisualShieldSensitivity: String
 
     public var allowedManagedBrowserBundleIdentifiers: Set<String> {
         Set(allowedManagedBrowsers.flatMap(\.bundleIdentifiers))
@@ -1432,7 +1567,10 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
         mediaRules: [BrowserMediaRule] = [],
         blockPageStyle: BrowserBlockPageStyle = .standard,
         extensionTamperWatchdogEnabled: Bool = false,
-        companionExtensionID: String = ""
+        companionExtensionID: String = "",
+        extensionVisualShieldEnabled: Bool = false,
+        extensionVisualShieldMode: String = "blur",
+        extensionVisualShieldSensitivity: String = "standard"
     ) {
         self.managedBrowsersEnabled = managedBrowsersEnabled
         self.disableIncognito = disableIncognito
@@ -1466,6 +1604,9 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
         self.blockPageStyle = blockPageStyle
         self.extensionTamperWatchdogEnabled = extensionTamperWatchdogEnabled
         self.companionExtensionID = companionExtensionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.extensionVisualShieldEnabled = extensionVisualShieldEnabled
+        self.extensionVisualShieldMode = extensionVisualShieldMode == "strict" ? "strict" : "blur"
+        self.extensionVisualShieldSensitivity = extensionVisualShieldSensitivity == "strict" ? "strict" : "standard"
     }
 
     public init(from decoder: Decoder) throws {
@@ -1506,6 +1647,11 @@ public struct BrowserHardeningPolicy: Codable, Equatable, Sendable {
         self.blockPageStyle = try c.decodeIfPresent(BrowserBlockPageStyle.self, forKey: .blockPageStyle) ?? .standard
         self.extensionTamperWatchdogEnabled = try c.decodeIfPresent(Bool.self, forKey: .extensionTamperWatchdogEnabled) ?? false
         self.companionExtensionID = try c.decodeIfPresent(String.self, forKey: .companionExtensionID) ?? ""
+        self.extensionVisualShieldEnabled = try c.decodeIfPresent(Bool.self, forKey: .extensionVisualShieldEnabled) ?? false
+        let rawVisMode = try c.decodeIfPresent(String.self, forKey: .extensionVisualShieldMode) ?? "blur"
+        self.extensionVisualShieldMode = rawVisMode == "strict" ? "strict" : "blur"
+        let rawVisSens = try c.decodeIfPresent(String.self, forKey: .extensionVisualShieldSensitivity) ?? "standard"
+        self.extensionVisualShieldSensitivity = rawVisSens == "strict" ? "strict" : "standard"
     }
 
     public var hasAnyManagedBrowserRule: Bool {
@@ -2795,7 +2941,7 @@ public struct PolicyConfiguration: Codable, Equatable, Sendable {
             disableGuestAndProfileCreation: true,
             disableDeveloperTools: true,
             textOnlyNoImagesMode: false,
-            forceExtensions: ["uBlock Origin", "uBlock Origin Lite"],
+            forceExtensions: ["CoreVeto", "uBlock Origin", "uBlock Origin Lite"],
             forceBrowserDoH: false,
             browserDoHMode: .localProxy,
             blockUnmanagedBrowsers: true,
@@ -2836,9 +2982,11 @@ public struct PolicyConfiguration: Codable, Equatable, Sendable {
     public static let coreProtectedSystemAndSelfTokens: Set<String> = [
         "com.blockerlab.coreguard",
         "com.blockerlab.coreguard.app",
+        "com.blockerlab.coreguard.native-host",
         "coreguard",
         "coreguardapp",
         "coreguardd",
+        "coreguard-native-host",
         "coreveto",
         "launchd",
         "windowserver",

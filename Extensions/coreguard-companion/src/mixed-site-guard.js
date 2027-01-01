@@ -350,14 +350,30 @@ export function buildPortableExport({
 export function buildCoreVetoWebRulesExport({ guardState, localExtras = {}, exportedAt = Date.now() } = {}) {
   const dedupSort = (arr) =>
     Array.from(new Set(Array.isArray(arr) ? arr.map((s) => String(s || "").trim()).filter(Boolean) : [])).sort();
+  const cleanCascade = (arr) =>
+    Array.from(
+      new Set(
+        Array.isArray(arr)
+          ? arr
+              .map((s) => String(s || "").trim().toLowerCase())
+              .filter((s) => s && s !== "*" && !/\s/.test(s))
+          : []
+      )
+    ).sort();
+  const cascadeBlockedSites = cleanCascade(localExtras.cascadeBlockedSites);
+  const unionBlocked = dedupSort([...(Array.isArray(localExtras.blockedHosts) ? localExtras.blockedHosts : []), ...cascadeBlockedSites]);
   return {
     format: "coreveto-web-rules",
     schemaVersion: 1,
     exportedAt: new Date(exportedAt).toISOString(),
-    blockedDomains: dedupSort(localExtras.blockedHosts),
+    blockedSites: unionBlocked,
+    blockedDomains: unionBlocked,
+    cascadeBlockedSites,
+    allowedSites: dedupSort(localExtras.allowedPatterns),
     allowedWebPatterns: dedupSort(localExtras.allowedPatterns),
     blockedKeywords: dedupSort(localExtras.blockedKeywords),
     ignoredKeywords: dedupSort(localExtras.ignoredKeywords),
+    safeSearch: Boolean(guardState?.safeSearch),
     safeSearchEnforced: Boolean(guardState?.safeSearch),
     youtubeMode: guardState?.youtubeRestrictedMode || "off",
     contextBrainEnabled: guardState?.mixedSiteNsfw?.enabled !== false,
@@ -415,16 +431,36 @@ export function mergePortableImport({
       Array.isArray(arr)
         ? Array.from(new Set(arr.map((s) => String(s || "").trim()).filter(Boolean)))
         : [];
-    const blockedHosts = cleanStrList(payload.blockedDomains || payload.blockedSites)
-      .map((d) => {
-        const parsed = parseHttpUrl(d);
-        const h = normalizeHost(parsed ? parsed.host : d);
-        return h.startsWith("www.") && h.length > 4 ? h.slice(4) : h;
-      })
+    const normalizeHostEntry = (d) => {
+      const parsed = parseHttpUrl(d);
+      const h = normalizeHost(parsed ? parsed.host : d);
+      return h.startsWith("www.") && h.length > 4 ? h.slice(4) : h;
+    };
+    const hasCascadeKey =
+      Object.prototype.hasOwnProperty.call(payload, "cascadeBlockedSites") ||
+      Object.prototype.hasOwnProperty.call(payload, "fleeHosts") ||
+      Object.prototype.hasOwnProperty.call(payload, "fleeDomains");
+    const cascadeBlockedSites = hasCascadeKey
+      ? cleanStrList(
+          Object.prototype.hasOwnProperty.call(payload, "cascadeBlockedSites")
+            ? payload.cascadeBlockedSites
+            : [
+                ...(Array.isArray(payload.fleeHosts) ? payload.fleeHosts : []),
+                ...(Array.isArray(payload.fleeDomains) ? payload.fleeDomains : [])
+              ]
+        )
+          .map(normalizeHostEntry)
+          .filter((d) => d && d !== "*")
+      : null;
+    const directBlockedHosts = cleanStrList(payload.blockedDomains || payload.blockedSites)
+      .map(normalizeHostEntry)
       .filter((d) => d && d !== "*");
+    const blockedHosts = Array.from(
+      new Set([...directBlockedHosts, ...(cascadeBlockedSites || [])])
+    ).sort();
     const blockedKeywords = cleanStrList(payload.blockedKeywords);
     const ignoredKeywords = cleanStrList(payload.ignoredKeywords);
-    const allowedPatterns = cleanStrList(payload.allowedWebPatterns || payload.allowedDomains);
+    const allowedPatterns = cleanStrList(payload.allowedWebPatterns || payload.allowedDomains || payload.allowedSites);
     const strictTopics = cleanStrList(payload.brainStrictTopics);
     const contextNotes = cleanStrList(payload.brainAllowedContextNotes);
     if (strictTopics.length > 0) {
@@ -433,13 +469,17 @@ export function mergePortableImport({
     if (contextNotes.length > 0) {
       routeMutation({ operation: "add_brain_context_notes", notes: contextNotes }, false, `contextNotes:+${contextNotes.length}`);
     }
-    if (typeof payload.safeSearchEnforced === "boolean") {
+    const importedSafeSearch =
+      typeof payload.safeSearch === "boolean"
+        ? payload.safeSearch
+        : (typeof payload.safeSearchEnforced === "boolean" ? payload.safeSearchEnforced : undefined);
+    if (typeof importedSafeSearch === "boolean") {
       const curSS = Boolean(currentGuardState?.safeSearch);
-      if (payload.safeSearchEnforced !== curSS) {
+      if (importedSafeSearch !== curSS) {
         routeMutation(
-          { operation: "set_safe_search", enabled: payload.safeSearchEnforced },
-          payload.safeSearchEnforced === true,
-          `safeSearch:${payload.safeSearchEnforced}`
+          { operation: "set_safe_search", enabled: importedSafeSearch },
+          importedSafeSearch === true,
+          `safeSearch:${importedSafeSearch}`
         );
       }
     }
@@ -464,7 +504,7 @@ export function mergePortableImport({
       queuedForCooldown,
       rejected,
       importedLocalRules: [],
-      importedExtras: { blockedHosts, allowedPatterns, blockedKeywords, ignoredKeywords },
+      importedExtras: { blockedHosts, cascadeBlockedSites, allowedPatterns, blockedKeywords, ignoredKeywords },
       summary: `Imported coreveto-web-rules: ${blockedHosts.length} sites, ${allowedPatterns.length} allowed, ${blockedKeywords.length} keywords, ${strictTopics.length} blocked topics`
     };
   }
@@ -1094,4 +1134,64 @@ export function evaluateAiChatPrompt(text) {
     return { blocked: true, match: m[0].toLowerCase().slice(0, 64) };
   }
   return { blocked: false, match: null };
+}
+
+const RECENT_SEARCH_TERM_KEYS = ["query", "term", "label", "text", "value", "name"];
+const RECENT_SEARCH_LIST_KEYS = ["recentSearches", "recent_searches", "items", "queries", "history"];
+
+function extractRecentSearchTerm(entry) {
+  if (typeof entry === "string") return entry;
+  if (entry && typeof entry === "object") {
+    for (const k of RECENT_SEARCH_TERM_KEYS) {
+      if (typeof entry[k] === "string" && entry[k].trim()) return entry[k];
+    }
+  }
+  return "";
+}
+
+/**
+ * Remove ONLY blocked recent-search terms from a JSON localStorage value while
+ * leaving clean searches, unknown shapes, and non-JSON strings untouched.
+ */
+export function scrubRecentSearchStorageValue(rawValue, isBlockedTerm) {
+  if (typeof rawValue !== "string" || !rawValue.trim() || typeof isBlockedTerm !== "function") {
+    return { changed: false, value: rawValue };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawValue);
+  } catch {
+    return { changed: false, value: rawValue };
+  }
+
+  let changed = false;
+  const scrubArray = (arr) => {
+    const out = [];
+    for (const entry of arr) {
+      const term = extractRecentSearchTerm(entry);
+      if (term && isBlockedTerm(term)) {
+        changed = true;
+        continue;
+      }
+      out.push(entry);
+    }
+    return out;
+  };
+
+  if (Array.isArray(parsed)) {
+    const next = scrubArray(parsed);
+    return changed ? { changed: true, value: JSON.stringify(next) } : { changed: false, value: rawValue };
+  }
+
+  if (parsed && typeof parsed === "object") {
+    const clone = { ...parsed };
+    for (const key of RECENT_SEARCH_LIST_KEYS) {
+      if (Array.isArray(clone[key])) {
+        clone[key] = scrubArray(clone[key]);
+      }
+    }
+    return changed ? { changed: true, value: JSON.stringify(clone) } : { changed: false, value: rawValue };
+  }
+
+  return { changed: false, value: rawValue };
 }

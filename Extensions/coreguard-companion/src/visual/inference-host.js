@@ -21,7 +21,7 @@ export class InferenceHost {
   }
 
   /**
-   * True on Chromium MV3 (Chrome / Edge / Brave) where offscreen documents host WASM/WebGPU.
+   * True on Chromium MV3 (Chrome / Edge / Brave) where offscreen documents host WASM inference.
    * False on Firefox MV3 where the background Event Page runs inference directly.
    */
   usesOffscreen() {
@@ -53,7 +53,7 @@ export class InferenceHost {
         await this.chromeApi.offscreen.createDocument({
           url: OFFSCREEN_DOCUMENT_PATH,
           reasons: ["WORKERS"],
-          justification: "Run local ONNX/WebGPU/WASM visual classifier without screen recording."
+          justification: "Run local ONNX WASM visual classifier without screen recording."
         });
         return true;
       } catch (err) {
@@ -94,7 +94,8 @@ export class InferenceHost {
     });
   }
 
-  async classifyUrl({ taskId, tabId = -1, url, priority = TASK_PRIORITY.IN_VIEWPORT, sensitivity = "standard" }) {
+  async classifyUrl({ taskId, tabId = -1, url, priority = TASK_PRIORITY.IN_VIEWPORT, sensitivity = "standard", contextRisk = "low" }) {
+    const riskBand = contextRisk === "elevated" ? "elevated" : "low";
     if (this.usesOffscreen()) {
       return this._sendToOffscreen({
         type: "offscreen_classify_url",
@@ -102,24 +103,27 @@ export class InferenceHost {
         tabId,
         url,
         priority,
-        sensitivity
+        sensitivity,
+        contextRisk: riskBand
       });
     }
     if (!this.inProcessEngine) {
       return { decision: "unavailable", stage: 0, score: 0, reason: "In-process engine not initialized." };
     }
-    const fetchFn = this.getInputFromUrl || (this.inProcessAdapter ? (u) => this.inProcessAdapter.fetchAndDownscaleTo224(u) : null);
+    const fetchFn = this.getInputFromUrl || (this.inProcessAdapter ? (u, sig) => this.inProcessAdapter.fetchAndDownscaleTo384(u, sig) : null);
     return this.inProcessEngine.classify({
       taskId,
       tabId,
-      cacheKey: `url:${url}`,
+      cacheKey: url.startsWith("data:") ? `data:${url.length}:${url.slice(-48)}` : `url:${url}`,
       priority,
       sensitivity,
-      getInput: () => (fetchFn ? fetchFn(url) : null)
+      contextRisk: riskBand,
+      getInput: (sig) => (fetchFn ? fetchFn(url, sig) : null)
     });
   }
 
-  async classifyPixels({ taskId, tabId = -1, pixels, cacheKey = "", priority = TASK_PRIORITY.IN_VIEWPORT, sensitivity = "standard" }) {
+  async classifyPixels({ taskId, tabId = -1, pixels, cacheKey = "", priority = TASK_PRIORITY.IN_VIEWPORT, sensitivity = "standard", contextRisk = "low" }) {
+    const riskBand = contextRisk === "elevated" ? "elevated" : "low";
     const rgba = pixels instanceof Uint8Array || pixels instanceof Uint8ClampedArray
       ? pixels
       : new Uint8Array(pixels || []);
@@ -133,7 +137,8 @@ export class InferenceHost {
         cacheKey: key,
         pixels: Array.from(rgba),
         priority,
-        sensitivity
+        sensitivity,
+        contextRisk: riskBand
       });
     }
     if (!this.inProcessEngine) {
@@ -145,6 +150,7 @@ export class InferenceHost {
       cacheKey: key,
       priority,
       sensitivity,
+      contextRisk: riskBand,
       getInput: async () => rgba
     });
   }

@@ -61,7 +61,7 @@ struct ViewModelAndIPCTests {
 
         await viewModel.refresh()
         #expect(viewModel.isConnectedToDaemon == true)
-        #expect(viewModel.activeShieldCount == 0)
+        #expect(viewModel.activeShieldCount == 1) // hostsProtectionEnabled defaults ON
 
         await viewModel.submit(.setPasscode(newPasscode: "ui-secret-42", currentPasscode: nil))
         #expect(viewModel.hasPasscodeConfigured == true)
@@ -951,11 +951,43 @@ struct ViewModelAndIPCTests {
             categoryUTI: "public.app-category.productivity",
             declaresHTTPHandler: false
         )
+        let vmApps: [InstalledApplicationInfo] = [
+            InstalledApplicationInfo(name: "UTM", bundleIdentifier: "com.utmapp.UTM", bundlePath: "/Applications/UTM.app", categoryUTI: "public.app-category.utilities"),
+            InstalledApplicationInfo(name: "Parallels Desktop", bundleIdentifier: "com.parallels.desktop.console", bundlePath: "/Applications/Parallels Desktop.app", categoryUTI: "public.app-category.utilities"),
+            InstalledApplicationInfo(name: "OrbStack", bundleIdentifier: "dev.kdrag0n.MacVirt", bundlePath: "/Applications/OrbStack.app", categoryUTI: "public.app-category.developer-tools"),
+            InstalledApplicationInfo(name: "VMware Fusion", bundleIdentifier: "com.vmware.fusion", bundlePath: "/Applications/VMware Fusion.app", categoryUTI: "public.app-category.utilities"),
+            InstalledApplicationInfo(name: "AnyDesk", bundleIdentifier: "com.philandro.anydesk", bundlePath: "/Applications/AnyDesk.app", categoryUTI: "public.app-category.utilities"),
+            InstalledApplicationInfo(name: "TeamViewer", bundleIdentifier: "com.teamviewer.TeamViewer", bundlePath: "/Applications/TeamViewer.app", categoryUTI: "public.app-category.productivity"),
+            InstalledApplicationInfo(name: "Antigravity", bundleIdentifier: "com.google.antigravity", bundlePath: "/Applications/Antigravity.app", categoryUTI: "public.app-category.developer-tools"),
+            InstalledApplicationInfo(name: "Cursor", bundleIdentifier: "com.todesktop.230313mzl4w4u92", bundlePath: "/Applications/Cursor.app", categoryUTI: "public.app-category.productivity"),
+            InstalledApplicationInfo(name: "Visual Studio Code", bundleIdentifier: "com.microsoft.VSCode", bundlePath: "/Applications/Visual Studio Code.app", categoryUTI: "public.app-category.developer-tools"),
+        ]
         #expect(obsidian.isSuggestedSafeForKeywordExemption == true)
         #expect(browser.isSuggestedSafeForKeywordExemption == false)
         #expect(telegram.isSuggestedSafeForKeywordExemption == false)
         #expect(electronTool.isSuggestedSafeForKeywordExemption == false)
         #expect(appleNotes.isSuggestedSafeForKeywordExemption == false) // Already auto-trusted natively
+        for app in vmApps {
+            #expect(app.isSuggestedSafeForKeywordExemption == false, "Must never suggest \(app.name) as safe")
+        }
+    }
+
+    @Test("ImportListsSheet.parse safely imports host##.selector cosmetic rules and rejects wildcards")
+    @MainActor
+    func importListsSheetSafeCosmeticParsing() {
+        let sample = """
+        ! Comment line
+        example.com##.banner
+        ##.global-ad
+        *##.wildcard-ad
+        blocked.org
+        """
+        let preview = ImportListsSheet.parse(rawText: sample, mode: .autoDetect)
+        #expect(preview.cosmeticRules.count == 1)
+        #expect(preview.cosmeticRules.first?.hostPattern == "example.com")
+        #expect(preview.cosmeticRules.first?.cssSelectors == [".banner"])
+        #expect(preview.skippedWildcardCosmeticCount == 2)
+        #expect(preview.cascadeDomains.contains("blocked.org"))
     }
 
     @Test("Auto-sync iCloud backup writes latest backup on policy change and Guided Quick Setup configures all 4 pillars")
@@ -1251,6 +1283,44 @@ struct ViewModelAndIPCTests {
         } else {
             Issue.record("Expected throttled warnOnly directive with shouldLog == false")
         }
+    }
+
+    @Test("NonBrowserKeywordMitigator grants 15s relaunch recovery grace for synced Telegram search loops")
+    func nonBrowserRelaunchRecoveryGrace() {
+        var mitigator = CoreGuardViewModel.NonBrowserKeywordMitigator(
+            graceDurationSeconds: 5.0,
+            cleanResetSeconds: 1.5,
+            relaunchRecoveryGraceSeconds: 15.0,
+            relaunchRecoveryWindowSeconds: 90.0
+        )
+        let t0 = Date(timeIntervalSince1970: 1_760_500_000)
+        let tgPid1 = KeywordWindowMatch(
+            pid: 1001,
+            processName: "Telegram",
+            keyword: "exampleblocked",
+            bundleIdentifier: "ru.keepcoder.telegram",
+            isFrontmost: true
+        )
+        let tgPid2 = KeywordWindowMatch(
+            pid: 2002,
+            processName: "Telegram",
+            keyword: "exampleblocked",
+            bundleIdentifier: "ru.keepcoder.telegram",
+            isFrontmost: true
+        )
+
+        // First termination (even under closeImmediately)
+        let first = mitigator.evaluate(nonBrowserHits: [tgPid1], action: .closeImmediately, at: t0)
+        #expect(first.directives == [.terminate(pid: 1001, processName: "Telegram", keyword: "exampleblocked")])
+
+        // Relaunch with new PID within 90s gets 15s recovery countdown instead of instant kill loop
+        let relaunch = mitigator.evaluate(nonBrowserHits: [tgPid2], action: .closeImmediately, at: t0.addingTimeInterval(10.0))
+        #expect(relaunch.activeWarning?.isRelaunchRecovery == true)
+        #expect(relaunch.activeWarning?.remainingSeconds == 15)
+
+        // Still terminates after the 15s recovery window if the user never clears it
+        let expired = mitigator.evaluate(nonBrowserHits: [tgPid2], action: .closeImmediately, at: t0.addingTimeInterval(26.0))
+        #expect(expired.directives == [.terminate(pid: 2002, processName: "Telegram", keyword: "exampleblocked")])
     }
 
     @Test("QuitProtectionPolicy blocks Dock/Cmd+Q quits while locked and allows shutdown, update, and uninstall")
@@ -1994,5 +2064,119 @@ struct ViewModelAndIPCTests {
         #expect(!feed.contains { $0.id == "audit:\(mirroredBlockAudit.id.uuidString)" })
         #expect(!feed.contains { $0.id == "audit:\(mirroredKeywordAudit.id.uuidString)" })
         #expect(!feed.contains { $0.id == "audit:\(policy4.id.uuidString)" })
+    }
+
+    @Test("Reconnect guard tracks initial daemon snapshot and blocks production iCloud auto-backup in localSandbox")
+    @MainActor
+    func reconnectSnapshotFlagAndICloudSandboxGuard() async {
+        let client = DaemonClient(socketPath: "/tmp/nonexistent-coreguard-\(UUID().uuidString).sock")
+        let vm = CoreGuardViewModel(client: client, startBackgroundSync: false)
+        #expect(vm.hasLoadedDaemonSnapshot == false)
+
+        // Production iCloud auto-backup (override == nil) must NOT write when disconnected / localSandbox
+        vm.enableLocalSandbox()
+        vm.iCloudBackupDirectoryOverride = nil
+        vm.autoSyncICloudBackupEnabled = true
+        await vm.submit(.addBlockedDomains(["sandbox-only.example"]))
+        #expect(vm.lastICloudAutoBackupAt == nil)
+        #expect(vm.isAwaitingInitialDaemonSnapshot == false)
+    }
+
+    @Test("ContentKeywordScanner skips recent-search dropdowns and recognizes empty search inputs")
+    func recentSearchLockoutHelpers() {
+        #expect(ContentKeywordScanner.isSearchSuggestionOrRecentSearchContainer(
+            role: "AXList",
+            subrole: "AXListBox",
+            title: nil,
+            description: nil
+        ) == true)
+        #expect(ContentKeywordScanner.isSearchSuggestionOrRecentSearchContainer(
+            role: "AXGroup",
+            subrole: nil,
+            title: "Recent searches",
+            description: nil
+        ) == true)
+        #expect(ContentKeywordScanner.isSearchSuggestionOrRecentSearchContainer(
+            role: "AXList",
+            subrole: nil,
+            title: nil,
+            description: "Search suggestions"
+        ) == true)
+        #expect(ContentKeywordScanner.isSearchSuggestionOrRecentSearchContainer(
+            role: "AXGroup",
+            subrole: nil,
+            title: "Main feed",
+            description: "Posts"
+        ) == false)
+
+        #expect(ContentKeywordScanner.isEmptySearchInputElement(
+            role: "AXSearchField",
+            subrole: nil,
+            value: "",
+            title: nil,
+            description: nil
+        ) == true)
+        #expect(ContentKeywordScanner.isEmptySearchInputElement(
+            role: "AXTextField",
+            subrole: nil,
+            value: "   ",
+            title: "Search Reddit",
+            description: nil
+        ) == true)
+        #expect(ContentKeywordScanner.isEmptySearchInputElement(
+            role: "AXSearchField",
+            subrole: nil,
+            value: "nsfw",
+            title: "Search Reddit",
+            description: nil
+        ) == false)
+        #expect(ContentKeywordScanner.isEmptySearchInputElement(
+            role: "AXTextField",
+            subrole: nil,
+            value: "",
+            title: "Comment",
+            description: "Add a comment"
+        ) == false)
+    }
+
+    @Test("ContentKeywordScanner scans public HTTP(S) webviews inside dev IDEs while exempting editors and localhost")
+    func devIDEEmbeddedBrowserScanRules() {
+        #expect(ContentKeywordScanner.shouldScanEmbeddedBrowserWebArea(
+            bundleIdentifier: "com.google.antigravity",
+            webAreaURL: "https://www.google.com/search?q=lana+rhodes"
+        ) == true)
+        #expect(ContentKeywordScanner.shouldScanEmbeddedBrowserWebArea(
+            bundleIdentifier: "com.microsoft.vscode",
+            webAreaURL: "https://example.com"
+        ) == true)
+        #expect(ContentKeywordScanner.shouldScanEmbeddedBrowserWebArea(
+            bundleIdentifier: "com.todesktop.230313mzl4w4u92",
+            webAreaURL: "http://reddit.com"
+        ) == true)
+
+        #expect(ContentKeywordScanner.shouldScanEmbeddedBrowserWebArea(
+            bundleIdentifier: "com.google.antigravity",
+            webAreaURL: "http://localhost:3000/app"
+        ) == false)
+        #expect(ContentKeywordScanner.shouldScanEmbeddedBrowserWebArea(
+            bundleIdentifier: "com.google.antigravity",
+            webAreaURL: "http://127.0.0.1:8080/"
+        ) == false)
+        #expect(ContentKeywordScanner.shouldScanEmbeddedBrowserWebArea(
+            bundleIdentifier: "com.google.antigravity",
+            webAreaURL: "file:///Users/test/index.html"
+        ) == false)
+        #expect(ContentKeywordScanner.shouldScanEmbeddedBrowserWebArea(
+            bundleIdentifier: "com.microsoft.vscode",
+            webAreaURL: "vscode-webview://panel"
+        ) == false)
+        #expect(ContentKeywordScanner.shouldScanEmbeddedBrowserWebArea(
+            bundleIdentifier: "com.google.antigravity",
+            webAreaURL: nil
+        ) == false)
+        #expect(ContentKeywordScanner.shouldScanEmbeddedBrowserWebArea(
+            bundleIdentifier: "com.apple.terminal",
+            webAreaURL: "https://www.google.com"
+        ) == false)
     }
 }

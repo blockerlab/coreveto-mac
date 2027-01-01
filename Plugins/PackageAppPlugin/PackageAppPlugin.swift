@@ -16,9 +16,10 @@ struct PackageAppPlugin: CommandPlugin {
             return
         }
 
-        guard let appBinary = result.builtArtifacts.first(where: { $0.url.lastPathComponent == "CoreGuardApp" }),
-              let daemonBinary = result.builtArtifacts.first(where: { $0.url.lastPathComponent == "coreguardd" })
-        else {
+        let appBinary = result.builtArtifacts.first(where: { $0.url.lastPathComponent == "CoreGuardApp" })
+        let daemonBinary = result.builtArtifacts.first(where: { $0.url.lastPathComponent == "coreguardd" })
+        let nativeHostBinary = result.builtArtifacts.first(where: { $0.url.lastPathComponent == "coreguard-native-host" })
+        guard let appBinary, let daemonBinary else {
             Diagnostics.error("Expected CoreGuardApp and coreguardd artifacts from SwiftPM build.")
             return
         }
@@ -41,6 +42,7 @@ struct PackageAppPlugin: CommandPlugin {
 
         let appDest = macOSDir.appendingPathComponent("CoreGuardApp", isDirectory: false)
         let daemonDest = helpersDir.appendingPathComponent("coreguardd", isDirectory: false)
+        let nativeHostDest = helpersDir.appendingPathComponent("coreguard-native-host", isDirectory: false)
         let infoPlistSrc = packageDir.appendingPathComponent("Packaging/CoreGuardApp-Info.plist", isDirectory: false)
         let infoPlistDest = contentsDir.appendingPathComponent("Info.plist", isDirectory: false)
         let iconSrc = packageDir.appendingPathComponent("Packaging/AppIcon.icns", isDirectory: false)
@@ -48,6 +50,10 @@ struct PackageAppPlugin: CommandPlugin {
 
         try fm.copyItem(at: appBinary.url, to: appDest)
         try fm.copyItem(at: daemonBinary.url, to: daemonDest)
+        if let nativeHostBinary {
+            try fm.copyItem(at: nativeHostBinary.url, to: nativeHostDest)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: nativeHostDest.path)
+        }
         try fm.copyItem(at: infoPlistSrc, to: infoPlistDest)
 
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: appDest.path)
@@ -77,6 +83,18 @@ struct PackageAppPlugin: CommandPlugin {
         ) == 0 else {
             Diagnostics.error("codesign failed on bundled coreguardd with identity '\(displayName)'.")
             return
+        }
+
+        if nativeHostBinary != nil {
+            guard try runCodesign(
+                targetPath: nativeHostDest.path,
+                identity: signArg,
+                includeSecureTimestamp: isDeveloperID,
+                identifier: "com.blockerlab.coreguard.native-host"
+            ) == 0 else {
+                Diagnostics.error("codesign failed on bundled coreguard-native-host with identity '\(displayName)'.")
+                return
+            }
         }
 
         guard try runCodesign(
@@ -246,9 +264,13 @@ struct PackageAppPlugin: CommandPlugin {
     private func runCodesign(
         targetPath: String,
         identity: String,
-        includeSecureTimestamp: Bool
+        includeSecureTimestamp: Bool,
+        identifier: String? = nil
     ) throws -> Int32 {
         var args = ["--force", "--options", "runtime", "--sign", identity]
+        if let identifier {
+            args.append(contentsOf: ["--identifier", identifier])
+        }
         if includeSecureTimestamp {
             args.append("--timestamp")
         }

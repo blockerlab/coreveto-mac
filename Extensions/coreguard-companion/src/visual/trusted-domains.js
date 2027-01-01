@@ -16,9 +16,12 @@ export const DEFAULT_TRUSTED_VISUAL_DOMAINS = [
   "notion.so", "linear.app", "figma.com", "slack.com", "zoom.us",
   "teams.microsoft.com", "office.com", "outlook.live.com", "outlook.office.com",
   "onedrive.live.com", "icloud.com", "atlassian.net", "jira.com", "trello.com",
-  // Education & Reference
+  // Education, Medical & Reference
   "wikipedia.org", "wikimedia.org", "wiktionary.org", "khanacademy.org",
   "coursera.org", "edx.org", "arxiv.org", "scholar.google.com",
+  "britannica.com", "mayoclinic.org", "clevelandclinic.org", "webmd.com",
+  "nhs.uk", "who.int", "medlineplus.gov", "hopkinsmedicine.org",
+  "healthline.com", "nih.gov", "cdc.gov",
   // Banking, Finance & Payments
   "paypal.com", "stripe.com", "wise.com", "chase.com", "bankofamerica.com",
   "wellsfargo.com", "citibank.com", "capitalone.com", "revolut.com", "hsbc.com",

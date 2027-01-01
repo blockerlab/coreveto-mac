@@ -11,6 +11,7 @@ export const TASK_PRIORITY = {
 export class PriorityInferenceQueue {
   constructor(options = {}) {
     this.maxConcurrency = Math.max(1, Math.min(4, Number(options.maxConcurrency) || 2));
+    this.maxQueueSize = Math.max(1, Number(options.maxQueueSize) || 24);
     this.pending = []; // Array of queued job records
     this.activeCount = 0;
     this.activeByTaskId = new Map(); // taskId -> job
@@ -24,14 +25,35 @@ export class PriorityInferenceQueue {
   enqueue({ taskId, tabId = -1, dedupeKey = "", priority = TASK_PRIORITY.IN_VIEWPORT, run }) {
     const key = dedupeKey || taskId;
     const existing = this.byDedupeKey.get(key);
-    if (existing) {
+    if (existing && !existing.canceled) {
       if (priority > existing.priority) {
         existing.priority = priority;
       }
       if (taskId && !existing.taskIds.includes(taskId)) {
         existing.taskIds.push(taskId);
+        if (existing.started) {
+          this.activeByTaskId.set(taskId, existing);
+        }
       }
       return existing.promise;
+    }
+
+    if (this.pending.length >= this.maxQueueSize) {
+      let evictIdx = 0;
+      for (let i = 1; i < this.pending.length; i++) {
+        const cur = this.pending[i];
+        const worst = this.pending[evictIdx];
+        if (cur.priority < worst.priority || (cur.priority === worst.priority && cur.seq < worst.seq)) {
+          evictIdx = i;
+        }
+      }
+      const evicted = this.pending.splice(evictIdx, 1)[0];
+      evicted.canceled = true;
+      evicted.abortController?.abort?.();
+      if (this.byDedupeKey.get(evicted.dedupeKey) === evicted) {
+        this.byDedupeKey.delete(evicted.dedupeKey);
+      }
+      evicted.resolve({ decision: "canceled", canceled: true });
     }
 
     let resolveFn;
@@ -49,6 +71,7 @@ export class PriorityInferenceQueue {
       priority,
       seq: ++this.seq,
       run,
+      abortController: typeof AbortController === "function" ? new AbortController() : null,
       canceled: false,
       started: false,
       promise,
@@ -84,7 +107,15 @@ export class PriorityInferenceQueue {
 
     const active = this.activeByTaskId.get(taskId);
     if (active) {
-      active.canceled = true;
+      active.taskIds = active.taskIds.filter((id) => id !== taskId);
+      this.activeByTaskId.delete(taskId);
+      if (active.taskIds.length === 0 || active.id === taskId) {
+        active.canceled = true;
+        active.abortController?.abort?.();
+        if (this.byDedupeKey.get(active.dedupeKey) === active) {
+          this.byDedupeKey.delete(active.dedupeKey);
+        }
+      }
       return true;
     }
     return false;
@@ -99,7 +130,10 @@ export class PriorityInferenceQueue {
     for (const job of this.pending) {
       if (job.tabId === tabId) {
         job.canceled = true;
-        this.byDedupeKey.delete(job.dedupeKey);
+        job.abortController?.abort?.();
+        if (this.byDedupeKey.get(job.dedupeKey) === job) {
+          this.byDedupeKey.delete(job.dedupeKey);
+        }
         job.resolve({ decision: "canceled", canceled: true });
         removed += 1;
       } else {
@@ -108,7 +142,13 @@ export class PriorityInferenceQueue {
     }
     this.pending = keep;
     for (const job of this.activeByTaskId.values()) {
-      if (job.tabId === tabId) job.canceled = true;
+      if (job.tabId === tabId) {
+        job.canceled = true;
+        job.abortController?.abort?.();
+        if (this.byDedupeKey.get(job.dedupeKey) === job) {
+          this.byDedupeKey.delete(job.dedupeKey);
+        }
+      }
     }
     return removed;
   }
@@ -119,7 +159,8 @@ export class PriorityInferenceQueue {
     for (let i = 1; i < this.pending.length; i++) {
       const cur = this.pending[i];
       const best = this.pending[bestIdx];
-      if (cur.priority > best.priority || (cur.priority === best.priority && cur.seq < best.seq)) {
+      // LIFO tie-break: newly scrolled-into-view images run before older off-screen backlog
+      if (cur.priority > best.priority || (cur.priority === best.priority && cur.seq > best.seq)) {
         bestIdx = i;
       }
     }
@@ -136,7 +177,7 @@ export class PriorityInferenceQueue {
       for (const tid of job.taskIds) this.activeByTaskId.set(tid, job);
 
       Promise.resolve()
-        .then(() => job.run(() => job.canceled))
+        .then(() => job.run(() => job.canceled, job.abortController?.signal || null))
         .then(
           (result) => {
             if (job.canceled) {
@@ -146,14 +187,26 @@ export class PriorityInferenceQueue {
             }
           },
           (err) => {
-            job.reject(err);
+            if (job.canceled) {
+              job.resolve({ decision: "canceled", canceled: true });
+            } else {
+              job.reject(err);
+            }
           }
         )
         .finally(() => {
           this.activeCount = Math.max(0, this.activeCount - 1);
-          this.byDedupeKey.delete(job.dedupeKey);
-          this.activeByTaskId.delete(job.id);
-          for (const tid of job.taskIds) this.activeByTaskId.delete(tid);
+          if (this.byDedupeKey.get(job.dedupeKey) === job) {
+            this.byDedupeKey.delete(job.dedupeKey);
+          }
+          if (this.activeByTaskId.get(job.id) === job) {
+            this.activeByTaskId.delete(job.id);
+          }
+          for (const tid of job.taskIds) {
+            if (this.activeByTaskId.get(tid) === job) {
+              this.activeByTaskId.delete(tid);
+            }
+          }
           this._drain();
         });
     }

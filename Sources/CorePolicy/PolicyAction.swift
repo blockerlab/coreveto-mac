@@ -31,6 +31,8 @@ public enum PolicyAction: Equatable, Sendable {
     // Web & Keyword Filter + Curated Category Packs + Search Engine & Scanner Controls
     case addBlockedDomains([String])
     case removeBlockedDomains([String])
+    case addCascadeBlockedSites([String])
+    case removeCascadeBlockedSites([String])
     case addAllowedWebPatterns([String])
     case removeAllowedWebPatterns([String])
     case addBlockedKeywords([String])
@@ -44,8 +46,13 @@ public enum PolicyAction: Equatable, Sendable {
     case removeBrainAllowedContextNotes([String])
     case setAllowlistExemptsKeywords(Bool)
     case setAutoTrustSafeAppleApps(Bool)
+    case setAutoTrustedAppleAppExcluded(bundleID: String, excluded: Bool)
     case addTrustedScannerApps([String])
     case removeTrustedScannerApps([String])
+    case addExtraScannedApps([String])
+    case removeExtraScannedApps([String])
+    case addTrustedScannerBinaries([WebFilterPolicy.TrustedScannerBinaryRule])
+    case removeTrustedScannerBinaries([String])
     case setSafeSearchEnforced(Bool)
     case setHostsProtectionEnabled(Bool)
     case setCategoryPack(BlocklistCategoryPack, enabled: Bool)
@@ -106,6 +113,9 @@ public enum PolicyAction: Equatable, Sendable {
     case setBrowserBlockPageStyle(BrowserBlockPageStyle)
     case setExtensionTamperWatchdogEnabled(Bool)
     case setCompanionExtensionID(String)
+    case setExtensionVisualShieldEnabled(Bool)
+    case setExtensionVisualShieldMode(String)
+    case setExtensionVisualShieldSensitivity(String)
 
     // App Blocker, Timed Lock, New-App Guard, Daily Schedule & Daily Allowances
     case setFocusModeEnabled(Bool)
@@ -205,6 +215,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case addAllowedDomains([String])
 
     case removeBlockedDomains([String])
+    case removeCascadeBlockedSites([String])
     case addAllowedWebPatterns([String])
     case removeBlockedKeywords([String])
     case addIgnoredKeywords([String])
@@ -213,7 +224,10 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case addBrainAllowedContextNotes([String])
     case setAllowlistExemptsKeywords(Bool)
     case setAutoTrustSafeAppleApps(Bool)
+    case setAutoTrustedAppleAppExcluded(bundleID: String, excluded: Bool)
     case addTrustedScannerApps([String])
+    case removeExtraScannedApps([String])
+    case addTrustedScannerBinaries([WebFilterPolicy.TrustedScannerBinaryRule])
     case setSafeSearchEnforced(Bool)
     case setHostsProtectionEnabled(Bool)
     case setCategoryPack(BlocklistCategoryPack, enabled: Bool)
@@ -271,6 +285,9 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     case setBrowserBlockPageStyle(BrowserBlockPageStyle)
     case setExtensionTamperWatchdogEnabled(Bool)
     case setCompanionExtensionID(String)
+    case setExtensionVisualShieldEnabled(Bool)
+    case setExtensionVisualShieldMode(String)
+    case setExtensionVisualShieldSensitivity(String)
 
     case setFocusModeEnabled(Bool)
     case removeAlwaysBlockedApps([String])
@@ -362,6 +379,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "dns.addAllowedDomains:\(domains.sorted().joined(separator: ","))"
         case let .removeBlockedDomains(domains):
             return "web.removeDomains:\(domains.sorted().joined(separator: ","))"
+        case let .removeCascadeBlockedSites(domains):
+            return "web.removeCascadeSites:\(domains.sorted().joined(separator: ","))"
         case let .addAllowedWebPatterns(patterns):
             return "web.addAllowedPatterns:\(patterns.sorted().joined(separator: ","))"
         case let .removeBlockedKeywords(keywords):
@@ -378,8 +397,14 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "web.allowlistExemptsKeywords"
         case .setAutoTrustSafeAppleApps:
             return "webFilter.autoTrustSafeAppleApps"
+        case let .setAutoTrustedAppleAppExcluded(bundleID, _):
+            return "webFilter.appleAppExcluded:\(bundleID.lowercased())"
         case let .addTrustedScannerApps(apps):
             return "web.addTrustedApps:\(apps.sorted().joined(separator: ","))"
+        case let .removeExtraScannedApps(apps):
+            return "web.removeExtraScanned:\(apps.sorted().joined(separator: ","))"
+        case let .addTrustedScannerBinaries(rules):
+            return "web.addTrustedBinaries:\(rules.map(\.canonicalPath).sorted().joined(separator: ","))"
         case .setSafeSearchEnforced:
             return "web.safeSearch"
         case .setHostsProtectionEnabled:
@@ -486,6 +511,12 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "browser.extensionTamperWatchdog"
         case .setCompanionExtensionID:
             return "browser.companionExtensionID"
+        case .setExtensionVisualShieldEnabled:
+            return "browser.extensionVisualShieldEnabled"
+        case .setExtensionVisualShieldMode:
+            return "browser.extensionVisualShieldMode"
+        case .setExtensionVisualShieldSensitivity:
+            return "browser.extensionVisualShieldSensitivity"
         case .setFocusModeEnabled:
             return "app.focusMode"
         case let .removeAlwaysBlockedApps(apps):
@@ -621,6 +652,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return "Allow domains in Allowlist firewall: \(domains.joined(separator: ", "))"
         case let .removeBlockedDomains(domains):
             return "Unblock domains: \(domains.joined(separator: ", "))"
+        case let .removeCascadeBlockedSites(domains):
+            return "Switch to direct-only (remove Cascade Block): \(domains.joined(separator: ", "))"
         case let .addAllowedWebPatterns(patterns):
             return "Allow website/path exceptions: \(patterns.joined(separator: ", "))"
         case let .removeBlockedKeywords(keywords):
@@ -637,8 +670,15 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return exempts ? "Skip keyword scanning on allowed pages" : "Enforce keyword scanning on allowed pages"
         case let .setAutoTrustSafeAppleApps(enabled):
             return enabled ? "Auto-trust verified safe Apple apps for keyword scanning" : "Scan verified safe Apple apps for keywords"
+        case let .setAutoTrustedAppleAppExcluded(bundleID, excluded):
+            let name = WebFilterPolicy.autoTrustedSafeAppleAppCatalog.first(where: { $0.bundleIdentifier.lowercased() == bundleID.lowercased() })?.displayName ?? bundleID
+            return excluded ? "Scan Apple app '\(name)' for keywords" : "Exempt Apple app '\(name)' from keyword scanning"
         case let .addTrustedScannerApps(apps):
             return "Exempt trusted apps from text scanner: \(apps.joined(separator: ", "))"
+        case let .removeExtraScannedApps(apps):
+            return "Stop extra keyword scanning for: \(apps.joined(separator: ", "))"
+        case let .addTrustedScannerBinaries(rules):
+            return "Exempt verified binaries from text scanner: \(rules.map(\.displayName).joined(separator: ", "))"
         case let .setSafeSearchEnforced(enabled):
             return enabled ? "Enable SafeSearch" : "Disable SafeSearch"
         case let .setHostsProtectionEnabled(enabled):
@@ -773,6 +813,12 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             return enabled ? "Enable browser extension tamper watchdog" : "Disable browser extension tamper watchdog"
         case let .setCompanionExtensionID(extID):
             return extID.isEmpty ? "Clear CoreVeto Extension ID Override" : "Set CoreVeto Extension ID Override"
+        case let .setExtensionVisualShieldEnabled(enabled):
+            return enabled ? "Enable on-device image & video blur" : "Disable on-device image & video blur"
+        case let .setExtensionVisualShieldMode(mode):
+            return mode == "strict" ? "Set image/video blur to Strict pre-blur" : "Set image/video blur to Fast blur"
+        case let .setExtensionVisualShieldSensitivity(sens):
+            return sens == "strict" ? "Set image/video sensitivity to Strict" : "Set image/video sensitivity to Standard"
         case let .setFocusModeEnabled(enabled):
             return enabled ? "Enable Focus Mode" : "Disable Focus Mode"
         case let .removeAlwaysBlockedApps(apps):
@@ -965,7 +1011,10 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
              .removeBrowserMediaRule,
              .setBrowserBlockPageStyle,
              .setExtensionTamperWatchdogEnabled,
-             .setCompanionExtensionID:
+             .setCompanionExtensionID,
+             .setExtensionVisualShieldEnabled,
+             .setExtensionVisualShieldMode,
+             .setExtensionVisualShieldSensitivity:
             return true
         case let .deferredTighten(actionDTO, _, _):
             switch actionDTO.policyAction {
@@ -1010,6 +1059,7 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
     public var isWebFilterRelated: Bool {
         switch self {
         case .removeBlockedDomains,
+             .removeCascadeBlockedSites,
              .addAllowedWebPatterns,
              .removeBlockedKeywords,
              .addIgnoredKeywords,
@@ -1018,7 +1068,10 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
              .addBrainAllowedContextNotes,
              .setAllowlistExemptsKeywords,
              .setAutoTrustSafeAppleApps,
+             .setAutoTrustedAppleAppExcluded,
              .addTrustedScannerApps,
+             .removeExtraScannedApps,
+             .addTrustedScannerBinaries,
              .setSafeSearchEnforced,
              .setHostsProtectionEnabled,
              .setCategoryPack,
@@ -1047,6 +1100,8 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
             switch actionDTO.policyAction {
             case .addBlockedDomains,
                  .removeBlockedDomains,
+                 .addCascadeBlockedSites,
+                 .removeCascadeBlockedSites,
                  .addAllowedWebPatterns,
                  .removeAllowedWebPatterns,
                  .addBlockedKeywords,
@@ -1060,8 +1115,13 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
                  .removeBrainAllowedContextNotes,
                  .setAllowlistExemptsKeywords,
                  .setAutoTrustSafeAppleApps,
+                 .setAutoTrustedAppleAppExcluded,
                  .addTrustedScannerApps,
                  .removeTrustedScannerApps,
+                 .addExtraScannedApps,
+                 .removeExtraScannedApps,
+                 .addTrustedScannerBinaries,
+                 .removeTrustedScannerBinaries,
                  .setSafeSearchEnforced,
                  .setHostsProtectionEnabled,
                  .setCategoryPack,
@@ -1089,7 +1149,10 @@ public enum QueuedPolicyMutation: Codable, Equatable, Sendable {
                  .upsertBrowserMediaRule,
                  .removeBrowserMediaRule,
                  .setBrowserBlockPageStyle,
-                 .setCompanionExtensionID:
+                 .setCompanionExtensionID,
+                 .setExtensionVisualShieldEnabled,
+                 .setExtensionVisualShieldMode,
+                 .setExtensionVisualShieldSensitivity:
                 return true
             default:
                 return false

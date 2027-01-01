@@ -279,6 +279,25 @@ export function normalizeCoreVetoRules(policy, nowMs = Date.now()) {
     });
   }
 
+  // Allowed sub-path exceptions (`host/path`): outrank site blocks and managed URL patterns on that host
+  // (priorityOffset 2 + subpath scope rank), so `reddit.com/r/swift` stays reachable while `reddit.com` is blocked.
+  let allowUrlIdx = 0;
+  for (const rawPattern of policy?.allowedUrlPatterns || []) {
+    const pat = String(rawPattern || "").trim().toLowerCase();
+    if (!pat) continue;
+    const parsed = parseHttpUrl(pat);
+    if (!parsed || !isConcreteDomain(parsed.host) || parsed.pathname === "/") continue;
+    unified.push({
+      id: `managed-allow-url-${allowUrlIdx++}`,
+      kind: "network",
+      action: "allow",
+      priorityOffset: 2,
+      scope: { type: "subpath", value: pat, domainMatchMode: "request" },
+      mediaFilter: { types: ["all"] },
+      source: "managed"
+    });
+  }
+
   // CoreVeto per-site mediaRules (strictly reject global `*` media blocking!)
   for (const rule of policy?.mediaRules || []) {
     if (!rule || typeof rule.hostPattern !== "string" || !rule.action) continue;

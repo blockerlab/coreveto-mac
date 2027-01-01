@@ -23,8 +23,9 @@
       </header>
 
       <div id="toast" class="toast hidden"></div>
-      <div id="managed-options-note" class="notice hidden" style="margin-bottom:12px;padding:10px 12px;border-radius:8px;background:#eff6ff;color:#1e3a8a;font-size:13px;">
-        Managed by CoreVeto App — desktop-enforced rules cannot be weakened here.
+      <div id="managed-options-note" class="notice hidden" style="margin-bottom:12px;padding:10px 12px;border-radius:8px;background:#eff6ff;color:#1e3a8a;font-size:13px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
+        <span id="managed-options-note-text">Desktop-wide rules (SafeSearch, YouTube, Cooldown, Domains, Keywords) are managed in the CoreVeto App. Browser-specific filters (Reddit, X, Telegram Web, Element Filters) can be configured right here.</span>
+        <button id="btn-opt-open-app" class="primary hidden" type="button" style="white-space:nowrap;">Open CoreVeto App ↗</button>
       </div>
 
       <section id="pending-panel" class="card hidden">
@@ -33,8 +34,8 @@
       </section>
 
       <section class="card" id="core-protections-card">
-        <h2>Core Protections &amp; Visual Shield</h2>
-        <p class="muted small" id="core-managed-note" style="margin-bottom:8px;">Global search, YouTube, cooldown delay, visual scanning, and distraction presets.</p>
+        <h2>Core Protections &amp; On-Device Image &amp; Video Blur</h2>
+        <p class="muted small" id="core-managed-note" style="margin-bottom:8px;">Global search, YouTube, cooldown delay, image/video blur, and distraction presets.</p>
         <div id="standalone-core-controls" class="grid-2" style="gap:12px;">
           <div class="subcard">
             <label class="toggle-line"><input id="opt-safesearch" type="checkbox" /> Enforce SafeSearch (all search engines)</label>
@@ -57,17 +58,18 @@
               </select>
             </label>
           </div>
-          <div class="subcard">
-            <h3 style="margin-top:0;">Visual Shield (On-Device Image &amp; Video)</h3>
-            <label class="toggle-line"><input id="opt-visual-enabled" type="checkbox" /> Enable Visual Shield</label>
+          <div class="subcard" id="sec-visual">
+            <h3 style="margin-top:0;">Browser Extension Image &amp; Video Blur (On-Device)</h3>
+            <p class="muted small" style="margin:0 0 6px;">Local AI scan for images &amp; video inside this browser (off by default).</p>
+            <label class="toggle-line"><input id="opt-visual-enabled" type="checkbox" /> Enable Image &amp; Video Blur</label>
             <label class="field" style="margin-top:8px;">
               <span>Sensitivity</span>
               <select id="opt-visual-sens">
                 <option value="standard">Standard — Explicit nudity</option>
-                <option value="strict">Strict — Suggestive/swimwear + hide tainted video</option>
+                <option value="strict">Strict — More sensitive thresholds</option>
               </select>
             </label>
-            <div id="opt-visual-status" class="muted small" style="margin-top:6px;">Visual Shield off</div>
+            <div id="opt-visual-status" class="muted small" style="margin-top:6px;">Off by default</div>
           </div>
         </div>
         <details class="sync-details" id="opt-presets-details" style="margin-top:10px;">
@@ -77,12 +79,13 @@
       </section>
 
       <section class="card">
-        <h2>Mixed-Site Shield, Telegram &amp; Smart Content Shield</h2>
-        <p class="muted">Zero-latency on-device protections for mixed platforms, unknown Telegram web viewers, and context-aware explicit content blocking.</p>
+        <h2>Social Sites, Telegram Web &amp; Context Text Filter</h2>
+        <p class="muted">Zero-latency local protections for mixed social platforms, Telegram Web, and context-aware page text filtering.</p>
         <div class="grid-2" style="gap:12px;">
-          <div class="subcard">
-            <h3>Mixed-Site NSFW Shield</h3>
-            <label class="toggle-line"><input id="nsfw-enabled" type="checkbox" /> Enable Mixed-Site Shield</label>
+          <div class="subcard" id="sec-social">
+            <h3>Social Site NSFW Filter</h3>
+            <p class="muted small" style="margin:0 0 6px;">Blocks 18+ communities and feeds on Reddit, X, Bluesky, Pixiv, Tumblr, Twitch.</p>
+            <label class="toggle-line"><input id="nsfw-enabled" type="checkbox" /> Enable Social Site NSFW Filter (On by default)</label>
             <details class="sync-details" style="margin-top:8px;">
               <summary>Customize per-site platforms (7)</summary>
               <div style="margin-top:6px;">
@@ -96,9 +99,10 @@
               </div>
             </details>
           </div>
-          <div class="subcard">
-            <h3>Telegram Web Guard</h3>
-            <label class="toggle-line"><input id="tg-enabled" type="checkbox" /> Enable Telegram Guard</label>
+          <div class="subcard" id="sec-telegram">
+            <h3>Telegram Web Protection</h3>
+            <p class="muted small" style="margin:0 0 6px;">Blocks adult channels and lets you lock Telegram Web to approved chats.</p>
+            <label class="toggle-line"><input id="tg-enabled" type="checkbox" /> Enable Telegram Web Protection (On by default)</label>
             <label class="toggle-line"><input id="tg-lock-filter" type="checkbox" /> Lock "Disable filtering" setting</label>
             <label class="toggle-line"><input id="tg-hide-global" type="checkbox" /> Hide Global Search (keep local chat search)</label>
             <label class="toggle-line"><input id="tg-block-unofficial" type="checkbox" /> Block known &amp; unknown 3rd-party viewers</label>
@@ -114,9 +118,10 @@
             </div>
           </div>
         </div>
-        <div class="subcard" style="margin-top:12px;">
-          <h3>Smart Content Shield (On-Device)</h3>
-          <label class="toggle-line"><input id="brain-enabled" type="checkbox" /> Smart Content Shield (blocks explicit content &amp; reduces medical/dev false positives)</label>
+        <div class="subcard" id="sec-context" style="margin-top:12px;">
+          <h3>Context Text Filter (On-Device)</h3>
+          <p class="muted small" style="margin:0 0 6px;">Reads page text locally to catch explicit pages while allowing news/medical context.</p>
+          <label class="toggle-line"><input id="brain-enabled" type="checkbox" /> Enable Context Text Filter (On by default)</label>
           <div class="row-actions hidden" id="browser-ai-row" style="margin-top:8px;">
             <span id="browser-ai-status" class="muted small"></span>
             <button id="btn-enable-browser-ai" class="primary hidden" type="button">Enable Deep Check</button>
@@ -149,6 +154,7 @@
       </section>
 
       <section class="card">
+        <div id="site-rules-editor">
         <h2>Add Website, Subpath, or Per-Site Media Rule</h2>
         <div class="grid-2">
           <label class="field">
@@ -185,9 +191,15 @@
             </label>
           </div>
         </details>
+        <label id="add-cascade-wrap" class="toggle-line" style="margin-top:8px;">
+          <input id="add-cascade" type="checkbox" checked />
+          <span><strong>Cascade Block — Block Host Pages Too (Recommended)</strong><br /><span class="muted small">Also blocks any website that embeds, loads, or links to this domain. Turn OFF to block direct visits only.</span></span>
+        </label>
         <div class="row-actions" style="margin-top:10px;">
           <button id="btn-add-site-rule" class="primary" type="button">Add Rule</button>
           <span class="muted small">Global all-sites image/video blocking is disabled by CoreVeto policy.</span>
+        </div>
+
         </div>
 
         <h3 style="margin-top:14px;">Local Extension Rules (<span id="local-rules-count">0</span>)</h3>
@@ -203,6 +215,7 @@
       </section>
 
       <section class="card">
+        <div id="keywords-editor">
         <h2>In-Browser Keyword Protection</h2>
         <div class="grid-2">
           <div>
@@ -221,6 +234,7 @@
             <h3>Local Ignored Keywords (<span id="local-ig-count">0</span>)</h3>
             <div id="local-ig-list" class="chips"></div>
           </div>
+        </div>
         </div>
         <details class="sync-details">
           <summary>Synced CoreVeto Managed Keywords (<span id="managed-kw-count">0</span>)</summary>

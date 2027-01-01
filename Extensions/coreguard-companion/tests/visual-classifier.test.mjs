@@ -11,6 +11,7 @@ import {
   softmaxNsfwProb,
   VisualCascadeEngine
 } from "../src/visual/cascade-engine.js";
+import { decodeStage2Tensor, isClearlyNonSkinColorfulGraphic, OnnxRuntimeAdapter } from "../src/visual/onnx-runtime-adapter.js";
 import { InferenceHost, SESSION_RULE_ID_BASE, SESSION_RULE_MAX_COUNT } from "../src/visual/inference-host.js";
 import {
   classifyMutation,
@@ -28,6 +29,10 @@ export function runVisualClassifierTests({ test, assert, assertEqual, asyncTest 
     assert(isTrustedVisualDomain("github.com"));
     assert(isTrustedVisualDomain("docs.google.com"));
     assert(isTrustedVisualDomain("en.wikipedia.org"));
+    assert(isTrustedVisualDomain("mayoclinic.org"));
+    assert(isTrustedVisualDomain("webmd.com"));
+    assert(isTrustedVisualDomain("nhs.uk"));
+    assert(isTrustedVisualDomain("britannica.com"));
     assert(isTrustedVisualDomain("mit.edu"));
     assert(isTrustedVisualDomain("irs.gov"));
     assert(isTrustedVisualDomain("localhost"));
@@ -145,7 +150,7 @@ export function runVisualClassifierTests({ test, assert, assertEqual, asyncTest 
     assertEqual(safe.stage, 1);
     assertEqual(stage2Calls, 0);
 
-    // Clear unsafe (>= 0.75) -> Stage 2 skipped
+    // Clear unsafe (>= 0.85) -> Stage 2 skipped
     nextScore = 0.88;
     const high = await engine.classify({ cacheKey: "u2", getInput: async () => new Uint8Array(4) });
     assertEqual(high.decision, "flagged");
@@ -261,5 +266,162 @@ export function runVisualClassifierTests({ test, assert, assertEqual, asyncTest 
     const ffRes = await ffHost.classifyUrl({ taskId: "f1", url: "https://example.com/ok.jpg" });
     assertEqual(ffRes.decision, "safe");
     assert(inProcCalled);
+  });
+
+  asyncTest("visual/queue: LIFO tie-breaking, maxQueueSize eviction, and active cancel unblocks re-enqueue", async () => {
+    const savedAC = globalThis.AbortController;
+    if (typeof globalThis.AbortController !== "function") {
+      globalThis.AbortController = class MockAbortController {
+        constructor() { this.signal = { aborted: false, addEventListener() {}, removeEventListener() {} }; }
+        abort() { this.signal.aborted = true; }
+      };
+    }
+    try {
+      const queue = new PriorityInferenceQueue({ maxConcurrency: 1, maxQueueSize: 2 });
+      const order = [];
+      let releaseFirst;
+      let firstSignal = null;
+      const firstGate = new Promise((r) => { releaseFirst = r; });
+
+      const p1 = queue.enqueue({
+        taskId: "a1", tabId: 1, dedupeKey: "same-url", priority: TASK_PRIORITY.IN_VIEWPORT,
+        run: async (_isCanceled, sig) => { firstSignal = sig; order.push("a1"); await firstGate; return { decision: "safe" }; }
+      });
+      const pOld = queue.enqueue({
+        taskId: "old", tabId: 1, dedupeKey: "u-old", priority: TASK_PRIORITY.IN_VIEWPORT,
+        run: async () => { order.push("old"); return { decision: "safe" }; }
+      });
+      const pMid = queue.enqueue({
+        taskId: "mid", tabId: 1, dedupeKey: "u-mid", priority: TASK_PRIORITY.IN_VIEWPORT,
+        run: async () => { order.push("mid"); return { decision: "safe" }; }
+      });
+      // Queue full (maxQueueSize=2) -> evicts pOld
+      const pNewest = queue.enqueue({
+        taskId: "new", tabId: 1, dedupeKey: "u-new", priority: TASK_PRIORITY.IN_VIEWPORT,
+        run: async () => { order.push("new"); return { decision: "safe" }; }
+      });
+
+      // Wait one microtask so job.run captures AbortSignal before canceling
+      await Promise.resolve();
+      // Canceling active job removes dedupeKey & aborts signal so scroll-back re-enqueue runs fresh
+      assertEqual(queue.cancel("a1"), true);
+      assert(firstSignal?.aborted === true, "Active job AbortSignal should be aborted on cancel");
+      const pRequeued = queue.enqueue({
+        taskId: "a2", tabId: 1, dedupeKey: "same-url", priority: TASK_PRIORITY.IN_VIEWPORT,
+        run: async () => { order.push("a2"); return { decision: "flagged" }; }
+      });
+      releaseFirst();
+
+      const [r1, rOld, rRequeued] = await Promise.all([p1, pOld, pRequeued, pMid, pNewest]);
+      assertEqual(r1.canceled, true);
+      assertEqual(rOld.canceled, true);
+      assertEqual(rRequeued.decision, "flagged");
+      // LIFO among IN_VIEWPORT: a2 ran before new before mid
+      assertEqual(order.indexOf("a2") < order.indexOf("new"), true);
+    } finally {
+      if (typeof savedAC === "undefined") delete globalThis.AbortController;
+      else globalThis.AbortController = savedAC;
+    }
+  });
+
+  test("visual/fast-pass: skips colorful non-skin graphics, NEVER skips grayscale or skin tones", () => {
+    const W = 96, H = 96;
+    const makeSolid = (r, g, b) => {
+      const buf = new Uint8Array(W * H * 4);
+      for (let i = 0; i < W * H; i++) {
+        buf[i * 4] = r; buf[i * 4 + 1] = g; buf[i * 4 + 2] = b; buf[i * 4 + 3] = 255;
+      }
+      return buf;
+    };
+    // Pure bright blue graphic -> fast-pass safe
+    assertEqual(isClearlyNonSkinColorfulGraphic(makeSolid(20, 90, 220), W, H), true);
+    // Pure grayscale -> MUST NOT fast-pass
+    assertEqual(isClearlyNonSkinColorfulGraphic(makeSolid(128, 128, 128), W, H), false);
+    // Skin-tone beige/tan -> MUST NOT fast-pass
+    assertEqual(isClearlyNonSkinColorfulGraphic(makeSolid(215, 165, 130), W, H), false);
+  });
+
+  asyncTest("visual/adapter: disposes input and output ORT tensors on every runStage1", async () => {
+    let inputDisposed = 0;
+    let outputDisposed = 0;
+    const adapter = new OnnxRuntimeAdapter();
+    adapter.ort = {
+      Tensor: class FakeTensor {
+        constructor(_type, data, dims) { this.data = data; this.dims = dims; }
+        dispose() { inputDisposed += 1; }
+      }
+    };
+    adapter.stage1Session = {
+      inputNames: ["pixel_values"],
+      outputNames: ["logits"],
+      run: async () => ({
+        logits: { data: new Float32Array([-3.0, 3.0]), dispose: () => { outputDisposed += 1; } }
+      })
+    };
+    const rgba = new Uint8Array(384 * 384 * 4);
+    const out = await adapter.runStage1(rgba);
+    assert(out.score < 0.05);
+    assertEqual(inputDisposed, 1);
+    assertEqual(outputDisposed, 1);
+  });
+
+  asyncTest("visual/cascade: single-stage thresholds respect risk band and do not undercut at highThreshold", async () => {
+    let score = 0.74;
+    const engine = new VisualCascadeEngine({
+      stage1Runner: async () => ({ score }),
+      stage2Runner: null,
+      cache: new VisualVerdictCache({ maxEntries: 100 })
+    });
+
+    // Standard, low risk: 0.74 < 0.82 -> safe
+    const stdLow = await engine.classify({ cacheKey: "img1", sensitivity: "standard", contextRisk: "low", getInput: async () => new Uint8Array(4) });
+    assertEqual(stdLow.decision, "safe");
+    assertEqual(stdLow.contextRisk, "low");
+
+    // Standard, elevated risk: 0.74 >= 0.68 -> flagged (distinct cache key!)
+    const stdHigh = await engine.classify({ cacheKey: "img1", sensitivity: "standard", contextRisk: "elevated", getInput: async () => new Uint8Array(4) });
+    assertEqual(stdHigh.decision, "flagged");
+    assertEqual(stdHigh.contextRisk, "elevated");
+
+    // Strict, low risk: 0.55 < 0.62 -> safe
+    score = 0.55;
+    const strictLow = await engine.classify({ cacheKey: "img2", sensitivity: "strict", contextRisk: "low", getInput: async () => new Uint8Array(4) });
+    assertEqual(strictLow.decision, "safe");
+
+    // Strict, elevated risk: 0.55 >= 0.48 -> flagged
+    const strictHigh = await engine.classify({ cacheKey: "img2", sensitivity: "strict", contextRisk: "elevated", getInput: async () => new Uint8Array(4) });
+    assertEqual(strictHigh.decision, "flagged");
+  });
+
+  test("visual/stage2-decoder: decodes 6-tuple and anchor-free [1, 6, N] tensors with greedy NMS", () => {
+    const tuples = new Float32Array([
+      0.1, 0.1, 0.5, 0.5, 0.9, 1,
+      0.11, 0.11, 0.51, 0.51, 0.7, 1, // overlaps heavily -> suppressed by NMS
+      0.6, 0.6, 0.8, 0.8, 0.85, 0
+    ]);
+    const decodedTuple = decodeStage2Tensor(tuples, [3, 6], { labels: ["face", "unsafe_region"] }, 384);
+    assertEqual(decodedTuple.length, 2);
+    assertEqual(decodedTuple[0].label, "unsafe_region");
+    assertEqual(decodedTuple[1].label, "face");
+
+    // Anchor-free [1, 6, 3] channels-first (cx, cy, w, h, cls0, cls1)
+    const raw = new Float32Array([
+      // cx
+      0.5, 0.5, 0.2,
+      // cy
+      0.5, 0.5, 0.2,
+      // w
+      0.3, 0.3, 0.1,
+      // h
+      0.3, 0.3, 0.1,
+      // cls0 (face)
+      0.1, 0.1, 0.8,
+      // cls1 (unsafe_region)
+      0.92, 0.75, 0.05
+    ]);
+    const decoded = decodeStage2Tensor(raw, [1, 6, 3], { outputFormat: "channels_first", labels: ["face", "unsafe_region"] }, 384);
+    assertEqual(decoded.length, 2);
+    assertEqual(decoded[0].label, "unsafe_region");
+    assertEqual(decoded[1].label, "face");
   });
 }

@@ -5,576 +5,916 @@ import SwiftUI
 struct WebFilterView: View {
     @Bindable var viewModel: CoreGuardViewModel
 
-    @State private var selectedSubTab: WebFilterSubTab = .websitesAndFilters
-    @State private var customSitesMode: CustomSitesMode = .blocked
-    @State private var showSafeSearchDetails: Bool = false
-    @State private var showFeedTuning: Bool = false
-    @State private var showRuleTester: Bool = false
+    @State private var universalInput: String = ""
+    @State private var newBlockUsesCascade: Bool = true
+    @State private var newAllowExemptsKeywords: Bool = false
+    @State private var expandedRuleCategory: RuleCategoryPill? = nil
+
+    @State private var showImportSheet: Bool = false
     @State private var showServiceCatalogSheet: Bool = false
-    @State private var serviceCatalogInitialSelection: ServiceCatalogSheet.SidebarSelection = .all
-    @State private var showAutoExemptAppleList: Bool = false
-    @State private var newKeywordTabAllowedInput: String = ""
-    @State private var newKeywordTabAllowedScanKeywords: Bool = false
+    @State private var serviceCatalogInitialSelection: ServiceCatalogSheet.SidebarSelection = .coreBlocklist
+    @State private var showManageAppsSheet: Bool = false
 
-    @State private var remoteBaseURLInput: String = RemoteBlocklistFeed.defaultBaseURL
-    @State private var customSubName: String = ""
-    @State private var customSubURL: String = ""
-    @State private var customSubKind: CustomBlocklistKind = .domains
-    @State private var customSubError: String?
-    @State private var newDomainsInput: String = ""
-    @State private var newAllowedPatternsInput: String = ""
-    @State private var newKeywordsInput: String = ""
-    @State private var newIgnoredKeywordsInput: String = ""
-    @State private var showContextBrain: Bool = false
-    @State private var newStrictTopicInput: String = ""
-    @State private var newContextNoteInput: String = ""
+    @State private var smartTopicMode: SmartTopicMode = .blockTopic
+    @State private var smartTopicInput: String = ""
+    @State private var showTopicsPopover: Bool = false
     @State private var nativeTier2Available: Bool = false
-    @State private var appPickerSearchText: String = ""
-    @State private var installedAppsForScanner: [InstalledApplicationInfo] = []
-    @State private var appIconsByBundleID: [String: NSImage] = [:]
-    @State private var trustedAppRejectionNotice: String?
-    @State private var pendingEmbeddedWebEngineExemption: (bundleID: String, appName: String)? = nil
-    @State private var ruleTestQuery: String = ""
-    @State private var ruleTestResult: RuleEvaluationResult?
 
-    private enum WebFilterSubTab: String, CaseIterable, Identifiable {
-        case websitesAndFilters = "Sites & Packs"
+    @State private var showAdvancedKeywordScope: Bool = false
+    @State private var remoteBundleLoadedOnce: Bool = false
+    @State private var ruleTestResult: RuleEvaluationResult?
+    @State private var checkMatches: [CheckMatch] = []
+    @State private var checkIsSite: Bool = false
+
+    private enum RuleCategoryPill: String, CaseIterable, Identifiable {
+        case blocked = "Blocked"
+        case cascade = "Cascade"
+        case allowed = "Allowed"
+        case elements = "Elements"
         case keywords = "Keywords"
 
         var id: String { rawValue }
     }
 
-    private enum CustomSitesMode: String, CaseIterable, Identifiable {
-        case blocked = "Blocked"
-        case allowed = "Allowed Exceptions"
-
+    private enum SmartTopicMode: String, CaseIterable, Identifiable {
+        case blockTopic = "Block Topic"
+        case safeContext = "Safe Context"
         var id: String { rawValue }
     }
 
+    private enum UniversalInputKind {
+        case empty
+        case cosmetic
+        case wildcardAll
+        case subpath
+        case concreteDomain
+        case keyword
+    }
+
+    private struct CheckMatch: Identifiable {
+        let id = UUID()
+        let source: String
+        let detail: String
+        let ignoreWord: String?
+    }
+
+    private func consumeRequestedSubTab(scrollProxy: ScrollViewProxy) {
+        guard let requested = viewModel.requestedWebFilterSubTab else { return }
+        if requested == "keywords" {
+            expandedRuleCategory = .keywords
+        } else if requested == "smartshields" {
+            withAnimation {
+                scrollProxy.scrollTo("smart-shields-card", anchor: .top)
+            }
+        }
+        viewModel.requestedWebFilterSubTab = nil
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Web & Keywords")
-                    .font(.title2.bold())
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Web & Keywords")
+                        .font(.title2.bold())
 
-                InlinePendingCooldownsCard(
-                    title: "Pending Web & Keyword Changes",
-                    changes: viewModel.pendingWebFilterChanges,
-                    viewModel: viewModel
-                )
+                    InlinePendingCooldownsCard(
+                        title: "Pending Web & Keyword Changes",
+                        changes: viewModel.pendingWebFilterChanges,
+                        viewModel: viewModel
+                    )
 
-                Picker("Web Filter Section", selection: $selectedSubTab) {
-                    ForEach(WebFilterSubTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
-                    }
+                    universalRulesCard
+                    servicesSummaryCard
+                    smartShieldsCard
+                        .id("smart-shields-card")
+                    keywordScopeCard
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-
-                switch selectedSubTab {
-                case .websitesAndFilters:
-                    websitesAndFiltersTab
-                case .keywords:
-                    keywordsTab
+                .padding(20)
+            }
+            .onAppear {
+                consumeRequestedSubTab(scrollProxy: scrollProxy)
+                if !remoteBundleLoadedOnce {
+                    remoteBundleLoadedOnce = true
+                    Task { await viewModel.fetchRemoteBlocklistBundleIfNeeded() }
                 }
             }
-            .padding()
-        }
-        .onAppear {
-            remoteBaseURLInput = viewModel.configuration.remoteLists.baseURL
-            if installedAppsForScanner.isEmpty {
-                loadInstalledAppsForScanner()
+            .onChange(of: viewModel.requestedWebFilterSubTab) { _, _ in
+                consumeRequestedSubTab(scrollProxy: scrollProxy)
             }
         }
-        .onChange(of: viewModel.configuration.remoteLists.baseURL) { _, newValue in
-            remoteBaseURLInput = newValue
+        .sheet(isPresented: $showImportSheet) {
+            ImportListsSheet(viewModel: viewModel)
         }
         .sheet(isPresented: $showServiceCatalogSheet) {
             ServiceCatalogSheet(viewModel: viewModel, initialSelection: serviceCatalogInitialSelection)
         }
-        .alert(
-            "Exempt App with Embedded Web Engine?",
-            isPresented: Binding(
-                get: { pendingEmbeddedWebEngineExemption != nil },
-                set: { if !$0 { pendingEmbeddedWebEngineExemption = nil } }
-            ),
-            presenting: pendingEmbeddedWebEngineExemption
-        ) { pending in
-            Button("Exempt Anyway", role: .destructive) {
-                pendingEmbeddedWebEngineExemption = nil
-                trustedAppRejectionNotice = nil
-                appPickerSearchText = ""
-                Task { await viewModel.submit(.addTrustedScannerApps([pending.bundleID])) }
-            }
-            Button("Cancel", role: .cancel) {
-                pendingEmbeddedWebEngineExemption = nil
-            }
-        } message: { pending in
-            Text(
-                "\(pending.appName) (\(pending.bundleID)) embeds a web engine (Chromium/Electron) and may include a built-in browser. Exempting it disables window keyword scanning for the entire app—including any built-in browser tabs—while DNS/hosts blocking remains active. This change requires the Standard cooldown delay."
-            )
+        .sheet(isPresented: $showManageAppsSheet) {
+            ManageKeywordAppsSheet(viewModel: viewModel)
+        }
+        .task {
+            nativeTier2Available = await NativeBrainTier2.shared.isAvailable()
         }
     }
 
-    // MARK: - Sub-Tab 1: Websites & Filters
+    // MARK: - 1. Universal Rules & Lookup (Pinned Top)
 
-    private var websitesAndFiltersTab: some View {
+    private var universalRulesCard: some View {
         let wf = viewModel.configuration.webFilter
-        let rl = viewModel.configuration.remoteLists
+        let bh = viewModel.configuration.browserHardening
+        let trimmed = universalInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let queryLower = trimmed.lowercased()
+        let kind = classifyUniversalInput(trimmed)
+        let cosmeticPreview = kind == .cosmetic ? BrowserMediaRule.parseCosmeticFilters(trimmed) : []
 
-        return VStack(alignment: .leading, spacing: 16) {
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    PolicySectionHeader(
-                        "SafeSearch & Live Filter Feeds",
-                        systemImage: "globe",
-                        help: PolicyHelpContent(
-                            title: "SafeSearch & Live Filter Feeds",
-                            summary: "Forces SafeSearch on major search engines and keeps curated community blocklists automatically synced.",
-                            howToUse: "Turn both ON for effortless baseline web filtering, then toggle any Category Packs below.",
-                            cooldownNote: "Disabling SafeSearch requires Standard delay; disabling Live Feeds requires Critical delay."
-                        )
-                    )
+        let directBlocked = wf.blockedDomains.subtracting(wf.cascadeBlockedSites).sorted()
+        let cascadeBlocked = wf.cascadeBlockedSites.sorted()
+        let allowedList = wf.allowedWebPatterns.sorted()
+        let mediaList = bh.mediaRules.sorted { $0.hostPattern < $1.hostPattern }
+        let keywordList = wf.blockedKeywords.sorted()
+        let ignoredList = wf.ignoredKeywords.sorted()
 
-                    PolicyToggleRow(
-                        title: "Enforce SafeSearch",
-                        subtitle: "Forces strict SafeSearch across Google, Bing, DuckDuckGo, Brave, and Yahoo.",
-                        isOn: Binding(
-                            get: { wf.safeSearchEnforced },
-                            set: { value in Task { await viewModel.submit(.setSafeSearchEnforced(value)) } }
-                        ),
-                        help: PolicyHelpContent(
-                            title: "Enforce SafeSearch",
-                            summary: "Enforces strict SafeSearch via DNS CNAME rewrites and managed browser policies.",
-                            howToUse: "Recommended ON for everyone.",
-                            cooldownNote: "Disabling requires Standard cooldown."
-                        )
-                    )
-
-                    Divider()
-
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Search Engine Access Control")
-                                .font(.subheadline.weight(.medium))
-                            Text("Block unfiltered meta-search engines or restrict to approved SafeSearch engines.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Picker(
-                            "Search Engine Policy",
-                            selection: Binding(
-                                get: { wf.searchEngineMode },
-                                set: { mode in Task { await viewModel.submit(.setSearchEngineMode(mode)) } }
-                            )
-                        ) {
-                            ForEach(SearchEngineEnforcementMode.allCases, id: \.self) { mode in
-                                Text(mode.displayName).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                        .frame(width: 220)
-                    }
-
-                    if wf.searchEngineMode == .strictAllowlist {
-                        FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                            ForEach(SearchEngineCatalog.majorEngines) { engine in
-                                let allowed = wf.approvedSearchEngineIDs.contains(engine.id)
-                                Button {
-                                    var next = wf.approvedSearchEngineIDs
-                                    if allowed {
-                                        next.remove(engine.id)
-                                    } else {
-                                        next.insert(engine.id)
-                                    }
-                                    Task { await viewModel.submit(.setApprovedSearchEngines(next)) }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: allowed ? "checkmark.circle.fill" : "circle")
-                                            .font(.caption2)
-                                            .foregroundStyle(allowed ? Color.green : Color.secondary)
-                                        Text(engine.displayName)
-                                            .font(.caption)
-                                    }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        (allowed ? Color.green : Color.secondary).opacity(allowed ? 0.12 : 0.08),
-                                        in: Capsule()
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.leading, 4)
-                    }
-
-                    Divider()
-
-                    PolicyToggleRow(
-                        title: "Auto-Updated Community Filter Feeds",
-                        subtitle: "Automatically syncs curated adult, proxy, AI-NSFW, and anonymous-viewer blocklists.",
-                        isOn: Binding(
-                            get: { rl.enabled },
-                            set: { enabled in Task { await viewModel.submit(.setRemoteListsEnabled(enabled)) } }
-                        ),
-                        help: PolicyHelpContent(
-                            title: "Community Live Filter Feeds",
-                            summary: "Downloads plain-text domain, keyword, URL-pattern, and proxy-browser lists from your configured feed source.",
-                            howToUse: "Keep ON for automatically refreshed protection. Expand Feed Sync & Source Tuning below to customize individual feeds.",
-                            cooldownNote: "Disabling requires Critical cooldown."
-                        )
-                    )
-
-                    if rl.enabled {
-                        HStack(spacing: 10) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                            Text("Synced: \(viewModel.remoteListsStatus.activeDomainCount.formatted()) domains · \(viewModel.remoteListsStatus.activeKeywordCount.formatted()) keywords · \(viewModel.remoteListsStatus.activeURLSubstringCount.formatted()) URL patterns")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button(viewModel.remoteListsStatus.isSyncing ? "Syncing..." : "Sync Now") {
-                                Task { await viewModel.syncRemoteBlocklistsNow() }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(viewModel.remoteListsStatus.isSyncing || !viewModel.isConnectedToDaemon)
-                        }
-                        .padding(8)
-                        .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                        .padding(.leading, 20)
-
-                        if viewModel.remoteListsStatus.activeKeywordCount > 0
-                            && (wf.keywordScope != .browsersAndWindowContent || !viewModel.accessibilityGranted)
-                        {
-                            HStack(spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
-                                Text("Live keyword feeds require \"Browsers + Window Content\" scope and macOS Accessibility permission.")
-                                    .font(.caption)
-                                Spacer()
-                                if wf.keywordScope != .browsersAndWindowContent {
-                                    Button("Enable Window Scope") {
-                                        Task { await viewModel.submit(.setKeywordScope(.browsersAndWindowContent)) }
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                }
-                            }
-                            .padding(8)
-                            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-                            .padding(.leading, 20)
-                        }
-                    }
-
-                    ClickableDisclosureGroup("Feed Sync & Source Tuning", isExpanded: $showFeedTuning) {
-                        feedTuningContent
-                            .padding(.top, 8)
-                    }
-                    .font(.caption.weight(.medium))
-                    .padding(.leading, 20)
-
-                    ClickableDisclosureGroup("What this enforces", isExpanded: $showSafeSearchDetails) {
-                        VStack(alignment: .leading, spacing: 5) {
-                            detailRow(
-                                title: "SafeSearch enforcement",
-                                detail: "LocalDNSProxyServer rewrites Google/Bing/DuckDuckGo/Brave/Yahoo DNS responses to SafeSearch VIPs, while BrowserPolicyWriter locks ForceGoogleSafeSearch and ForceBingSafeSearch=2."
-                            )
-                            detailRow(
-                                title: "Domain & feed blocking",
-                                detail: "LocalDNSProxyServer returns NXDOMAIN for blocked domains and BrowserPolicyWriter blocks them in Chromium URLBlocklist and Firefox WebsiteFilter (plus /etc/hosts when enabled in Categories & Services)."
-                            )
-                            detailRow(
-                                title: "YouTube Filtering",
-                                detail: "Configured in DNS & Firewall so YouTube Restricted Mode and Split-DNS stay together in one place."
-                            )
-                        }
-                        .padding(.top, 6)
-                    }
-                    .font(.caption.weight(.medium))
-                    .padding(.leading, 20)
-                }
-                .padding(.vertical, 4)
-            }
-
-            categoriesAndServicesCard
-
-            customWebsitesCard
-        }
-    }
-
-    private var categoriesAndServicesCard: some View {
-        let wf = viewModel.configuration.webFilter
-        let rl = viewModel.configuration.remoteLists
-        let activeServices = ServiceCatalog.allServices.filter { wf.effectiveServiceScope(for: $0) != nil }
+        let isSearching = !queryLower.isEmpty
 
         return GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     PolicySectionHeader(
-                        "Categories & Services",
-                        systemImage: "square.grid.2x2",
+                        "Rules & Lookup",
+                        systemImage: "magnifyingglass",
                         help: PolicyHelpContent(
-                            title: "Categories & Services",
-                            summary: "Browse \(ServiceCatalog.allServices.count) individually toggleable services across 10 categories (with App + Web scope for native apps) plus optional runtime HaGeZi & OISD DNS blocklists.",
-                            howToUse: "Click Browse & Customize Services to toggle individual platforms, select whole categories, or opt into runtime community DNS lists.",
-                            cooldownNote: "Unblocking a service or category requires your Cooldown Delay."
+                            title: "Universal Rules & Lookup",
+                            summary: "Check whether any website or word is blocked, or add domains, subpaths, keywords, and `host##.selector` rules from one bar.",
+                            howToUse: "Type a site to inspect it. Click Unblock Site to allow access while keeping keyword, Smart Shield, and visual filters active. Full Allow (Skip Keywords) is opt-in.",
+                            cooldownNote: "Adding blocks is instant. Allowing sites or removing blocks respects your cooldown delay."
                         )
                     )
                     Spacer()
-                    if !rl.enabledCommunityFeeds.isEmpty {
-                        Button {
-                            serviceCatalogInitialSelection = .communityDNS
-                            showServiceCatalogSheet = true
-                        } label: {
-                            Label("\(rl.enabledCommunityFeeds.count) DNS List\(rl.enabledCommunityFeeds.count == 1 ? "" : "s")", systemImage: "network.badge.shield.half.filled")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.green)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.green.opacity(0.12), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
                     Button {
-                        serviceCatalogInitialSelection = .all
-                        showServiceCatalogSheet = true
+                        showImportSheet = true
                     } label: {
-                        Label("Browse & Customize Services…", systemImage: "slider.horizontal.3")
-                            .font(.caption.weight(.semibold))
+                        Label("Import Lists…", systemImage: "square.and.arrow.down")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
 
-                // Category summary pills
-                FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                    ForEach(ServiceCategory.allCases) { category in
-                        let active = wf.activeServiceCount(in: category)
-                        let total = ServiceCatalog.services(in: category).count
+                HStack(spacing: 8) {
+                    TextField("Search or add site, subpath, keyword, or host##.selector…", text: $universalInput)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { performUniversalPrimaryAction(kind: kind) }
+                        .onChange(of: universalInput) { _, newValue in
+                            let q = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if q.isEmpty {
+                                ruleTestResult = nil
+                                checkMatches = []
+                                checkIsSite = false
+                            } else {
+                                runCheckNow(q)
+                            }
+                        }
+
+                    if !trimmed.isEmpty {
                         Button {
-                            serviceCatalogInitialSelection = .category(category)
-                            showServiceCatalogSheet = true
+                            universalInput = ""
                         } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: category.symbolName)
-                                    .font(.caption2)
-                                Text(category.displayName)
-                                    .font(.caption.weight(active > 0 ? .semibold : .regular))
-                                Text(active > 0 ? "\(active)/\(total)" : "\(total)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(active > 0 ? Color.accentColor : Color.secondary)
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(
-                                (active > 0 ? Color.accentColor : Color.secondary).opacity(active > 0 ? 0.13 : 0.08),
-                                in: Capsule()
-                            )
-                            .overlay(
-                                Capsule().stroke(
-                                    (active > 0 ? Color.accentColor : Color.secondary).opacity(active > 0 ? 0.30 : 0.12),
-                                    lineWidth: 1
-                                )
-                            )
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
                     }
+
+                    primaryUniversalActionButton(kind: kind, cosmeticPreviewCount: cosmeticPreview.count)
                 }
 
-                if activeServices.isEmpty {
-                    Text("No category services blocked yet. Click any category pill or Browse & Customize Services to pick individual apps and sites.")
+                if kind == .concreteDomain || kind == .subpath {
+                    HStack(spacing: 14) {
+                        Toggle("Cascade block (closes embedding pages)", isOn: $newBlockUsesCascade)
+                            .toggleStyle(.checkbox)
+                            .font(.caption)
+                        Toggle("Full Allow when allowing (skip keywords)", isOn: $newAllowExemptsKeywords)
+                            .toggleStyle(.checkbox)
+                            .font(.caption)
+                        Spacer()
+                    }
+                } else if kind == .wildcardAll {
+                    Label("Wildcard \"*\" is not allowed here. Enter a specific domain or subpath.", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Divider()
-                    Text("Blocked Services (\(activeServices.count))")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                        ForEach(activeServices) { item in
-                            if let scope = wf.effectiveServiceScope(for: item) {
-                                HStack(spacing: 4) {
-                                    Text(item.name)
-                                        .font(.caption.weight(.medium))
-                                    if item.supportsAppScope {
-                                        Text(scope == .appAndWeb ? "App+Web" : (scope == .appOnly ? "App" : "Web"))
-                                            .font(.system(size: 9, weight: .semibold))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Button {
-                                        Task { await viewModel.submit(.setServiceBlock(serviceID: item.id, scope: nil)) }
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("Unblock \(item.name) (Cooldown applies)")
+                        .foregroundStyle(.orange)
+                } else if kind == .cosmetic {
+                    let hostCount = Set(cosmeticPreview.map(\.hostPattern)).count
+                    let selectorCount = cosmeticPreview.reduce(0) { $0 + $1.cssSelectors.count }
+                    Text(selectorCount > 0
+                         ? "Ready to hide \(selectorCount) selector(s) on \(hostCount) host(s)."
+                         : "Use format host##.selector (wildcard ## or *## rejected).")
+                        .font(.caption)
+                        .foregroundStyle(selectorCount > 0 ? Color.secondary : Color.orange)
+                }
+
+                // Live Lookup Verdict Banner
+                if isSearching, (kind == .concreteDomain || kind == .subpath), let result = ruleTestResult {
+                    lookupVerdictBanner(query: trimmed, result: result, wf: wf)
+                }
+
+                // Live Service / Feed Matches
+                if isSearching, !checkMatches.isEmpty {
+                    VStack(spacing: 4) {
+                        ForEach(checkMatches) { match in
+                            HStack(spacing: 8) {
+                                Image(systemName: match.ignoreWord != nil ? "text.magnifyingglass" : "shield.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(match.source).font(.caption.weight(.medium))
+                                    Text(match.detail).font(.caption2).foregroundStyle(.secondary)
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color.red.opacity(0.09), in: Capsule())
+                                Spacer()
+                                if let ignoreWord = match.ignoreWord {
+                                    Button("Ignore") {
+                                        Task { await viewModel.submit(.addIgnoredKeywords([ignoreWord])) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
                             }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
                         }
                     }
                 }
 
-                Divider()
+                // Compact Count Pills (collapsed by default when input is empty!)
+                HStack(spacing: 6) {
+                    ruleCountPill(.blocked, count: directBlocked.count, tint: .red)
+                    ruleCountPill(.cascade, count: cascadeBlocked.count, tint: .purple)
+                    ruleCountPill(.allowed, count: allowedList.count, tint: .green)
+                    ruleCountPill(.elements, count: mediaList.count, tint: .blue)
+                    ruleCountPill(.keywords, count: keywordList.count + ignoredList.count, tint: .orange)
+                    Spacer()
+                    if !isSearching && expandedRuleCategory != nil {
+                        Button("Hide") {
+                            expandedRuleCategory = nil
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption2)
+                    }
+                }
+                .padding(.top, 2)
 
-                PolicyToggleRow(
-                    title: "Enforce Domain Blocks System-Wide (/etc/hosts)",
-                    subtitle: "Blocks pure domains in Safari and non-browser apps while preserving Chromium URLBlocklist capacity.",
-                    isOn: Binding(
-                        get: { wf.hostsProtectionEnabled },
-                        set: { value in Task { await viewModel.submit(.setHostsProtectionEnabled(value)) } }
-                    ),
-                    help: PolicyHelpContent(
-                        title: "System Hosts Protection",
-                        summary: "Maintains a managed block inside /etc/hosts for blocked domains without subpage exceptions.",
-                        howToUse: "Recommended ON when blocking many domains or using Safari alongside Chromium browsers.",
-                        cooldownNote: "Disabling requires Critical cooldown."
-                    )
-                )
+                // Rule Rows: shown ONLY when searching OR when a count pill is explicitly clicked
+                if isSearching {
+                    let fBlocked = directBlocked.filter { $0.lowercased().contains(queryLower) }
+                    let fCascade = cascadeBlocked.filter { $0.lowercased().contains(queryLower) }
+                    let fAllowed = allowedList.filter { $0.lowercased().contains(queryLower) }
+                    let fMedia = mediaList.filter {
+                        $0.hostPattern.lowercased().contains(queryLower)
+                            || $0.cssSelectors.contains(where: { $0.lowercased().contains(queryLower) })
+                    }
+                    let fKeywords = keywordList.filter { $0.lowercased().contains(queryLower) }
+                    let fIgnored = ignoredList.filter { $0.lowercased().contains(queryLower) }
+
+                    if !fBlocked.isEmpty || !fCascade.isEmpty || !fAllowed.isEmpty || !fMedia.isEmpty || !fKeywords.isEmpty || !fIgnored.isEmpty {
+                        Divider()
+                        VStack(spacing: 4) {
+                            domainRows(fBlocked, isCascade: false)
+                            domainRows(fCascade, isCascade: true)
+                            allowedRows(fAllowed, wf: wf)
+                            mediaRows(fMedia)
+                            keywordRows(fKeywords, ignored: fIgnored)
+                        }
+                    }
+                } else if let selected = expandedRuleCategory {
+                    Divider()
+                    VStack(spacing: 4) {
+                        switch selected {
+                        case .blocked:
+                            if directBlocked.isEmpty { emptyCategoryLabel("No direct-only blocked domains.") }
+                            else { domainRows(directBlocked, isCascade: false) }
+                        case .cascade:
+                            if cascadeBlocked.isEmpty { emptyCategoryLabel("No cascade-blocked sites.") }
+                            else { domainRows(cascadeBlocked, isCascade: true) }
+                        case .allowed:
+                            if allowedList.isEmpty { emptyCategoryLabel("No unblocked or allowed sites.") }
+                            else { allowedRows(allowedList, wf: wf) }
+                        case .elements:
+                            if mediaList.isEmpty { emptyCategoryLabel("No saved element or media rules.") }
+                            else { mediaRows(mediaList) }
+                        case .keywords:
+                            if keywordList.isEmpty && ignoredList.isEmpty { emptyCategoryLabel("No custom blocked or ignored keywords.") }
+                            else { keywordRows(keywordList, ignored: ignoredList) }
+                        }
+                    }
+                }
             }
             .padding(.vertical, 4)
         }
     }
 
-    private var customWebsitesCard: some View {
-        let wf = viewModel.configuration.webFilter
-
-        return GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    PolicySectionHeader(
-                        "Custom Websites",
-                        systemImage: "list.bullet.rectangle",
-                        help: PolicyHelpContent(
-                            title: "Custom Websites",
-                            summary: "Add custom blocked websites/paths or allow specific exceptions when a parent domain or category pack is blocked.",
-                            howToUse: "Enter comma-separated domains like example.com or paths like reddit.com/r/swift.",
-                            cooldownNote: "Removing blocked sites or adding exceptions while filters are active requires Standard cooldown."
-                        )
-                    )
-                    Spacer()
-                    Picker("Site List", selection: $customSitesMode) {
-                        Text("Blocked (\(wf.blockedDomains.count))").tag(CustomSitesMode.blocked)
-                        Text("Allowed Exceptions (\(wf.allowedWebPatterns.count))").tag(CustomSitesMode.allowed)
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .frame(width: 195)
+    @ViewBuilder
+    private func primaryUniversalActionButton(kind: UniversalInputKind, cosmeticPreviewCount: Int) -> some View {
+        switch kind {
+        case .empty, .wildcardAll:
+            Button("Add") {}
+                .buttonStyle(.borderedProminent)
+                .disabled(true)
+        case .cosmetic:
+            Button("Hide Elements") { addUniversalCosmeticRule() }
+                .buttonStyle(.borderedProminent)
+                .disabled(cosmeticPreviewCount == 0)
+        case .keyword:
+            Button("Block Word") { performUniversalPrimaryAction(kind: kind) }
+                .buttonStyle(.borderedProminent)
+        case .concreteDomain, .subpath:
+            HStack(spacing: 6) {
+                Button("Block") { addUniversalSiteBlock(kind: kind) }
+                    .buttonStyle(.borderedProminent)
+                Button(newAllowExemptsKeywords ? "Full Allow" : "Unblock") {
+                    addUniversalSiteAllow(exemptKeywords: newAllowExemptsKeywords)
                 }
+                .buttonStyle(.bordered)
+            }
+        }
+    }
 
-                if customSitesMode == .blocked {
-                    HStack {
-                        TextField("Add domain(s), comma-separated (e.g. example.com, site.com/reels)", text: $newDomainsInput)
-                            .textFieldStyle(.roundedBorder)
-                            .onSubmit(addDomains)
-                        Button("Block Domain", action: addDomains)
-                            .buttonStyle(.borderedProminent)
-                            .disabled(newDomainsInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
+    @ViewBuilder
+    private func lookupVerdictBanner(query: String, result: RuleEvaluationResult, wf: WebFilterPolicy) -> some View {
+        let normHost = WebFilterPolicy.extractHost(from: KeywordMatcher.normalizeWebPattern(query)) ?? query.lowercased()
+        let isUserDirectBlocked = wf.blockedDomains.contains(normHost)
+        let isUserCascadeBlocked = wf.cascadeBlockedSites.contains(normHost)
+        let isUserOnlyBlock = result.isBlocked && (isUserDirectBlocked || isUserCascadeBlocked)
+            && !result.summary.localizedCaseInsensitiveContains("feed")
+            && !result.summary.localizedCaseInsensitiveContains("list")
+            && !result.summary.localizedCaseInsensitiveContains("service")
 
-                    if wf.blockedDomains.isEmpty {
-                        Text("No custom blocked websites added yet (\(wf.effectiveBlockedDomains.count) total active from packs).")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(wf.blockedDomains.sorted(), id: \.self) { domain in
-                            HStack {
-                                Text(domain)
-                                    .font(.system(.subheadline, design: .monospaced))
-                                Spacer()
-                                Button("Remove", role: .destructive) {
-                                    Task { await viewModel.submit(.removeBlockedDomains([domain])) }
-                                }
-                                .buttonStyle(.borderless)
-                                .controlSize(.small)
+        HStack(spacing: 8) {
+            Image(systemName: result.isBlocked ? "hand.raised.fill" : "checkmark.circle.fill")
+                .foregroundStyle(result.isBlocked ? .red : .green)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(result.isBlocked ? "BLOCKED" : "ALLOWED")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(result.isBlocked ? .red : .green)
+                Text(result.summary)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer()
+            if result.isBlocked {
+                if isUserOnlyBlock {
+                    Button("Remove Block") {
+                        universalInput = ""
+                        Task {
+                            if isUserCascadeBlocked {
+                                await viewModel.submit(.removeCascadeBlockedSites([normHost]))
+                            }
+                            if isUserDirectBlocked {
+                                await viewModel.submit(.removeBlockedDomains([normHost]))
                             }
                         }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
                 } else {
-                    HStack {
-                        TextField("Allow domain or subpage (e.g. wikipedia.org, reddit.com/r/swift)", text: $newAllowedPatternsInput)
-                            .textFieldStyle(.roundedBorder)
-                            .onSubmit(addAllowedPatterns)
-                        Button("Allow Exception", action: addAllowedPatterns)
-                            .buttonStyle(.borderedProminent)
-                            .disabled(newAllowedPatternsInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Unblock Site") {
+                        addUniversalSiteAllow(exemptKeywords: false)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .controlSize(.small)
+                    .help("Overrides /etc/hosts, DNS, URLBlocklist, and extension blocking while keeping keyword, Smart Shield, and visual filters active.")
 
-                    if wf.allowedWebPatterns.isEmpty {
-                        Text("No allowed website exceptions configured.")
-                            .font(.caption)
+                    Button("Full Allow") {
+                        addUniversalSiteAllow(exemptKeywords: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Skip keyword, Smart Shield, and visual scanning on this site (opt-in).")
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            (result.isBlocked ? Color.red : Color.green).opacity(0.08),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+    }
+
+    private func ruleCountPill(_ category: RuleCategoryPill, count: Int, tint: Color) -> some View {
+        let isSelected = expandedRuleCategory == category && universalInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return Button {
+            if expandedRuleCategory == category {
+                expandedRuleCategory = nil
+            } else {
+                expandedRuleCategory = category
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(category.rawValue)
+                Text("\(count)")
+                    .fontWeight(.semibold)
+            }
+            .font(.caption2)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                isSelected ? tint.opacity(0.20) : Color.secondary.opacity(0.09),
+                in: Capsule()
+            )
+            .foregroundStyle(isSelected ? tint : .primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func emptyCategoryLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.tertiary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func domainRows(_ domains: [String], isCascade: Bool) -> some View {
+        ForEach(domains, id: \.self) { domain in
+            HStack(spacing: 8) {
+                Image(systemName: isCascade ? "rectangle.stack.badge.minus" : "nosign")
+                    .font(.caption2)
+                    .foregroundStyle(isCascade ? .purple : .red)
+                Text(domain)
+                    .font(.caption)
+                    .lineLimit(1)
+                Spacer()
+                Button(isCascade ? "Cascade" : "Direct") {
+                    Task {
+                        if isCascade {
+                            await viewModel.submit(.removeCascadeBlockedSites([domain]))
+                            await viewModel.submit(.addBlockedDomains([domain]))
+                        } else {
+                            await viewModel.submit(.addCascadeBlockedSites([domain]))
+                        }
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                Button("Remove") {
+                    Task {
+                        if isCascade {
+                            await viewModel.submit(.removeCascadeBlockedSites([domain]))
+                        }
+                        await viewModel.submit(.removeBlockedDomains([domain]))
+                    }
+                }
+                .buttonStyle(.borderless)
+                .font(.caption2)
+                .foregroundStyle(.red)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+    }
+
+    @ViewBuilder
+    private func allowedRows(_ patterns: [String], wf: WebFilterPolicy) -> some View {
+        ForEach(patterns, id: \.self) { pattern in
+            let keepsScanning = wf.isAllowedPatternKeywordScanned(pattern) || !wf.allowlistExemptsKeywords
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.shield")
+                    .font(.caption2)
+                    .foregroundStyle(.green)
+                Text(pattern)
+                    .font(.caption)
+                    .lineLimit(1)
+                Spacer()
+                Button(keepsScanning ? "Keywords On" : "Full Allow") {
+                    Task {
+                        await viewModel.submit(.setAllowedPatternKeywordScan(pattern: pattern, scanKeywords: !keepsScanning))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help(keepsScanning ? "Click to switch to Full Allow (skip keywords; cooldown-locked)." : "Click to keep keyword, Smart Shield & visual scanning active.")
+                Button("Remove") {
+                    Task { await viewModel.submit(.removeAllowedWebPatterns([pattern])) }
+                }
+                .buttonStyle(.borderless)
+                .font(.caption2)
+                .foregroundStyle(.red)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+    }
+
+    @ViewBuilder
+    private func mediaRows(_ rules: [BrowserMediaRule]) -> some View {
+        ForEach(rules) { rule in
+            HStack(spacing: 8) {
+                Image(systemName: "eye.slash")
+                    .font(.caption2)
+                    .foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("\(rule.hostPattern) · \(rule.action.displayName)")
+                        .font(.caption.weight(.medium))
+                    if !rule.cssSelectors.isEmpty {
+                        Text(rule.cssSelectors.joined(separator: ", "))
+                            .font(.system(.caption2, design: .monospaced))
                             .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(wf.allowedWebPatterns.sorted(), id: \.self) { pattern in
-                            let scanActive = wf.isAllowedPatternKeywordScanned(pattern)
-                            HStack(spacing: 8) {
-                                Text(pattern)
-                                    .font(.system(.subheadline, design: .monospaced))
-                                Button {
-                                    Task {
-                                        await viewModel.submit(.setAllowedPatternKeywordScan(pattern: pattern, scanKeywords: !scanActive))
-                                    }
-                                } label: {
-                                    Text(scanActive ? "Scan Keywords" : "Full Allow")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(scanActive ? .orange : .green)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background((scanActive ? Color.orange : Color.green).opacity(0.14), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .help(scanActive ? "Click to switch to Full Allow (skip keywords)" : "Click to keep keyword scanning active on this allowed page")
-                                Spacer()
-                                Button("Remove", role: .destructive) {
-                                    Task { await viewModel.submit(.removeAllowedWebPatterns([pattern])) }
-                                }
-                                .buttonStyle(.borderless)
-                                .controlSize(.small)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                Button("Remove") {
+                    Task { await viewModel.submit(.removeBrowserMediaRule(id: rule.id)) }
+                }
+                .buttonStyle(.borderless)
+                .font(.caption2)
+                .foregroundStyle(.red)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+    }
+
+    @ViewBuilder
+    private func keywordRows(_ keywords: [String], ignored: [String]) -> some View {
+        ForEach(keywords, id: \.self) { kw in
+            HStack(spacing: 8) {
+                Image(systemName: "text.badge.xmark")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                Text(kw).font(.caption)
+                Spacer()
+                Button("Remove") {
+                    Task { await viewModel.submit(.removeBlockedKeywords([kw])) }
+                }
+                .buttonStyle(.borderless)
+                .font(.caption2)
+                .foregroundStyle(.red)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+        ForEach(ignored, id: \.self) { kw in
+            HStack(spacing: 8) {
+                Image(systemName: "text.badge.checkmark")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(kw).font(.caption).foregroundStyle(.secondary)
+                Text("Ignored").font(.caption2).foregroundStyle(.tertiary)
+                Spacer()
+                Button("Remove") {
+                    Task { await viewModel.submit(.removeIgnoredKeywords([kw])) }
+                }
+                .buttonStyle(.borderless)
+                .font(.caption2)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+    }
+
+    // MARK: - 2. Browse & Block Services (Summary Only)
+
+    private var servicesSummaryCard: some View {
+        let wf = viewModel.configuration.webFilter
+        let rl = viewModel.configuration.remoteLists
+        let bh = viewModel.configuration.browserHardening
+        let activeServicesCount = ServiceCatalog.allServices.reduce(0) { $0 + (wf.effectiveServiceScope(for: $1) != nil ? 1 : 0) }
+        let activePresetsCount = bh.distractionRemovalPresets.count
+        let activeDomainCount = viewModel.remoteListsStatus.activeDomainCount
+        let customSubCount = rl.customSubscriptions.count
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.grid.2x2.fill")
+                                .foregroundStyle(.secondary)
+                            Text("Browse & Block Services")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        Text(summaryLine(
+                            activeDomains: rl.enabled ? activeDomainCount : 0,
+                            activeServices: activeServicesCount,
+                            activePresets: activePresetsCount,
+                            customSubs: customSubCount
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        Task { await viewModel.toggleRecommendedProtection() }
+                    } label: {
+                        Label(
+                            viewModel.isRecommendedBlocklistActive ? "Recommended Active" : "Recommended",
+                            systemImage: viewModel.isRecommendedBlocklistActive ? "checkmark.shield.fill" : "shield.lefthalf.filled"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(viewModel.isRecommendedBlocklistActive ? .green : .accentColor)
+                    .controlSize(.small)
+                    .help(viewModel.isRecommendedBlocklistActive
+                          ? "Active: recommended services, CoreVeto lists & /etc/hosts. Click to queue disable (respects cooldown)."
+                          : "Enable recommended services, CoreVeto lists & /etc/hosts in one click.")
+
+                    Button("Browse & Block Services…") {
+                        serviceCatalogInitialSelection = .coreBlocklist
+                        showServiceCatalogSheet = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if !viewModel.accessibilityGranted
+                    && (!wf.blockedKeywords.isEmpty || rl.hasActiveRestrictions || wf.contextBrainEnabled)
+                {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.caption)
+                        Text("Accessibility permission is required to scan in-app web views and foreground windows.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Open Settings") {
+                            viewModel.openAccessibilitySettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func summaryLine(activeDomains: Int, activeServices: Int, activePresets: Int, customSubs: Int) -> String {
+        var parts: [String] = []
+        if activeDomains > 0 { parts.append("\(activeDomains.formatted()) feed domains") }
+        parts.append("\(activeServices) services blocked")
+        if activePresets > 0 { parts.append("\(activePresets) distraction presets") }
+        if customSubs > 0 { parts.append("\(customSubs) custom lists") }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - 3. Smart Shield & Browser Extension Image/Video Blur
+
+    private var smartShieldsCard: some View {
+        let wf = viewModel.configuration.webFilter
+        let bh = viewModel.configuration.browserHardening
+        let topicCount = wf.brainStrictTopics.count + wf.brainAllowedContextNotes.count
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    PolicySectionHeader(
+                        "Smart Shield (Text Context)",
+                        systemImage: "brain",
+                        help: PolicyHelpContent(
+                            title: "Smart Shield (On-Device Text Context)",
+                            summary: "Reads page text locally (<2ms Tier 1 classifier + optional on-device LLM) and judges context so one ambiguous word doesn't block a benign article. Nothing leaves your Mac.",
+                            howToUse: "Use Block Topic for extra subjects to block immediately. Use Safe Context for legitimate research/work contexts (cooldown-locked; cannot override hard-blocked keywords, searches, or NSFW).",
+                            cooldownNote: "Disabling Smart Shield, removing blocked topics, or adding safe contexts respects your cooldown delay."
+                        )
+                    )
+                    Text(nativeTier2Available ? "Deep Check Ready" : "On-Device Active")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(wf.contextBrainEnabled ? .green : .secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background((wf.contextBrainEnabled ? Color.green : Color.secondary).opacity(0.12), in: Capsule())
+                    Spacer()
+                    Toggle(
+                        isOn: Binding(
+                            get: { wf.contextBrainEnabled },
+                            set: { enabled in Task { await viewModel.submit(.setContextBrainEnabled(enabled)) } }
+                        )
+                    ) { EmptyView() }
+                    .toggleStyle(.switch)
+                    .tint(.green)
+                    .labelsHidden()
+                }
+
+                if wf.contextBrainEnabled {
+                    HStack(spacing: 8) {
+                        Picker("Topic Mode", selection: $smartTopicMode) {
+                            ForEach(SmartTopicMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
                             }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(width: 130)
+
+                        TextField(
+                            smartTopicMode == .blockTopic ? "Add topic to block (e.g. gambling, ecchi)…" : "Add safe context (e.g. medical oncology papers)…",
+                            text: $smartTopicInput
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { addSmartTopic() }
+
+                        Button("Add") { addSmartTopic() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(smartTopicInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        Button("Topics (\(topicCount))") {
+                            showTopicsPopover.toggle()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .popover(isPresented: $showTopicsPopover, arrowEdge: .bottom) {
+                            smartTopicsPopover(wf: wf)
                         }
                     }
                 }
 
                 Divider()
 
-                ClickableDisclosureGroup("Test a Website (Rule Evaluator)", isExpanded: $showRuleTester) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle(
+                        "Browser Extension Image & Video Blur (On-Device)",
+                        isOn: Binding(
+                            get: { bh.extensionVisualShieldEnabled },
+                            set: { value in Task { await viewModel.submit(.setExtensionVisualShieldEnabled(value)) } }
+                        )
+                    )
+                    .toggleStyle(.switch)
+                    .tint(.green)
+                    .font(.subheadline.weight(.semibold))
+                    Text("Runs inside the CoreVeto browser extension on macOS, Windows, and Android Edge to detect and blur explicit images & videos locally.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if bh.extensionVisualShieldEnabled {
+                        HStack(spacing: 12) {
+                            Picker("Blur Mode", selection: Binding(
+                                get: { bh.extensionVisualShieldMode },
+                                set: { value in Task { await viewModel.submit(.setExtensionVisualShieldMode(value)) } }
+                            )) {
+                                Text("Fast Blur (no pre-blur)").tag("blur")
+                                Text("Strict Pre-Blur").tag("strict")
+                            }
+                            .pickerStyle(.menu)
+
+                            Picker("Sensitivity", selection: Binding(
+                                get: { bh.extensionVisualShieldSensitivity },
+                                set: { value in Task { await viewModel.submit(.setExtensionVisualShieldSensitivity(value)) } }
+                            )) {
+                                Text("Standard (Explicit)").tag("standard")
+                                Text("Strict (Suggestive)").tag("strict")
+                            }
+                            .pickerStyle(.menu)
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    @ViewBuilder
+    private func smartTopicsPopover(wf: WebFilterPolicy) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Smart Shield Topics")
+                .font(.subheadline.weight(.semibold))
+
+            if wf.brainStrictTopics.isEmpty && wf.brainAllowedContextNotes.isEmpty {
+                Text("No custom blocked topics or safe contexts added yet.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                if !wf.brainStrictTopics.isEmpty {
+                    Text("Blocked Topics (cooldown to remove)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.red)
+                    ForEach(wf.brainStrictTopics.sorted(), id: \.self) { topic in
+                        HStack {
+                            Text(topic).font(.caption)
+                            Spacer()
+                            Button {
+                                Task { await viewModel.submit(.removeBrainStrictTopics([topic])) }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+
+                if !wf.brainAllowedContextNotes.isEmpty {
+                    Divider()
+                    Text("Safe Contexts (cooldown to add)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(wf.brainAllowedContextNotes.sorted(), id: \.self) { note in
+                        HStack {
+                            Text(note).font(.caption)
+                            Spacer()
+                            Button {
+                                Task { await viewModel.submit(.removeBrainAllowedContextNotes([note])) }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 300)
+    }
+
+    // MARK: - 4. Keyword Scanning Scope & Apps
+
+    private var keywordScopeCard: some View {
+        let wf = viewModel.configuration.webFilter
+        let customExemptCount = wf.trustedScannerAppBundleIdentifiers.count + wf.trustedScannerBinaryRules.count
+        let appleExemptCount = wf.autoTrustSafeAppleApps
+            ? max(0, WebFilterPolicy.autoTrustedSafeAppleAppCatalog.count - wf.excludedAutoTrustedAppleBundleIDs.count)
+            : 0
+
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Keyword Scanning Scope")
+                            .font(.subheadline.weight(.semibold))
+                        Text(wf.keywordScope == .browsersAndWebApps
+                             ? "Scans browsers, embedded web-engine / WKWebView apps (e.g. Antigravity, VS Code, Slack, Discord), and social/chat apps."
+                             : "Scans all foreground app windows except explicitly exempted apps and checked Verified Apple Apps.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker(
+                        "Scope",
+                        selection: Binding(
+                            get: { wf.keywordScope },
+                            set: { scope in Task { await viewModel.submit(.setKeywordScope(scope)) } }
+                        )
+                    ) {
+                        ForEach(KeywordBlockingScope.allCases, id: \.self) { scope in
+                            Text(scope.shortDisplayName).tag(scope)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(width: 240)
+                }
+
+                Divider()
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(wf.keywordScope == .browsersAndWebApps
+                             ? "Auto-scanning web & social apps · \(wf.extraScannedAppIdentifiers.count) extra · \(customExemptCount) exempt"
+                             : "Scanning all apps · \(appleExemptCount) Apple + \(customExemptCount) custom exempt")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Manage Scanned & Exempt Apps…") {
+                        showManageAppsSheet = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                DisclosureGroup("Advanced Action & Allowlist Behavior", isExpanded: $showAdvancedKeywordScope) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            TextField("Enter URL or domain to test (e.g. reddit.com/r/swift)", text: $ruleTestQuery)
-                                .textFieldStyle(.roundedBorder)
-                                .onSubmit(runRuleEvaluation)
-                            Button("Test Rule", action: runRuleEvaluation)
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .disabled(ruleTestQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-
-                        if let result = ruleTestResult {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Label(
-                                    result.isBlocked ? "BLOCKED: \(result.summary)" : "ALLOWED: \(result.summary)",
-                                    systemImage: result.isBlocked ? "xmark.octagon.fill" : "checkmark.circle.fill"
+                            Text("When a keyword matches inside an app")
+                                .font(.caption)
+                            Spacer()
+                            Picker(
+                                "Action",
+                                selection: Binding(
+                                    get: { wf.nonBrowserKeywordAction },
+                                    set: { action in Task { await viewModel.submit(.setNonBrowserKeywordAction(action)) } }
                                 )
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(result.isBlocked ? .red : .green)
-                                ForEach(result.layerNotes, id: \.self) { note in
-                                    Text("• \(note)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                            ) {
+                                ForEach(NonBrowserKeywordAction.allCases, id: \.self) { action in
+                                    Text(action.displayName).tag(action)
                                 }
                             }
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background((result.isBlocked ? Color.red : Color.green).opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                            .frame(width: 220)
                         }
+                        Toggle(
+                            "Allow 'Full Allow' sites to skip keyword scanning",
+                            isOn: Binding(
+                                get: { wf.allowlistExemptsKeywords },
+                                set: { exempts in Task { await viewModel.submit(.setAllowlistExemptsKeywords(exempts)) } }
+                            )
+                        )
+                        .font(.caption)
                     }
                     .padding(.top, 6)
                 }
@@ -584,1098 +924,144 @@ struct WebFilterView: View {
         }
     }
 
-    private var feedTuningContent: some View {
-        let rl = viewModel.configuration.remoteLists
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                TextField("Base raw feed URL", text: $remoteBaseURLInput)
-                    .textFieldStyle(.roundedBorder)
-                Button("Update URL") {
-                    Task { await viewModel.submit(.setRemoteListsBaseURL(remoteBaseURLInput)) }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(remoteBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines) == rl.baseURL)
-            }
-
-            HStack(spacing: 12) {
-                Toggle(
-                    "Auto-refresh every",
-                    isOn: Binding(
-                        get: { rl.autoSyncEnabled },
-                        set: { enabled in
-                            Task {
-                                await viewModel.submit(.setRemoteAutoSync(enabled: enabled, intervalHours: rl.autoSyncIntervalHours))
-                            }
-                        }
-                    )
-                )
-                Picker(
-                    "Interval",
-                    selection: Binding(
-                        get: { rl.autoSyncIntervalHours },
-                        set: { hours in
-                            Task {
-                                await viewModel.submit(.setRemoteAutoSync(enabled: rl.autoSyncEnabled, intervalHours: hours))
-                            }
-                        }
-                    )
-                ) {
-                    Text("1 hour").tag(1)
-                    Text("6 hours").tag(6)
-                    Text("12 hours").tag(12)
-                    Text("24 hours").tag(24)
-                }
-                .labelsHidden()
-                .frame(width: 110)
-
-                Spacer()
-                if let synced = viewModel.remoteListsStatus.lastSucceededAt {
-                    Text("Synced \(synced.formatted(date: .abbreviated, time: .shortened)) (\(viewModel.remoteListsStatus.revisionID))")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if let lastError = viewModel.remoteListsStatus.lastError, !lastError.isEmpty {
-                Label("Last sync error: \(lastError)", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                remoteFeedGroupRow(
-                    group: .adult,
-                    summary: "Enforces \(viewModel.remoteListsStatus.count(for: .adultDomains)) domains, \(viewModel.remoteListsStatus.count(for: .adultKeywords)) keywords, and \(viewModel.remoteListsStatus.count(for: .adultURLSubstrings)) URL patterns"
-                )
-                remoteFeedGroupRow(
-                    group: .proxies,
-                    summary: "Enforces \(viewModel.remoteListsStatus.count(for: .proxyDomains)) domains, \(viewModel.remoteListsStatus.count(for: .proxyKeywords)) keywords, and \(viewModel.remoteListsStatus.count(for: .proxyURLSubstrings)) URL patterns"
-                )
-                remoteFeedGroupRow(
-                    group: .aiNSFW,
-                    summary: "Enforces \(viewModel.remoteListsStatus.count(for: .aiNSFWDomains)) domains, \(viewModel.remoteListsStatus.count(for: .aiNSFWKeywords)) keywords, and \(viewModel.remoteListsStatus.count(for: .aiNSFWURLSubstrings)) URL patterns"
-                )
-                remoteFeedGroupRow(
-                    group: .anonViewers,
-                    summary: "Enforces \(viewModel.remoteListsStatus.count(for: .anonViewerDomains)) domains and \(viewModel.remoteListsStatus.count(for: .anonViewerURLSubstrings)) URL patterns"
-                )
-                remoteFeedGroupRow(
-                    group: .unmanagedBrowsers,
-                    summary: "Blocks \(viewModel.remoteListsStatus.count(for: .unmanagedProxyBrowsers)) additional browser package IDs in Unmanaged Browser Protection"
-                )
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Alternative Search Engine Feeds")
-                            .font(.caption.weight(.semibold))
-                        Text("High-priority (\(viewModel.remoteListsStatus.count(for: .searchEnginesHighPriorityDomains))) & full catalog (\(viewModel.remoteListsStatus.count(for: .searchEnginesDomains))) domains")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Picker(
-                        "Search Engine Feeds",
-                        selection: Binding(
-                            get: { rl.searchEngineFeedMode },
-                            set: { mode in Task { await viewModel.submit(.setRemoteSearchEngineFeedMode(mode)) } }
-                        )
-                    ) {
-                        ForEach(RemoteSearchEngineFeedMode.allCases, id: \.self) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 170)
-                }
-            }
-            .opacity(rl.enabled ? 1.0 : 0.55)
-
-            Divider()
-                .padding(.vertical, 4)
-
-            customSubscriptionsSection(rl: rl)
-        }
-    }
-
-    @ViewBuilder
-    private func customSubscriptionsSection(rl: RemoteBlocklistsPolicy) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Custom External List Subscriptions")
-                    .font(.caption.weight(.semibold))
-                Text("Subscribe to any public HTTPS hosts, domain, or IP/CIDR blocklist. Once enabled, disabling or removing a subscription requires your Asymmetric Cooldown Delay.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-
-            HStack(spacing: 8) {
-                TextField("List name", text: $customSubName)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 140)
-                TextField("Enter public HTTPS list URL", text: $customSubURL)
-                    .textFieldStyle(.roundedBorder)
-                Picker("Format", selection: $customSubKind) {
-                    ForEach(CustomBlocklistKind.allCases, id: \.self) { kind in
-                        Text(kind.displayName).tag(kind)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 135)
-                Button("Add") {
-                    do {
-                        let validatedURL = try RemoteBlocklistsPolicy.validateCustomSubscriptionURL(customSubURL)
-                        let trimmedName = customSubName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmedName.isEmpty else {
-                            customSubError = "Enter a short name for this subscription."
-                            return
-                        }
-                        customSubError = nil
-                        let sub = CustomBlocklistSubscription(
-                            name: String(trimmedName.prefix(80)),
-                            url: validatedURL,
-                            kind: customSubKind,
-                            enabled: true
-                        )
-                        customSubName = ""
-                        customSubURL = ""
-                        Task { await viewModel.submit(.addCustomBlocklistSubscription(sub)) }
-                    } catch {
-                        customSubError = error.localizedDescription
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(
-                    customSubName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    || customSubURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                )
-            }
-
-            if let customSubError {
-                Label(customSubError, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption2)
-                    .foregroundStyle(.red)
-            }
-
-            if !rl.customSubscriptions.isEmpty {
-                VStack(spacing: 0) {
-                    ForEach(rl.customSubscriptions) { sub in
-                        let entryCount = viewModel.remoteListsStatus.entryCountsByCustomID[sub.id] ?? 0
-                        let subError = viewModel.remoteListsStatus.errorsByCustomID[sub.id]
-                        let hostLabel = URL(string: sub.url)?.host ?? sub.url
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(sub.name)
-                                        .font(.caption.weight(.medium))
-                                    Text(sub.kind.displayName)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(Color.secondary.opacity(0.12), in: Capsule())
-                                    if entryCount > 0 {
-                                        Text("\(entryCount.formatted()) entries")
-                                            .font(.caption2)
-                                            .foregroundStyle(.green)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background(Color.green.opacity(0.12), in: Capsule())
-                                    }
-                                }
-                                Text(hostLabel)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                if let subError, !subError.isEmpty {
-                                    Text(subError)
-                                        .font(.caption2)
-                                        .foregroundStyle(.red)
-                                        .lineLimit(2)
-                                }
-                            }
-                            Spacer()
-                            Toggle(
-                                isOn: Binding(
-                                    get: { sub.enabled },
-                                    set: { enabled in
-                                        Task { await viewModel.submit(.setCustomBlocklistSubscriptionEnabled(id: sub.id, enabled: enabled)) }
-                                    }
-                                )
-                            ) {
-                                EmptyView()
-                            }
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                            Button(role: .destructive) {
-                                Task { await viewModel.submit(.removeCustomBlocklistSubscription(id: sub.id)) }
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.caption)
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Remove subscription (requires cooldown if enabled)")
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        if sub.id != rl.customSubscriptions.last?.id {
-                            Divider()
-                        }
-                    }
-                }
-                .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.14), lineWidth: 1))
-            }
-        }
-    }
-
-    // MARK: - Sub-Tab 2: Keywords
-
-    private var keywordsTab: some View {
-        let wf = viewModel.configuration.webFilter
-
-        return VStack(alignment: .leading, spacing: 16) {
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    PolicySectionHeader(
-                        "Blocked Keywords (\(wf.blockedKeywords.count))",
-                        systemImage: "text.magnifyingglass",
-                        help: PolicyHelpContent(
-                            title: "Blocked Keywords",
-                            summary: "Blocks URLs and optionally on-screen window text containing specific words or phrases.",
-                            howToUse: "Pick where CoreVeto should scan, then add comma-separated keywords below.",
-                            cooldownNote: "Lowering scan scope or removing keywords requires Standard cooldown."
-                        )
-                    )
-
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Where to Scan")
-                                .font(.subheadline.weight(.medium))
-                            Text("Choose whether keywords scan URLs only or active app windows too.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Picker(
-                            "Enforcement Scope",
-                            selection: Binding(
-                                get: { wf.keywordScope },
-                                set: { scope in Task { await viewModel.submit(.setKeywordScope(scope)) } }
-                            )
-                        ) {
-                            ForEach(KeywordBlockingScope.allCases, id: \.self) { scope in
-                                Text(scope.displayName).tag(scope)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                        .frame(width: 220)
-                    }
-
-                    if wf.keywordScope == .browsersAndWindowContent {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 8) {
-                                Image(systemName: viewModel.accessibilityGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                    .foregroundStyle(viewModel.accessibilityGranted ? .green : .orange)
-                                Text(
-                                    viewModel.accessibilityGranted
-                                        ? "Accessibility permission granted — active window text scanning is live."
-                                        : "macOS Accessibility permission is required to read active window text."
-                                )
-                                .font(.caption)
-                                Spacer()
-                                if !viewModel.accessibilityGranted {
-                                    Button("Open Accessibility Settings") {
-                                        viewModel.openAccessibilitySettings()
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                }
-                            }
-                            .padding(8)
-                            .background((viewModel.accessibilityGranted ? Color.green : Color.orange).opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text("Scan Behavior (Non-Browser Apps)")
-                                        .font(.subheadline.weight(.medium))
-                                    Text(wf.nonBrowserKeywordAction.summary)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Picker(
-                                    "Non-Browser Match Action",
-                                    selection: Binding(
-                                        get: { wf.nonBrowserKeywordAction },
-                                        set: { action in Task { await viewModel.submit(.setNonBrowserKeywordAction(action)) } }
-                                    )
-                                ) {
-                                    ForEach(NonBrowserKeywordAction.allCases, id: \.self) { action in
-                                        Text(action.displayName).tag(action)
-                                    }
-                                }
-                                .pickerStyle(.menu)
-                                .labelsHidden()
-                                .frame(width: 220)
-                            }
-
-                            Toggle(
-                                "Scan Live Text Fields While Typing (may catch partial words mid-sentence)",
-                                isOn: Binding(
-                                    get: { wf.scanTypedTextFields },
-                                    set: { enabled in Task { await viewModel.submit(.setScanTypedTextFields(enabled)) } }
-                                )
-                            )
-                            .font(.caption)
-                        }
-                    }
-
-                    HStack {
-                        TextField("Add keyword(s), comma-separated (e.g. gambling, poker)", text: $newKeywordsInput)
-                            .textFieldStyle(.roundedBorder)
-                            .onSubmit(addKeywords)
-                        Button("Block Keyword", action: addKeywords)
-                            .buttonStyle(.borderedProminent)
-                            .disabled(newKeywordsInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-
-                    if wf.blockedKeywords.isEmpty {
-                        Text("No blocked keywords configured.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                            ForEach(wf.blockedKeywords.sorted(), id: \.self) { keyword in
-                                HStack(spacing: 4) {
-                                    Text(keyword)
-                                        .font(.caption.weight(.medium))
-                                    Button {
-                                        Task { await viewModel.submit(.removeBlockedKeywords([keyword])) }
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("Remove blocked keyword (Cooldown applies)")
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color.red.opacity(0.09), in: Capsule())
-                            }
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    PolicySectionHeader(
-                        "False-Positive Protection & Exempt Apps",
-                        systemImage: "checkmark.seal",
-                        help: PolicyHelpContent(
-                            title: "False-Positive Protection & Exempt Apps",
-                            summary: "Exempts allowed websites, harmless phrases, and safe non-browser apps from triggering keyword matches.",
-                            howToUse: "Auto-exempt Apple offline utilities, click any quick-add chip, or search/browse below to add an app.",
-                            cooldownNote: "Adding exemptions while keyword scanning is active requires Standard cooldown."
-                        )
-                    )
-
-                    PolicyToggleRow(
-                        title: "Skip Keyword Checks on Allowed Websites & Subpages",
-                        subtitle: "Control per-site below: Full Allow skips keyword checks, or keep Keyword Scan active on allowed pages.",
-                        isOn: Binding(
-                            get: { wf.allowlistExemptsKeywords },
-                            set: { value in Task { await viewModel.submit(.setAllowlistExemptsKeywords(value)) } }
-                        ),
-                        help: PolicyHelpContent(
-                            title: "Allowlist Exempts Keywords",
-                            summary: "Skips keyword scanning on pages matching Allowed Websites & Subpage Exceptions unless a specific site is marked Keep Keyword Scan.",
-                            howToUse: "Use Full Allow for trusted work sites like github.com, and Keep Keyword Scan for mixed sites like reddit.com/r/swift.",
-                            cooldownNote: "Enabling requires Standard cooldown."
-                        )
-                    )
-
-                    HStack(spacing: 8) {
-                        Text("\(wf.allowedWebPatterns.count) allowed site exception(s) configured. Manage per-site Full Allow vs Scan Keywords in Websites & Filters.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Manage Allowed Sites →") {
-                            selectedSubTab = .websitesAndFilters
-                            customSitesMode = .allowed
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    .padding(.leading, 4)
-
-                    Divider()
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Ignored Words & Phrases (\(wf.ignoredKeywords.count))")
-                            .font(.caption.weight(.semibold))
-                        HStack {
-                            TextField("Ignore false-positive word/phrase (e.g. assignment, analysis)", text: $newIgnoredKeywordsInput)
-                                .textFieldStyle(.roundedBorder)
-                                .onSubmit(addIgnoredKeywords)
-                            Button("Ignore Word", action: addIgnoredKeywords)
-                                .buttonStyle(.bordered)
-                                .disabled(newIgnoredKeywordsInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                        if wf.ignoredKeywords.isEmpty {
-                            Text("No ignored keywords configured.")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                                ForEach(wf.ignoredKeywords.sorted(), id: \.self) { word in
-                                    HStack(spacing: 4) {
-                                        Text(word)
-                                            .font(.caption)
-                                        Button {
-                                            Task { await viewModel.submit(.removeIgnoredKeywords([word])) }
-                                        } label: {
-                                            Image(systemName: "xmark.circle.fill")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .help("Remove ignored word")
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color.secondary.opacity(0.12), in: Capsule())
-                                }
-                            }
-                        }
-                    }
-
-                    Divider()
-
-                    ClickableDisclosureGroup("Smart Content Shield (On-Device)", isExpanded: $showContextBrain) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Toggle(
-                                    "Smart Content Shield",
-                                    isOn: Binding(
-                                        get: { wf.contextBrainEnabled },
-                                        set: { enabled in Task { await viewModel.submit(.setContextBrainEnabled(enabled)) } }
-                                    )
-                                )
-                                .font(.caption.weight(.semibold))
-                                Spacer()
-                                Text(nativeTier2Available ? "Deep Check Ready" : "On-Device Active")
-                                    .font(.caption2.weight(.medium))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(
-                                        (nativeTier2Available ? Color.green : Color.secondary).opacity(0.14),
-                                        in: Capsule()
-                                    )
-                                    .foregroundStyle(nativeTier2Available ? .green : .secondary)
-                            }
-
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("Extra Blocked Topics (instant, \(wf.brainStrictTopics.count))")
-                                    .font(.caption.weight(.semibold))
-                                HStack {
-                                    TextField("e.g. gambling, dating, ecchi", text: $newStrictTopicInput)
-                                        .textFieldStyle(.roundedBorder)
-                                        .onSubmit(addStrictTopics)
-                                    Button("Add", action: addStrictTopics)
-                                        .buttonStyle(.borderedProminent)
-                                        .disabled(newStrictTopicInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                }
-                                if !wf.brainStrictTopics.isEmpty {
-                                    FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                                        ForEach(wf.brainStrictTopics.sorted(), id: \.self) { topic in
-                                            HStack(spacing: 4) {
-                                                Text(topic).font(.caption)
-                                                Button {
-                                                    Task { await viewModel.submit(.removeBrainStrictTopics([topic])) }
-                                                } label: {
-                                                    Image(systemName: "xmark.circle.fill")
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                }
-                                                .buttonStyle(.plain)
-                                                .help("Remove strict topic (cooldown)")
-                                            }
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 4)
-                                            .background(Color.red.opacity(0.12), in: Capsule())
-                                        }
-                                    }
-                                }
-                            }
-
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("Safe Context Exceptions (cooldown-locked, \(wf.brainAllowedContextNotes.count))")
-                                    .font(.caption.weight(.semibold))
-                                HStack {
-                                    TextField("e.g. medical oncology papers", text: $newContextNoteInput)
-                                        .textFieldStyle(.roundedBorder)
-                                        .onSubmit(addContextNotes)
-                                    Button("Add", action: addContextNotes)
-                                        .buttonStyle(.bordered)
-                                        .disabled(newContextNoteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                }
-                                if !wf.brainAllowedContextNotes.isEmpty {
-                                    FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                                        ForEach(wf.brainAllowedContextNotes.sorted(), id: \.self) { note in
-                                            HStack(spacing: 4) {
-                                                Text(note).font(.caption)
-                                                Button {
-                                                    Task { await viewModel.submit(.removeBrainAllowedContextNotes([note])) }
-                                                } label: {
-                                                    Image(systemName: "xmark.circle.fill")
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                }
-                                                .buttonStyle(.plain)
-                                                .help("Remove context note")
-                                            }
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 4)
-                                            .background(Color.secondary.opacity(0.12), in: Capsule())
-                                        }
-                                    }
-                                }
-                                Text("Hard-blocked keywords, searches, and typed input can never be overridden. Syncs automatically to the CoreVeto browser extension.")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.top, 6)
-                        .task {
-                            nativeTier2Available = await NativeBrainTier2.shared.isAvailable()
-                        }
-                    }
-
-                    Divider()
-
-                    exemptAppsSection
-                }
-                .padding(.vertical, 4)
-            }
-        }
-    }
-
-    private var exemptAppsSection: some View {
-        let wf = viewModel.configuration.webFilter
-        let exemptedIDs = wf.trustedScannerAppBundleIdentifiers.sorted()
-        let trimmedQuery = appPickerSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let looksLikeBundleID = trimmedQuery.contains(".")
-            && !trimmedQuery.contains(" ")
-            && !trimmedQuery.contains("/")
-            && !trustedLowerSet.contains(trimmedQuery.lowercased())
-            && !installedAppsForScanner.contains { $0.bundleIdentifier.caseInsensitiveCompare(trimmedQuery) == .orderedSame }
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text("Exempt Apps (Skip Keyword Scanning)")
-                    .font(.caption.weight(.semibold))
-                Spacer()
-                Button {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        showAutoExemptAppleList.toggle()
-                    }
-                } label: {
-                    Text("\(WebFilterPolicy.autoTrustedSafeAppleAppCatalog.count) Apple apps \(showAutoExemptAppleList ? "▾" : "▸")")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.green)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.green.opacity(0.12), in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-
-            PolicyToggleRow(
-                title: "Auto-Exempt Verified Apple Apps",
-                subtitle: "Skips keyword scanning in Apple-signed offline utilities (Notes, Calculator, Calendar, Pages, Numbers, Keynote, etc.). Strictly excludes Safari, Mail, Messages, FaceTime, App Store, News, and Terminal.",
-                isOn: Binding(
-                    get: { wf.autoTrustSafeAppleApps },
-                    set: { value in Task { await viewModel.submit(.setAutoTrustSafeAppleApps(value)) } }
-                ),
-                help: PolicyHelpContent(
-                    title: "Auto-Exempt Verified Apple Apps",
-                    summary: "Uses Apple code-signature verification to safely exempt built-in offline Apple productivity, media, and utility apps from keyword scanning.",
-                    howToUse: "Keep ON for frictionless daily use. Communication apps, browsers, and stores remain covered.",
-                    cooldownNote: "Enabling while window keyword scanning is active requires Standard cooldown."
-                )
-            )
-
-            if showAutoExemptAppleList {
-                FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 5) {
-                    ForEach(WebFilterPolicy.autoTrustedSafeAppleAppCatalog) { app in
-                        HStack(spacing: 4) {
-                            Image(systemName: "checkmark.seal.fill")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.green)
-                            Text(app.displayName)
-                                .font(.caption2)
-                        }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color.green.opacity(0.08), in: Capsule())
-                    }
-                }
-            }
-
-            // Currently Exempted Apps as clean visual chips
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Exempted (\(exemptedIDs.count))")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                if exemptedIDs.isEmpty {
-                    Text("No custom apps exempted yet.")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                } else {
-                    FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                        ForEach(exemptedIDs, id: \.self) { appID in
-                            let matchedApp = installedAppsForScanner.first {
-                                $0.bundleIdentifier.caseInsensitiveCompare(appID) == .orderedSame
-                            }
-                            let label = matchedApp?.name ?? appID
-                            HStack(spacing: 5) {
-                                appChipIcon(for: appID)
-                                Text(label)
-                                    .font(.caption.weight(.medium))
-                                    .lineLimit(1)
-                                Button {
-                                    Task { await viewModel.submit(.removeTrustedScannerApps([appID])) }
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .help("Stop exempting \(label)")
-                            }
-                            .padding(.leading, 5)
-                            .padding(.trailing, 7)
-                            .padding(.vertical, 4)
-                            .background(Color.accentColor.opacity(0.11), in: Capsule())
-                            .help(appID)
-                        }
-                    }
-                }
-            }
-
-            // Suggested Safe Installed Apps as clean icon chips (no "Trust " prefix!)
-            if !suggestedSafeApps.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Quick-Add Safe Apps (\(suggestedSafeApps.count))")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Exempt All") {
-                            trustedAppRejectionNotice = nil
-                            let ids = suggestedSafeApps.map(\.bundleIdentifier)
-                            Task { await viewModel.submit(.addTrustedScannerApps(ids)) }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
-
-                    FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                        ForEach(suggestedSafeApps.prefix(16)) { app in
-                            Button {
-                                trustedAppRejectionNotice = nil
-                                Task { await viewModel.submit(.addTrustedScannerApps([app.bundleIdentifier])) }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    appChipIcon(for: app.bundleIdentifier)
-                                    Text(app.name)
-                                        .font(.caption)
-                                        .lineLimit(1)
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .padding(.leading, 5)
-                                .padding(.trailing, 7)
-                                .padding(.vertical, 4)
-                                .background(Color.secondary.opacity(0.10), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .help("Exempt \(app.name) (\(app.bundleIdentifier)) from keyword scanning")
-                        }
-                    }
-                }
-                .padding(8)
-                .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-            }
-
-            // Single Spotlight-style Add Row
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("Search installed apps or paste bundle ID…", text: $appPickerSearchText)
-                        .textFieldStyle(.plain)
-                        .onSubmit {
-                            if looksLikeBundleID {
-                                addTrustedScannerAppFromSearch()
-                            }
-                        }
-                    if !appPickerSearchText.isEmpty {
-                        Button {
-                            appPickerSearchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7)
-                        .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
-                )
-
-                Button("Browse .app…") {
-                    chooseScannerExemptApp()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button {
-                    loadInstalledAppsForScanner()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Rescan installed applications")
-            }
-
-            if looksLikeBundleID {
-                HStack {
-                    Text("Add bundle ID:")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(trimmedQuery)
-                        .font(.caption.monospaced())
-                    Spacer()
-                    Button("Exempt ID") {
-                        addTrustedScannerAppFromSearch()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
-                .padding(.horizontal, 6)
-            }
-
-            if !searchableSafeApps.isEmpty {
-                VStack(spacing: 4) {
-                    ForEach(searchableSafeApps.prefix(8)) { app in
-                        HStack(spacing: 8) {
-                            appChipIcon(for: app.bundleIdentifier, size: 18)
-                            VStack(alignment: .leading, spacing: 1) {
-                                HStack(spacing: 6) {
-                                    Text(app.name)
-                                        .font(.subheadline)
-                                    if app.hasEmbeddedWebEngine {
-                                        Text("Embedded Web Engine")
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(.orange)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background(.orange.opacity(0.14), in: Capsule())
-                                            .help("This app embeds Chromium/Electron and may include a built-in browser.")
-                                    }
-                                }
-                                Text(app.bundleIdentifier)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("Exempt") {
-                                trustedAppRejectionNotice = nil
-                                requestTrustScannerApp(
-                                    bundleID: app.bundleIdentifier,
-                                    appName: app.name,
-                                    hasEmbeddedWebEngine: app.hasEmbeddedWebEngine
-                                )
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                    }
-                }
-                .padding(6)
-                .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-            }
-
-            if let trustedAppRejectionNotice {
-                Text(trustedAppRejectionNotice)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func appChipIcon(for bundleID: String, size: CGFloat = 15) -> some View {
-        if let icon = appIconsByBundleID[bundleID.lowercased()] {
-            Image(nsImage: icon)
-                .resizable()
-                .frame(width: size, height: size)
-        } else {
-            Image(systemName: "app.fill")
-                .font(.system(size: size - 3))
-                .foregroundStyle(.secondary)
-                .frame(width: size, height: size)
-        }
-    }
-
     // MARK: - Helpers
 
-    private func detailRow(title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 6) {
-            Text("•")
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                Text(detail)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+    private func classifyUniversalInput(_ raw: String) -> UniversalInputKind {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .empty }
+        if trimmed.contains("##") { return .cosmetic }
+        if trimmed == "*" { return .wildcardAll }
+        if trimmed.contains(" ") { return .keyword }
+        if trimmed.contains("/") && trimmed.contains(".") { return .subpath }
+        if trimmed.contains(".") && !trimmed.hasPrefix(".") && !trimmed.hasSuffix(".") { return .concreteDomain }
+        return .keyword
+    }
+
+    private func performUniversalPrimaryAction(kind: UniversalInputKind) {
+        switch kind {
+        case .empty, .wildcardAll:
+            return
+        case .cosmetic:
+            addUniversalCosmeticRule()
+        case .keyword:
+            let words = parseTokens(universalInput).map { $0.lowercased() }.filter { $0.count >= 3 }
+            guard !words.isEmpty else { return }
+            universalInput = ""
+            Task { await viewModel.submit(.addBlockedKeywords(words)) }
+        case .concreteDomain, .subpath:
+            addUniversalSiteBlock(kind: kind)
+        }
+    }
+
+    private func addUniversalSiteBlock(kind: UniversalInputKind) {
+        let tokens = parseTokens(universalInput)
+        guard !tokens.isEmpty else { return }
+        universalInput = ""
+        Task {
+            if kind == .concreteDomain && newBlockUsesCascade {
+                await viewModel.submit(.addCascadeBlockedSites(tokens))
+            } else {
+                await viewModel.submit(.addBlockedDomains(tokens))
             }
         }
     }
 
-    private func remoteFeedGroupRow(group: RemoteFeedGroup, summary: String) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Toggle(
-                isOn: Binding(
-                    get: { viewModel.configuration.remoteLists.isGroupEnabled(group) },
-                    set: { enabled in Task { await viewModel.submit(.setRemoteFeedGroup(group, enabled: enabled)) } }
-                )
-            ) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(group.displayName)
-                        .font(.subheadline.weight(.medium))
-                    Text(summary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: 8)
-            PolicyHelpButton(
-                content: PolicyHelpContent(
-                    title: group.displayName,
-                    summary: summary,
-                    howToUse: "Fetches directly from your configured GitLab base URL (`\(viewModel.configuration.remoteLists.baseURL)`). Updating the plain-text file on GitLab updates this category automatically.",
-                    cooldownNote: "Enabling is immediate; disabling while remote feeds are active requires Critical cooldown."
-                )
-            )
-        }
-    }
-
-    private func addDomains() {
-        let domains = parseTokens(newDomainsInput)
-        guard !domains.isEmpty else { return }
-        newDomainsInput = ""
-        Task { await viewModel.submit(.addBlockedDomains(domains)) }
-    }
-
-    private func addAllowedPatterns() {
-        let patterns = parseTokens(newAllowedPatternsInput)
+    private func addUniversalSiteAllow(exemptKeywords: Bool) {
+        let patterns = parseTokens(universalInput)
         guard !patterns.isEmpty else { return }
-        newAllowedPatternsInput = ""
-        Task { await viewModel.submit(.addAllowedWebPatterns(patterns)) }
-    }
-
-    private func addKeywords() {
-        let keywords = parseTokens(newKeywordsInput)
-        guard !keywords.isEmpty else { return }
-        newKeywordsInput = ""
-        Task { await viewModel.submit(.addBlockedKeywords(keywords)) }
-    }
-
-    private func addIgnoredKeywords() {
-        let words = parseTokens(newIgnoredKeywordsInput)
-        guard !words.isEmpty else { return }
-        newIgnoredKeywordsInput = ""
-        Task { await viewModel.submit(.addIgnoredKeywords(words)) }
-    }
-
-    private func addStrictTopics() {
-        let topics = parseTokens(newStrictTopicInput)
-        guard !topics.isEmpty else { return }
-        newStrictTopicInput = ""
-        Task { await viewModel.submit(.addBrainStrictTopics(topics)) }
-    }
-
-    private func addContextNotes() {
-        let notes = parseTokens(newContextNoteInput)
-        guard !notes.isEmpty else { return }
-        newContextNoteInput = ""
-        Task { await viewModel.submit(.addBrainAllowedContextNotes(notes)) }
-    }
-
-    private func isDisallowedScannerExemption(bundleIdentifier: String, bundleURL: URL? = nil) -> Bool {
-        if WebFilterPolicy.isDisallowedScannerExemptionBundleIdentifier(bundleIdentifier) {
-            return true
-        }
-        if installedAppsForScanner.first(where: { $0.bundleIdentifier.caseInsensitiveCompare(bundleIdentifier) == .orderedSame })?.isBrowserLike == true {
-            return true
-        }
-        if let bundleURL, let urlTypes = Bundle(url: bundleURL)?.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]] {
-            var schemes = Set<String>()
-            for entry in urlTypes {
-                if let list = entry["CFBundleURLSchemes"] as? [String] {
-                    schemes.formUnion(list.map { $0.lowercased() })
+        universalInput = ""
+        Task {
+            if !exemptKeywords {
+                // Pre-register scanKeywords: true immediately so keywords/Smart Shield/visual blur stay active
+                // even while the allow pattern waits in cooldown.
+                for p in patterns {
+                    await viewModel.submit(.setAllowedPatternKeywordScan(pattern: p, scanKeywords: true))
                 }
             }
-            if schemes.contains("http") && schemes.contains("https") {
-                return true
-            }
-        }
-        return false
-    }
-
-    private func requestTrustScannerApp(bundleID: String, appName: String, hasEmbeddedWebEngine: Bool) {
-        if hasEmbeddedWebEngine {
-            pendingEmbeddedWebEngineExemption = (bundleID: bundleID, appName: appName)
-        } else {
-            appPickerSearchText = ""
-            Task { await viewModel.submit(.addTrustedScannerApps([bundleID])) }
-        }
-    }
-
-    private func addTrustedScannerAppFromSearch() {
-        let id = appPickerSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !id.isEmpty else { return }
-        if isDisallowedScannerExemption(bundleIdentifier: id) {
-            trustedAppRejectionNotice = "Web browsers cannot be exempted from keyword scanning."
-            return
-        }
-        trustedAppRejectionNotice = nil
-        let matchedApp = installedAppsForScanner.first {
-            $0.bundleIdentifier.caseInsensitiveCompare(id) == .orderedSame
-        }
-        requestTrustScannerApp(
-            bundleID: id,
-            appName: matchedApp?.name ?? id,
-            hasEmbeddedWebEngine: matchedApp?.hasEmbeddedWebEngine ?? false
-        )
-    }
-
-    private var trustedLowerSet: Set<String> {
-        Set(viewModel.configuration.webFilter.trustedScannerAppBundleIdentifiers.map { $0.lowercased() })
-    }
-
-    private var suggestedSafeApps: [InstalledApplicationInfo] {
-        installedAppsForScanner.filter { app in
-            app.isSuggestedSafeForKeywordExemption
-                && !trustedLowerSet.contains(app.bundleIdentifier.lowercased())
-        }
-    }
-
-    private var searchableSafeApps: [InstalledApplicationInfo] {
-        let q = appPickerSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return [] }
-        return installedAppsForScanner.filter { app in
-            !app.isBrowserLike
-                && !WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers.contains(app.bundleIdentifier.lowercased())
-                && !PolicyConfiguration.coreProtectedSystemAndSelfTokens.contains(app.bundleIdentifier.lowercased())
-                && !trustedLowerSet.contains(app.bundleIdentifier.lowercased())
-                && (app.name.localizedCaseInsensitiveContains(q)
-                    || app.bundleIdentifier.localizedCaseInsensitiveContains(q))
-        }
-    }
-
-    private func loadInstalledAppsForScanner() {
-        Task.detached(priority: .utility) {
-            let apps = CoreGuardViewModel.scanInstalledApplications(includeSystemApplications: false)
-            var cachedIcons: [String: NSImage] = [:]
-            for app in apps where FileManager.default.fileExists(atPath: app.bundlePath) {
-                let icon = NSWorkspace.shared.icon(forFile: app.bundlePath)
-                cachedIcons[app.bundleIdentifier.lowercased()] = icon
-            }
-            let finalIcons = cachedIcons
-            await MainActor.run {
-                installedAppsForScanner = apps
-                appIconsByBundleID = finalIcons
+            await viewModel.submit(.addAllowedWebPatterns(patterns))
+            if exemptKeywords {
+                for p in patterns {
+                    await viewModel.submit(.setAllowedPatternKeywordScan(pattern: p, scanKeywords: false))
+                }
             }
         }
     }
 
-    @MainActor
-    private func chooseScannerExemptApp() {
-        let panel = NSOpenPanel()
-        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.treatsFilePackagesAsDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.applicationBundle]
-        panel.prompt = "Exempt Application"
-        guard panel.runModal() == .OK, let url = panel.url,
-              let bundle = Bundle(url: url),
-              let bundleID = bundle.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !bundleID.isEmpty
-        else {
-            return
+    private func addUniversalCosmeticRule() {
+        let raw = universalInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsed = BrowserMediaRule.parseCosmeticFilters(raw).filter { rule in
+            let h = rule.hostPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !h.isEmpty && h != "*" && !rule.cssSelectors.isEmpty
         }
-        if isDisallowedScannerExemption(bundleIdentifier: bundleID, bundleURL: url) {
-            trustedAppRejectionNotice = "Web browsers cannot be exempted from keyword scanning."
-            return
+        guard !parsed.isEmpty else { return }
+        universalInput = ""
+        Task {
+            for rule in parsed {
+                await viewModel.submit(.upsertBrowserMediaRule(rule))
+            }
         }
-        trustedAppRejectionNotice = nil
-        let appName = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-            ?? bundle.object(forInfoDictionaryKey: "CFBundleName") as? String
-            ?? url.deletingPathExtension().lastPathComponent
-        let hasWebEngine = ContentKeywordScanner.hasEmbeddedWebEngineFramework(bundleURL: url)
-        requestTrustScannerApp(bundleID: bundleID, appName: appName, hasEmbeddedWebEngine: hasWebEngine)
     }
 
-    private func runRuleEvaluation() {
-        ruleTestResult = RuleEvaluator.evaluateURL(
-            ruleTestQuery,
-            configuration: viewModel.configuration,
-            remoteBundle: viewModel.cachedRemoteBundle,
-            at: viewModel.now
-        )
+    private func addSmartTopic() {
+        let items = parseTokens(smartTopicInput)
+        guard !items.isEmpty else { return }
+        smartTopicInput = ""
+        Task {
+            if smartTopicMode == .blockTopic {
+                await viewModel.submit(.addBrainStrictTopics(items))
+            } else {
+                await viewModel.submit(.addBrainAllowedContextNotes(items))
+            }
+        }
+    }
+
+    private func runCheckNow(_ query: String) {
+        let looksLikeSite = query.contains(".") && !query.contains(" ")
+        checkIsSite = looksLikeSite
+        ruleTestResult = looksLikeSite
+            ? RuleEvaluator.evaluateURL(
+                query,
+                configuration: viewModel.configuration,
+                remoteBundle: viewModel.cachedRemoteBundle,
+                at: viewModel.now
+            )
+            : nil
+        checkMatches = ruleMatches(for: query.lowercased(), isSite: looksLikeSite)
+    }
+
+    private func ruleMatches(for q: String, isSite: Bool) -> [CheckMatch] {
+        guard q.count >= 3 else { return [] }
+        let cap = 8
+        let wf = viewModel.configuration.webFilter
+        let bh = viewModel.configuration.browserHardening
+        let bundle = viewModel.cachedRemoteBundle
+        var out: [CheckMatch] = []
+
+        for item in ServiceCatalog.search(q, category: nil).prefix(4) where wf.effectiveServiceScope(for: item) != nil {
+            out.append(CheckMatch(source: "Blocked service: \(item.name)", detail: "Manage in Browse & Block Services.", ignoreWord: nil))
+        }
+        for preset in DistractionRemovalPreset.allCases where bh.distractionRemovalPresets.contains(preset) {
+            if preset.displayName.lowercased().contains(q) || (isSite && preset.urlBlockPatterns.contains { q.contains($0) }) {
+                out.append(CheckMatch(source: "Hiding: \(preset.displayName)", detail: "Manage in Browse & Block Services.", ignoreWord: nil))
+            }
+        }
+        if !isSite {
+            var remoteShown = 0
+            for word in bundle.keywords where word.lowercased().contains(q) && remoteShown < 6 && out.count < cap {
+                remoteShown += 1
+                out.append(CheckMatch(
+                    source: "CoreVeto List keyword",
+                    detail: word,
+                    ignoreWord: wf.ignoredKeywords.contains(word) ? nil : word
+                ))
+            }
+        }
+        return Array(out.prefix(cap))
     }
 
     private func parseTokens(_ raw: String) -> [String] {
         raw.split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-    }
-
-    private func addKeywordTabAllowedPattern() {
-        let patterns = parseTokens(newKeywordTabAllowedInput)
-        guard !patterns.isEmpty else { return }
-        let keepScanning = newKeywordTabAllowedScanKeywords
-        newKeywordTabAllowedInput = ""
-        Task {
-            await viewModel.submit(.addAllowedWebPatterns(patterns))
-            if keepScanning {
-                for p in patterns {
-                    await viewModel.submit(.setAllowedPatternKeywordScan(pattern: p, scanKeywords: true))
-                }
-            }
-        }
     }
 }

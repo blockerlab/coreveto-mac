@@ -47,6 +47,11 @@
       "items": { "type": "string" },
       "title": "Blocked Keywords"
     },
+    "softKeywords": {
+      "type": "array",
+      "items": { "type": "string" },
+      "title": "Context-Evaluated Remote Keywords"
+    },
     "ignoredKeywords": {
       "type": "array",
       "items": { "type": "string" },
@@ -57,6 +62,21 @@
       "items": { "type": "string" },
       "title": "Allowed Domains"
     },
+    "allowedUrlPatterns": {
+      "type": "array",
+      "items": { "type": "string" },
+      "title": "Allowed URL Subpath Patterns"
+    },
+    "cascadeBlockedSites": {
+      "type": "array",
+      "items": { "type": "string" },
+      "title": "Cascade Blocked Sites (also blocks host pages that embed, load, or link to them)"
+    },
+    "fleeAdultDomains": {
+      "type": "array",
+      "items": { "type": "string" },
+      "title": "Adult & AI-NSFW Hosts (close pages that embed or link to them)"
+    },
     "blockedDomains": {
       "type": "array",
       "items": { "type": "string" },
@@ -66,6 +86,16 @@
       "type": "array",
       "items": { "type": "string" },
       "title": "Blocked URL Subpath Patterns"
+    },
+    "keywordScannedDomains": {
+      "type": "array",
+      "items": { "type": "string" },
+      "title": "Unblocked Domains Keeping Keyword, Smart Shield & Visual Scanning"
+    },
+    "keywordScannedUrlPatterns": {
+      "type": "array",
+      "items": { "type": "string" },
+      "title": "Unblocked URL Patterns Keeping Keyword, Smart Shield & Visual Scanning"
     },
     "requireIncognitoNotice": {
       "type": "boolean",
@@ -127,10 +157,11 @@
     },
     "visualShield": {
       "type": "object",
-      "title": "Opt-In Local Visual Classifier",
+      "title": "On-Device Image & Video Blur",
       "properties": {
         "enabled": { "type": "boolean" },
         "mode": { "type": "string", "enum": ["blur", "strict"] },
+        "sensitivity": { "type": "string", "enum": ["standard", "strict"] },
         "trustedDomains": { "type": "array", "items": { "type": "string" } }
       }
     },

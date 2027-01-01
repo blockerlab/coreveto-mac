@@ -254,6 +254,66 @@ public enum CompanionManagedPolicyBuilder {
         return ordered
     }
 
+    /// Splits keywords into 2 non-overlapping tiers for the Single-Judge Context Brain:
+    /// - `hardKeywords`: user-defined `blockedKeywords` + audited `ContextBrain.hardExplicitKeywords`
+    ///   present in the remote feed (always hard-blocked).
+    /// - `softKeywords`: remaining remote feed terms (routed through Context Brain + CVML).
+    public static func partitionKeywords(
+        userKeywords: Set<String>,
+        remoteKeywords: Set<String>,
+        ignoredKeywords: Set<String> = [],
+        maxHard: Int = 2000,
+        maxSoft: Int = 3500
+    ) -> (hardKeywords: [String], softKeywords: [String]) {
+        let normalizedIgnored = Set(
+            ignoredKeywords
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        let normUser = Set(
+            userKeywords
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { $0.count >= 2 && !normalizedIgnored.contains($0) }
+        )
+        let normRemote = Set(
+            remoteKeywords
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { $0.count >= 2 && !normalizedIgnored.contains($0) }
+        )
+        let hardRemote = normRemote.filter { ContextBrain.hardExplicitKeywords.contains($0) }
+        let hard = prioritizeKeywords(
+            userKeywords: normUser,
+            remoteKeywords: hardRemote,
+            ignoredKeywords: normalizedIgnored,
+            limit: maxHard
+        )
+        let hardSet = Set(hard)
+        let softRemote = normRemote.subtracting(hardSet).subtracting(normUser)
+        let soft = prioritizeKeywords(
+            userKeywords: [],
+            remoteKeywords: softRemote,
+            ignoredKeywords: normalizedIgnored,
+            limit: maxSoft
+        )
+        return (hard, soft)
+    }
+
+    /// Normalizes an allowed sub-path exception (e.g. a scheme-prefixed `www.` host with path `/r/swift/`) to
+    /// `host/path` (lowercased, scheme/`www.` stripped, trailing `/` removed unless a `*` suffix is used).
+    static func normalizedAllowedSubpath(_ raw: String) -> String? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for prefix in ["https://", "http://"] where s.hasPrefix(prefix) { s.removeFirst(prefix.count) }
+        if s.hasPrefix("www.") { s.removeFirst(4) }
+        guard let slash = s.firstIndex(of: "/") else { return nil }
+        let host = String(s[s.startIndex..<slash])
+        var path = String(s[slash...])
+        if let q = path.firstIndex(where: { $0 == "?" || $0 == "#" }) { path = String(path[path.startIndex..<q]) }
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        guard host.contains("."), !host.contains("*"), path != "/", path.count <= 500,
+              !path.contains(where: { $0.isWhitespace }) else { return nil }
+        return host + path
+    }
+
     public static func build(
         for config: PolicyConfiguration,
         remoteBundle: RemoteBlocklistBundle = .empty,
@@ -279,15 +339,38 @@ public enum CompanionManagedPolicyBuilder {
             }
 
         var companionAllowedDomains = config.dns.allowedDomains
-        for pattern in config.webFilter.effectiveKeywordExemptAllowedPatterns {
+        var companionAllowedUrlPatterns = Set<String>()
+        let exemptAllowedSet = Set(config.webFilter.effectiveKeywordExemptAllowedPatterns.map(KeywordMatcher.normalizeWebPattern))
+        var keywordScannedDomains = Set<String>()
+        var keywordScannedUrlPatterns = Set<String>()
+        for pattern in config.webFilter.allowedWebPatterns {
             let norm = KeywordMatcher.normalizeWebPattern(pattern)
-            if !norm.isEmpty && !norm.contains("/") {
+            guard !norm.isEmpty else { continue }
+            let keepsKeywordScan = !exemptAllowedSet.contains(norm)
+            if !norm.contains("/") {
                 if let host = WebFilterPolicy.extractHost(from: norm) {
                     companionAllowedDomains.insert(host)
+                    if keepsKeywordScan {
+                        keywordScannedDomains.insert(DNSFilterEngine.normalizeHost(host))
+                    }
+                }
+            } else if let sub = Self.normalizedAllowedSubpath(norm) {
+                companionAllowedUrlPatterns.insert(sub)
+                if keepsKeywordScan {
+                    keywordScannedUrlPatterns.insert(sub)
                 }
             }
         }
         let normalizedAllowed = Set(companionAllowedDomains.map(DNSFilterEngine.normalizeHost).filter { !$0.isEmpty && $0 != "*" })
+        let normalizedKeywordScannedDomains = Set(keywordScannedDomains.filter { !$0.isEmpty && $0 != "*" })
+        var visualTrustedDomainSet = config.dns.allowedDomains
+        for pattern in config.webFilter.effectiveKeywordExemptAllowedPatterns {
+            let norm = KeywordMatcher.normalizeWebPattern(pattern)
+            if !norm.isEmpty && !norm.contains("/"), let host = WebFilterPolicy.extractHost(from: norm) {
+                visualTrustedDomainSet.insert(host)
+            }
+        }
+        let normalizedVisualTrusted = Set(visualTrustedDomainSet.map(DNSFilterEngine.normalizeHost).filter { !$0.isEmpty && $0 != "*" })
 
         // Prioritize explicit/service/blockset domains ahead of remote feeds.
         var orderedBlockedHosts: [String] = []
@@ -313,6 +396,30 @@ public enum CompanionManagedPolicyBuilder {
         for host in remoteBundle.customSubscriptionDomains.sorted() { appendHost(host) }
         for host in remoteBundle.domains.sorted() { appendHost(host) }
 
+        // User Cascade Block sites (never "*", minus allowed hosts) lead so they are never dropped by the cap.
+        var userCascadeHosts: [String] = []
+        var seenUserCascade = Set<String>()
+        for raw in config.webFilter.cascadeBlockedSites.sorted() {
+            let h = DNSFilterEngine.normalizeHost(raw)
+            guard !h.isEmpty, h != "*", !h.contains("*"), h.contains("."), !normalizedAllowed.contains(h) else { continue }
+            if seenUserCascade.insert(h).inserted { userCascadeHosts.append(h) }
+        }
+
+        // Flee hosts: user Cascade Block sites + strictly adult + AI-NSFW feeds (never proxies/search/social/ads),
+        // minus user-allowed hosts.
+        var fleeAdultHosts: [String] = []
+        var seenFleeHosts = Set<String>()
+        let fleeCap = min(maxBlockedDomains, 4000)
+        for h in userCascadeHosts where fleeAdultHosts.count < fleeCap {
+            if seenFleeHosts.insert(h).inserted { fleeAdultHosts.append(h) }
+        }
+        for raw in remoteBundle.fleeAdultDomains {
+            guard fleeAdultHosts.count < fleeCap else { break }
+            let h = DNSFilterEngine.normalizeHost(raw)
+            guard !h.isEmpty, h != "*", !h.contains("*"), h.contains("."), !normalizedAllowed.contains(h) else { continue }
+            if seenFleeHosts.insert(h).inserted { fleeAdultHosts.append(h) }
+        }
+
         var urlPatterns = Set<String>()
         for entry in config.webFilter.effectiveBlockedDomains where entry.contains("/") {
             let norm = KeywordMatcher.normalizeWebPattern(entry)
@@ -323,11 +430,14 @@ public enum CompanionManagedPolicyBuilder {
             if !trimmed.isEmpty { urlPatterns.insert(trimmed) }
         }
 
-        let prioritizedKeywords = prioritizeKeywords(
+        let hardCap = max(250, min(maxKeywords, 2000))
+        let softCap = max(0, maxKeywords - min(hardCap, maxKeywords / 2))
+        let partitioned = partitionKeywords(
             userKeywords: config.webFilter.blockedKeywords,
             remoteKeywords: Set(remoteBundle.keywords),
             ignoredKeywords: config.webFilter.ignoredKeywords,
-            limit: maxKeywords
+            maxHard: hardCap,
+            maxSoft: max(500, softCap)
         )
         let ytMode: String
         switch config.browserHardening.youtubeMode {
@@ -343,11 +453,23 @@ public enum CompanionManagedPolicyBuilder {
             "mediaRules": activeMediaRules,
             "blockedDomains": orderedBlockedHosts,
             "blockedUrlPatterns": Array(urlPatterns.sorted().prefix(250)),
-            "fleeKeywords": prioritizedKeywords,
+            "fleeKeywords": partitioned.hardKeywords,
+            "softKeywords": partitioned.softKeywords,
             "ignoredKeywords": Array(config.webFilter.ignoredKeywords.sorted().prefix(500)),
             "allowedDomains": Array(normalizedAllowed.sorted().prefix(500)),
+            "allowedUrlPatterns": Array(companionAllowedUrlPatterns.sorted().prefix(500)),
+            "keywordScannedDomains": Array(normalizedKeywordScannedDomains.sorted().prefix(500)),
+            "keywordScannedUrlPatterns": Array(keywordScannedUrlPatterns.sorted().prefix(500)),
+            "cascadeBlockedSites": userCascadeHosts,
+            "fleeAdultDomains": fleeAdultHosts,
             "safeSearch": config.webFilter.safeSearchEnforced || config.browserHardening.lockSafeSearchURLParameters,
             "youtubeRestrictedMode": ytMode,
+            "visualShield": [
+                "enabled": config.browserHardening.extensionVisualShieldEnabled,
+                "mode": config.browserHardening.extensionVisualShieldMode == "strict" ? "strict" : "blur",
+                "sensitivity": config.browserHardening.extensionVisualShieldSensitivity == "strict" ? "strict" : "standard",
+                "trustedDomains": Array(normalizedVisualTrusted.sorted().prefix(200)),
+            ] as [String: Any],
             "mixedSiteNsfw": [
                 "enabled": true,
                 "contextBrainEnabled": config.webFilter.contextBrainEnabled,
@@ -377,6 +499,19 @@ public struct NativeMessagingDispatcher: Sendable {
         self.callDaemon = callDaemon
     }
 
+    public static func isRetiredExecutablePath(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return lower.contains("/retired-apps/") || lower.contains(".coreguardapp.app.previous.")
+    }
+
+    public static func isRetiredOrUnauthorizedDaemonError(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        guard lower.contains("unauthorized ipc client") else { return false }
+        return lower.contains("does not match installed coreguard binary")
+            || lower.contains("retired-apps")
+            || lower.contains(".previous.")
+    }
+
     public func handle(_ req: NativeMessagingRequest) async -> Data {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
@@ -393,6 +528,9 @@ public struct NativeMessagingDispatcher: Sendable {
             switch req.op {
             case "hello":
                 let resp = try await callDaemon(.ping)
+                if case let .error(msg) = resp, msg.localizedCaseInsensitiveContains("unauthorized ipc client") {
+                    return Self.errorJSON(id: req.id, ts: nowMs, errorCode: "ERR_UNAUTHORIZED_HOST", error: msg)
+                }
                 let hostVersion: String
                 if case let .pong(v) = resp { hostVersion = v } else { hostVersion = CoreGuardPaths.daemonVersion }
                 return Self.okJSON(
@@ -412,7 +550,7 @@ public struct NativeMessagingDispatcher: Sendable {
                 let dnrCount = req.payload["dnrRuleCount"]?.intValue ?? 0
                 let incognitoAllowed = req.payload["incognitoAllowed"]?.boolValue ?? false
                 let digest = req.payload["policyDigest"]?.stringValue ?? ""
-                _ = try await callDaemon(
+                let hbResp = try await callDaemon(
                     .reportExtensionHeartbeat(
                         extensionID: extID,
                         extensionVersion: extVer,
@@ -421,6 +559,15 @@ public struct NativeMessagingDispatcher: Sendable {
                         policyDigest: digest
                     )
                 )
+                if case let .error(msg) = hbResp, msg.localizedCaseInsensitiveContains("unauthorized ipc client") {
+                    return Self.errorJSON(id: req.id, ts: nowMs, errorCode: "ERR_UNAUTHORIZED_HOST", error: msg)
+                }
+                let rev: Int
+                if case let .extensionHeartbeatAck(_, policyRevision) = hbResp {
+                    rev = policyRevision
+                } else {
+                    rev = 1
+                }
                 return Self.okJSON(
                     id: req.id,
                     op: "heartbeat.ack",
@@ -428,7 +575,7 @@ public struct NativeMessagingDispatcher: Sendable {
                     result: [
                         "heartbeatAck": true,
                         "tamperStatus": "ok",
-                        "policyRevision": 1,
+                        "policyRevision": rev,
                     ]
                 )
 
@@ -460,6 +607,97 @@ public struct NativeMessagingDispatcher: Sendable {
                     op: "rules.synced",
                     ts: nowMs,
                     result: ["accepted": true]
+                )
+
+            case "brain.borderline_allow":
+                let rawURL = req.payload["url"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let source = req.payload["source"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "speed_bump"
+                let rawTTL = req.payload["ttlSec"]?.intValue ?? 600
+                guard let comps = URLComponents(string: rawURL),
+                      let scheme = comps.scheme?.lowercased(),
+                      (scheme == "http" || scheme == "https"),
+                      let host = comps.host, !host.isEmpty
+                else {
+                    return Self.errorJSON(
+                        id: req.id,
+                        ts: nowMs,
+                        errorCode: "ERR_INVALID_PAYLOAD",
+                        error: "brain.borderline_allow requires a valid http/https URL."
+                    )
+                }
+                let allowedSource = (source == "tier2_ai" || source == "speed_bump") ? source : "speed_bump"
+                let clampedTTL = max(30, min(600, rawTTL))
+                _ = try await callDaemon(
+                    .recordExtensionBorderlineAllow(
+                        url: rawURL,
+                        source: allowedSource,
+                        ttlSeconds: clampedTTL
+                    )
+                )
+                return Self.okJSON(
+                    id: req.id,
+                    op: "brain.borderline_allow.ack",
+                    ts: nowMs,
+                    result: ["accepted": true]
+                )
+
+            case "events.report":
+                let rawReason = req.payload["reason"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !rawReason.isEmpty else {
+                    return Self.errorJSON(
+                        id: req.id,
+                        ts: nowMs,
+                        errorCode: "ERR_INVALID_PAYLOAD",
+                        error: "events.report requires a non-empty reason."
+                    )
+                }
+                let reason = String(rawReason.prefix(240))
+                let rawAction = req.payload["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "keyword-redirect"
+                let action = String((rawAction.isEmpty ? "keyword-redirect" : rawAction).prefix(64))
+                let rawURL = req.payload["url"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let safeURL: String
+                if rawURL.isEmpty {
+                    safeURL = ""
+                } else if let comps = URLComponents(string: rawURL),
+                          let scheme = comps.scheme?.lowercased(),
+                          (scheme == "http" || scheme == "https")
+                {
+                    safeURL = String(rawURL.prefix(512))
+                } else {
+                    safeURL = ""
+                }
+                let layer = req.payload["layer"]?.stringValue.map { String($0.prefix(64)) }
+                let matched = req.payload["matched"]?.stringValue.map { String($0.prefix(120)) }
+                let mlProb: Double?
+                if case let .double(d) = req.payload["mlProbability"], d.isFinite {
+                    mlProb = max(0.0, min(1.0, d))
+                } else if case let .int(i) = req.payload["mlProbability"] {
+                    mlProb = max(0.0, min(1.0, Double(i)))
+                } else {
+                    mlProb = nil
+                }
+                let signals: [String]
+                if case let .array(items) = req.payload["signals"] {
+                    signals = items.compactMap(\.stringValue).prefix(6).map { String($0.prefix(80)) }
+                } else {
+                    signals = []
+                }
+                _ = try await callDaemon(
+                    .reportExtensionBlockEvent(
+                        action: action,
+                        reason: reason,
+                        url: safeURL,
+                        layer: layer,
+                        matched: matched,
+                        mlProbability: mlProb,
+                        signals: signals
+                    )
+                )
+                return Self.okJSON(
+                    id: req.id,
+                    op: "events.reported",
+                    ts: nowMs,
+                    result: ["recorded": true]
                 )
 
             case "rules.pull":

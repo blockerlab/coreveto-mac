@@ -90,6 +90,7 @@ public struct InstalledApplicationInfo: Identifiable, Hashable, Sendable {
     public let bundleIdentifier: String
     public let bundlePath: String
     public let hasEmbeddedWebEngine: Bool
+    public let usesWebKit: Bool
     public let categoryUTI: String?
     public let declaresHTTPHandler: Bool
 
@@ -100,6 +101,7 @@ public struct InstalledApplicationInfo: Identifiable, Hashable, Sendable {
         bundleIdentifier: String,
         bundlePath: String,
         hasEmbeddedWebEngine: Bool = false,
+        usesWebKit: Bool = false,
         categoryUTI: String? = nil,
         declaresHTTPHandler: Bool = false
     ) {
@@ -107,9 +109,24 @@ public struct InstalledApplicationInfo: Identifiable, Hashable, Sendable {
         self.bundleIdentifier = bundleIdentifier
         self.bundlePath = bundlePath
         self.hasEmbeddedWebEngine = hasEmbeddedWebEngine
+        self.usesWebKit = usesWebKit
         let trimmedCat = categoryUTI?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.categoryUTI = (trimmedCat?.isEmpty == false) ? trimmedCat : nil
         self.declaresHTTPHandler = declaresHTTPHandler
+    }
+
+    public var isSocialOrChatApp: Bool {
+        let lowerID = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return WebFilterPolicy.keywordExemptionBlockedBrowserAndSocialTokens.contains {
+            lowerID.contains($0) || lowerName.contains($0)
+        }
+    }
+
+    public var isDevIDEWithEmbeddedBrowser: Bool {
+        ContentKeywordScanner.developerIDEsWithEmbeddedBrowserBundleIDs.contains(
+            bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
     }
 
     public var isBrowserLike: Bool {
@@ -213,8 +230,11 @@ extension InstalledApplicationInfo {
         guard !lowerID.isEmpty,
               !isBrowserLike,
               !hasEmbeddedWebEngine,
+              !usesWebKit,
+              !isDevIDEWithEmbeddedBrowser,
               !PolicyConfiguration.coreProtectedSystemAndSelfTokens.contains(lowerID),
               !WebFilterPolicy.autoTrustedSafeAppleBundleIdentifiers.contains(lowerID),
+              !WebFilterPolicy.isVMRemoteOrAIAgentToken(bundleIdentifier: lowerID, name: lowerName),
               !WebFilterPolicy.keywordExemptionBlockedBrowserAndSocialTokens.contains(where: {
                   lowerID.contains($0) || lowerName.contains($0)
               }),
@@ -239,7 +259,13 @@ public final class CoreGuardViewModel {
     public var selectedTab: SidebarTab = .dashboard
     public var settingsLockerSubTab: SettingsLockerSubTab = .presets
     public private(set) var connectionMode: ConnectionMode = .disconnected(reason: "Connecting...")
+    public private(set) var hasLoadedDaemonSnapshot: Bool = false
     public private(set) var configuration: PolicyConfiguration = .default
+
+    public var isAwaitingInitialDaemonSnapshot: Bool {
+        if case .localSandbox = connectionMode { return false }
+        return isOSProtectionInstalled && !isConnectedToDaemon && !hasLoadedDaemonSnapshot
+    }
     public private(set) var cooldown: CooldownSettings = try! CooldownSettings()
     public private(set) var hasPasscodeConfigured: Bool = false
     public private(set) var pendingChanges: [PendingChange] = []
@@ -270,6 +296,8 @@ public final class CoreGuardViewModel {
     public var highlightedInboxGroupKey: String? = nil
     public var revealedProfilePasscodes: RevealedProfilePasscodes?
     public var pendingExtensionDeepLink: ExtensionDeepLinkRequest? = nil
+    /// Set by `coreveto://open-settings?tab=...`; `WebFilterView` consumes it to select a sub-tab ("sites" | "keywords").
+    public var requestedWebFilterSubTab: String? = nil
     public var showUninstallProfileHandoff: Bool = false
     public private(set) var auditLog: [AuditEntry] = []
     public private(set) var now: Date = Date()
@@ -324,7 +352,9 @@ public final class CoreGuardViewModel {
     private var sandboxLockbox: [MobileConfigProfileKind: String] = [:]
     private var temporaryExportURLs: [MobileConfigProfileKind: URL] = [:]
     private var cachedWindowMatcherSignature: String = ""
-    private var cachedWindowMatcher: CompiledKeywordMatcher?
+    private var cachedWindowHardMatcher: CompiledKeywordMatcher?
+    private var cachedWindowSoftMatcher: CompiledKeywordMatcher?
+    public private(set) var extensionBorderlineAllows: [String: Date] = [:]
     private var isFetchingRemoteBundle = false
     private var launchObserverToken: (any NSObjectProtocol)?
     private var clockTask: Task<Void, Never>?
@@ -551,9 +581,10 @@ public final class CoreGuardViewModel {
                 }
             }
         } catch {
-            // Brief grace retries while launchd restarts an upgraded coreguardd so the Repair banner doesn't flash.
+            // Generous grace retries while launchd restarts an upgraded coreguardd so fake .default rules never flash.
             if isOSProtectionInstalled && startBackgroundSyncEnabled {
-                for _ in 0..<3 {
+                connectionMode = .disconnected(reason: "Reconnecting to CoreVeto service...")
+                for _ in 0..<16 {
                     try? await Task.sleep(for: .milliseconds(500))
                     if let retryResp = try? await client.send(.getSnapshot) {
                         if case let .error(message) = retryResp {
@@ -808,10 +839,14 @@ public final class CoreGuardViewModel {
                 switch outcome {
                 case let .appliedImmediately(entry):
                     statusBannerMessage = entry.summary
-                    autoSyncICloudBackupIfEnabled()
+                    if iCloudBackupDirectoryOverride != nil {
+                        autoSyncICloudBackupIfEnabled()
+                    }
                 case let .queuedPending(change):
                     statusBannerMessage = "Queued (\(change.tier.displayName)): \(change.mutation.summary)"
-                    autoSyncICloudBackupIfEnabled()
+                    if iCloudBackupDirectoryOverride != nil {
+                        autoSyncICloudBackupIfEnabled()
+                    }
                 case .noOp:
                     statusBannerMessage = "No policy changes required."
                 }
@@ -1352,7 +1387,7 @@ public final class CoreGuardViewModel {
         let targetDir: URL
         if let override = iCloudBackupDirectoryOverride {
             targetDir = override
-        } else if Bundle.main.bundleURL.pathExtension == "app", isICloudDriveAvailable {
+        } else if isConnectedToDaemon, Bundle.main.bundleURL.pathExtension == "app", isICloudDriveAvailable {
             targetDir = Self.iCloudDriveRootURL.appendingPathComponent("CoreGuard", isDirectory: true)
         } else {
             return
@@ -1961,15 +1996,6 @@ public final class CoreGuardViewModel {
         }
     }
 
-    public func revealDaemonBinaryInFinder() {
-        let daemonURL = URL(fileURLWithPath: CoreGuardPaths.daemonBinaryPath)
-        if FileManager.default.fileExists(atPath: daemonURL.path) {
-            NSWorkspace.shared.activateFileViewerSelecting([daemonURL])
-        } else {
-            NSWorkspace.shared.activateFileViewerSelecting([daemonURL.deletingLastPathComponent()])
-        }
-    }
-
     public func detectOpenSettingsItemName() -> String? {
         ContentKeywordScanner.detectCurrentSettingsItemName()
     }
@@ -2145,6 +2171,10 @@ public final class CoreGuardViewModel {
         }
     }
 
+    public func dismissAppUpdateMessage() {
+        appUpdateMessage = nil
+    }
+
     public func checkForUpdates() async {
         guard isConnectedToDaemon else {
             errorBannerMessage = "Enable or start CoreVeto OS Protection first so coreguardd can verify releases securely."
@@ -2199,6 +2229,23 @@ public final class CoreGuardViewModel {
     }
 
     public func handleIncomingDeepLink(_ url: URL) {
+        if url.scheme?.lowercased() == "coreveto",
+           url.host?.lowercased() == "open-settings" {
+            let tab = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name.lowercased() == "tab" })?
+                .value?.lowercased() ?? ""
+            switch tab {
+            case "browsers", "browserhardening":
+                selectedTab = .browserHardening
+            case "keywords", "smartshields":
+                selectedTab = .webFilter
+                requestedWebFilterSubTab = "keywords"
+            default:
+                selectedTab = .webFilter
+                requestedWebFilterSubTab = "sites"
+            }
+            return
+        }
         guard let request = ExtensionDeepLinkParser.parse(url) else {
             return
         }
@@ -2222,12 +2269,109 @@ public final class CoreGuardViewModel {
             await submit(.upsertBrowserMediaRule(rule))
         case let .blockSite(host):
             await submit(.addBlockedDomains([host]))
+        case let .cascadeBlockSite(host):
+            await submit(.addCascadeBlockedSites([host]))
         case let .requestAllowSite(host):
             await submit(.addAllowedWebPatterns([host]))
         case let .requestAllowMedia(host):
             let rule = BrowserMediaRule(hostPattern: host, action: .allowMedia).normalized()
             await submit(.upsertBrowserMediaRule(rule))
+        case let .blockSubpath(pattern):
+            await submit(.addBlockedDomains([pattern]))
+        case let .blockKeyword(keyword):
+            await submit(.addBlockedKeywords([keyword]))
+        case let .requestAllowSubpath(pattern):
+            await submit(.addAllowedWebPatterns([pattern]))
+        case let .requestAllowKeyword(keyword):
+            await submit(.addIgnoredKeywords([keyword]))
         }
+    }
+
+    /// True when the one-click recommended CoreVeto protection bundle (recommended services + lists + /etc/hosts) is fully active.
+    public var isRecommendedBlocklistActive: Bool {
+        let rl = configuration.remoteLists
+        let wf = configuration.webFilter
+        let allRecommendedServicesOn = ServiceCatalog.recommendedServiceIDs.allSatisfy { sid in
+            guard let item = ServiceCatalog.service(id: sid) else { return true }
+            return wf.effectiveServiceScope(for: item) != nil
+        }
+        return rl.enabled
+            && rl.autoSyncEnabled
+            && rl.syncAdultFeeds
+            && rl.syncAINSFWFeeds
+            && rl.syncProxyFeeds
+            && rl.syncAnonViewerFeeds
+            && rl.syncUnmanagedProxyBrowsers
+            && rl.searchEngineFeedMode != .off
+            && wf.hostsProtectionEnabled
+            && allRecommendedServicesOn
+            && Self.recommendedCommunityFeeds.isSubset(of: rl.enabledCommunityFeeds)
+    }
+
+    public static let recommendedCommunityFeeds: Set<RemoteBlocklistFeed> = [
+        .ut1ExplicitAdult,
+        .compiledAIImageCompanion,
+        .hageziDoHVPNProxyBypass,
+        .compiledUnapprovedSearch,
+    ]
+
+    /// One-click "Apply Recommended": only ever tightens protection, so it is never cooldown-gated.
+    public func applyRecommendedBlocklists() async {
+        let rl = configuration.remoteLists
+        if !configuration.webFilter.hostsProtectionEnabled {
+            await submit(.setHostsProtectionEnabled(true))
+        }
+        if !rl.enabled { await submit(.setRemoteListsEnabled(true)) }
+        if !rl.autoSyncEnabled || rl.autoSyncIntervalHours < 24 {
+            await submit(.setRemoteAutoSync(enabled: true, intervalHours: 24))
+        }
+        let groups: [(RemoteFeedGroup, Bool)] = [
+            (.adult, rl.syncAdultFeeds),
+            (.aiNSFW, rl.syncAINSFWFeeds),
+            (.proxies, rl.syncProxyFeeds),
+            (.anonViewers, rl.syncAnonViewerFeeds),
+            (.unmanagedBrowsers, rl.syncUnmanagedProxyBrowsers),
+        ]
+        for (group, isOn) in groups where !isOn {
+            await submit(.setRemoteFeedGroup(group, enabled: true))
+        }
+        if rl.searchEngineFeedMode == .off {
+            await submit(.setRemoteSearchEngineFeedMode(.highPriorityOnly))
+        }
+        for feed in Self.recommendedCommunityFeeds.sorted(by: { $0.rawValue < $1.rawValue })
+        where !rl.enabledCommunityFeeds.contains(feed) {
+            await submit(.setCommunityBlocklistFeed(feed, enabled: true))
+        }
+        for sid in ServiceCatalog.recommendedServiceIDs {
+            if let item = ServiceCatalog.service(id: sid), configuration.webFilter.effectiveServiceScope(for: item) == nil {
+                await submit(.setServiceBlock(serviceID: sid, scope: item.supportsAppScope ? .appAndWeb : .webOnly))
+            }
+        }
+        await syncRemoteBlocklistsNow()
+    }
+
+    /// Toggles Recommended protection: turning ON applies immediately; turning OFF queues standard/critical cooldowns cleanly.
+    public func toggleRecommendedProtection() async {
+        if !isRecommendedBlocklistActive {
+            await applyRecommendedBlocklists()
+            return
+        }
+        for sid in ServiceCatalog.recommendedServiceIDs {
+            if let item = ServiceCatalog.service(id: sid), configuration.webFilter.effectiveServiceScope(for: item) != nil {
+                await submit(.setServiceBlock(serviceID: sid, scope: nil))
+            }
+        }
+        for feed in Self.recommendedCommunityFeeds.sorted(by: { $0.rawValue < $1.rawValue })
+        where configuration.remoteLists.enabledCommunityFeeds.contains(feed) {
+            await submit(.setCommunityBlocklistFeed(feed, enabled: false))
+        }
+        await submit(.setRemoteFeedGroup(.adult, enabled: false))
+        await submit(.setRemoteFeedGroup(.aiNSFW, enabled: false))
+        await submit(.setRemoteFeedGroup(.proxies, enabled: false))
+        await submit(.setRemoteFeedGroup(.anonViewers, enabled: false))
+        await submit(.setRemoteFeedGroup(.unmanagedBrowsers, enabled: false))
+        await submit(.setRemoteSearchEngineFeedMode(.off))
+        await submit(.setRemoteListsEnabled(false))
     }
 
     public func relaunchInstalledApp() {
@@ -2677,6 +2821,8 @@ public final class CoreGuardViewModel {
         switch response {
         case let .pong(version):
             statusBannerMessage = "Daemon \(version) reachable."
+        case let .extensionHeartbeatAck(version, _):
+            statusBannerMessage = "Daemon \(version) reachable."
         case let .snapshot(snapshot):
             applySnapshot(snapshot)
         case let .actionApplied(message, snapshot):
@@ -2826,6 +2972,7 @@ public final class CoreGuardViewModel {
     private func applySnapshot(_ snapshot: DaemonSnapshot) {
         let prevFDA = daemonHasFullDiskAccess
         let prevAX = accessibilityGranted
+        hasLoadedDaemonSnapshot = true
         connectionMode = .connected(
             version: snapshot.daemonVersion,
             pid: snapshot.pid,
@@ -2856,6 +3003,7 @@ public final class CoreGuardViewModel {
         appInbox = snapshot.appInbox
         recentlyDismissedInboxApps = snapshot.recentlyDismissedInboxApps
         forcedExtensionStatuses = snapshot.forcedExtensionStatuses
+        extensionBorderlineAllows = snapshot.extensionBorderlineAllows
         auditLog = snapshot.auditLog
         if !isInstallingAppUpdate, let snapshotUpdate = snapshot.availableAppUpdate {
             if let existing = appUpdateStatus {
@@ -2944,6 +3092,7 @@ public final class CoreGuardViewModel {
         appInbox = sandboxEngine.appInbox
         recentlyDismissedInboxApps = sandboxEngine.recentlyDismissedInboxApps
         forcedExtensionStatuses = []
+        extensionBorderlineAllows = [:]
         auditLog = sandboxEngine.auditLog
         blockSetStatuses = sandboxEngine.computeBlockSetStatuses(at: now)
         exhaustedRollingBlockedDomains = sandboxEngine.exhaustedRollingBlockSetDomains(at: now)
@@ -3029,26 +3178,78 @@ public final class CoreGuardViewModel {
         isInstantClickGuardActive = inputInterceptor.isTapActive
     }
 
-    private func activeWindowKeywordMatcher() -> CompiledKeywordMatcher {
+    private func activeWindowKeywordMatchers() -> (hard: CompiledKeywordMatcher, soft: CompiledKeywordMatcher) {
         let exemptAllowed = configuration.webFilter.effectiveKeywordExemptAllowedPatterns
         let localKey = configuration.webFilter.blockedKeywords.sorted().joined(separator: "\u{1F}")
         let ignoredKey = configuration.webFilter.ignoredKeywords.sorted().joined(separator: "\u{1F}")
         let allowedKey = exemptAllowed.sorted().joined(separator: "\u{1F}")
         let sig = "\(cachedRemoteBundle.revisionID)|\(configuration.webFilter.allowlistExemptsKeywords)|\(localKey)|\(ignoredKey)|\(allowedKey)"
-        if sig == cachedWindowMatcherSignature, let cachedWindowMatcher {
-            return cachedWindowMatcher
+        if sig == cachedWindowMatcherSignature,
+           let cachedWindowHardMatcher,
+           let cachedWindowSoftMatcher
+        {
+            return (cachedWindowHardMatcher, cachedWindowSoftMatcher)
         }
-        var combined = configuration.webFilter.blockedKeywords
-        combined.formUnion(cachedRemoteBundle.keywords)
-        let built = CompiledKeywordMatcher(
-            blockedKeywords: combined,
+        let remoteSet = Set(cachedRemoteBundle.keywords)
+        let hardRemote = remoteSet.filter { ContextBrain.hardExplicitKeywords.contains($0) }
+        var hardSet = configuration.webFilter.blockedKeywords
+        hardSet.formUnion(hardRemote)
+        let softSet = remoteSet.subtracting(hardSet)
+        let builtHard = CompiledKeywordMatcher(
+            blockedKeywords: hardSet,
+            ignoredKeywords: configuration.webFilter.ignoredKeywords,
+            allowedWebPatterns: exemptAllowed,
+            allowlistExemptsKeywords: configuration.webFilter.allowlistExemptsKeywords
+        )
+        let builtSoft = CompiledKeywordMatcher(
+            blockedKeywords: softSet,
             ignoredKeywords: configuration.webFilter.ignoredKeywords,
             allowedWebPatterns: exemptAllowed,
             allowlistExemptsKeywords: configuration.webFilter.allowlistExemptsKeywords
         )
         cachedWindowMatcherSignature = sig
-        cachedWindowMatcher = built
-        return built
+        cachedWindowHardMatcher = builtHard
+        cachedWindowSoftMatcher = builtSoft
+        return (builtHard, builtSoft)
+    }
+
+    private static func normalizeBorderlineAllowURL(_ rawURL: String?) -> String? {
+        guard let rawURL,
+              var comps = URLComponents(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host?.lowercased(), !host.isEmpty
+        else { return nil }
+        comps.scheme = scheme
+        comps.host = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        comps.fragment = nil
+        if let items = comps.queryItems, !items.isEmpty {
+            comps.queryItems = items.sorted { $0.name < $1.name }
+        }
+        return comps.string
+    }
+
+    private static func attributionSuffix(for hit: KeywordWindowMatch) -> String {
+        var parts: [String] = []
+        if let layer = hit.layer, !layer.isEmpty {
+            switch layer {
+            case "keyword_hard": parts.append("Hard Keyword")
+            case "smart_shield_cvml": parts.append("Smart Shield")
+            case "smart_shield_proactive": parts.append("Smart Shield")
+            case "context_brain": parts.append(hit.isSoftKeyword ? "Keyword Soft" : "Context Brain")
+            default: parts.append(layer)
+            }
+        } else if hit.isSoftKeyword {
+            parts.append("Keyword Soft")
+        }
+        if let p = hit.mlProbability {
+            parts.append(String(format: "CVML %.2f", p))
+        }
+        let conciseSignals = hit.brainSignals
+            .filter { !$0.hasPrefix("ml_p=") && !$0.hasPrefix("ml_high:") && !$0.hasPrefix("ml_mid:") && !$0.hasPrefix("ml_safe:") }
+            .prefix(2)
+        parts.append(contentsOf: conciseSignals)
+        return parts.isEmpty ? "" : " [\(parts.joined(separator: " · "))]"
     }
 
     private func registerLaunchNotificationWatchdog() {
@@ -3161,21 +3362,25 @@ public final class CoreGuardViewModel {
                     || !self.cachedRemoteBundle.keywords.isEmpty
                 let proactiveBrainActive = self.configuration.webFilter.contextBrainEnabled
                 if self.isConnectedToDaemon,
-                   self.configuration.webFilter.keywordScope == .browsersAndWindowContent,
                    (hasAnyKeywords || proactiveBrainActive)
                 {
-                    let matcher = self.activeWindowKeywordMatcher()
+                    let matchers = self.activeWindowKeywordMatchers()
                     let protectedAndTrusted = self.configuration.webFilter.trustedScannerAppBundleIdentifiers
                         .union(self.configuration.resourceProtection.protectedApps.map(\.bundleIdentifier))
                     let hits = ContentKeywordScanner.scanActiveApplications(
-                        matcher: matcher,
+                        matcher: matchers.hard,
+                        softMatcher: matchers.soft,
                         trustedBundleIdentifiers: protectedAndTrusted,
                         autoTrustSafeAppleApps: self.configuration.webFilter.autoTrustSafeAppleApps,
+                        excludedAutoTrustedAppleBundleIDs: self.configuration.webFilter.excludedAutoTrustedAppleBundleIDs,
+                        trustedScannerBinaryRules: self.configuration.webFilter.trustedScannerBinaryRules,
+                        extraScannedAppIdentifiers: self.configuration.webFilter.extraScannedAppIdentifiers,
+                        keywordScope: self.configuration.webFilter.keywordScope,
                         onlyFrontmostAndManagedBrowsers: true,
                         maxNodesPerWindow: 48,
                         maxDepthPerWindow: 8,
                         scanActiveBrowserWebContent: (fastTick % 2 == 0),
-                        scanTypedTextFields: self.configuration.webFilter.scanTypedTextFields,
+                        scanTypedTextFields: false,
                         enableContextBrain: proactiveBrainActive,
                         strictTopics: Array(self.configuration.webFilter.brainStrictTopics),
                         allowedContextNotes: Array(self.configuration.webFilter.brainAllowedContextNotes),
@@ -3209,10 +3414,12 @@ public final class CoreGuardViewModel {
                             || self.isCompletingOnboardingPermissions
                             || allowProfilesPane
 
+                        var cachedSettingsHeaders: [String]? = nil
                         _ = ContentKeywordScanner.cancelTamperSecurityAgentPopupIfNeeded(
                             allowAuthPopups: allowAuthPopups,
                             allowProfilesPane: allowProfilesPane,
-                            blockedSettingsItems: self.configuration.shields.blockedSettingsItems
+                            blockedSettingsItems: self.configuration.shields.blockedSettingsItems,
+                            outHeaderCandidates: &cachedSettingsHeaders
                         )
                         let allowPrivacyPermissionsPanes = !self.daemonHasFullDiskAccess || !self.resourceProtectorErrors.isEmpty
                         let allowAccessibilityPane = !self.accessibilityGranted
@@ -3221,7 +3428,8 @@ public final class CoreGuardViewModel {
                             allowPrivacyPermissionsPanes: allowPrivacyPermissionsPanes,
                             allowAccessibilityPane: allowAccessibilityPane,
                             blockedSettingsItems: self.configuration.shields.blockedSettingsItems,
-                            allowAuthPopups: allowAuthPopups
+                            allowAuthPopups: allowAuthPopups,
+                            preloadedHeaderCandidates: cachedSettingsHeaders
                         ), debouncePassed {
                             self.lastSettingsTamperReportAt = current
                             NSRunningApplication(processIdentifier: hit.pid)?.terminate()
@@ -3273,27 +3481,42 @@ public final class CoreGuardViewModel {
             let firstDetectedAt: Date
             var lastSeenAt: Date
             var cleanSince: Date?
+            var effectiveGraceSeconds: TimeInterval
+            var isRelaunchRecovery: Bool
         }
 
         public let graceDurationSeconds: TimeInterval
         public let cleanResetSeconds: TimeInterval
         public let hideThrottleSeconds: TimeInterval
         public let warnLogThrottleSeconds: TimeInterval
+        public let relaunchRecoveryGraceSeconds: TimeInterval
+        public let relaunchRecoveryWindowSeconds: TimeInterval
 
         private var graceByPID: [pid_t: GraceEntry] = [:]
         private var lastHideAtByPID: [pid_t: Date] = [:]
         private var lastWarnLogAtByPID: [pid_t: Date] = [:]
+        private var lastTerminatedAtByAppKey: [String: Date] = [:]
+        private var appKeyByPID: [pid_t: String] = [:]
 
         public init(
             graceDurationSeconds: TimeInterval = 5.0,
             cleanResetSeconds: TimeInterval = 1.5,
             hideThrottleSeconds: TimeInterval = 3.0,
-            warnLogThrottleSeconds: TimeInterval = 10.0
+            warnLogThrottleSeconds: TimeInterval = 10.0,
+            relaunchRecoveryGraceSeconds: TimeInterval = 15.0,
+            relaunchRecoveryWindowSeconds: TimeInterval = 90.0
         ) {
             self.graceDurationSeconds = graceDurationSeconds
             self.cleanResetSeconds = cleanResetSeconds
             self.hideThrottleSeconds = hideThrottleSeconds
             self.warnLogThrottleSeconds = warnLogThrottleSeconds
+            self.relaunchRecoveryGraceSeconds = relaunchRecoveryGraceSeconds
+            self.relaunchRecoveryWindowSeconds = relaunchRecoveryWindowSeconds
+        }
+
+        private static func appKey(for hit: KeywordWindowMatch) -> String {
+            let bid = (hit.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return bid.isEmpty ? hit.processName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : bid
         }
 
         public mutating func evaluate(
@@ -3315,6 +3538,9 @@ public final class CoreGuardViewModel {
                 if let cleanSince = entry.cleanSince {
                     if now.timeIntervalSince(cleanSince) >= cleanResetSeconds {
                         graceByPID.removeValue(forKey: pid)
+                        if let key = appKeyByPID.removeValue(forKey: pid) {
+                            lastTerminatedAtByAppKey.removeValue(forKey: key)
+                        }
                     }
                 } else {
                     entry.cleanSince = now
@@ -3322,9 +3548,12 @@ public final class CoreGuardViewModel {
                 }
             }
 
-            // Prune stale throttle stamps.
+            // Prune stale throttle stamps and expired relaunch recovery windows.
             lastHideAtByPID = lastHideAtByPID.filter { now.timeIntervalSince($0.value) <= 60 }
             lastWarnLogAtByPID = lastWarnLogAtByPID.filter { now.timeIntervalSince($0.value) <= 60 }
+            lastTerminatedAtByAppKey = lastTerminatedAtByAppKey.filter {
+                now.timeIntervalSince($0.value) <= relaunchRecoveryWindowSeconds
+            }
 
             guard !orderedHits.isEmpty else {
                 return ([], nil)
@@ -3334,29 +3563,100 @@ public final class CoreGuardViewModel {
             var displayedWarning: NonBrowserKeywordWarningState?
 
             for hit in orderedHits {
+                let key = Self.appKey(for: hit)
+                appKeyByPID[hit.pid] = key
+                let inRelaunchRecoveryWindow = lastTerminatedAtByAppKey[key].map {
+                    now.timeIntervalSince($0) <= relaunchRecoveryWindowSeconds
+                } ?? false
+
                 switch action {
                 case .closeImmediately:
-                    graceByPID.removeValue(forKey: hit.pid)
-                    directives.append(.terminate(pid: hit.pid, processName: hit.processName, keyword: hit.keyword))
+                    if inRelaunchRecoveryWindow && graceByPID[hit.pid] == nil {
+                        // One-shot recovery grace so a synced Telegram search doesn't cause an infinite relaunch kill loop.
+                        let entry = GraceEntry(
+                            firstDetectedAt: now,
+                            lastSeenAt: now,
+                            cleanSince: nil,
+                            effectiveGraceSeconds: relaunchRecoveryGraceSeconds,
+                            isRelaunchRecovery: true
+                        )
+                        graceByPID[hit.pid] = entry
+                        lastTerminatedAtByAppKey.removeValue(forKey: key)
+                        let warning = NonBrowserKeywordWarningState(
+                            pid: hit.pid,
+                            processName: hit.processName,
+                            action: .gracePeriodThenClose,
+                            remainingSeconds: max(1, Int(ceil(relaunchRecoveryGraceSeconds))),
+                            totalGraceSeconds: relaunchRecoveryGraceSeconds,
+                            fractionRemaining: 1.0,
+                            isRelaunchRecovery: true
+                        )
+                        displayedWarning = displayedWarning ?? warning
+                        directives.append(.warnCountdown(warning))
+                    } else if var entry = graceByPID[hit.pid], entry.isRelaunchRecovery {
+                        entry.lastSeenAt = now
+                        entry.cleanSince = nil
+                        let elapsed = now.timeIntervalSince(entry.firstDetectedAt)
+                        if elapsed >= entry.effectiveGraceSeconds {
+                            graceByPID.removeValue(forKey: hit.pid)
+                            lastTerminatedAtByAppKey[key] = now
+                            directives.append(.terminate(pid: hit.pid, processName: hit.processName, keyword: hit.keyword))
+                        } else {
+                            graceByPID[hit.pid] = entry
+                            let remainingExact = max(0, entry.effectiveGraceSeconds - elapsed)
+                            let warning = NonBrowserKeywordWarningState(
+                                pid: hit.pid,
+                                processName: hit.processName,
+                                action: .gracePeriodThenClose,
+                                remainingSeconds: max(1, Int(ceil(remainingExact))),
+                                totalGraceSeconds: entry.effectiveGraceSeconds,
+                                fractionRemaining: remainingExact / max(0.1, entry.effectiveGraceSeconds),
+                                isRelaunchRecovery: true
+                            )
+                            displayedWarning = displayedWarning ?? warning
+                            directives.append(.warnCountdown(warning))
+                        }
+                    } else {
+                        graceByPID.removeValue(forKey: hit.pid)
+                        lastTerminatedAtByAppKey[key] = now
+                        directives.append(.terminate(pid: hit.pid, processName: hit.processName, keyword: hit.keyword))
+                    }
 
                 case .gracePeriodThenClose:
-                    var entry = graceByPID[hit.pid] ?? GraceEntry(firstDetectedAt: now, lastSeenAt: now, cleanSince: nil)
+                    var entry: GraceEntry
+                    if let existing = graceByPID[hit.pid] {
+                        entry = existing
+                    } else {
+                        let useRecovery = inRelaunchRecoveryWindow
+                        if useRecovery {
+                            lastTerminatedAtByAppKey.removeValue(forKey: key)
+                        }
+                        entry = GraceEntry(
+                            firstDetectedAt: now,
+                            lastSeenAt: now,
+                            cleanSince: nil,
+                            effectiveGraceSeconds: useRecovery ? relaunchRecoveryGraceSeconds : graceDurationSeconds,
+                            isRelaunchRecovery: useRecovery
+                        )
+                    }
                     entry.lastSeenAt = now
                     entry.cleanSince = nil
                     let elapsed = now.timeIntervalSince(entry.firstDetectedAt)
-                    if elapsed >= graceDurationSeconds {
+                    if elapsed >= entry.effectiveGraceSeconds {
                         graceByPID.removeValue(forKey: hit.pid)
+                        lastTerminatedAtByAppKey[key] = now
                         directives.append(.terminate(pid: hit.pid, processName: hit.processName, keyword: hit.keyword))
                     } else {
                         graceByPID[hit.pid] = entry
-                        let remainingExact = max(0, graceDurationSeconds - elapsed)
+                        let remainingExact = max(0, entry.effectiveGraceSeconds - elapsed)
                         let warning = NonBrowserKeywordWarningState(
                             pid: hit.pid,
                             processName: hit.processName,
                             action: .gracePeriodThenClose,
                             remainingSeconds: max(1, Int(ceil(remainingExact))),
-                            totalGraceSeconds: graceDurationSeconds,
-                            fractionRemaining: remainingExact / max(0.1, graceDurationSeconds)
+                            totalGraceSeconds: entry.effectiveGraceSeconds,
+                            fractionRemaining: remainingExact / max(0.1, entry.effectiveGraceSeconds),
+                            isRelaunchRecovery: entry.isRelaunchRecovery
                         )
                         displayedWarning = displayedWarning ?? warning
                         directives.append(.warnCountdown(warning))
@@ -3449,6 +3749,15 @@ public final class CoreGuardViewModel {
 
         var effectiveHits: [KeywordWindowMatch] = []
         for hit in hits {
+            // Respect narrow URL-scoped borderline allows synced from the companion extension
+            // (Tier 2 Browser AI or completed 15s Speed Bump), NEVER overriding hard-explicit hits.
+            if (hit.tier1Verdict == .borderline || hit.isProactive || hit.isSoftKeyword),
+               let normURL = Self.normalizeBorderlineAllowURL(hit.contextURL),
+               let expiry = extensionBorderlineAllows[normURL],
+               expiry > now
+            {
+                continue
+            }
             if hit.tier1Verdict == .borderline && !hit.isTypedOrSearchInput {
                 let tier2 = await NativeBrainTier2.shared.classifyBorderline(
                     appName: hit.processName,
@@ -3503,7 +3812,7 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Redirected tab to about:blank",
+                                actionDescription: "Redirected tab to about:blank\(Self.attributionSuffix(for: hit))",
                                 bundleIdentifier: hit.bundleIdentifier,
                                 isBrowserOrWebEngine: true
                             )
@@ -3518,7 +3827,7 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Redirected tab to about:blank",
+                                actionDescription: "Redirected tab to about:blank\(Self.attributionSuffix(for: hit))",
                                 bundleIdentifier: hit.bundleIdentifier,
                                 isBrowserOrWebEngine: true
                             )
@@ -3530,7 +3839,7 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Closed blocked tab",
+                                actionDescription: "Closed blocked tab\(Self.attributionSuffix(for: hit))",
                                 bundleIdentifier: hit.bundleIdentifier,
                                 isBrowserOrWebEngine: true
                             )
@@ -3548,7 +3857,7 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Closed blocked tab",
+                                actionDescription: "Closed blocked tab\(Self.attributionSuffix(for: hit))",
                                 bundleIdentifier: hit.bundleIdentifier,
                                 isBrowserOrWebEngine: true
                             )
@@ -3589,7 +3898,7 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Closed blocked tab",
+                                actionDescription: "Closed blocked tab\(Self.attributionSuffix(for: hit))",
                                 bundleIdentifier: hit.bundleIdentifier,
                                 isBrowserOrWebEngine: true
                             )
@@ -3601,7 +3910,7 @@ public final class CoreGuardViewModel {
                                 pid: hit.pid,
                                 processName: hit.processName,
                                 keyword: hit.keyword,
-                                actionDescription: "Redirected tab to about:blank",
+                                actionDescription: "Redirected tab to about:blank\(Self.attributionSuffix(for: hit))",
                                 bundleIdentifier: hit.bundleIdentifier,
                                 isBrowserOrWebEngine: true
                             )
@@ -3841,12 +4150,15 @@ public final class CoreGuardViewModel {
                         }
                     }
                 }
+                let usesWebKit = !isOfficialManaged && !hasEmbeddedWebEngine
+                    && ContentKeywordScanner.hasLinkedWebKitFramework(bundleURL: item)
                 results.append(
                     InstalledApplicationInfo(
                         name: displayName,
                         bundleIdentifier: bundleID,
                         bundlePath: item.standardizedFileURL.path,
                         hasEmbeddedWebEngine: hasEmbeddedWebEngine,
+                        usesWebKit: usesWebKit,
                         categoryUTI: categoryUTI,
                         declaresHTTPHandler: declaresHTTP
                     )

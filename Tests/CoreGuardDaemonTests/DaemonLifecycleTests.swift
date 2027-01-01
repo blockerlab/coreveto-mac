@@ -1632,7 +1632,7 @@ struct DaemonLifecycleTests {
         )
 
         // Enable domain filtering with Safari allowed (and keywordScope left at default, without Settings pane lock)
-        _ = await actor.handle(.submitAction(.setKeywordScope(.browsersOnly)))
+        _ = await actor.handle(.submitAction(.setKeywordScope(.browsersAndWebApps)))
         _ = await actor.handle(.submitAction(.addBlockedDomains(["safari-ax-watchdog.example"])))
         _ = await actor.handle(.reportAXHeartbeat(accessibilityGranted: true))
 
@@ -1803,6 +1803,74 @@ struct DaemonLifecycleTests {
         #expect(repairedData == (try manager.generateLaunchDaemonPlist()))
         #expect(flags.isSystemImmutable(at: env.launchDaemonPlistURL) == true)
         #expect(flags.recordedOperations.contains { $0.path == env.launchDaemonPlistURL.path && !$0.immutable })
+    }
+
+    @Test("install preserves existing state.json strict sudoers CLI protection and protected apps instead of reverting to balanced")
+    func installPreservesStrictSudoersRules() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-strict-sudoers-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let env = InstallEnvironment.testing(rootURL: root)
+        try FileManager.default.createDirectory(at: env.stateDirectoryURL, withIntermediateDirectories: true)
+        var config = PolicyConfiguration.recommendedHardened
+        config.shields.cliSelfProtectionLevel = .strict
+        config.resourceProtection.protectedApps = [
+            ProtectedAppEntry(
+                bundleIdentifier: "com.example.protected",
+                displayName: "ProtectedApp",
+                bundlePath: "/Applications/ProtectedApp.app"
+            )
+        ]
+        let engine = PolicyEngine(configuration: config)
+        let stateData = try CoreGuardCodec.makeEncoder().encode(engine)
+        try stateData.write(to: env.stateDirectoryURL.appendingPathComponent("state.json"))
+
+        let fakeApp = root.appendingPathComponent("CoreGuardApp.app", isDirectory: true)
+        let helpersDir = fakeApp.appendingPathComponent("Contents/Helpers", isDirectory: true)
+        try FileManager.default.createDirectory(at: helpersDir, withIntermediateDirectories: true)
+        let daemonSrc = helpersDir.appendingPathComponent("coreguardd")
+        try Data("#!/bin/sh\necho v1\n".utf8).write(to: daemonSrc)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: daemonSrc.path)
+
+        let manager = DaemonLifecycleManager(environment: env, runner: MockCommandRunner(), fileFlags: MockFileFlagController())
+        try manager.install(from: daemonSrc, skipSelfBootout: true)
+
+        let sudoersText = try String(contentsOf: env.enforcementEnvironment.sudoersDropInURL, encoding: .utf8)
+        #expect(sudoersText.contains("ProtectedApp.app"))
+        #expect(sudoersText.contains("/usr/bin/chflags"))
+    }
+
+    @Test("terminateRetiredNativeHostProcesses terminates retired helper PIDs and spares active helper")
+    func terminateRetiredNativeHostProcessesSparesActiveHelper() {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cg-retired-nh-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let env = InstallEnvironment.testing(rootURL: root)
+        let activePath = "/Applications/CoreGuardApp.app/Contents/Helpers/coreguard-native-host"
+        let retiredPath = "/Library/Application Support/CoreGuard/retired-apps/UUID1-CoreGuardApp.app/Contents/Helpers/coreguard-native-host"
+        let prevPath = "/Applications/.CoreGuardApp.app.previous.UUID2/Contents/Helpers/coreguard-native-host"
+
+        let procs = MockProcessController()
+        procs.processes = [
+            RunningProcessInfo(pid: 1001, executablePath: activePath, processName: "coreguard-native-host"),
+            RunningProcessInfo(pid: 1002, executablePath: retiredPath, processName: "coreguard-native-host"),
+            RunningProcessInfo(pid: 1003, executablePath: prevPath, processName: "coreguard-native-host"),
+            RunningProcessInfo(pid: 1004, executablePath: "/Applications/Other.app/Contents/MacOS/Other", processName: "Other"),
+        ]
+        let manager = DaemonLifecycleManager(
+            environment: env,
+            runner: MockCommandRunner(),
+            fileFlags: MockFileFlagController(),
+            processController: procs
+        )
+        let killed = manager.terminateRetiredNativeHostProcesses(
+            expectedActiveHelperPath: activePath,
+            retiredDirectoryPrefix: "/Library/Application Support/CoreGuard/retired-apps",
+            gracePeriodMicroseconds: 0
+        )
+        #expect(Set(killed) == Set([1002, 1003]))
+        #expect(procs.signalsSent.map(\.pid).sorted() == [1002, 1003])
     }
 }
 

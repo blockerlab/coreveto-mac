@@ -43,7 +43,7 @@ struct NativeMessagingProtocolTests {
                 return .pong(version: "1.13.0")
             case .reportExtensionHeartbeat:
                 await rec.markHeartbeat()
-                return .pong(version: "1.13.0")
+                return .extensionHeartbeatAck(version: "1.13.0", policyRevision: 7)
             case let .addExtensionCosmeticSelector(host, sel):
                 await rec.recordSelector(host, sel)
                 return .ok
@@ -64,6 +64,7 @@ struct NativeMessagingProtocolTests {
         )
         let hbResp = try #require(try JSONSerialization.jsonObject(with: await dispatcher.handle(hbReq)) as? [String: Any])
         #expect(hbResp["ok"] as? Bool == true)
+        #expect((hbResp["result"] as? [String: Any])?["policyRevision"] as? Int == 7)
         #expect(await rec.seenHeartbeat == true)
 
         let selReq = NativeMessagingRequest(
@@ -131,10 +132,11 @@ struct NativeMessagingProtocolTests {
         let policy = try #require(result["policy"] as? [String: Any])
         let blocked = Set(policy["blockedDomains"] as? [String] ?? [])
         let keywords = Set(policy["fleeKeywords"] as? [String] ?? [])
+        let softKeywords = Set(policy["softKeywords"] as? [String] ?? [])
         #expect(blocked.contains("pull-test.example"))
         #expect(blocked.contains("remote-pull.example"))
         #expect(keywords.contains("pullbadword"))
-        #expect(keywords.contains("remotepullkw"))
+        #expect(softKeywords.contains("remotepullkw"))
         #expect(policy["safeSearch"] as? Bool == true)
         #expect(policy["blockPageStyle"] as? String == "simple")
     }
@@ -173,5 +175,76 @@ struct NativeMessagingProtocolTests {
         for target in env.nativeMessagingManifestTargets {
             #expect(!FileManager.default.fileExists(atPath: target.url.path))
         }
+    }
+
+    @Test("CompanionManagedPolicyBuilder emits visualShield settings and BrowserHardeningPolicy decodes legacy JSON")
+    func visualShieldManagedPolicyAndLegacyDecode() throws {
+        var config = PolicyConfiguration.default
+        config.browserHardening.extensionVisualShieldEnabled = true
+        config.browserHardening.extensionVisualShieldMode = "strict"
+        config.browserHardening.extensionVisualShieldSensitivity = "strict"
+        let managed = CompanionManagedPolicyBuilder.build(for: config)
+        let vs = try #require(managed["visualShield"] as? [String: Any])
+        #expect(vs["enabled"] as? Bool == true)
+        #expect(vs["mode"] as? String == "strict")
+        #expect(vs["sensitivity"] as? String == "strict")
+
+        // Round-trip minus the new keys verifies backward-compatible decoding
+        var json = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(config.browserHardening)) as? [String: Any])
+        json.removeValue(forKey: "extensionVisualShieldEnabled")
+        json.removeValue(forKey: "extensionVisualShieldMode")
+        json.removeValue(forKey: "extensionVisualShieldSensitivity")
+        let legacyDecoded = try JSONDecoder().decode(BrowserHardeningPolicy.self, from: JSONSerialization.data(withJSONObject: json))
+        #expect(legacyDecoded.extensionVisualShieldEnabled == false)
+        #expect(legacyDecoded.extensionVisualShieldMode == "blur")
+        #expect(legacyDecoded.extensionVisualShieldSensitivity == "standard")
+    }
+
+    @Test("CompanionManagedPolicyBuilder emits allowedDomains + keywordScannedDomains for Unblock Site vs Full Allow")
+    func unblockSitePreservesKeywordAndVisualScanningInExtensionPolicy() throws {
+        var config = PolicyConfiguration.default
+        config.webFilter.allowlistExemptsKeywords = true
+        config.webFilter.allowedWebPatterns = ["unblocked.example", "fullallow.example", "example.org/safe-path"]
+        config.webFilter.keywordScannedAllowedPatterns = ["unblocked.example", "example.org/safe-path"]
+        config.browserHardening.extensionVisualShieldEnabled = true
+
+        let managed = CompanionManagedPolicyBuilder.build(for: config)
+        let allowed = Set((managed["allowedDomains"] as? [String]) ?? [])
+        let allowedURLs = Set((managed["allowedUrlPatterns"] as? [String]) ?? [])
+        let kwScanned = Set((managed["keywordScannedDomains"] as? [String]) ?? [])
+        let kwScannedURLs = Set((managed["keywordScannedUrlPatterns"] as? [String]) ?? [])
+        let vs = try #require(managed["visualShield"] as? [String: Any])
+        let trustedVisual = Set((vs["trustedDomains"] as? [String]) ?? [])
+
+        #expect(allowed.contains("unblocked.example"))
+        #expect(allowed.contains("fullallow.example"))
+        #expect(allowedURLs.contains("example.org/safe-path"))
+        #expect(kwScanned.contains("unblocked.example"))
+        #expect(!kwScanned.contains("fullallow.example"))
+        #expect(kwScannedURLs.contains("example.org/safe-path"))
+        #expect(trustedVisual.contains("fullallow.example"))
+        #expect(!trustedVisual.contains("unblocked.example"))
+    }
+
+    @Test("NativeMessagingDispatcher surfaces unauthorized IPC client rejections and detects retired helper paths")
+    func unauthorizedNativeHostRejectionAndRetiredPathCheck() async throws {
+        #expect(NativeMessagingDispatcher.isRetiredExecutablePath("/Library/Application Support/CoreGuard/retired-apps/ABC-CoreGuardApp.app/Contents/Helpers/coreguard-native-host"))
+        #expect(NativeMessagingDispatcher.isRetiredExecutablePath("/Applications/.CoreGuardApp.app.previous.123/Contents/Helpers/coreguard-native-host"))
+        #expect(!NativeMessagingDispatcher.isRetiredExecutablePath("/Applications/CoreGuardApp.app/Contents/Helpers/coreguard-native-host"))
+
+        let msg = "Unauthorized IPC client: Client executable '/Library/Application Support/CoreGuard/retired-apps/XYZ-CoreGuardApp.app/Contents/Helpers/coreguard-native-host' does not match installed CoreGuard binary."
+        #expect(NativeMessagingDispatcher.isRetiredOrUnauthorizedDaemonError(msg))
+        #expect(!NativeMessagingDispatcher.isRetiredOrUnauthorizedDaemonError("Some transient error"))
+
+        let dispatcher = NativeMessagingDispatcher { _ in .error(message: msg) }
+        let helloReq = try NativeMessagingRequest.parse(from: Data(#"{"v":1,"id":"h1","op":"hello","payload":{}}"#.utf8))
+        let helloResp = try #require(JSONSerialization.jsonObject(with: await dispatcher.handle(helloReq)) as? [String: Any])
+        #expect(helloResp["ok"] as? Bool == false)
+        #expect(helloResp["errorCode"] as? String == "ERR_UNAUTHORIZED_HOST")
+
+        let hbReq = try NativeMessagingRequest.parse(from: Data(#"{"v":1,"id":"h2","op":"heartbeat.ping","payload":{"extensionId":"ext"}}"#.utf8))
+        let hbResp = try #require(JSONSerialization.jsonObject(with: await dispatcher.handle(hbReq)) as? [String: Any])
+        #expect(hbResp["ok"] as? Bool == false)
+        #expect(hbResp["errorCode"] as? String == "ERR_UNAUTHORIZED_HOST")
     }
 }

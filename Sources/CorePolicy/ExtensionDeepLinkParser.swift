@@ -5,16 +5,28 @@ public enum ExtensionDeepLinkRequest: Equatable, Hashable, Sendable {
     case cosmeticRule(host: String, selector: String)
     case mediaRule(host: String, action: BrowserMediaAction)
     case blockSite(host: String)
+    case cascadeBlockSite(host: String)
     case requestAllowSite(host: String)
     case requestAllowMedia(host: String)
+    case blockSubpath(pattern: String)
+    case blockKeyword(keyword: String)
+    case requestAllowSubpath(pattern: String)
+    case requestAllowKeyword(keyword: String)
 
     public var isLooseningRequest: Bool {
         switch self {
-        case .requestAllowSite, .requestAllowMedia:
+        case .requestAllowSite, .requestAllowMedia, .requestAllowSubpath, .requestAllowKeyword:
             return true
-        case .cosmeticRule, .mediaRule, .blockSite:
+        case .cosmeticRule, .mediaRule, .blockSite, .cascadeBlockSite, .blockSubpath, .blockKeyword:
             return false
         }
+    }
+
+    /// Masks an explicit keyword for on-screen display (keeps first/last character only).
+    public static func maskedKeyword(_ keyword: String) -> String {
+        let chars = Array(keyword)
+        guard chars.count > 2 else { return String(repeating: "•", count: chars.count) }
+        return String(chars.first!) + String(repeating: "•", count: chars.count - 2) + String(chars.last!)
     }
 
     public var title: String {
@@ -25,10 +37,20 @@ public enum ExtensionDeepLinkRequest: Equatable, Hashable, Sendable {
             return "Lock Media Blocking Rule?"
         case .blockSite:
             return "Lock Website Block?"
+        case .cascadeBlockSite:
+            return "Lock Cascade Block?"
         case .requestAllowSite:
             return "Request Website Exception?"
         case .requestAllowMedia:
             return "Request Media Exception?"
+        case .blockSubpath:
+            return "Lock Section Block?"
+        case .blockKeyword:
+            return "Lock Blocked Keyword?"
+        case .requestAllowSubpath:
+            return "Request Section Exception?"
+        case .requestAllowKeyword:
+            return "Request Keyword Exception?"
         }
     }
 
@@ -40,10 +62,20 @@ public enum ExtensionDeepLinkRequest: Equatable, Hashable, Sendable {
             return "\(action.displayName) on \(host)."
         case let .blockSite(host):
             return "Block \(host) system-wide and in managed browsers."
+        case let .cascadeBlockSite(host):
+            return "Block \(host) and any website that embeds, loads, or links to it."
         case let .requestAllowSite(host):
             return "Add \(host) to Allowed Websites & Subpages."
         case let .requestAllowMedia(host):
             return "Allow images, video, and audio on \(host)."
+        case let .blockSubpath(pattern):
+            return "Block the section \(pattern) system-wide and in managed browsers."
+        case let .blockKeyword(keyword):
+            return "Block the keyword \(Self.maskedKeyword(keyword)) everywhere CoreVeto scans."
+        case let .requestAllowSubpath(pattern):
+            return "Add \(pattern) to Allowed Websites & Subpages."
+        case let .requestAllowKeyword(keyword):
+            return "Ignore the keyword \(Self.maskedKeyword(keyword)) (stop it from blocking pages)."
         }
     }
 
@@ -55,10 +87,20 @@ public enum ExtensionDeepLinkRequest: Equatable, Hashable, Sendable {
             return "\(host) [\(action.rawValue)]"
         case let .blockSite(host):
             return host
+        case let .cascadeBlockSite(host):
+            return "cascade: \(host)"
         case let .requestAllowSite(host):
             return "allow: \(host)"
         case let .requestAllowMedia(host):
             return "allowMedia: \(host)"
+        case let .blockSubpath(pattern):
+            return pattern
+        case let .blockKeyword(keyword):
+            return "keyword: \(Self.maskedKeyword(keyword))"
+        case let .requestAllowSubpath(pattern):
+            return "allow: \(pattern)"
+        case let .requestAllowKeyword(keyword):
+            return "ignore keyword: \(Self.maskedKeyword(keyword))"
         }
     }
 }
@@ -91,8 +133,25 @@ public enum ExtensionDeepLinkParser {
             uniquingKeysWith: { first, _ in first }
         )
 
-        guard let kind = items["kind"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              let rawHost = items["host"],
+        guard let kind = items["kind"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return nil
+        }
+
+        // Keyword / sub-path kinds carry their own payload parameter instead of `host`.
+        if kind == "keyword" {
+            guard let keyword = validateKeyword(items["keyword"]) else { return nil }
+            if route == requestAllowHost { return .requestAllowKeyword(keyword: keyword) }
+            if route == addRuleHost { return .blockKeyword(keyword: keyword) }
+            return nil
+        }
+        if kind == "subpath" {
+            guard let pattern = validateSubpath(items["pattern"]) else { return nil }
+            if route == requestAllowHost { return .requestAllowSubpath(pattern: pattern) }
+            if route == addRuleHost { return .blockSubpath(pattern: pattern) }
+            return nil
+        }
+
+        guard let rawHost = items["host"],
               let host = normalizeConcreteHost(rawHost)
         else {
             return nil
@@ -141,6 +200,10 @@ public enum ExtensionDeepLinkParser {
             return .mediaRule(host: host, action: action)
 
         case "block-site":
+            let cascadeRaw = items["cascade"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if cascadeRaw == "1" || cascadeRaw == "true" {
+                return .cascadeBlockSite(host: host)
+            }
             return .blockSite(host: host)
 
         default:
@@ -183,6 +246,42 @@ public enum ExtensionDeepLinkParser {
             expiresAt: nil,
             enabled: true
         ).normalized()
+    }
+
+    private static func validateKeyword(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed.count >= 2, trimmed.count <= 120,
+              trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F })
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// Validates `host/path` (optionally prefixed with a scheme and/or suffixed with `/*`) and returns `host/path`.
+    private static func validateSubpath(_ raw: String?) -> String? {
+        guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !s.isEmpty, s.count <= 500,
+              !s.contains(where: \.isWhitespace)
+        else {
+            return nil
+        }
+        for prefix in ["https://", "http://"] where s.hasPrefix(prefix) { s.removeFirst(prefix.count) }
+        if let q = s.firstIndex(where: { $0 == "?" || $0 == "#" }) { s = String(s[s.startIndex..<q]) }
+        while s.hasSuffix("*") || s.hasSuffix("/") { s.removeLast() }
+        guard let slash = s.firstIndex(of: "/"),
+              let host = normalizeConcreteHost(String(s[s.startIndex..<slash]))
+        else {
+            return nil
+        }
+        let path = String(s[slash...])
+        guard path.count > 1, !path.contains("*"),
+              !path.contains("{"), !path.contains("}"), !path.contains(";"), !path.contains("<"), !path.contains(">")
+        else {
+            return nil
+        }
+        return host + path
     }
 
     private static func normalizeConcreteHost(_ raw: String) -> String? {

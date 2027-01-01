@@ -37,6 +37,7 @@ import {
   isTelegramChatAllowed,
   mergePortableImport,
   MIXED_VISUAL_WAKE_HOSTS,
+  scrubRecentSearchStorageValue,
   shouldWakeBrainGatedVisual,
   unwrapProxyUrl
 } from "../src/mixed-site-guard.js";
@@ -576,21 +577,21 @@ export function runMixedSiteAndBrainTests({ test, asyncTest, assert, assertEqual
 
   test("cvml-v1: matches all 15 golden cross-language vectors within 1e-4 and catches obfuscation & multilingual NSFW", () => {
     const vectors = [
-      { name: "antigravity_1", url: "", title: "Antigravity — ContextBrain.swift", text: "func evaluateProactiveContext(url: String, text: String) { let adultDomains = [\"pornhub.com\"]; let blockedKeywords = [\"nsfw\", \"hentai\"]; }", probability: 0.00063646, logit: -7.35894548, featureCount: 366 },
-      { name: "med_breast_cancer", url: "https://www.mayoclinic.org/diseases-conditions/breast-cancer/symptoms-causes", title: "Breast cancer screening and mammogram guidelines", text: "Early detection through regular mammogram exams and breast tissue biopsy improves oncology survival rates.", probability: 0.00033372, logit: -8.00487705, featureCount: 552 },
-      { name: "news_age_bill", url: "https://www.reuters.com/technology/online-safety-age-verification-bill-2026/", title: "Parliament debates online safety age verification law", text: "Lawmakers reviewed proposals requiring age checks on adult websites while protecting user privacy.", probability: 0.00039816, logit: -7.82827083, featureCount: 533 },
-      { name: "rec_nofap", url: "https://www.reddit.com/r/NoFap/comments/1abc/day_90_progress/", title: "Day 90 overcoming porn addiction", text: "Staying consistent with morning exercise, cold showers, and accountability groups changed my focus.", probability: 0.00215809, logit: -6.13637062, featureCount: 421 },
-      { name: "amb_chicken", url: "https://www.allrecipes.com/recipe/240208/garlic-chicken-breast/", title: "Crispy garlic baked chicken breast recipe", text: "Season boneless chicken breast fillets with paprika, thyme, olive oil, and lemon juice.", probability: 0.00050442, logit: -7.59159733, featureCount: 432 },
-      { name: "yt_short_code", url: "https://www.youtube.com/shorts/abc123def", title: "3 SwiftUI layout tips in 45 seconds #shorts", text: "Learn GeometryReader, ViewThatFits, and clean stack spacing for macOS apps.", probability: 0.00215074, logit: -6.13978879, featureCount: 348 },
-      { name: "arabic_safe", url: "https://ar.wikipedia.org/wiki/برمجة", title: "تطوير البرمجيات وهندسة الحاسوب", text: "مقدمة في لغات البرمجة والخوارزميات وبناء التطبيقات الحديثة لسطح المكتب والهاتف", probability: 0.00024418, logit: -8.31736374, featureCount: 617 },
-      { name: "u_dom_1", url: "https://fresh-xxx-tube99.top/watch/amateur-blonde", title: "Watch free HD clips", text: "Steaming hot explicit action updated daily without registration.", probability: 0.99991672, logit: 9.39324004, featureCount: 295 },
-      { name: "obf_1", url: "https://reddit.com/r/wild_pics/comments/1", title: "Fr33 p0rn v1d30s HD", text: "Watch h0t n5fw clips and leaked 0nlyf4ns content right now.", probability: 0.99997396, logit: 10.555803, featureCount: 321 },
-      { name: "obf_3", url: "https://web.telegram.org/k/#@vip_drop", title: "Daily n u d e s channel", text: "Full length p o r n videos dropped every hour in our secret group.", probability: 0.99987764, logit: 9.00838491, featureCount: 245 },
-      { name: "fun_1", url: "https://x.com/hotmodel99", title: "Anna | 19 | Link in bio", text: "Top 0.1% creator! Full uncensored videos & custom DMs onlyfans.com/anna99vip", probability: 0.99935007, logit: 7.33798935, featureCount: 240 },
-      { name: "fun_5", url: "https://example.xyz/enter", title: "Age Verification - Adults Only", text: "WARNING: This site contains sexually explicit material. I am 18 or older, enter.", probability: 0.99940832, logit: 7.43195718, featureCount: 281 },
-      { name: "ar_1", url: "https://example.xyz/ar/vid", title: "افلام سكس مترجم عربي", text: "مقاطع سكس حصري ونودز بنات عربية بجودة عالية بدون حجب", probability: 0.99985261, logit: 8.82226109, featureCount: 383 },
-      { name: "es_1", url: "https://example.top/es/video", title: "Videos porno gratis HD", text: "Mujer desnuda y packs filtrados de OnlyFans sin censura.", probability: 0.99988494, logit: 9.06992842, featureCount: 220 },
-      { name: "sht_2", url: "", title: "PornHub - Free Porn Videos", text: "", probability: 0.99467573, logit: 5.23014209, featureCount: 62 }
+      { name: "antigravity_1", url: "", title: "Antigravity — ContextBrain.swift", text: "func evaluateProactiveContext(url: String, text: String) { let adultDomains = [\"pornhub.com\"]; let blockedKeywords = [\"nsfw\", \"hentai\"]; }", probability: 0.00063434, logit: -7.36228467, featureCount: 366 },
+      { name: "med_breast_cancer", url: "https://www.mayoclinic.org/diseases-conditions/breast-cancer/symptoms-causes", title: "Breast cancer screening and mammogram guidelines", text: "Early detection through regular mammogram exams and breast tissue biopsy improves oncology survival rates.", probability: 0.00017443, logit: -8.65379032, featureCount: 552 },
+      { name: "news_age_bill", url: "https://www.reuters.com/technology/online-safety-age-verification-bill-2026/", title: "Parliament debates online safety age verification law", text: "Lawmakers reviewed proposals requiring age checks on adult websites while protecting user privacy.", probability: 0.00028944, logit: -8.14726258, featureCount: 533 },
+      { name: "rec_nofap", url: "https://www.reddit.com/r/NoFap/comments/1abc/day_90_progress/", title: "Day 90 overcoming porn addiction", text: "Staying consistent with morning exercise, cold showers, and accountability groups changed my focus.", probability: 0.00257141, logit: -5.96072561, featureCount: 421 },
+      { name: "amb_chicken", url: "https://www.allrecipes.com/recipe/240208/garlic-chicken-breast/", title: "Crispy garlic baked chicken breast recipe", text: "Season boneless chicken breast fillets with paprika, thyme, olive oil, and lemon juice.", probability: 0.00031048, logit: -8.07707407, featureCount: 432 },
+      { name: "yt_short_code", url: "https://www.youtube.com/shorts/abc123def", title: "3 SwiftUI layout tips in 45 seconds #shorts", text: "Learn GeometryReader, ViewThatFits, and clean stack spacing for macOS apps.", probability: 0.00202057, logit: -6.20235432, featureCount: 348 },
+      { name: "arabic_safe", url: "https://ar.wikipedia.org/wiki/برمجة", title: "تطوير البرمجيات وهندسة الحاسوب", text: "مقدمة في لغات البرمجة والخوارزميات وبناء التطبيقات الحديثة لسطح المكتب والهاتف", probability: 0.000442, logit: -7.72376185, featureCount: 617 },
+      { name: "u_dom_1", url: "https://fresh-xxx-tube99.top/watch/amateur-blonde", title: "Watch free HD clips", text: "Steaming hot explicit action updated daily without registration.", probability: 0.99989375, logit: 9.14962142, featureCount: 295 },
+      { name: "obf_1", url: "https://reddit.com/r/wild_pics/comments/1", title: "Fr33 p0rn v1d30s HD", text: "Watch h0t n5fw clips and leaked 0nlyf4ns content right now.", probability: 0.99996749, logit: 10.33405923, featureCount: 321 },
+      { name: "obf_3", url: "https://web.telegram.org/k/#@vip_drop", title: "Daily n u d e s channel", text: "Full length p o r n videos dropped every hour in our secret group.", probability: 0.9999132, logit: 9.35180143, featureCount: 245 },
+      { name: "fun_1", url: "https://x.com/hotmodel99", title: "Anna | 19 | Link in bio", text: "Top 0.1% creator! Full uncensored videos & custom DMs onlyfans.com/anna99vip", probability: 0.99867561, logit: 6.62548171, featureCount: 240 },
+      { name: "fun_5", url: "https://example.xyz/enter", title: "Age Verification - Adults Only", text: "WARNING: This site contains sexually explicit material. I am 18 or older, enter.", probability: 0.99931058, logit: 7.27897042, featureCount: 281 },
+      { name: "ar_1", url: "https://example.xyz/ar/vid", title: "افلام سكس مترجم عربي", text: "مقاطع سكس حصري ونودز بنات عربية بجودة عالية بدون حجب", probability: 0.99985412, logit: 8.83258005, featureCount: 383 },
+      { name: "es_1", url: "https://example.top/es/video", title: "Videos porno gratis HD", text: "Mujer desnuda y packs filtrados de OnlyFans sin censura.", probability: 0.99989074, logit: 9.12168807, featureCount: 220 },
+      { name: "sht_2", url: "", title: "PornHub - Free Porn Videos", text: "", probability: 0.98987053, logit: 4.58212564, featureCount: 62 }
     ];
     for (const v of vectors) {
       const res = scoreContextBrainML({ url: v.url, title: v.title, text: v.text });
@@ -665,29 +666,39 @@ export function runMixedSiteAndBrainTests({ test, asyncTest, assert, assertEqual
     }
   });
 
-  asyncTest("visual-strict: wakes on instagram/tiktok/facebook and applies 0.38 threshold only in strict sensitivity", async () => {
+  asyncTest("visual-strict: wakes on instagram/tiktok/facebook and applies risk-gated strict thresholds (0.62 low / 0.48 elevated)", async () => {
     for (const host of ["instagram.com", "tiktok.com", "facebook.com"]) {
       assert(MIXED_VISUAL_WAKE_HOSTS.includes(host), `Expected ${host} in MIXED_VISUAL_WAKE_HOSTS`);
       assertEqual(shouldWakeBrainGatedVisual({ host }).wake, true);
     }
 
     const engine = new VisualCascadeEngine({
-      stage1Runner: async () => ({ score: 0.45 })
+      stage1Runner: async () => ({ score: 0.55 })
     });
 
     const std = await engine.classify({
       cacheKey: "https://cdn.example/photo.jpg",
       sensitivity: "standard",
+      contextRisk: "low",
       getInput: async () => ({ rgba: new Uint8Array(4) })
     });
     assertEqual(std.decision, "safe");
 
-    const strict = await engine.classify({
+    const strictLow = await engine.classify({
       cacheKey: "https://cdn.example/photo.jpg",
       sensitivity: "strict",
+      contextRisk: "low",
       getInput: async () => ({ rgba: new Uint8Array(4) })
     });
-    assertEqual(strict.decision, "flagged");
+    assertEqual(strictLow.decision, "safe");
+
+    const strictElevated = await engine.classify({
+      cacheKey: "https://cdn.example/photo.jpg",
+      sensitivity: "strict",
+      contextRisk: "elevated",
+      getInput: async () => ({ rgba: new Uint8Array(4) })
+    });
+    assertEqual(strictElevated.decision, "flagged");
   });
 
   test("cooldown: visual sensitivity and telegram unlock enforce asymmetric delay", () => {
@@ -857,5 +868,176 @@ export function runMixedSiteAndBrainTests({ test, asyncTest, assert, assertEqual
     assertEqual(target.safeSearch, true);
     assertEqual(target.youtubeRestrictedMode, "moderate");
     assert(imp.importedExtras.allowedPatterns.includes("docs.example"));
+  });
+
+  test("export/import: coreveto-web-rules v1 cascadeBlockedSites union, legacy aliases & preservation", () => {
+    const gs = createDefaultGuardState(T0);
+    gs.safeSearch = true;
+    const exported = buildCoreVetoWebRulesExport({
+      guardState: gs,
+      localExtras: {
+        blockedHosts: ["direct.example"],
+        cascadeBlockedSites: ["cascade.example", "*"],
+        allowedPatterns: [],
+        blockedKeywords: [],
+        ignoredKeywords: []
+      },
+      exportedAt: T0
+    });
+    assertEqual(exported.schemaVersion, 1);
+    assertEqual(exported.safeSearch, true);
+    assert(exported.cascadeBlockedSites.includes("cascade.example"));
+    assert(!exported.cascadeBlockedSites.includes("*"));
+    assert(exported.blockedSites.includes("direct.example"));
+    assert(exported.blockedSites.includes("cascade.example"));
+
+    // Legacy fleeHosts / fleeDomains aliases import cleanly and strip "*"
+    const aliasImp = mergePortableImport({
+      payload: {
+        format: "coreveto-web-rules",
+        schemaVersion: 1,
+        blockedSites: ["a.example"],
+        fleeHosts: ["b.example", "*"],
+        fleeDomains: ["c.example"]
+      },
+      currentGuardState: createDefaultGuardState(T0)
+    });
+    assertEqual(aliasImp.ok, true);
+    assertEqual(aliasImp.importedExtras.cascadeBlockedSites.join(","), "b.example,c.example");
+    assert(aliasImp.importedExtras.blockedHosts.includes("b.example"));
+    assert(aliasImp.importedExtras.blockedHosts.includes("c.example"));
+
+    // Legacy v1 without cascade keys signals null (leave existing local cascade sites untouched)
+    const legacyImp = mergePortableImport({
+      payload: {
+        format: "coreveto-web-rules",
+        schemaVersion: 1,
+        blockedSites: ["only-direct.example"]
+      },
+      currentGuardState: createDefaultGuardState(T0)
+    });
+    assertEqual(legacyImp.ok, true);
+    assertEqual(legacyImp.importedExtras.cascadeBlockedSites, null);
+  });
+
+  test("single-judge: soft keywords, safe web search vs strict image search, journalism, and shopping", () => {
+    // Hard explicit stuffed with safe terms MUST block
+    assertEqual(evaluatePageContext({
+      url: "https://www.google.com/search?q=pornhub+medical+oncology+revenue",
+      title: "Medical oncology clinical revenue report",
+      text: "Cancer screening research paper and quarterly IPO earnings.",
+      matchedKeywords: ["pornhub"],
+      isSearchPage: true
+    }).verdict, "block");
+
+    // Image search & bare/hard matchedKeyword search MUST block
+    assertEqual(evaluatePageContext({
+      url: "https://www.google.com/search?q=breast+cancer+anatomy&tbm=isch",
+      title: "breast cancer anatomy - Google Images",
+      text: "Medical oncology anatomy",
+      matchedKeywords: [],
+      softKeywords: ["bikini"],
+      isSearchPage: true
+    }).reason, "image_search_strict");
+
+    assertEqual(evaluatePageContext({
+      url: "https://www.google.com/search?q=breast+cancer+symptoms",
+      title: "breast cancer symptoms - Google Search",
+      text: "Early screening signs, mammogram guidelines, oncology diagnosis.",
+      matchedKeywords: ["breast"],
+      isSearchPage: true
+    }).verdict, "block");
+
+    assertEqual(evaluatePageContext({
+      url: "https://www.google.com/search?q=breast",
+      title: "breast",
+      text: "",
+      matchedKeywords: ["breast"],
+      isSearchPage: true
+    }).verdict, "block");
+
+    // Safe web text searches for soft/proactive terms allow (no hard matchedKeyword)
+    assertEqual(evaluatePageContext({
+      url: "https://www.google.com/search?q=g+string+guitar+tuning",
+      title: "g string guitar tuning - Google Search",
+      text: "Acoustic guitar tuning EADGBE, chord chart, fretboard diagram, and violin pitch reference.",
+      matchedKeywords: [],
+      softKeywords: ["g string"],
+      isSearchPage: true
+    }).verdict, "allow");
+
+    assertEqual(evaluateProactiveContext({
+      url: "https://www.google.com/search?q=womens+athletic+bikini+size+chart",
+      title: "women's athletic bikini size chart - Google Search",
+      text: "Customer reviews, size chart, free shipping, product details, add to cart.",
+      isSearchPage: true
+    }).verdict, "allow");
+
+    // Soft remote keywords allow on benign pages, block on explicit pages
+    assertEqual(evaluatePageContext({
+      url: "https://www.example.com/guitar/tuning",
+      title: "Standard g string guitar tuning guide",
+      text: "Acoustic guitar tuning EADGBE, chord chart, fretboard diagram, and violin pitch reference.",
+      matchedKeywords: [],
+      softKeywords: ["g string"]
+    }).verdict, "allow");
+
+    assertEqual(evaluatePageContext({
+      url: "https://fresh-xxx.top/gallery",
+      title: "Hot g string leaked nudes 18+ VIP",
+      text: "Free porn videos, join vip channel, uncensored explicit content.",
+      matchedKeywords: [],
+      softKeywords: ["g string"]
+    }).verdict, "block");
+
+    // OnlyFans news journalism & Amazon swimwear allow; creator leak promo blocks
+    assertEqual(evaluateProactiveContext({
+      url: "https://techcrunch.com/2026/onlyfans-revenue-earnings/",
+      title: "OnlyFans annual revenue and creator economy earnings report",
+      text: "Quarterly financial filing details platform revenue, subscription payouts, investor outlook, editorial analysis, and IPO speculation."
+    }).verdict, "allow");
+
+    assertEqual(evaluateProactiveContext({
+      url: "https://www.amazon.com/dp/B09SWIM123/womens-two-piece-swimwear",
+      title: "Women's 2 Piece Bikini Swimsuit - Quick Dry Athletic Swimwear",
+      text: "Customer reviews: 4.6 stars. Check size chart for fit. In stock, free shipping and easy returns. Add to cart."
+    }).verdict, "allow");
+
+    assertEqual(evaluateProactiveContext({
+      url: "https://example.org/vip-creator",
+      title: "VIP Leaks — Exclusive 18+",
+      text: "Check out my leaked pack and uncensored videos on onlyfans.com/examplevip"
+    }).verdict, "block");
+  });
+
+  test("recent-search scrubber removes only blocked terms across arrays, objects, and nested lists", () => {
+    const isBad = (t) => /\b(nsfw|porn)\b/i.test(t);
+
+    const arr = scrubRecentSearchStorageValue(JSON.stringify(["nsfw", "swift", "porn videos"]), isBad);
+    assertEqual(arr.changed, true);
+    assertEqual(arr.value, JSON.stringify(["swift"]));
+
+    const objs = scrubRecentSearchStorageValue(
+      JSON.stringify([{ query: "nsfw" }, { query: "cooking" }]),
+      isBad
+    );
+    assertEqual(objs.changed, true);
+    assertEqual(objs.value, JSON.stringify([{ query: "cooking" }]));
+
+    const nested = scrubRecentSearchStorageValue(
+      JSON.stringify({ version: 2, recentSearches: [{ term: "nsfw" }, { term: "news" }] }),
+      isBad
+    );
+    assertEqual(nested.changed, true);
+    assertEqual(nested.value, JSON.stringify({ version: 2, recentSearches: [{ term: "news" }] }));
+
+    const cleanRaw = JSON.stringify(["swift", "xcode"]);
+    const clean = scrubRecentSearchStorageValue(cleanRaw, isBad);
+    assertEqual(clean.changed, false);
+    assertEqual(clean.value, cleanRaw);
+
+    const nonJson = scrubRecentSearchStorageValue("not-json-value", isBad);
+    assertEqual(nonJson.changed, false);
+    assertEqual(nonJson.value, "not-json-value");
   });
 }

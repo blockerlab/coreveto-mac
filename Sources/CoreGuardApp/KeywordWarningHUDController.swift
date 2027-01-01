@@ -11,6 +11,7 @@ public struct NonBrowserKeywordWarningState: Equatable, Sendable {
     public let remainingSeconds: Int?
     public let totalGraceSeconds: Double
     public let fractionRemaining: Double?
+    public let isRelaunchRecovery: Bool
 
     public init(
         pid: pid_t,
@@ -18,7 +19,8 @@ public struct NonBrowserKeywordWarningState: Equatable, Sendable {
         action: NonBrowserKeywordAction,
         remainingSeconds: Int?,
         totalGraceSeconds: Double = 5.0,
-        fractionRemaining: Double? = nil
+        fractionRemaining: Double? = nil,
+        isRelaunchRecovery: Bool = false
     ) {
         self.pid = pid
         self.processName = processName
@@ -26,6 +28,7 @@ public struct NonBrowserKeywordWarningState: Equatable, Sendable {
         self.remainingSeconds = remainingSeconds
         self.totalGraceSeconds = totalGraceSeconds
         self.fractionRemaining = fractionRemaining
+        self.isRelaunchRecovery = isRelaunchRecovery
     }
 }
 
@@ -125,6 +128,9 @@ private struct KeywordWarningHUDContent: View {
     }
 
     private var subtitle: String {
+        if warning.isRelaunchRecovery {
+            return "Relaunched with blocked text still open — press Esc, clear the search, or switch chats in \(warning.processName) before the timer ends."
+        }
         switch warning.action {
         case .gracePeriodThenClose:
             return "Clear the blocked text or close this tab to keep \(warning.processName) open."

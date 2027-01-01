@@ -103,9 +103,7 @@ public actor EnforcementCoordinator {
     private struct BrowserProfileCacheKey: Equatable {
         let enabled: Bool
         let browserHardening: BrowserHardeningPolicy
-        let webFilter: WebFilterPolicy
         let dns: DNSPolicy
-        let remoteBundle: RemoteBlocklistBundle
         let removalPasscode: String?
         let directoryPath: String
         let fileStamp: FileStatStamp?
@@ -158,6 +156,10 @@ public actor EnforcementCoordinator {
     private var cachedNativeSettingsStatus: [String: NativeSystemSettingStatus] = [:]
     private var lastNativeSettingsSyncKey: String?
     private var lastNativeSettingsSyncUptime: TimeInterval?
+    private var lastSudoersCacheKey: String?
+    private var lastSudoersSyncUptime: TimeInterval?
+    private var lastDaemonImmutableKey: String?
+    private var lastDaemonImmutableUptime: TimeInterval?
 
     private var lastDNSProfileCacheKey: DNSProfileCacheKey?
     private var cachedDNSProfileURL: URL?
@@ -347,9 +349,7 @@ public actor EnforcementCoordinator {
         let browserProfileKey = BrowserProfileCacheKey(
             enabled: config.browserHardening.managedBrowsersEnabled,
             browserHardening: config.browserHardening,
-            webFilter: config.webFilter,
             dns: config.dns,
-            remoteBundle: remoteBundle,
             removalPasscode: browserRemovalPasscode,
             directoryPath: environment.mobileConfigDirectory.path,
             fileStamp: Self.fileStatStamp(at: browserProfileURL)
@@ -366,9 +366,7 @@ public actor EnforcementCoordinator {
                 lastBrowserProfileCacheKey = BrowserProfileCacheKey(
                     enabled: config.browserHardening.managedBrowsersEnabled,
                     browserHardening: config.browserHardening,
-                    webFilter: config.webFilter,
                     dns: config.dns,
-                    remoteBundle: remoteBundle,
                     removalPasscode: browserRemovalPasscode,
                     directoryPath: environment.mobileConfigDirectory.path,
                     fileStamp: Self.fileStatStamp(at: browserProfileURL)
@@ -673,19 +671,29 @@ public actor EnforcementCoordinator {
             }
         }
 
-        do {
-            try systemHardening.sync(
-                enabled: config.shields.systemTimeAndAuthProtectionEnabled,
-                protectedApps: config.resourceProtection.protectedApps,
-                protectedFolders: config.resourceProtection.protectedFolders,
-                cliProtectionLevel: config.shields.cliSelfProtectionLevel,
-                in: environment
-            )
-            if config.shields.systemTimeAndAuthProtectionEnabled {
-                try? fileFlags.setSystemImmutable(true, at: environment.sudoersDropInURL)
+        let sudoersCacheKey = "\(config.shields.systemTimeAndAuthProtectionEnabled)|\(config.shields.cliSelfProtectionLevel.rawValue)|"
+            + config.resourceProtection.protectedApps.map(\.bundleIdentifier).sorted().joined(separator: ",")
+            + "|" + config.resourceProtection.protectedFolders.map(\.path).sorted().joined(separator: ",")
+        let sudoersDue = forceProtectorReapply
+            || sudoersCacheKey != lastSudoersCacheKey
+            || lastSudoersSyncUptime.map { (uptimeNow - $0) >= 300 } ?? true
+        if sudoersDue {
+            do {
+                try systemHardening.sync(
+                    enabled: config.shields.systemTimeAndAuthProtectionEnabled,
+                    protectedApps: config.resourceProtection.protectedApps,
+                    protectedFolders: config.resourceProtection.protectedFolders,
+                    cliProtectionLevel: config.shields.cliSelfProtectionLevel,
+                    in: environment
+                )
+                if config.shields.systemTimeAndAuthProtectionEnabled {
+                    try? fileFlags.setSystemImmutable(true, at: environment.sudoersDropInURL)
+                }
+                lastSudoersCacheKey = sudoersCacheKey
+                lastSudoersSyncUptime = uptimeNow
+            } catch {
+                Self.logger.error("Sudoers drop-in sync failed: \(error.localizedDescription, privacy: .public)")
             }
-        } catch {
-            Self.logger.error("Sudoers drop-in sync failed: \(error.localizedDescription, privacy: .public)")
         }
 
         let enforcedNativeRules = config.shields.parsedSettingsRules
@@ -720,34 +728,42 @@ public actor EnforcementCoordinator {
         )
 
         if environment.requiresRootForSystemPaths {
-            let appRecordURL = URL(fileURLWithPath: CoreGuardPaths.installedAppExecutableRecordPath)
-            let signerKeychainURL = URL(fileURLWithPath: CoreGuardPaths.localSignerKeychainPath)
-            let signerPasswordURL = URL(fileURLWithPath: CoreGuardPaths.localSignerPasswordPath)
-            let installedAppURL = DaemonLifecycleManager.resolveInstalledAppBundleURL(fromRecordURL: appRecordURL)
-            if config.shields.daemonProtectionEnabled {
-                try? fileFlags.setSystemImmutable(true, at: URL(fileURLWithPath: CoreGuardPaths.daemonBinaryPath))
-                try? fileFlags.setSystemImmutable(true, at: URL(fileURLWithPath: CoreGuardPaths.launchDaemonPlistPath))
-                try? fileFlags.setSystemImmutable(true, at: URL(fileURLWithPath: CoreGuardPaths.launchAgentPlistPath))
-                try? fileFlags.setSystemImmutable(true, at: appRecordURL)
-                if FileManager.default.fileExists(atPath: signerKeychainURL.path) {
-                    try? fileFlags.setSystemImmutable(true, at: signerKeychainURL)
+            let immutableKey = "\(config.shields.daemonProtectionEnabled)|\(config.hasActiveRestrictions)"
+            let immutableDue = forceProtectorReapply
+                || immutableKey != lastDaemonImmutableKey
+                || lastDaemonImmutableUptime.map { (uptimeNow - $0) >= 300 } ?? true
+            if immutableDue {
+                let appRecordURL = URL(fileURLWithPath: CoreGuardPaths.installedAppExecutableRecordPath)
+                let signerKeychainURL = URL(fileURLWithPath: CoreGuardPaths.localSignerKeychainPath)
+                let signerPasswordURL = URL(fileURLWithPath: CoreGuardPaths.localSignerPasswordPath)
+                let installedAppURL = DaemonLifecycleManager.resolveInstalledAppBundleURL(fromRecordURL: appRecordURL)
+                if config.shields.daemonProtectionEnabled {
+                    try? fileFlags.setSystemImmutable(true, at: URL(fileURLWithPath: CoreGuardPaths.daemonBinaryPath))
+                    try? fileFlags.setSystemImmutable(true, at: URL(fileURLWithPath: CoreGuardPaths.launchDaemonPlistPath))
+                    try? fileFlags.setSystemImmutable(true, at: URL(fileURLWithPath: CoreGuardPaths.launchAgentPlistPath))
+                    try? fileFlags.setSystemImmutable(true, at: appRecordURL)
+                    if FileManager.default.fileExists(atPath: signerKeychainURL.path) {
+                        try? fileFlags.setSystemImmutable(true, at: signerKeychainURL)
+                    }
+                    if FileManager.default.fileExists(atPath: signerPasswordURL.path) {
+                        try? fileFlags.setSystemImmutable(true, at: signerPasswordURL)
+                    }
+                    if let installedAppURL, FileManager.default.fileExists(atPath: installedAppURL.path) {
+                        DaemonLifecycleManager.setCoreGuardAppBundleImmutable(
+                            config.hasActiveRestrictions,
+                            at: installedAppURL,
+                            using: fileFlags
+                        )
+                    }
+                } else {
+                    try? fileFlags.setSystemImmutable(false, at: signerKeychainURL)
+                    try? fileFlags.setSystemImmutable(false, at: signerPasswordURL)
+                    if let installedAppURL {
+                        DaemonLifecycleManager.setCoreGuardAppBundleImmutable(false, at: installedAppURL, using: fileFlags)
+                    }
                 }
-                if FileManager.default.fileExists(atPath: signerPasswordURL.path) {
-                    try? fileFlags.setSystemImmutable(true, at: signerPasswordURL)
-                }
-                if let installedAppURL, FileManager.default.fileExists(atPath: installedAppURL.path) {
-                    DaemonLifecycleManager.setCoreGuardAppBundleImmutable(
-                        config.hasActiveRestrictions,
-                        at: installedAppURL,
-                        using: fileFlags
-                    )
-                }
-            } else {
-                try? fileFlags.setSystemImmutable(false, at: signerKeychainURL)
-                try? fileFlags.setSystemImmutable(false, at: signerPasswordURL)
-                if let installedAppURL {
-                    DaemonLifecycleManager.setCoreGuardAppBundleImmutable(false, at: installedAppURL, using: fileFlags)
-                }
+                lastDaemonImmutableKey = immutableKey
+                lastDaemonImmutableUptime = uptimeNow
             }
         }
 
@@ -1004,5 +1020,41 @@ public actor EnforcementCoordinator {
             processOutcome: ProcessEnforcementOutcome(sentSIGTERM: [], sentSIGKILL: []),
             skippedPrivilegedEnforcement: !hasPrivileges
         )
+    }
+
+    /// Binds `LocalDNSProxyServer` immediately at startup using persisted policy & cached blocklists
+    /// before running remote HTTPS syncs, preventing DNS stalls while `networksetup` points to loopback.
+    public func ensureLocalDNSProxyStartedIfNeeded(
+        for config: PolicyConfiguration,
+        remoteBundle: RemoteBlocklistBundle,
+        dynamicDoHBypassDomains: Set<String>,
+        at now: Date = Date()
+    ) {
+        guard config.dns.enforcementEnabled,
+              let localDNSProxy,
+              !localDNSProxy.isRunning
+        else {
+            return
+        }
+        let pf = pfAnchor
+        let envCopy = environment
+        let scheduleBlackout = config.appBlocker.dailySchedule.isActive(at: now)
+            && config.appBlocker.dailySchedule.enforcesInternetBlackout
+        localDNSProxy.updatePolicy(
+            configuration: config,
+            remoteBundle: remoteBundle,
+            dynamicDoHBypassDomains: dynamicDoHBypassDomains,
+            extraBlockedDomains: nil,
+            captivePortalGraceActive: false,
+            scheduleActiveBlackout: scheduleBlackout,
+            onAllowlistIPsResolved: { ips in
+                pf.addAllowlistIPs(ips, in: envCopy)
+            }
+        )
+        do {
+            try localDNSProxy.start()
+        } catch {
+            Self.logger.warning("Early LocalDNSProxyServer startup bind failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 }

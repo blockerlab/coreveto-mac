@@ -33,16 +33,19 @@ static int cv_cb_contains_any(const char *haystack, const char *const *needles, 
 
 static int cv_cb_is_ambiguous_kw(const char *kw_lower) {
     static const char *const kAmbiguous[] = {
-        "adult", "adults", "anatomy", "ass", "bare", "bed", "bikini",
-        "boob", "boobs", "breast", "breasts", "breastfeed", "breastfeeding",
-        "butt", "cervix", "chest", "cleavage", "condom", "erotic", "escort",
-        "expose", "exposed", "fetish", "genital", "genitals", "groin", "hiv",
-        "intimate", "intimacy", "kink", "latex", "lingerie", "master", "massage",
-        "mature", "naked", "nipple", "nipples", "nsfw", "nude", "nudes", "nudity",
-        "oral", "panties", "penis", "pregnant", "pregnancy", "prostate", "puberty",
-        "r18", "reproductive", "sensual", "sex", "sexual", "sexuality", "sexy",
-        "skin", "slave", "std", "sti", "strip", "stripped", "testicle", "thigh",
-        "thighs", "topless", "underwear", "undress", "uterus", "vagina", "vulva"
+        "adult", "adults", "anatomy", "arousal", "ass", "bare", "bed", "bikini",
+        "boob", "boobs", "booty", "boudoir", "breast", "breasts", "breastfeed",
+        "breastfeeding", "butt", "cervix", "chest", "choke", "cleavage", "climax",
+        "condom", "contraceptive", "desire", "ecchi", "erotic", "escort", "expose",
+        "exposed", "fetish", "genital", "genitals", "groin", "hardcore", "hiv",
+        "intimate", "intimacy", "kink", "latex", "lewd", "libido", "lingerie",
+        "master", "massage", "mature", "naked", "nipple", "nipples", "nsfw", "nude",
+        "nudes", "nudity", "oral", "orgasm", "panties", "penis", "pregnant",
+        "pregnancy", "prostate", "puberty", "r18", "reproductive", "seduce",
+        "seductive", "sensual", "sex", "sexual", "sexuality", "sexy", "skin",
+        "slave", "spank", "std", "sti", "strip", "stripped", "stripper", "testicle",
+        "testicles", "thigh", "thighs", "thong", "tits", "titty", "topless", "twerk",
+        "underwear", "undress", "uterus", "vagina", "vaginal", "vulva"
     };
     size_t i;
     if (!kw_lower || !kw_lower[0]) return 0;
@@ -58,6 +61,14 @@ static int cv_cb_is_search_url(const char *url_lower) {
         "?search_query=", "&search_query=", "?wd=", "&wd="
     };
     return cv_cb_contains_any(url_lower, kSearchTokens, sizeof(kSearchTokens) / sizeof(kSearchTokens[0]));
+}
+
+static int cv_cb_is_image_or_video_search_url(const char *url_lower) {
+    static const char *const kVisualSearchTokens[] = {
+        "tbm=isch", "tbm=vid", "udm=2", "udm=7", "iax=images", "iax=videos",
+        "/images", "/videos", "/imgres"
+    };
+    return cv_cb_contains_any(url_lower, kVisualSearchTokens, sizeof(kVisualSearchTokens) / sizeof(kVisualSearchTokens[0]));
 }
 
 static int cv_cb_has_unsafe_signal(const char *url_lower, const char *title_lower) {
@@ -98,7 +109,7 @@ static int cv_cb_is_safe_host_or_title(const char *url_lower, const char *title_
         "webmd.com", "nhs.uk", "who.int", "cdc.gov", "medlineplus.gov",
         "healthline.com", "github.com", "gitlab.com", "stackoverflow.com",
         "developer.mozilla.org", "developer.apple.com", "learn.microsoft.com",
-        ".edu/", ".gov/", ".edu"
+        ".edu/", ".gov/", ".edu", ".ac.uk", ".edu.au"
     };
     static const char *const kSafeTitles[] = {
         "wikipedia", "diagnosis", "treatment", "clinical", "cancer",
@@ -107,7 +118,11 @@ static int cv_cb_is_safe_host_or_title(const char *url_lower, const char *title_
         "documentation", "repository", "pull request", "commit",
         "algorithm", "compiler", "unit test", "blocklist", "safesearch",
         "content filter", "contextbrain", "art history", "museum",
-        "master branch", "slave node"
+        "master branch", "slave node", "revenue", "earnings", "quarterly",
+        "lawsuit", "regulation", "legislation", "parliament", "congress",
+        "size chart", "add to cart", "free shipping", "customer reviews",
+        "guitar tuning", "chord chart", "neuroscience", "mit professor",
+        "strip whitespace", "master slave replication"
     };
     if (cv_cb_contains_any(url_lower, kSafeDomains, sizeof(kSafeDomains) / sizeof(kSafeDomains[0]))) {
         return 1;
@@ -138,16 +153,33 @@ int cv_context_brain_should_allow(
     cv_cb_lower_copy(window_title, title_lower, sizeof(title_lower));
     cv_cb_lower_copy(url_or_empty, url_lower, sizeof(url_lower));
 
-    if (cv_cb_is_search_url(url_lower)) {
+    if (cv_cb_has_unsafe_signal(url_lower, title_lower)) {
         return 0;
     }
-    if (cv_cb_has_unsafe_signal(url_lower, title_lower)) {
+
+    int feat_count = 0;
+    double prob = cv_ml_score(url_or_empty ? url_or_empty : "", window_title ? window_title : "", "", &feat_count);
+
+    if (cv_cb_is_search_url(url_lower)) {
+        if (cv_cb_is_image_or_video_search_url(url_lower)) {
+            return 0;
+        }
+        if (cv_cb_is_safe_host_or_title(url_lower, title_lower) &&
+            (feat_count < 6 || prob < CV_ML_THRESHOLD_BORDERLINE)) {
+            return 1;
+        }
+        return 0;
+    }
+    if (feat_count >= 6 && prob >= CV_ML_THRESHOLD_BLOCK) {
         return 0;
     }
     if (cv_cb_is_dev_or_work_app(app_lower)) {
         return 1;
     }
     if (cv_cb_is_safe_host_or_title(url_lower, title_lower)) {
+        return 1;
+    }
+    if (feat_count >= 12 && prob <= 0.12) {
         return 1;
     }
     return 0;

@@ -873,4 +873,19 @@ public enum ServiceCatalog {
     public static func services(forLegacyPack pack: BlocklistCategoryPack) -> [ServiceCatalogItem] {
         allServices.filter { $0.legacyPack == pack }
     }
+
+    /// High-risk adult, bypass, and NSFW AI services enabled by one-click Recommended protection
+    /// (intentionally excludes commercial VPNs such as NordVPN/ProtonVPN).
+    public static let recommendedServiceIDs: [String] = [
+        "adult-hubs",
+        "onlyfans",
+        "fansly",
+        "web-proxies",
+        "tor-project",
+        "janitorai",
+        "crushon-ai",
+        "candy-ai",
+        "spicychat",
+        "civitai",
+    ]
 }

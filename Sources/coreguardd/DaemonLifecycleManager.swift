@@ -183,12 +183,14 @@ public struct DaemonLifecycleManager: Sendable {
     private let environment: InstallEnvironment
     private let runner: any CommandExecuting
     private let fileFlags: any FileFlagControlling
+    private let processController: any ProcessControlling
     private let bootstrapRetryDelayMicroseconds: useconds_t
 
     public init(
         environment: InstallEnvironment = .production,
         runner: any CommandExecuting = ProcessCommandRunner(),
         fileFlags: (any FileFlagControlling)? = nil,
+        processController: any ProcessControlling = DarwinProcessController(),
         bootstrapRetryDelayMicroseconds: useconds_t = 250_000
     ) {
         self.environment = environment
@@ -196,6 +198,7 @@ public struct DaemonLifecycleManager: Sendable {
         self.fileFlags = fileFlags ?? DarwinFileFlagController(
             requiresRoot: environment.requiresRootForOwnershipAndFlags
         )
+        self.processController = processController
         self.bootstrapRetryDelayMicroseconds = bootstrapRetryDelayMicroseconds
     }
 
@@ -302,9 +305,10 @@ public struct DaemonLifecycleManager: Sendable {
             cleanBundle.appendingPathComponent("Contents/Info.plist", isDirectory: false),
             cleanBundle.appendingPathComponent("Contents/MacOS/CoreGuardApp", isDirectory: false),
             cleanBundle.appendingPathComponent("Contents/Helpers/coreguardd", isDirectory: false),
+            cleanBundle.appendingPathComponent("Contents/Helpers/coreguard-native-host", isDirectory: false),
         ]
         let ordered = immutable ? Array(targetsTopDown.reversed()) : targetsTopDown
-        for target in ordered {
+        for target in ordered where FileManager.default.fileExists(atPath: target.path) {
             try? fileFlags.setSystemImmutable(immutable, at: target)
         }
     }
@@ -452,9 +456,33 @@ public struct DaemonLifecycleManager: Sendable {
             }
         }
 
-        // Install /etc/sudoers.d/coreguard validated with visudo -cf
+        // Install /etc/sudoers.d/coreguard validated with visudo -cf, preserving existing policy rules on upgrade.
         let hardening = SystemHardeningManager(runner: runner, fileFlags: fileFlags)
-        try hardening.sync(enabled: true, in: environment.enforcementEnvironment)
+        let existingEngine: PolicyEngine? = {
+            let decoder = CoreGuardCodec.makeDecoder()
+            for candidate in [
+                environment.stateDirectoryURL.appendingPathComponent("state.json", isDirectory: false),
+                environment.stateDirectoryURL.appendingPathComponent("state.json.bak", isDirectory: false),
+            ] {
+                if let data = try? Data(contentsOf: candidate),
+                   let decoded = try? decoder.decode(PolicyEngine.self, from: data)
+                {
+                    return decoded
+                }
+            }
+            return nil
+        }()
+        if let existingEngine {
+            try hardening.sync(
+                enabled: existingEngine.configuration.shields.systemTimeAndAuthProtectionEnabled,
+                protectedApps: existingEngine.configuration.resourceProtection.protectedApps,
+                protectedFolders: existingEngine.configuration.resourceProtection.protectedFolders,
+                cliProtectionLevel: existingEngine.configuration.shields.cliSelfProtectionLevel,
+                in: environment.enforcementEnvironment
+            )
+        } else {
+            try hardening.sync(enabled: true, in: environment.enforcementEnvironment)
+        }
         setRootOwnershipIfApplicable(at: environment.enforcementEnvironment.sudoersDropInURL)
 
         // Apply system immutable flag (chflags schg)
@@ -521,6 +549,85 @@ public struct DaemonLifecycleManager: Sendable {
                 throwOnFailure: false
             )
         }
+
+        // Terminate any stale/retired native-host helpers so browsers immediately respawn the active binary.
+        if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
+            let retiredPrefix = environment.stateDirectoryURL.appendingPathComponent("retired-apps").path
+            let expectedNativeHostPath = Self.resolveAppBundleURL(fromDaemonSource: sourceExecutableURL)?
+                .appendingPathComponent("Contents/Helpers/coreguard-native-host", isDirectory: false).path ?? ""
+            terminateRetiredNativeHostProcesses(
+                expectedActiveHelperPath: expectedNativeHostPath,
+                retiredDirectoryPrefix: retiredPrefix
+            )
+        }
+    }
+
+    /// Terminates running `coreguard-native-host` helper processes whose executable path points into
+    /// `retired-apps/`, `.CoreGuardApp.app.previous.*`, or differs from the active installed helper path.
+    @discardableResult
+    public func terminateRetiredNativeHostProcesses(
+        expectedActiveHelperPath: String,
+        retiredDirectoryPrefix: String? = nil,
+        gracePeriodMicroseconds: useconds_t = 200_000
+    ) -> [pid_t] {
+        let helperSuffix = "/Contents/Helpers/coreguard-native-host"
+        let normalizedExpected = expectedActiveHelperPath.isEmpty
+            ? ""
+            : URL(fileURLWithPath: expectedActiveHelperPath).standardizedFileURL.path
+        let normalizedRetiredPrefix = retiredDirectoryPrefix.map {
+            URL(fileURLWithPath: $0).standardizedFileURL.path
+        }
+
+        func isRetiredOrStale(_ proc: RunningProcessInfo) -> Bool {
+            let path = URL(fileURLWithPath: proc.executablePath).standardizedFileURL.path
+            guard path.hasSuffix(helperSuffix) else { return false }
+            if path.contains("/retired-apps/") || path.contains(".CoreGuardApp.app.previous.") {
+                return true
+            }
+            if let normalizedRetiredPrefix, !normalizedRetiredPrefix.isEmpty,
+               path.hasPrefix(normalizedRetiredPrefix + "/")
+            {
+                return true
+            }
+            if !normalizedExpected.isEmpty && path != normalizedExpected {
+                return true
+            }
+            return false
+        }
+
+        let matched = processController.listRunningProcesses().filter(isRetiredOrStale)
+        guard !matched.isEmpty else { return [] }
+
+        var signalled: [RunningProcessInfo] = []
+        for proc in matched {
+            if processController.sendSignal(
+                SIGTERM,
+                to: proc.pid,
+                expectedStartSec: proc.startSec,
+                expectedStartUsec: proc.startUsec
+            ) {
+                signalled.append(proc)
+            }
+        }
+
+        if !signalled.isEmpty && gracePeriodMicroseconds > 0 {
+            Darwin.usleep(gracePeriodMicroseconds)
+            let surviving = processController.listRunningProcesses()
+            let survivingKeys = Set(surviving.map { "\($0.pid):\($0.startSec):\($0.startUsec)" })
+            for proc in signalled where survivingKeys.contains("\(proc.pid):\(proc.startSec):\(proc.startUsec)") {
+                _ = processController.sendSignal(
+                    SIGKILL,
+                    to: proc.pid,
+                    expectedStartSec: proc.startSec,
+                    expectedStartUsec: proc.startUsec
+                )
+            }
+        }
+
+        if !signalled.isEmpty {
+            Self.logger.notice("Terminated \(signalled.count, privacy: .public) retired/stale coreguard-native-host helper(s).")
+        }
+        return signalled.map(\.pid)
     }
 
     private func bootstrapLaunchdService(
@@ -826,6 +933,19 @@ public struct DaemonLifecycleManager: Sendable {
                 try? fm.moveItem(at: previousURL, to: targetAppBundleURL)
             }
             throw error
+        }
+
+        // Immediately terminate any native-host helpers running out of the retired/previous bundle
+        // so browsers disconnect cleanly and respawn the newly installed helper binary.
+        if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {
+            let activeHelperPath = targetAppBundleURL
+                .appendingPathComponent("Contents/Helpers/coreguard-native-host", isDirectory: false)
+                .path
+            let retiredDirPath = environment.stateDirectoryURL.appendingPathComponent("retired-apps", isDirectory: true).path
+            terminateRetiredNativeHostProcesses(
+                expectedActiveHelperPath: activeHelperPath,
+                retiredDirectoryPrefix: retiredDirPath
+            )
         }
 
         if environment.requiresRootForOwnershipAndFlags && Darwin.geteuid() == 0 {

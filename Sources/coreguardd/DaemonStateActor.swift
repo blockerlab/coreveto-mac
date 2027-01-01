@@ -76,6 +76,8 @@ public actor DaemonStateActor {
     private var lastAXHeartbeatAt: Date?
     private var lastExtensionHeartbeatByID: [String: Date] = [:]
     private var lastExtensionHeartbeatMetaByID: [String: (version: String, dnrRuleCount: Int, incognitoAllowed: Bool, digest: String)] = [:]
+    private var policyRevision: Int = 1
+    private var lastPersistedConfig: PolicyConfiguration?
     private var lastConsoleUserIdleSeconds: Double?
     private var lastPeriodicUpdateCheckAt: Date?
     private var lastAutoInstallAttemptVersion: String?
@@ -133,6 +135,32 @@ public actor DaemonStateActor {
     private var lastUsageTickAt: Date?
     private var lastPushedDynamicBlockedDomains: Set<String> = []
     private var recentFrozenScreenKickstarts: [Date] = []
+    private var extensionBorderlineAllows: [String: Date] = [:]
+    private var recentExtensionBlockEventKeys: [String: Date] = [:]
+
+    private static func normalizeBorderlineAllowURL(_ rawURL: String) -> String? {
+        guard var comps = URLComponents(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host?.lowercased(), !host.isEmpty
+        else { return nil }
+        comps.scheme = scheme
+        comps.host = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        comps.fragment = nil
+        if let items = comps.queryItems, !items.isEmpty {
+            comps.queryItems = items.sorted { $0.name < $1.name }
+        }
+        return comps.string
+    }
+
+    private func prunedExtensionBorderlineAllows(at now: Date) -> [String: Date] {
+        extensionBorderlineAllows = extensionBorderlineAllows.filter { $0.value > now }
+        if extensionBorderlineAllows.count > 100 {
+            let kept = extensionBorderlineAllows.sorted { $0.value > $1.value }.prefix(100)
+            extensionBorderlineAllows = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        }
+        return extensionBorderlineAllows
+    }
     private var frozenScreenCrashLoopPausedForBoot: Bool = false
     private var lastKnownFrozenScreenActive: Bool = false
     private let extensionWatchdog = BrowserExtensionWatchdog()
@@ -430,6 +458,16 @@ public actor DaemonStateActor {
     public func reconcileNow(forceProtectorReapply: Bool = false) async {
         let now = checkClockTamperAndPrune()
         _ = refreshFullDiskAccessStatus(at: now, force: true)
+        if engine.configuration.dns.enforcementEnabled {
+            let (cachedBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
+            let cachedDoHDomains = dohBypassSyncManager.currentBypassDomains()
+            await coordinator.ensureLocalDNSProxyStartedIfNeeded(
+                for: engine.configuration,
+                remoteBundle: cachedBundle,
+                dynamicDoHBypassDomains: cachedDoHDomains,
+                at: now
+            )
+        }
         if remoteSyncManager.isAutoSyncDue(for: engine.configuration.remoteLists, at: now) {
             _ = await remoteSyncManager.syncNow(for: engine.configuration.remoteLists, at: now)
         }
@@ -796,7 +834,9 @@ public actor DaemonStateActor {
         }
         let needsAXContinuity = lastKnownFrozenScreenActive
             || (engine.configuration.hasActiveRestrictions
-                && (engine.configuration.webFilter.keywordScope == .browsersAndWindowContent
+                && (!engine.configuration.webFilter.blockedKeywords.isEmpty
+                    || engine.configuration.remoteLists.hasActiveRestrictions
+                    || engine.configuration.webFilter.contextBrainEnabled
                     || engine.configuration.shields.protectSensitiveSettingsPanesWhenLocked
                     || engine.configuration.shields.hasActiveScreenTimeLocks
                     || engine.configuration.appBlocker.blockSets.contains(where: { $0.enabled && $0.budget != .alwaysBlock })
@@ -1650,26 +1690,9 @@ public actor DaemonStateActor {
             }
 
         case let .reportKeywordViolation(pid, processName, keyword, bundleIdentifier, isBrowserOrWebEngine):
-            guard engine.configuration.webFilter.keywordScope == .browsersAndWindowContent else {
-                return .error(message: "Window content keyword enforcement is disabled.")
-            }
-            let normalizedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
-            let matchesLocal = engine.configuration.webFilter.blockedKeywords.contains(normalizedKeyword)
-            let matchesRemote = remoteBundle.keywords.contains(normalizedKeyword)
-            let matchesStrictTopic = engine.configuration.webFilter.contextBrainEnabled
-                && engine.configuration.webFilter.brainStrictTopics.contains(normalizedKeyword)
-            let matchesSmartShield = engine.configuration.webFilter.contextBrainEnabled
-                && (normalizedKeyword == "smart-shield:explicit-content"
-                    || normalizedKeyword == "smart-shield:sensitive-search"
-                    || normalizedKeyword == "smart-shield:strict-topic"
-                    || normalizedKeyword == "smart-shield:unsafe-content")
-            guard matchesLocal || matchesRemote || matchesStrictTopic || matchesSmartShield else {
+            guard let resolved = validateReportedKeyword(keyword) else {
                 return .error(message: "Reported keyword is not in the active blocklist.")
             }
-            let displayRule = matchesSmartShield
-                ? normalizedKeyword.replacingOccurrences(of: "smart-shield:", with: "Smart Shield (").replacingOccurrences(of: "-", with: " ") + ")"
-                : "matched keyword '\(normalizedKeyword)'"
             recentKeywordTermPIDs = recentKeywordTermPIDs.filter { now.timeIntervalSince($0.value) <= 15 }
             let shouldForceKill = recentKeywordTermPIDs[pid].map { now.timeIntervalSince($0) <= 10 } ?? false
             let terminated = await coordinator.terminateImmediatelyIfPermitted(
@@ -1683,15 +1706,15 @@ public actor DaemonStateActor {
                 recentKeywordTermPIDs[pid] = now
             }
             let summary = terminated
-                ? "Closed '\(processName)' (PID \(pid)) — \(displayRule)"
-                : "Detected in '\(processName)' (PID \(pid)) — \(displayRule)"
+                ? "Closed '\(processName)' (PID \(pid)) — \(resolved.displayRule)"
+                : "Detected in '\(processName)' (PID \(pid)) — \(resolved.displayRule)"
             let normalizedBundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             engine.recordEnforcementEvent(summary: summary, at: now)
             engine.recordBlockedEvent(
                 BlockedEventRecord(
                     timestamp: now,
                     kind: .keywordMatch,
-                    target: matchesSmartShield ? displayRule : normalizedKeyword,
+                    target: resolved.target,
                     reason: "\(processName) (PID \(pid))",
                     bundleIdentifier: (normalizedBundleID?.isEmpty == false ? normalizedBundleID : nil),
                     displayName: processName,
@@ -1702,36 +1725,19 @@ public actor DaemonStateActor {
             return .actionApplied(message: summary, snapshot: makeSnapshot(at: now))
 
         case let .reportBrowserKeywordRedirected(pid, processName, keyword, actionDescription, bundleIdentifier, isBrowserOrWebEngine):
-            guard engine.configuration.webFilter.keywordScope == .browsersAndWindowContent else {
-                return .error(message: "Window content keyword enforcement is disabled.")
-            }
-            let normalizedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
-            let matchesLocal = engine.configuration.webFilter.blockedKeywords.contains(normalizedKeyword)
-            let matchesRemote = remoteBundle.keywords.contains(normalizedKeyword)
-            let matchesStrictTopic = engine.configuration.webFilter.contextBrainEnabled
-                && engine.configuration.webFilter.brainStrictTopics.contains(normalizedKeyword)
-            let matchesSmartShield = engine.configuration.webFilter.contextBrainEnabled
-                && (normalizedKeyword == "smart-shield:explicit-content"
-                    || normalizedKeyword == "smart-shield:sensitive-search"
-                    || normalizedKeyword == "smart-shield:strict-topic"
-                    || normalizedKeyword == "smart-shield:unsafe-content")
-            guard matchesLocal || matchesRemote || matchesStrictTopic || matchesSmartShield else {
+            guard let resolved = validateReportedKeyword(keyword) else {
                 return .error(message: "Reported keyword is not in the active blocklist.")
             }
             let rawAction = actionDescription.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanAction = rawAction.isEmpty ? "Redirected tab to about:blank" : rawAction
-            let displayRule = matchesSmartShield
-                ? normalizedKeyword.replacingOccurrences(of: "smart-shield:", with: "Smart Shield (").replacingOccurrences(of: "-", with: " ") + ")"
-                : "matched keyword '\(normalizedKeyword)'"
-            let summary = "\(cleanAction) in '\(processName)' (PID \(pid)) — \(displayRule)"
+            let summary = "\(cleanAction) in '\(processName)' (PID \(pid)) — \(resolved.displayRule)"
             let normalizedBundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             engine.recordEnforcementEvent(summary: summary, at: now)
             engine.recordBlockedEvent(
                 BlockedEventRecord(
                     timestamp: now,
                     kind: .keywordMatch,
-                    target: matchesSmartShield ? displayRule : normalizedKeyword,
+                    target: resolved.target,
                     reason: "\(processName): \(cleanAction)",
                     bundleIdentifier: (normalizedBundleID?.isEmpty == false ? normalizedBundleID : nil),
                     displayName: processName,
@@ -1849,6 +1855,55 @@ public actor DaemonStateActor {
                     digest: policyDigest
                 )
             }
+            return .extensionHeartbeatAck(version: CoreGuardPaths.daemonVersion, policyRevision: policyRevision)
+
+        case let .recordExtensionBorderlineAllow(url, _, ttlSeconds):
+            if let key = Self.normalizeBorderlineAllowURL(url) {
+                let clamped = max(30, min(600, ttlSeconds))
+                extensionBorderlineAllows[key] = now.addingTimeInterval(TimeInterval(clamped))
+                _ = prunedExtensionBorderlineAllows(at: now)
+            }
+            return .pong(version: CoreGuardPaths.daemonVersion)
+
+        case let .reportExtensionBlockEvent(action, reason, url, layer, matched, mlProbability, signals):
+            recentExtensionBlockEventKeys = recentExtensionBlockEventKeys.filter { now.timeIntervalSince($0.value) <= 5.0 }
+            let dedupeKey = "\(url)|\(reason)"
+            if recentExtensionBlockEventKeys[dedupeKey] != nil {
+                return .pong(version: CoreGuardPaths.daemonVersion)
+            }
+            if recentExtensionBlockEventKeys.count >= 64 {
+                recentExtensionBlockEventKeys.removeAll(keepingCapacity: true)
+            }
+            recentExtensionBlockEventKeys[dedupeKey] = now
+
+            let targetValue: String
+            if let matched, !matched.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                targetValue = matched.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if !url.isEmpty {
+                targetValue = url
+            } else {
+                targetValue = reason
+            }
+            var attrParts: [String] = []
+            if let layer, !layer.isEmpty { attrParts.append(layer) }
+            if let mlProbability { attrParts.append(String(format: "CVML %.2f", mlProbability)) }
+            let filteredSignals = signals.filter { !$0.hasPrefix("ml_p=") }.prefix(2)
+            attrParts.append(contentsOf: filteredSignals)
+            let attrSuffix = attrParts.isEmpty ? "" : " [\(attrParts.joined(separator: " · "))]"
+            let cleanReason = "Browser Extension (\(action)): \(reason)\(attrSuffix)"
+            let summary = "Browser Extension blocked '\(targetValue)'\(attrSuffix)"
+            engine.recordEnforcementEvent(summary: summary, at: now)
+            engine.recordBlockedEvent(
+                BlockedEventRecord(
+                    timestamp: now,
+                    kind: .keywordMatch,
+                    target: targetValue,
+                    reason: cleanReason,
+                    displayName: "Browser Extension",
+                    isBrowserOrWebEngine: true
+                )
+            )
+            try? persistCurrentState()
             return .pong(version: CoreGuardPaths.daemonVersion)
 
         case let .addExtensionCosmeticSelector(host, selector):
@@ -2616,6 +2671,27 @@ public actor DaemonStateActor {
         restartDaemonHandler?()
     }
 
+    private func validateReportedKeyword(_ rawKeyword: String) -> (target: String, displayRule: String)? {
+        let normalizedKeyword = rawKeyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let (remoteBundle, _) = remoteSyncManager.currentBundleAndStatus(for: engine.configuration.remoteLists)
+        let matchesLocal = engine.configuration.webFilter.blockedKeywords.contains(normalizedKeyword)
+        let matchesRemote = remoteBundle.keywords.contains(normalizedKeyword)
+        let matchesStrictTopic = engine.configuration.webFilter.contextBrainEnabled
+            && engine.configuration.webFilter.brainStrictTopics.contains(normalizedKeyword)
+        let matchesSmartShield = engine.configuration.webFilter.contextBrainEnabled
+            && (normalizedKeyword == "smart-shield:explicit-content"
+                || normalizedKeyword == "smart-shield:sensitive-search"
+                || normalizedKeyword == "smart-shield:strict-topic"
+                || normalizedKeyword == "smart-shield:unsafe-content")
+        guard matchesLocal || matchesRemote || matchesStrictTopic || matchesSmartShield else {
+            return nil
+        }
+        let displayRule = matchesSmartShield
+            ? normalizedKeyword.replacingOccurrences(of: "smart-shield:", with: "Smart Shield (").replacingOccurrences(of: "-", with: " ") + ")"
+            : "matched keyword '\(normalizedKeyword)'"
+        return (target: matchesSmartShield ? displayRule : normalizedKeyword, displayRule: displayRule)
+    }
+
     private func makeSnapshotAsync(
         at now: Date,
         installedProfiles: Set<String>? = nil,
@@ -2646,7 +2722,8 @@ public actor DaemonStateActor {
             hardwareBootStatus: latestHardwareBootStatus,
             availableAppUpdate: liveAppUpdate,
             forcedExtensionStatuses: latestForcedExtensionStatuses,
-            recentlyDismissedInboxApps: engine.recentlyDismissedInboxApps
+            recentlyDismissedInboxApps: engine.recentlyDismissedInboxApps,
+            extensionBorderlineAllows: prunedExtensionBorderlineAllows(at: now)
         )
     }
 
@@ -2687,7 +2764,8 @@ public actor DaemonStateActor {
             hardwareBootStatus: latestHardwareBootStatus,
             availableAppUpdate: liveAppUpdate,
             forcedExtensionStatuses: latestForcedExtensionStatuses,
-            recentlyDismissedInboxApps: engine.recentlyDismissedInboxApps
+            recentlyDismissedInboxApps: engine.recentlyDismissedInboxApps,
+            extensionBorderlineAllows: prunedExtensionBorderlineAllows(at: now)
         )
     }
 
@@ -2728,6 +2806,10 @@ public actor DaemonStateActor {
     private func persistCurrentState() throws {
         fileTamperWatcher?.beginInternalWrite()
         defer { fileTamperWatcher?.endInternalWrite() }
+        if let prev = lastPersistedConfig, prev != engine.configuration {
+            policyRevision += 1
+        }
+        lastPersistedConfig = engine.configuration
         let lockImmutable = engine.configuration.shields.daemonProtectionEnabled && !engine.isUninstallAuthorized
         try Self.persist(
             engine: engine,

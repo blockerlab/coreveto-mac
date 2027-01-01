@@ -287,4 +287,72 @@ struct Phase1UXAndCatalogTests {
         let plistVersion = dict?["CFBundleShortVersionString"] as? String
         #expect(plistVersion == CoreGuardPaths.daemonVersion)
     }
+
+    @Test("KeywordBlockingScope decodes legacy modes cleanly and enforces per-app Apple, extra-scanned & binary cooldowns")
+    func keywordScopeMigrationAndAppRuleCooldowns() throws {
+        let decodeScope = { (raw: String) throws -> KeywordBlockingScope in
+            try CoreGuardCodec.makeDecoder().decode(KeywordBlockingScope.self, from: Data("\"\(raw)\"".utf8))
+        }
+        #expect(try decodeScope("browsersOnly") == .browsersAndWebApps)
+        #expect(try decodeScope("browsersOnlyURLs") == .browsersAndWebApps)
+        #expect(try decodeScope("browsersAndApps") == .browsersAndWebApps)
+        #expect(try decodeScope("browsersAndWindowContent") == .allApps)
+
+        let cooldown = try CooldownSettings(standardDelay: 300, criticalMinimumDelay: 14_400)
+        var config = PolicyConfiguration.default
+        config.webFilter.keywordScope = .browsersAndWebApps
+        config.webFilter.blockedKeywords = ["distraction"]
+        var engine = PolicyEngine(configuration: config, cooldown: cooldown)
+
+        // Adding extra scanned app is immediate; removing it queues cooldown
+        guard case .appliedImmediately = try engine.submit(.addExtraScannedApps(["com.example.reader"]), at: baseTime) else {
+            Issue.record("Expected adding extra scanned app to apply immediately")
+            return
+        }
+        guard case let .queuedPending(remExtra) = try engine.submit(.removeExtraScannedApps(["com.example.reader"]), at: baseTime) else {
+            Issue.record("Expected removing extra scanned app to queue cooldown")
+            return
+        }
+        #expect(remExtra.tier == .standard)
+
+        // Unchecking a Verified Apple App (excluded: true) applies immediately; re-checking (excluded: false) queues cooldown
+        guard case .appliedImmediately = try engine.submit(.setAutoTrustedAppleAppExcluded(bundleID: "com.apple.Notes", excluded: true), at: baseTime) else {
+            Issue.record("Expected unchecking Verified Apple App to tighten immediately")
+            return
+        }
+        #expect(!engine.configuration.webFilter.isEffectivelyAutoTrustedAppleApp("com.apple.Notes"))
+        guard case let .queuedPending(reExempt) = try engine.submit(.setAutoTrustedAppleAppExcluded(bundleID: "com.apple.Notes", excluded: false), at: baseTime) else {
+            Issue.record("Expected re-exempting Verified Apple App to queue cooldown even in Mode 1")
+            return
+        }
+        #expect(reExempt.tier == .standard)
+
+        // Adding exempt apps in Mode 1 now properly queues cooldown too
+        guard case let .queuedPending(trustApp) = try engine.submit(.addTrustedScannerApps(["md.obsidian"]), at: baseTime) else {
+            Issue.record("Expected exempting app in Mode 1 to queue cooldown")
+            return
+        }
+        #expect(trustApp.tier == .standard)
+
+        // Unsafe unsigned /tmp binary exemption is rejected as noOp
+        let unsafeRule = WebFilterPolicy.TrustedScannerBinaryRule(canonicalPath: "/tmp/helper-bin", displayName: "helper-bin")
+        #expect(unsafeRule.isUnsafeUnsignedTempPath == true)
+        guard case .noOp = try engine.submit(.addTrustedScannerBinaries([unsafeRule]), at: baseTime) else {
+            Issue.record("Expected unsigned /tmp binary rule to be rejected")
+            return
+        }
+
+        // Valid signed binary rule queues cooldown
+        let signedRule = WebFilterPolicy.TrustedScannerBinaryRule(
+            canonicalPath: "/opt/tools/mytool",
+            displayName: "mytool",
+            signingIdentifier: "com.example.mytool",
+            cdHash: "abcdef0123456789"
+        )
+        guard case let .queuedPending(binChange) = try engine.submit(.addTrustedScannerBinaries([signedRule]), at: baseTime) else {
+            Issue.record("Expected valid binary rule to queue cooldown")
+            return
+        }
+        #expect(binChange.tier == .standard)
+    }
 }

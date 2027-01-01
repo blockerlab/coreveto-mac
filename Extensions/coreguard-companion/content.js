@@ -32,9 +32,12 @@
     "notion.so", "linear.app", "figma.com", "slack.com", "zoom.us",
     "teams.microsoft.com", "office.com", "outlook.live.com", "outlook.office.com",
     "onedrive.live.com", "icloud.com", "atlassian.net", "jira.com", "trello.com",
-    // Education & Reference
+    // Education, Medical & Reference
     "wikipedia.org", "wikimedia.org", "wiktionary.org", "khanacademy.org",
     "coursera.org", "edx.org", "arxiv.org", "scholar.google.com",
+    "britannica.com", "mayoclinic.org", "clevelandclinic.org", "webmd.com",
+    "nhs.uk", "who.int", "medlineplus.gov", "hopkinsmedicine.org",
+    "healthline.com", "nih.gov", "cdc.gov",
     // Banking, Finance & Payments
     "paypal.com", "stripe.com", "wise.com", "chase.com", "bankofamerica.com",
     "wellsfargo.com", "citibank.com", "capitalone.com", "revolut.com", "hsbc.com",
@@ -171,11 +174,16 @@
 
   // Opt-in Local Visual Classifier state
   const VISUAL_MIN_DIM_PX = 96;
+  const VISUAL_SETTLE_MS = 80;
+  const VISUAL_WATCHDOG_MS = 6000;
   let visualEnabled = false;
   let visualMode = "strict";
   let visualIntersection = null;
+  let visualMutationObserver = null;
   let visualTaskSeq = 0;
-  const visualStateMap = new WeakMap(); // el -> { taskId, status, url }
+  const visualStateMap = new WeakMap(); // el -> { taskId, status, url, retries?, watchdog? }
+  const visualSettleTimers = new WeakMap(); // el -> timeoutId
+  const visualIntersecting = new WeakSet();
   const visualUrlVerdictCache = new Map(); // url -> "safe" | "flagged"
   const taintedVideos = new WeakSet();
   const videoTimers = new WeakMap();
@@ -183,6 +191,9 @@
   let visualTabScannedCount = 0;
   let visualTabFlaggedCount = 0;
   let pageSoftFunnelCount = 0;
+  const tgObservedChats = new Map(); // peerId -> { id, title, category }
+  let tgScrollAttached = false;
+  let tgScrollThrottle = null;
 
   const PURE_ADULT_MEDIA_CDNS = [
     "redgifs.com", "erome.com", "bunkr.si", "bunkr.cr", "bunkr.sk", "bunkr.su",
@@ -356,7 +367,39 @@
     }
   }
 
-  function isSmallOrDecorativeImage(el, src) {
+  function isPageRiskElevated() {
+    return Boolean(forceVisualWakeForTab || pageSoftFunnelCount > 0 || pageHasAgeGate);
+  }
+
+  function isCircularOrAvatarThumbnail(el, src, w, h) {
+    const maxDim = Math.max(w, h);
+    const minDim = Math.min(w, h);
+    if (maxDim <= 0 || maxDim > 144) return false;
+    try {
+      const style = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+      if (style) {
+        const br = String(style.borderRadius || "").trim().toLowerCase();
+        if (br.includes("%")) {
+          const pct = parseFloat(br);
+          if (!Number.isNaN(pct) && pct >= 45) return true;
+        } else if (br.includes("px")) {
+          const px = parseFloat(br);
+          if (!Number.isNaN(px) && minDim > 0 && px >= minDim * 0.45) return true;
+        }
+        const clip = String(style.clipPath || "").toLowerCase();
+        if (clip.includes("circle(")) return true;
+      }
+    } catch {
+      // Ignore computed-style errors
+    }
+    if (maxDim <= 128 && minDim > 0 && Math.abs(w - h) <= Math.max(16, maxDim * 0.2)) {
+      const hints = `${el.className || ""} ${el.getAttribute?.("alt") || ""} ${el.getAttribute?.("aria-label") || ""} ${src || ""}`.toLowerCase();
+      if (/\b(?:avatar|profile|userpic|headshot|pfp)\b/.test(hints)) return true;
+    }
+    return false;
+  }
+
+  function isSmallOrDecorativeImage(el, src, elevatedRisk = false) {
     const clean = String(src || "").split("?")[0].split("#")[0].toLowerCase();
     if (clean.endsWith(".svg") || clean.endsWith(".ico") || clean.startsWith("data:image/svg+xml")) {
       return true;
@@ -369,11 +412,18 @@
     if ((attrW > 0 && attrW < VISUAL_MIN_DIM_PX) || (attrH > 0 && attrH < VISUAL_MIN_DIM_PX)) {
       return true;
     }
+    let rectW = attrW || el.naturalWidth || 0;
+    let rectH = attrH || el.naturalHeight || 0;
     if (typeof el.getBoundingClientRect === "function") {
       const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0 && (rect.width < VISUAL_MIN_DIM_PX || rect.height < VISUAL_MIN_DIM_PX)) {
-        return true;
+      if (rect.width > 0 && rect.height > 0) {
+        if (rect.width < VISUAL_MIN_DIM_PX || rect.height < VISUAL_MIN_DIM_PX) return true;
+        rectW = rect.width;
+        rectH = rect.height;
       }
+    }
+    if (!elevatedRisk && isCircularOrAvatarThumbnail(el, src, rectW, rectH)) {
+      return true;
     }
     return false;
   }
@@ -396,12 +446,16 @@
     for (const d of DEFAULT_TRUSTED_VISUAL_DOMAINS) {
       if (hostMatches(d, host)) return true;
     }
+    if (isKeywordScannedAllowMatch(policy, host, location.href)) {
+      return false;
+    }
     for (const d of policy.allowedDomains || []) {
       if (hostMatches(d, host)) return true;
     }
     for (const d of policy.visualShield?.trustedDomains || []) {
       if (hostMatches(d, host)) return true;
     }
+    if (urlMatchesAllowedPatterns(location.href, policy.allowedUrlPatterns)) return true;
     return false;
   }
 
@@ -465,61 +519,205 @@
     }
   }
 
-  function classifyElementVisual(el, priority) {
-    if (!visualEnabled || !el || el.nodeType !== 1) return;
-    const prev = visualStateMap.get(el);
-    if (prev && (prev.status === "safe" || prev.status === "flagged" || prev.status === "pending")) {
+  function clearVisualPendingTimer(el) {
+    const st = visualStateMap.get(el);
+    if (st?.watchdog) {
+      clearTimeout(st.watchdog);
+      st.watchdog = null;
+    }
+    const settle = visualSettleTimers.get(el);
+    if (settle) {
+      clearTimeout(settle);
+      visualSettleTimers.delete(el);
+    }
+  }
+
+  function encodeElementDataUrl(sourceEl) {
+    try {
+      const ctx = getVisualCanvasCtx();
+      ctx.clearRect(0, 0, VISUAL_MODEL_SIZE, VISUAL_MODEL_SIZE);
+      ctx.drawImage(sourceEl, 0, 0, VISUAL_MODEL_SIZE, VISUAL_MODEL_SIZE);
+      return visualCanvas.toDataURL("image/jpeg", 0.85);
+    } catch {
+      return null; // SecurityError (tainted cross-origin canvas/video)
+    }
+  }
+
+  function handleVisualTransportFailure(el, taskId, url, retryFn, isVideo = false) {
+    const cur = visualStateMap.get(el);
+    if (!cur || cur.taskId !== taskId) return;
+    clearVisualPendingTimer(el);
+    const retries = cur.retries || 0;
+    if (retries < 1 && visualEnabled) {
+      visualStateMap.set(el, { taskId: "", status: "retry", url, retries: retries + 1 });
+      setTimeout(() => {
+        if (!visualEnabled || !el.isConnected) return;
+        const latest = visualStateMap.get(el);
+        if (latest && latest.status === "retry" && latest.url === url) {
+          retryFn(retries + 1);
+        }
+      }, 400);
       return;
     }
-    const tag = el.tagName ? el.tagName.toLowerCase() : "";
-    const taskId = `vt-${++visualTaskSeq}`;
+    // Exhausted retry on transient SW sleep / fetch error: never destroy image src!
+    visualStateMap.set(el, { taskId, status: "error", url, retries });
+    if (visualMode === "strict") {
+      // Keep non-destructive blur in strict mode so users don't lose images on transient errors
+      if (!isVideo) {
+        el.setAttribute("data-cv-vis", "error");
+        el.style.setProperty("filter", "blur(16px)", "important");
+      }
+    } else {
+      clearVisualCloak(el);
+    }
+  }
 
-    // Trap #2: <video> poster checked immediately; periodic frame sampling fails closed on CORS taint
+  function applyVisualCallbackResult(el, taskId, url, res, { isVideo = false, cacheUrl = false, retryFn = null } = {}) {
+    const cur = visualStateMap.get(el);
+    if (!cur || cur.taskId !== taskId) return;
+    clearVisualPendingTimer(el);
+
+    if (!res) {
+      if (retryFn) handleVisualTransportFailure(el, taskId, url, retryFn, isVideo);
+      return;
+    }
+    if (res.decision === "canceled" || res.canceled) {
+      visualStateMap.delete(el);
+      if (visualEnabled && visualIntersecting.has(el) && el.isConnected) {
+        if (visualIntersection) {
+          visualIntersection.unobserve(el);
+          visualIntersection.observe(el);
+        }
+      }
+      return;
+    }
+    if (res.decision === "flagged") {
+      if (cacheUrl && url) rememberVisualUrlVerdict(url, "flagged");
+      visualStateMap.set(el, { taskId, status: "flagged", url });
+      applyVisualFlag(el, visualMode, isVideo);
+      if (cacheUrl) recordGalleryVerdictAndMaybeBlock(activePolicy, "flagged");
+      return;
+    }
+    if (res.decision === "error") {
+      if (retryFn && (cur.retries || 0) < 1) {
+        handleVisualTransportFailure(el, taskId, url, retryFn, isVideo);
+        return;
+      }
+      visualStateMap.set(el, { taskId, status: "error", url });
+      if (visualMode === "strict") {
+        if (!isVideo) {
+          el.setAttribute("data-cv-vis", "error");
+          el.style.setProperty("filter", "blur(16px)", "important");
+        }
+      } else {
+        clearVisualCloak(el);
+      }
+      return;
+    }
+    if (cacheUrl && url && (res.decision === "safe" || res.decision === "trusted")) {
+      rememberVisualUrlVerdict(url, "safe");
+      recordGalleryVerdictAndMaybeBlock(activePolicy, "safe");
+    }
+    visualStateMap.set(el, { taskId, status: "safe", url });
+    clearVisualCloak(el);
+  }
+
+  function dispatchVisualUrlClassify(el, url, priority, { isVideo = false, cacheUrl = false, retries = 0 } = {}) {
+    if (!visualEnabled || !el || !el.isConnected) return;
+    const taskId = `vt-${++visualTaskSeq}`;
+    const state = { taskId, status: "pending", url, retries, watchdog: null };
+    const retryFn = (nextRetries) => dispatchVisualUrlClassify(el, url, priority, { isVideo, cacheUrl, retries: nextRetries });
+    state.watchdog = setTimeout(() => {
+      handleVisualTransportFailure(el, taskId, url, retryFn, isVideo);
+    }, VISUAL_WATCHDOG_MS);
+    visualStateMap.set(el, state);
+
+    chrome.runtime.sendMessage(
+      {
+        type: "cg_visual_classify_url",
+        taskId,
+        url,
+        pageUrl: location.href,
+        priority,
+        contextRisk: isPageRiskElevated() ? "elevated" : "low"
+      },
+      (res) => {
+        if (chrome.runtime.lastError) {
+          handleVisualTransportFailure(el, taskId, url, retryFn, isVideo);
+          return;
+        }
+        applyVisualCallbackResult(el, taskId, url, res, { isVideo, cacheUrl, retryFn });
+      }
+    );
+  }
+
+  function classifyElementVisual(el, priority) {
+    if (!visualEnabled || !el || el.nodeType !== 1) return;
+    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+
+    // Check current URL first so recycled <img> elements with mutated src get re-classified
+    let currentUrl = "";
     if (tag === "video") {
-      const poster = el.getAttribute("poster") || "";
-      if (poster && (poster.startsWith("http://") || poster.startsWith("https://"))) {
-        visualStateMap.set(el, { taskId, status: "pending", url: poster });
-        chrome.runtime.sendMessage(
-          { type: "cg_visual_classify_url", taskId, url: poster, pageUrl: location.href, priority: 90 },
-          (res) => {
-            if (chrome.runtime.lastError || !res) return;
-            if (res.decision === "flagged") {
-              visualStateMap.set(el, { taskId, status: "flagged", url: poster });
-              applyVisualFlag(el, visualMode, true);
-            } else if (res.decision === "safe" || res.decision === "trusted") {
-              visualStateMap.set(el, { taskId, status: "safe", url: poster });
-              clearVisualCloak(el);
-            }
-          }
-        );
+      currentUrl = el.getAttribute("poster") || "";
+    } else if (tag === "img") {
+      currentUrl = el.currentSrc || el.getAttribute("src") || "";
+    } else if (el.hasAttribute && el.hasAttribute("style")) {
+      const m = (el.getAttribute("style") || "").match(/background-image\s*:\s*url\((['"]?)(https?:\/\/[^'")]+)\1\)/i);
+      currentUrl = m && m[2] ? m[2] : "";
+    }
+
+    const prev = visualStateMap.get(el);
+    if (
+      prev &&
+      prev.url === currentUrl &&
+      (prev.status === "safe" || prev.status === "flagged" || prev.status === "pending" || prev.status === "error")
+    ) {
+      return;
+    }
+    if (prev && prev.url !== currentUrl) {
+      clearVisualPendingTimer(el);
+      if (prev.status === "pending" && prev.taskId) {
+        chrome.runtime.sendMessage({ type: "cg_visual_cancel", taskId: prev.taskId });
+      }
+      visualStateMap.delete(el);
+      el.removeAttribute("data-cv-vis");
+      el.style.removeProperty("filter");
+    }
+
+    // <video> poster checked immediately; periodic frame sampling fails closed on CORS taint
+    if (tag === "video") {
+      if (currentUrl && (currentUrl.startsWith("http://") || currentUrl.startsWith("https://"))) {
+        dispatchVisualUrlClassify(el, currentUrl, 90, { isVideo: true, cacheUrl: false });
       }
 
       if (!videoTimers.has(el) && !taintedVideos.has(el)) {
         const sampleFrame = () => {
           if (taintedVideos.has(el) || !visualEnabled || el.paused || el.readyState < 2) return;
-          const pixels = extractPixelsForModel(el);
-          if (!pixels) {
+          const dataUrl = encodeElementDataUrl(el);
+          if (!dataUrl) {
             // SecurityError: cross-origin stream without CORS — stop retrying & fail closed in Strict Mode
             taintedVideos.add(el);
             if (visualMode === "strict") applyVisualFlag(el, "strict", true);
             return;
           }
+          const frameTaskId = `vf-${++visualTaskSeq}`;
           chrome.runtime.sendMessage(
             {
-              type: "cg_visual_classify_pixels",
-              taskId: `vf-${++visualTaskSeq}`,
-              pixels,
+              type: "cg_visual_classify_url",
+              taskId: frameTaskId,
+              url: dataUrl,
               pageUrl: location.href,
               resourceType: "media",
-              priority: 90
+              priority: 90,
+              contextRisk: isPageRiskElevated() ? "elevated" : "low"
             },
             (res) => {
-              if (chrome.runtime.lastError || !res) return;
+              if (chrome.runtime.lastError || !res || res.decision === "canceled" || res.canceled) return;
               if (res.decision === "flagged") {
-                visualStateMap.set(el, { status: "flagged" });
+                visualStateMap.set(el, { taskId: frameTaskId, status: "flagged", url: currentUrl });
                 applyVisualFlag(el, visualMode, true);
               } else if (res.decision === "safe" || res.decision === "trusted") {
-                visualStateMap.set(el, { status: "safe" });
+                visualStateMap.set(el, { taskId: frameTaskId, status: "safe", url: currentUrl });
                 clearVisualCloak(el);
               }
             }
@@ -534,100 +732,100 @@
 
     // <img> handling: skip small/decorative icons immediately, reuse per-tab URL verdict cache
     if (tag === "img") {
-      const src = el.currentSrc || el.getAttribute("src") || "";
-      if (!src || src === PLACEHOLDER_SVG_DATA_URI) return;
-      if (isSmallOrDecorativeImage(el, src)) {
-        visualStateMap.set(el, { taskId, status: "safe", url: src });
+      if (!currentUrl || currentUrl === PLACEHOLDER_SVG_DATA_URI) return;
+      if (isSmallOrDecorativeImage(el, currentUrl, isPageRiskElevated())) {
+        visualStateMap.set(el, { taskId: "", status: "safe", url: currentUrl });
         clearVisualCloak(el);
         return;
       }
-      const cachedDecision = visualUrlVerdictCache.get(src);
+      const cachedDecision = visualUrlVerdictCache.get(currentUrl);
       if (cachedDecision === "safe") {
-        visualStateMap.set(el, { taskId, status: "safe", url: src });
+        visualStateMap.set(el, { taskId: "", status: "safe", url: currentUrl });
         clearVisualCloak(el);
         return;
       }
       if (cachedDecision === "flagged") {
-        visualStateMap.set(el, { taskId, status: "flagged", url: src });
+        visualStateMap.set(el, { taskId: "", status: "flagged", url: currentUrl });
         applyVisualFlag(el, visualMode, false);
         return;
       }
-      if (src.startsWith("blob:") || src.startsWith("data:image/")) {
+      if (currentUrl.startsWith("blob:") || currentUrl.startsWith("data:image/")) {
         if (!el.complete) {
           el.addEventListener("load", () => classifyElementVisual(el, priority), { once: true });
+          el.addEventListener(
+            "error",
+            () => {
+              visualStateMap.set(el, { taskId: "", status: "error", url: currentUrl });
+              clearVisualCloak(el);
+            },
+            { once: true }
+          );
           return;
         }
-        const pixels = extractPixelsForModel(el);
-        if (!pixels) {
-          if (visualMode === "strict") applyVisualFlag(el, "strict", false);
+        const dataUrl = encodeElementDataUrl(el);
+        if (!dataUrl) {
+          if (visualMode === "strict") {
+            el.setAttribute("data-cv-vis", "error");
+            el.style.setProperty("filter", "blur(16px)", "important");
+          }
           return;
         }
-        visualStateMap.set(el, { taskId, status: "pending", url: src.slice(0, 64) });
-        chrome.runtime.sendMessage(
-          { type: "cg_visual_classify_pixels", taskId, pixels, pageUrl: location.href, resourceType: "image", priority },
-          (res) => {
-            if (chrome.runtime.lastError || !res) return;
-            if (res.decision === "flagged") {
-              visualStateMap.set(el, { taskId, status: "flagged" });
-              applyVisualFlag(el, visualMode, false);
-            } else if (res.decision === "error" && visualMode === "strict") {
-              visualStateMap.set(el, { taskId, status: "flagged" });
-              applyVisualFlag(el, "strict", false);
-            } else {
-              visualStateMap.set(el, { taskId, status: "safe" });
-              clearVisualCloak(el);
-            }
-          }
-        );
-      } else if (src.startsWith("http://") || src.startsWith("https://")) {
-        visualStateMap.set(el, { taskId, status: "pending", url: src });
-        chrome.runtime.sendMessage(
-          { type: "cg_visual_classify_url", taskId, url: src, pageUrl: location.href, priority },
-          (res) => {
-            if (chrome.runtime.lastError || !res) return;
-            if (res.decision === "flagged") {
-              rememberVisualUrlVerdict(src, "flagged");
-              visualStateMap.set(el, { taskId, status: "flagged", url: src });
-              applyVisualFlag(el, visualMode, false);
-              recordGalleryVerdictAndMaybeBlock(activePolicy, "flagged");
-            } else if (res.decision === "error" && visualMode === "strict") {
-              visualStateMap.set(el, { taskId, status: "flagged", url: src });
-              applyVisualFlag(el, "strict", false);
-            } else {
-              if (res.decision === "safe" || res.decision === "trusted") {
-                rememberVisualUrlVerdict(src, "safe");
-                recordGalleryVerdictAndMaybeBlock(activePolicy, "safe");
-              }
-              visualStateMap.set(el, { taskId, status: "safe", url: src });
-              clearVisualCloak(el);
-            }
-          }
-        );
+        dispatchVisualUrlClassify(el, dataUrl, priority, { isVideo: false, cacheUrl: false });
+      } else if (currentUrl.startsWith("http://") || currentUrl.startsWith("https://")) {
+        dispatchVisualUrlClassify(el, currentUrl, priority, { isVideo: false, cacheUrl: true });
       }
       return;
     }
 
     // CSS background-image
-    if (el.hasAttribute && el.hasAttribute("style")) {
-      const m = (el.getAttribute("style") || "").match(/background-image\s*:\s*url\((['"]?)(https?:\/\/[^'")]+)\1\)/i);
-      if (m && m[2]) {
-        visualStateMap.set(el, { taskId, status: "pending", url: m[2] });
-        chrome.runtime.sendMessage(
-          { type: "cg_visual_classify_url", taskId, url: m[2], pageUrl: location.href, priority },
-          (res) => {
-            if (chrome.runtime.lastError || !res) return;
-            if (res.decision === "flagged") {
-              visualStateMap.set(el, { taskId, status: "flagged", url: m[2] });
-              applyVisualFlag(el, visualMode, false);
-            } else if (res.decision === "error" && visualMode === "strict") {
-              visualStateMap.set(el, { taskId, status: "flagged", url: m[2] });
-              applyVisualFlag(el, "strict", false);
-            } else {
-              visualStateMap.set(el, { taskId, status: "safe", url: m[2] });
-              clearVisualCloak(el);
-            }
+    if (currentUrl) {
+      dispatchVisualUrlClassify(el, currentUrl, priority, { isVideo: false, cacheUrl: false });
+    }
+  }
+
+  function observeVisualCandidate(el) {
+    if (!el || el.nodeType !== 1 || !visualEnabled) return;
+    if (visualIntersection) {
+      visualIntersection.observe(el);
+    } else {
+      classifyElementVisual(el, 50);
+    }
+  }
+
+  function handleVisualMutation(mutations) {
+    if (!visualEnabled) return;
+    for (const m of mutations) {
+      if (m.type === "childList") {
+        for (const node of m.addedNodes) {
+          if (!node || node.nodeType !== 1) continue;
+          const tag = node.tagName ? node.tagName.toLowerCase() : "";
+          if (tag === "img" || tag === "video" || (node.hasAttribute && node.hasAttribute("style") && /background-image/i.test(node.getAttribute("style") || ""))) {
+            observeVisualCandidate(node);
           }
-        );
+          if (node.querySelectorAll) {
+            const nested = node.querySelectorAll("img, video, [style*='background-image' i]");
+            for (const sub of nested) observeVisualCandidate(sub);
+          }
+        }
+      } else if (m.type === "attributes" && m.target && m.target.nodeType === 1) {
+        const el = m.target;
+        const tag = el.tagName ? el.tagName.toLowerCase() : "";
+        if (tag === "img" || tag === "video") {
+          const newUrl = tag === "video" ? (el.getAttribute("poster") || "") : (el.currentSrc || el.getAttribute("src") || "");
+          const prev = visualStateMap.get(el);
+          if (!prev || prev.url !== newUrl) {
+            if (prev?.status === "pending" && prev.taskId) {
+              chrome.runtime.sendMessage({ type: "cg_visual_cancel", taskId: prev.taskId });
+            }
+            clearVisualPendingTimer(el);
+            visualStateMap.delete(el);
+            el.removeAttribute("data-cv-vis");
+            el.style.removeProperty("filter");
+            observeVisualCandidate(el);
+          }
+        } else if (m.attributeName === "style" && /background-image/i.test(el.getAttribute("style") || "")) {
+          observeVisualCandidate(el);
+        }
       }
     }
   }
@@ -636,7 +834,7 @@
     const vs = policy?.visualShield;
     const shouldRun = Boolean(vs && vs.enabled && vs.ready && shouldWakeVisualForCurrentPage(policy));
     visualEnabled = shouldRun;
-    visualMode = (vs?.mode === "strict" || vs?.sensitivity === "strict") ? "strict" : "blur";
+    visualMode = vs?.mode === "strict" ? "strict" : "blur";
 
     const existingStyle = document.getElementById(VISUAL_STYLE_ID);
     if (!shouldRun) {
@@ -645,14 +843,18 @@
         visualIntersection.disconnect();
         visualIntersection = null;
       }
+      if (visualMutationObserver) {
+        visualMutationObserver.disconnect();
+        visualMutationObserver = null;
+      }
       return;
     }
 
     // Zero-flash pre-blur cloak ONLY in Strict mode ("Fast Scan" / blur mode loads unblurred with zero lag)
     if (visualMode === "strict") {
       const cloakCSS = `
-        img:not([data-cv-vis="safe"]):not([data-cv-vis="flagged"]),
-        video:not([data-cv-vis="safe"]):not([data-cv-vis="flagged"]) {
+        img:not([data-cv-vis="safe"]):not([data-cv-vis="flagged"]):not([data-cv-vis="error"]),
+        video:not([data-cv-vis="safe"]):not([data-cv-vis="flagged"]):not([data-cv-vis="error"]) {
           filter: blur(20px);
         }
       `;
@@ -670,7 +872,7 @@
       for (const img of imgs) {
         const src = img.currentSrc || img.getAttribute("src") || "";
         if (src && isSmallOrDecorativeImage(img, src)) {
-          visualStateMap.set(img, { status: "safe", url: src });
+          visualStateMap.set(img, { taskId: "", status: "safe", url: src });
           clearVisualCloak(img);
         }
       }
@@ -682,8 +884,23 @@
           for (const entry of entries) {
             const el = entry.target;
             if (entry.isIntersecting) {
-              classifyElementVisual(el, 100); // IN_VIEWPORT
+              visualIntersecting.add(el);
+              if (!visualSettleTimers.has(el)) {
+                const st = visualStateMap.get(el);
+                if (st && (st.status === "safe" || st.status === "flagged" || st.status === "pending")) {
+                  continue;
+                }
+                const settleTimer = setTimeout(() => {
+                  visualSettleTimers.delete(el);
+                  if (visualEnabled && visualIntersecting.has(el) && el.isConnected) {
+                    classifyElementVisual(el, 100); // IN_VIEWPORT
+                  }
+                }, VISUAL_SETTLE_MS);
+                visualSettleTimers.set(el, settleTimer);
+              }
             } else {
+              visualIntersecting.delete(el);
+              clearVisualPendingTimer(el);
               const st = visualStateMap.get(el);
               if (st && st.status === "pending") {
                 chrome.runtime.sendMessage({ type: "cg_visual_cancel", taskId: st.taskId });
@@ -696,10 +913,20 @@
       );
     }
 
+    // Observe dynamically appended / recycled infinite-scroll media elements (Reddit, X, Instagram, Telegram)
+    if (!visualMutationObserver && typeof MutationObserver === "function" && document.documentElement) {
+      visualMutationObserver = new MutationObserver(handleVisualMutation);
+      visualMutationObserver.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["src", "srcset", "style"]
+      });
+    }
+
     const targets = document.querySelectorAll ? document.querySelectorAll("img, video, [style*='background-image' i]") : [];
     for (const el of targets) {
-      if (visualIntersection) visualIntersection.observe(el);
-      else classifyElementVisual(el, 50);
+      observeVisualCandidate(el);
     }
   }
 
@@ -709,6 +936,73 @@
 
   function currentPath() {
     return location.pathname || "/";
+  }
+
+  /** True when `rawUrl` sits under an allowed sub-path exception (`host/path`, optional trailing `*`). */
+  function urlMatchesAllowedPatterns(rawUrl, patterns) {
+    if (!Array.isArray(patterns) || patterns.length === 0) return false;
+    let u;
+    try {
+      u = new URL(rawUrl);
+    } catch {
+      return false;
+    }
+    const host = (u.hostname || "").toLowerCase().replace(/^www\./, "");
+    const path = (u.pathname || "/").toLowerCase();
+    for (const raw of patterns) {
+      let pat = String(raw || "").trim().toLowerCase();
+      const wildcard = pat.endsWith("*");
+      pat = pat.replace(/\*+$/, "").replace(/\/+$/, "");
+      const slash = pat.indexOf("/");
+      if (slash <= 0) continue;
+      const ph = pat.slice(0, slash);
+      const pp = pat.slice(slash);
+      if (!(host === ph || host.endsWith("." + ph))) continue;
+      if (path === pp || path.startsWith(pp + "/") || (wildcard && path.startsWith(pp))) return true;
+    }
+    return false;
+  }
+
+  /** Returns true if an unblocked site/subpath is configured to keep keyword, Smart Shield & visual scanning active. */
+  function isKeywordScannedAllowMatch(policy, host, href) {
+    const scannedDomains = Array.isArray(policy.keywordScannedDomains) ? policy.keywordScannedDomains : [];
+    if (host && scannedDomains.some((d) => hostMatches(d, host))) return true;
+    const scannedPatterns = Array.isArray(policy.keywordScannedUrlPatterns) ? policy.keywordScannedUrlPatterns : [];
+    if (href && scannedPatterns.length > 0 && urlMatchesAllowedPatterns(href, scannedPatterns)) return true;
+    return false;
+  }
+
+  /** Current page is exempt from keyword scanning / Smart Shield via an allowed domain or subpath (Full Allow). */
+  function isPageAllowedByPolicy(policy) {
+    const host = currentHost();
+    if (isKeywordScannedAllowMatch(policy, host, location.href)) return false;
+    if ((policy.allowedDomains || []).some((d) => hostMatches(d, host))) return true;
+    return urlMatchesAllowedPatterns(location.href, policy.allowedUrlPatterns);
+  }
+
+  let fleeAdultSetCache = { source: null, size: -1, set: null };
+  /** Cached O(1) lookup set for the synced adult + AI-NSFW flee hosts. */
+  function getFleeAdultDomainSet(policy) {
+    const list = policy.fleeAdultDomains;
+    if (!Array.isArray(list) || list.length === 0) return null;
+    if (fleeAdultSetCache.source === list && fleeAdultSetCache.size === list.length) return fleeAdultSetCache.set;
+    const set = new Set();
+    for (const raw of list) {
+      const h = String(raw || "").trim().toLowerCase().replace(/^www\./, "");
+      if (h) set.add(h);
+    }
+    fleeAdultSetCache = { source: list, size: list.length, set };
+    return set;
+  }
+
+  /** Exact host or any parent domain (stopping before the bare TLD) is in `set`. */
+  function hostMatchesSet(host, set) {
+    if (!set || !host) return false;
+    const labels = String(host).toLowerCase().replace(/^www\./, "").split(".");
+    for (let i = 0; i <= labels.length - 2; i++) {
+      if (set.has(labels.slice(i).join("."))) return true;
+    }
+    return false;
   }
 
   function hostMatches(pattern, host) {
@@ -1066,11 +1360,32 @@
     return out;
   }
 
+  const AMBIGUOUS_KW_SET = new Set([
+    "adult", "adults", "anatomy", "arousal", "ass", "bare", "bed", "bikini",
+    "boob", "boobs", "booty", "boudoir", "breast", "breasts", "breastfeed",
+    "breastfeeding", "butt", "cervix", "chest", "choke", "cleavage", "climax",
+    "condom", "contraceptive", "desire", "ecchi", "erotic", "escort", "expose",
+    "exposed", "fetish", "genital", "genitals", "groin", "hardcore", "hiv",
+    "intimate", "intimacy", "kink", "latex", "lewd", "libido", "lingerie",
+    "master", "massage", "mature", "naked", "nipple", "nipples", "nsfw", "nude",
+    "nudes", "nudity", "oral", "orgasm", "panties", "penis", "pregnant",
+    "pregnancy", "prostate", "puberty", "r18", "reproductive", "seduce",
+    "seductive", "sensual", "sex", "sexual", "sexuality", "sexy", "skin",
+    "slave", "spank", "std", "sti", "strip", "stripped", "stripper", "testicle",
+    "testicles", "thigh", "thighs", "thong", "tits", "titty", "topless", "twerk",
+    "underwear", "undress", "uterus", "vagina", "vaginal", "vulva"
+  ]);
+
   function compileKWMatcher(policy) {
     const fleeSet = new Set();
     for (const raw of (policy && policy.fleeKeywords) || []) {
       const kw = foldConfusablesKW(String(raw || "").trim()).replace(/\s+/g, " ");
       if (kw && kw.length >= 2) fleeSet.add(kw);
+    }
+    const softSet = new Set();
+    for (const raw of (policy && policy.softKeywords) || []) {
+      const kw = foldConfusablesKW(String(raw || "").trim()).replace(/\s+/g, " ");
+      if (kw && kw.length >= 2 && !fleeSet.has(kw)) softSet.add(kw);
     }
     const ignoredSet = new Set();
     for (const raw of (policy && policy.ignoredKeywords) || []) {
@@ -1079,10 +1394,15 @@
     }
     const fleeArr = Array.from(fleeSet);
     const leetArr = fleeArr.filter((k) => k.length >= 4);
+    const softArr = Array.from(softSet);
+    const softLeetArr = softArr.filter((k) => k.length >= 4);
     return {
       fleeCount: fleeArr.length,
+      softCount: softArr.length,
       fleeRegexes: buildKWChunkedRegexes(fleeArr),
       leetRegexes: buildKWChunkedRegexes(leetArr),
+      softRegexes: buildKWChunkedRegexes(softArr),
+      softLeetRegexes: buildKWChunkedRegexes(softLeetArr),
       ignoredRegexes: buildKWChunkedRegexes(Array.from(ignoredSet))
     };
   }
@@ -1113,8 +1433,11 @@
     }
   }
 
-  function matchKWCompiled(compiled, rawText) {
-    if (!compiled || compiled.fleeCount === 0) {
+  function matchKWCompiled(compiled, rawText, useSoft = false) {
+    const count = useSoft ? compiled?.softCount : compiled?.fleeCount;
+    const regexes = useSoft ? compiled?.softRegexes : compiled?.fleeRegexes;
+    const leetRegexes = useSoft ? compiled?.softLeetRegexes : compiled?.leetRegexes;
+    if (!compiled || !count) {
       return { matched: false, keyword: null, distinctCount: 0, totalCount: 0 };
     }
     const decoded = safeDecodeKW(rawText);
@@ -1124,10 +1447,10 @@
     const base = redactIgnoredKW(compiled, foldConfusablesKW(decoded));
     const distinct = new Set();
     const state = { first: null, total: 0 };
-    scanKWRegexes(compiled.fleeRegexes, base, distinct, state);
-    if (compiled.leetRegexes.length > 0) {
+    scanKWRegexes(regexes, base, distinct, state);
+    if (leetRegexes && leetRegexes.length > 0) {
       const leet = foldLeetKW(base);
-      if (leet !== base) scanKWRegexes(compiled.leetRegexes, leet, distinct, state);
+      if (leet !== base) scanKWRegexes(leetRegexes, leet, distinct, state);
     }
     return {
       matched: state.total > 0,
@@ -1177,9 +1500,131 @@
     }
   }
 
-  function triggerKeywordRedirect(policy, kw, channel) {
+  const SEARCH_AUTOCOMPLETE_SELECTOR =
+    '[role="listbox"], [role="option"], [role="menu"], [aria-hidden="true"], ' +
+    'reddit-recent-searches, [data-testid="typeaheadRecentSearches"], ' +
+    '[class*="recent-search" i], [aria-label*="recent search" i], [aria-label*="search suggestion" i]';
+
+  const RECENT_SEARCH_EXPLICIT_RE =
+    /\b(nsfw|porn|pornhub|xvideos|xnxx|xhamster|redtube|hentai|onlyfans|nudes?|xxx|r34|rule34|boobs|tits|pussy|cock|dick|milf|bdsm|camgirl|sex\s*video)\b/i;
+
+  function isBlockedRecentSearchTerm(text, policy) {
+    const s = String(text || "").trim();
+    if (!s) return false;
+    if (RECENT_SEARCH_EXPLICIT_RE.test(s)) return true;
+    const topics = policy?.mixedSiteNsfw?.strictTopics || [];
+    const lower = s.toLowerCase();
+    for (const t of topics) {
+      const clean = String(t || "").trim().toLowerCase();
+      if (clean.length >= 3 && lower.includes(clean)) return true;
+    }
+    if (compiledKWMatcher && compiledKWMatcher.fleeCount > 0) {
+      try {
+        const hit = compiledKWMatcher.findHardMatch(s);
+        if (hit) return true;
+      } catch {}
+    }
+    return false;
+  }
+
+  function scrubLocalStorageRecentSearches(policy) {
+    try {
+      const store = window.localStorage;
+      if (!store) return;
+      const limit = Math.min(store.length || 0, 80);
+      const termKeys = ["query", "term", "label", "text", "value", "name"];
+      const listKeys = ["recentSearches", "recent_searches", "items", "queries", "history"];
+      const extractTerm = (entry) => {
+        if (typeof entry === "string") return entry;
+        if (entry && typeof entry === "object") {
+          for (const k of termKeys) {
+            if (typeof entry[k] === "string" && entry[k].trim()) return entry[k];
+          }
+        }
+        return "";
+      };
+      for (let i = 0; i < limit; i++) {
+        const key = store.key(i);
+        if (!key || !/recent.?search|search.?history/i.test(key)) continue;
+        const raw = store.getItem(key);
+        if (!raw) continue;
+        let parsed;
+        try { parsed = JSON.parse(raw); } catch { continue; }
+        let changed = false;
+        const scrubArr = (arr) => {
+          const out = [];
+          for (const entry of arr) {
+            const term = extractTerm(entry);
+            if (term && isBlockedRecentSearchTerm(term, policy)) {
+              changed = true;
+              continue;
+            }
+            out.push(entry);
+          }
+          return out;
+        };
+        if (Array.isArray(parsed)) {
+          const next = scrubArr(parsed);
+          if (changed) store.setItem(key, JSON.stringify(next));
+        } else if (parsed && typeof parsed === "object") {
+          for (const lk of listKeys) {
+            if (Array.isArray(parsed[lk])) parsed[lk] = scrubArr(parsed[lk]);
+          }
+          if (changed) store.setItem(key, JSON.stringify(parsed));
+        }
+      }
+    } catch {
+      // Ignore cross-origin or quota errors
+    }
+  }
+
+  function hideBlockedRecentSearchItems(policy) {
+    try {
+      const roots = [document];
+      const hostSelectors =
+        'reddit-search-large, reddit-recent-searches, faceplate-search-input, [data-testid="typeaheadRecentSearches"]';
+      const hosts = document.querySelectorAll ? document.querySelectorAll(hostSelectors) : [];
+      for (const h of hosts) {
+        if (h.shadowRoot) {
+          roots.push(h.shadowRoot);
+          const innerHosts = h.shadowRoot.querySelectorAll ? h.shadowRoot.querySelectorAll(hostSelectors) : [];
+          for (const ih of innerHosts) {
+            if (ih.shadowRoot) roots.push(ih.shadowRoot);
+          }
+        }
+      }
+      const itemSelector =
+        '[role="option"], li, a[href*="/search"], .recent-search-item, [data-testid*="recent"]';
+      for (const root of roots) {
+        if (!root.querySelectorAll) continue;
+        const isDropdownRoot = root !== document;
+        const containers = isDropdownRoot
+          ? [root]
+          : root.querySelectorAll(
+              'reddit-recent-searches, [data-testid="typeaheadRecentSearches"], header [role="listbox"], form [role="listbox"], [class*="recent-search" i]'
+            );
+        for (const c of containers) {
+          const items = c.querySelectorAll ? c.querySelectorAll(itemSelector) : [];
+          for (const item of items) {
+            const txt = (item.textContent || "").trim();
+            if (txt && txt.length <= 160 && isBlockedRecentSearchTerm(txt, policy)) {
+              item.style.setProperty("display", "none", "important");
+              item.setAttribute("aria-hidden", "true");
+              try { item.inert = true; } catch {}
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore DOM/shadow errors
+    }
+  }
+
+  function triggerKeywordRedirect(policy, kw, channel, attribution = null) {
     if (fleeReported) return;
     fleeReported = true;
+    scrubLocalStorageRecentSearches(policy);
+    hideBlockedRecentSearchItems(policy);
     const targetUrl = (() => {
       try { return window.top === window ? location.href : (document.referrer || location.href); } catch { return location.href; }
     })();
@@ -1190,7 +1635,8 @@
       type: "cg_flee_redirect",
       style: policy.blockPageStyle || "standard",
       reason: reasonText,
-      url: targetUrl
+      url: targetUrl,
+      attribution: attribution || { layer: channel === "Smart Shield" ? "smart_shield_proactive" : "keyword_hard", matched: kw }
     });
   }
 
@@ -1214,6 +1660,7 @@
               const p = node.parentElement;
               if (!p) return NodeFilter.FILTER_REJECT;
               if (KW_SKIP_TAGS.has(p.tagName)) return NodeFilter.FILTER_REJECT;
+              if (p.closest && p.closest(SEARCH_AUTOCOMPLETE_SELECTOR)) return NodeFilter.FILTER_REJECT;
               const txt = node.nodeValue;
               if (!txt || !txt.trim()) return NodeFilter.FILTER_REJECT;
               return NodeFilter.FILTER_ACCEPT;
@@ -1241,7 +1688,7 @@
     if (policy.mixedSiteNsfw?.contextBrainEnabled === false) return;
     if (location.protocol !== "http:" && location.protocol !== "https:") return;
     const host = currentHost();
-    if ((policy.allowedDomains || []).some((d) => hostMatches(d, host))) return;
+    if (isPageAllowedByPolicy(policy)) return;
 
     const now = Date.now();
     const title = document.title || "";
@@ -1271,7 +1718,14 @@
       (res) => {
         if (chrome.runtime.lastError || !res) return;
         if (res.action === "block") {
-          triggerKeywordRedirect(policy, humanSmartShieldReason(res.reason), "Smart Shield");
+          triggerKeywordRedirect(policy, humanSmartShieldReason(res.reason), "Smart Shield", {
+            layer: res.layer || "smart_shield_proactive",
+            matched: res.reason,
+            mlProbability: res.mlProbability ?? null,
+            brainScore: res.brainScore ?? null,
+            signals: res.signals || [],
+            tier: res.tier || 1
+          });
           return;
         }
         if (!typed && res.wakeVisualShield && !forceVisualWakeForTab) {
@@ -1286,63 +1740,100 @@
     if (fleeReported) return;
     if (location.protocol !== "http:" && location.protocol !== "https:") return;
     const host = currentHost();
-    if ((policy.allowedDomains || []).some((d) => hostMatches(d, host))) return;
+    if (isPageAllowedByPolicy(policy)) return;
 
-    const hasManualKeywords = Boolean(compiledKWMatcher && compiledKWMatcher.fleeCount > 0);
-    if (!hasManualKeywords) {
-      if (options.typedInput || options.includeBody || Boolean(extractDecodedSearchText(location.href))) {
+    const hasAnyKeywords = Boolean(compiledKWMatcher && (compiledKWMatcher.fleeCount > 0 || compiledKWMatcher.softCount > 0));
+    const searchText = extractDecodedSearchText(location.href);
+    const isSearchPage = Boolean(searchText);
+    if (!hasAnyKeywords) {
+      if (options.typedInput || options.includeBody || isSearchPage) {
         maybeRunProactiveBrain(policy, options);
       }
       return;
     }
 
-    const searchText = extractDecodedSearchText(location.href);
     const decodedUrl = safeDecodeKW(location.href);
     const typed = options.typedInput || "";
+    const isComposeBox = Boolean(options.isComposeBox);
+    const brainEnabled = policy.mixedSiteNsfw?.contextBrainEnabled !== false;
 
-    const searchHit = matchKWCompiled(compiledKWMatcher, searchText);
-    if (searchHit.matched) return triggerKeywordRedirect(policy, searchHit.keyword, "search query");
-
-    if (typed) {
-      const typedHit = matchKWCompiled(compiledKWMatcher, typed);
-      if (typedHit.matched) return triggerKeywordRedirect(policy, typedHit.keyword, "search input");
+    const searchHit = matchKWCompiled(compiledKWMatcher, searchText, false);
+    if (searchHit.matched) {
+      return triggerKeywordRedirect(policy, searchHit.keyword, "search query", { layer: "keyword_hard", matched: searchHit.keyword });
+    }
+    const softSearchHit = matchKWCompiled(compiledKWMatcher, searchText, true);
+    if (softSearchHit.matched && brainEnabled) {
+      const snippet = options.includeBody ? collectPageTextSample().bodyText.slice(0, 1200) : searchText;
+      return evaluateKeywordWithContextBrain(policy, softSearchHit.keyword, "search query", snippet, { isSearchPage: true, isTypedInput: false, isSoftKeyword: true });
     }
 
-    const urlTitleHit = matchKWCompiled(compiledKWMatcher, `${decodedUrl} ${document.title || ""}`);
-    if (urlTitleHit.matched) {
-      if (policy.mixedSiteNsfw?.contextBrainEnabled !== false) {
-        return evaluateKeywordWithContextBrain(policy, urlTitleHit.keyword, "URL/title", "");
+    if (typed) {
+      const typedHit = matchKWCompiled(compiledKWMatcher, typed, false);
+      if (typedHit.matched) {
+        if (isComposeBox && brainEnabled && AMBIGUOUS_KW_SET.has(typedHit.keyword)) {
+          return;
+        }
+        return triggerKeywordRedirect(policy, typedHit.keyword, "search input", { layer: "keyword_hard", matched: typedHit.keyword });
       }
-      return triggerKeywordRedirect(policy, urlTitleHit.keyword, "URL/title");
+      const softTypedHit = matchKWCompiled(compiledKWMatcher, typed, true);
+      if (softTypedHit.matched && brainEnabled && !isComposeBox) {
+        return evaluateKeywordWithContextBrain(policy, softTypedHit.keyword, "search input", typed.slice(0, 600), { isSearchPage: false, isTypedInput: true, isSoftKeyword: true });
+      }
+    }
+
+    const urlTitleText = `${decodedUrl} ${document.title || ""}`;
+    const urlTitleHit = matchKWCompiled(compiledKWMatcher, urlTitleText, false);
+    if (urlTitleHit.matched) {
+      if (brainEnabled) {
+        return evaluateKeywordWithContextBrain(policy, urlTitleHit.keyword, "URL/title", "", { isSoftKeyword: false });
+      }
+      return triggerKeywordRedirect(policy, urlTitleHit.keyword, "URL/title", { layer: "keyword_hard", matched: urlTitleHit.keyword });
+    }
+    const softUrlTitleHit = matchKWCompiled(compiledKWMatcher, urlTitleText, true);
+    if (softUrlTitleHit.matched && brainEnabled) {
+      const snippet = options.includeBody ? collectPageTextSample().bodyText.slice(0, 1200) : "";
+      return evaluateKeywordWithContextBrain(policy, softUrlTitleHit.keyword, "URL/title", snippet, { isSoftKeyword: true });
     }
 
     if (options.includeBody) {
       const pageSample = collectPageTextSample();
-      const headHit = matchKWCompiled(compiledKWMatcher, `${pageSample.meta} ${pageSample.headings}`);
+      const headText = `${pageSample.meta} ${pageSample.headings}`;
+      const headHit = matchKWCompiled(compiledKWMatcher, headText, false);
       if (headHit.matched) {
-        if (policy.mixedSiteNsfw?.contextBrainEnabled !== false) {
-          return evaluateKeywordWithContextBrain(policy, headHit.keyword, "heading", pageSample.bodyText.slice(0, 1200));
+        if (brainEnabled) {
+          return evaluateKeywordWithContextBrain(policy, headHit.keyword, "heading", pageSample.bodyText.slice(0, 1200), { isSoftKeyword: false });
         }
-        return triggerKeywordRedirect(policy, headHit.keyword, "heading");
+        return triggerKeywordRedirect(policy, headHit.keyword, "heading", { layer: "keyword_hard", matched: headHit.keyword });
+      }
+      const softHeadHit = matchKWCompiled(compiledKWMatcher, headText, true);
+      if (softHeadHit.matched && brainEnabled && !isHostTrustedForVisual(policy)) {
+        return evaluateKeywordWithContextBrain(policy, softHeadHit.keyword, "heading", pageSample.bodyText.slice(0, 1200), { isSoftKeyword: true });
       }
 
       // Skip incidental body-text auto-flee on trusted work/docs/dev domains.
       if (isHostTrustedForVisual(policy)) return;
 
-      const bodyHit = matchKWCompiled(compiledKWMatcher, pageSample.bodyText);
+      const bodyHit = matchKWCompiled(compiledKWMatcher, pageSample.bodyText, false);
       if (bodyHit.matched && (bodyHit.distinctCount >= KW_BODY_MIN_DISTINCT || bodyHit.totalCount >= KW_BODY_MIN_TOTAL)) {
-        if (policy.mixedSiteNsfw?.contextBrainEnabled !== false) {
-          return evaluateKeywordWithContextBrain(policy, bodyHit.keyword, "page text", pageSample.bodyText.slice(0, 1600));
+        if (brainEnabled) {
+          return evaluateKeywordWithContextBrain(policy, bodyHit.keyword, "page text", pageSample.bodyText.slice(0, 1600), { isSoftKeyword: false });
         }
-        return triggerKeywordRedirect(policy, bodyHit.keyword, "page text");
+        return triggerKeywordRedirect(policy, bodyHit.keyword, "page text", { layer: "keyword_hard", matched: bodyHit.keyword });
+      }
+      const softBodyHit = matchKWCompiled(compiledKWMatcher, pageSample.bodyText, true);
+      if (softBodyHit.matched && brainEnabled && (softBodyHit.distinctCount >= KW_BODY_MIN_DISTINCT || softBodyHit.totalCount >= KW_BODY_MIN_TOTAL)) {
+        return evaluateKeywordWithContextBrain(policy, softBodyHit.keyword, "page text", pageSample.bodyText.slice(0, 1600), { isSoftKeyword: true });
       }
 
       maybeRunProactiveBrain(policy, options);
     }
   }
 
-  function evaluateKeywordWithContextBrain(policy, kw, channel, snippet) {
+  function evaluateKeywordWithContextBrain(policy, kw, channel, snippet, opts = {}) {
     if (fleeReported) return;
+    const isSoftKeyword = Boolean(opts.isSoftKeyword);
+    const isSearchPage = Boolean(opts.isSearchPage);
+    const isTypedInput = Boolean(opts.isTypedInput);
     chrome.runtime.sendMessage(
       {
         type: "cg_evaluate_context_brain",
@@ -1350,13 +1841,14 @@
         url: location.href,
         title: document.title || "",
         snippet,
-        matchedKeywords: [kw],
-        isSearchPage: false,
-        isTypedInput: false
+        matchedKeywords: isSoftKeyword ? [] : [kw],
+        softKeywords: isSoftKeyword ? [kw] : [],
+        isSearchPage,
+        isTypedInput
       },
       (res) => {
         if (chrome.runtime.lastError || !res) {
-          triggerKeywordRedirect(policy, kw, channel);
+          if (!isSoftKeyword) triggerKeywordRedirect(policy, kw, channel, { layer: "keyword_hard", matched: kw });
           return;
         }
         if (res.verdict === "allow") {
@@ -1377,7 +1869,14 @@
           return;
         }
         const label = res.escalatedFromBorderline ? `${channel} · escalated risk` : channel;
-        triggerKeywordRedirect(policy, kw, label);
+        triggerKeywordRedirect(policy, kw, label, {
+          layer: res.layer || (isSoftKeyword ? "context_brain" : "keyword_hard"),
+          matched: kw,
+          mlProbability: res.mlProbability ?? null,
+          brainScore: res.score ?? null,
+          signals: res.signals || [],
+          tier: res.tier || 1
+        });
       }
     );
   }
@@ -1445,10 +1944,24 @@
         return;
       }
     }
-    checkFleeKeywords(policy, { typedInput: val });
+    const isTrustedCompose = isHostTrustedForVisual(policy) && !SEARCH_ENGINE_HOSTS.some((d) => hostMatches(d, host));
+    checkFleeKeywords(policy, { typedInput: val, isComposeBox: isTrustedCompose });
   }
 
   // Intercept browser search & AI chat inputs on Enter / submit / paste / debounced input
+  document.addEventListener("focusin", (e) => {
+    if (!activePolicy) return;
+    const el = e.target;
+    const inSearchHost = el && typeof el.closest === "function" &&
+      Boolean(el.closest('reddit-search-large, faceplate-search-input, [role="search"], form[action*="search" i]'));
+    if (!isSearchInputElement(el) && !inSearchHost) return;
+    scrubLocalStorageRecentSearches(activePolicy);
+    hideBlockedRecentSearchItems(activePolicy);
+    setTimeout(() => {
+      if (activePolicy) hideBlockedRecentSearchItems(activePolicy);
+    }, 120);
+  }, true);
+
   document.addEventListener("keydown", (e) => {
     if (!activePolicy || e.key !== "Enter") return;
     const el = e.target;
@@ -1596,16 +2109,110 @@
     return Array.from(map.values());
   }
 
+  function mergeObservedChats(chats) {
+    for (const c of chats || []) {
+      if (c && c.id) tgObservedChats.set(c.id, c);
+    }
+  }
+
+  function findTelegramChatScroller() {
+    const sample = document.querySelector("a.chatlist-chat[data-peer-id], .chatlist-chat[data-peer-id], .ListItem.Chat, .ListItem.chat-item-clickable");
+    let node = sample?.parentElement || null;
+    while (node && node !== document.body && node !== document.documentElement) {
+      try {
+        const style = getComputedStyle(node);
+        const overflowY = style?.overflowY || "";
+        if ((overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") && node.scrollHeight > node.clientHeight + 20) {
+          return node;
+        }
+      } catch {}
+      node = node.parentElement;
+    }
+    const fallbacks = document.querySelectorAll("#folders-container .scrollable-y, .chatlist-container .scrollable-y, .chat-list, .ChatFolders .custom-scroll");
+    for (const el of fallbacks) {
+      if (el.scrollHeight > el.clientHeight + 20) return el;
+    }
+    return null;
+  }
+
+  function ensureTelegramScrollAccumulator() {
+    if (tgScrollAttached) return;
+    const scroller = findTelegramChatScroller();
+    if (!scroller) return;
+    tgScrollAttached = true;
+    scroller.addEventListener(
+      "scroll",
+      () => {
+        if (tgScrollThrottle !== null) return;
+        tgScrollThrottle = setTimeout(() => {
+          tgScrollThrottle = null;
+          mergeObservedChats(scrapeTelegramChats());
+        }, 120);
+      },
+      { passive: true }
+    );
+  }
+
+  async function scanAllTelegramChats() {
+    mergeObservedChats(scrapeTelegramChats());
+    ensureTelegramScrollAccumulator();
+    const scroller = findTelegramChatScroller();
+    if (!scroller) {
+      return Array.from(tgObservedChats.values());
+    }
+    const origScrollTop = scroller.scrollTop;
+    let emptySteps = 0;
+    try {
+      const stepSize = Math.max(240, Math.floor((scroller.clientHeight || 400) * 0.75));
+      for (let step = 0; step < 45; step++) {
+        const before = tgObservedChats.size;
+        scroller.scrollTop = Math.min(scroller.scrollHeight, scroller.scrollTop + stepSize);
+        await new Promise((r) => setTimeout(r, 90));
+        mergeObservedChats(scrapeTelegramChats());
+        if (tgObservedChats.size === before) {
+          emptySteps += 1;
+        } else {
+          emptySteps = 0;
+        }
+        if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4) break;
+        if (emptySteps >= 3) break;
+      }
+    } finally {
+      scroller.scrollTop = origScrollTop;
+    }
+    return Array.from(tgObservedChats.values());
+  }
+
   function showTelegramOverlay(show, title, detail) {
     let overlay = document.getElementById(TG_OVERLAY_ID);
-    if (!show) {
-      if (overlay) overlay.remove();
-      return;
-    }
     const container =
       document.querySelector("#MiddleColumn, .chats-container .chat, .column-center .chat") ||
       document.body;
+    if (!show) {
+      if (overlay) overlay.remove();
+      if (container && container !== document.body && container.dataset?.cvTgIsolated === "1") {
+        container.removeAttribute("aria-hidden");
+        try { container.inert = false; } catch {}
+        delete container.dataset.cvTgIsolated;
+      }
+      return;
+    }
     if (!container) return;
+    // Isolate underlying chat DOM from macOS AX scanner & clear focused search inputs to prevent double-kill
+    if (container !== document.body) {
+      container.setAttribute("aria-hidden", "true");
+      try { container.inert = true; } catch {}
+      if (container.dataset) container.dataset.cvTgIsolated = "1";
+    }
+    try {
+      const inputs = document.querySelectorAll("input.input-search-input, #telegram-search-input, .input-search input");
+      for (const inp of inputs) {
+        if (document.activeElement === inp || (inp.value && inp.value.length > 0)) {
+          inp.value = "";
+          inp.blur();
+        }
+      }
+    } catch {}
     if (!overlay) {
       overlay = document.createElement("div");
       overlay.id = TG_OVERLAY_ID;
@@ -1681,6 +2288,8 @@
 
     // 1. Reddit
     if (nsfw.reddit && hostMatches("reddit.com", host)) {
+      scrubLocalStorageRecentSearches(policy);
+      hideBlockedRecentSearchItems(policy);
       if (/^\/over18(\/|$)/i.test(location.pathname) || /[?&]over18=1(&|$)/i.test(location.search)) {
         triggerKeywordRedirect(policy, "over18", "Reddit NSFW gate");
         return;
@@ -1717,6 +2326,8 @@
 
     // 2. X / Twitter
     if (nsfw.x && (hostMatches("x.com", host) || hostMatches("twitter.com", host))) {
+      scrubLocalStorageRecentSearches(policy);
+      hideBlockedRecentSearchItems(policy);
       if (/^\/settings\/(content_you_see|search)/i.test(location.pathname)) {
         const sel = '[role="switch"], input[type="checkbox"]';
         cssParts.push(`${sel} { pointer-events: none !important; opacity: 0.45 !important; }`);
@@ -1959,6 +2570,7 @@
     if (!unwrapped) return false;
     const uHost = unwrapped.unwrappedHost;
     if ((policy.allowedDomains || []).some((d) => hostMatches(d, uHost))) return false;
+    if (urlMatchesAllowedPatterns(unwrapped.unwrappedUrl, policy.allowedUrlPatterns)) return false;
     if ((policy.blockedDomains || []).some((d) => hostMatches(d, uHost)) ||
         (policy.localBlockedHosts || []).some((d) => hostMatches(d, uHost))) {
       triggerKeywordRedirect(policy, uHost, `proxy URL bypass (${unwrapped.proxyKind})`);
@@ -1971,6 +2583,10 @@
     if (compiledKWMatcher && compiledKWMatcher.fleeCount > 0) {
       const hit = matchKWCompiled(compiledKWMatcher, unwrapped.unwrappedUrl);
       if (hit.matched) {
+        if (policy.mixedSiteNsfw?.contextBrainEnabled !== false && AMBIGUOUS_KW_SET.has(hit.keyword)) {
+          evaluateKeywordWithContextBrain(policy, hit.keyword, `proxy URL (${unwrapped.proxyKind})`, "", { isSoftKeyword: false });
+          return false;
+        }
         triggerKeywordRedirect(policy, hit.keyword, `proxy URL bypass (${unwrapped.proxyKind})`);
         return true;
       }
@@ -1981,9 +2597,10 @@
   function scanAdultMediaCdnAndOutboundFunnels(policy) {
     if (fleeReported || !document.querySelectorAll || isHostTrustedForVisual(policy)) return;
     const host = currentHost();
-    if ((policy.allowedDomains || []).some((d) => hostMatches(d, host))) return;
+    if (isPageAllowedByPolicy(policy)) return;
 
-    // 1. Follow pure-adult media CDNs -> kill entire parent tab at 0ms
+    const fleeSet = getFleeAdultDomainSet(policy);
+    // 1. Follow pure-adult media CDNs and synced adult/AI-NSFW hosts -> kill entire parent tab at 0ms
     const mediaEls = document.querySelectorAll("video[src], video[poster], source[src], iframe[src], img[src]");
     for (let i = 0; i < mediaEls.length && i < 120; i++) {
       const el = mediaEls[i];
@@ -1996,7 +2613,11 @@
         const p = safeParseHostAndPath(raw);
         if (!p) continue;
         if (PURE_ADULT_MEDIA_CDNS.some((cdn) => hostMatches(cdn, p.host))) {
-          triggerKeywordRedirect(policy, p.host, "adult media CDN embed");
+          triggerKeywordRedirect(policy, p.host, "adult media CDN embed", { layer: "adult_media_cdn", matched: p.host });
+          return;
+        }
+        if (p.host !== host && hostMatchesSet(p.host, fleeSet)) {
+          triggerKeywordRedirect(policy, p.host, "adult site embed", { layer: "adult_feed_embed", matched: p.host });
           return;
         }
       }
@@ -2006,6 +2627,7 @@
     if (SEARCH_ENGINE_HOSTS.some((d) => hostMatches(d, host))) return;
     const anchors = document.querySelectorAll("a[href]");
     let softHits = 0;
+    const outboundMatches = [];
     const isMixedSocial = hostMatches("x.com", host) || hostMatches("twitter.com", host) || hostMatches("reddit.com", host) || hostMatches("bsky.app", host) || isOfficialTelegramWebHostLocal(host);
     for (let i = 0; i < anchors.length && i < 80; i++) {
       const a = anchors[i];
@@ -2013,7 +2635,9 @@
       if (!raw.startsWith("http://") && !raw.startsWith("https://")) continue;
       const p = safeParseHostAndPath(raw);
       if (!p || p.host === host) continue;
-      if (PURE_ADULT_OUTBOUND_HOSTS.some((d) => hostMatches(d, p.host))) {
+      // Navigation/footer/header links (share bars, site menus) are never funnel evidence.
+      if (a.closest && a.closest("nav, footer, header")) continue;
+      if (PURE_ADULT_OUTBOUND_HOSTS.some((d) => hostMatches(d, p.host)) || hostMatchesSet(p.host, fleeSet)) {
         if (isMixedSocial) {
           const card = a.closest('[data-testid="tweet"], [data-testid="cellInnerDiv"], shreddit-post, [data-testid^="feedItem"], .message, .Message');
           if (card) {
@@ -2021,8 +2645,8 @@
             continue;
           }
         }
-        triggerKeywordRedirect(policy, p.host, "outbound adult funnel link");
-        return;
+        outboundMatches.push(p.host);
+        continue;
       }
       if (SOFT_FUNNEL_HOSTS.some((d) => hostMatches(d, p.host))) {
         if (p.host === "t.me" || hostMatches("t.me", p.host)) {
@@ -2031,6 +2655,20 @@
           softHits += 1;
         }
       }
+    }
+    if (outboundMatches.length > 0) {
+      const pageSample = collectPageTextSample();
+      const wordCount = pageSample.bodyText.trim() ? pageSample.bodyText.trim().split(/\s+/).length : 0;
+      if (outboundMatches.length >= 2 || wordCount < 250 || policy.mixedSiteNsfw?.contextBrainEnabled === false) {
+        triggerKeywordRedirect(policy, outboundMatches[0], "outbound adult funnel link", {
+          layer: "outbound_funnel",
+          matched: outboundMatches[0],
+          signals: [`outbound_count:${outboundMatches.length}`, `words:${wordCount}`]
+        });
+        return;
+      }
+      evaluateKeywordWithContextBrain(policy, outboundMatches[0], "outbound editorial link", pageSample.bodyText.slice(0, 1400), { isSoftKeyword: true });
+      return;
     }
     if (softHits > 0 && pageSoftFunnelCount === 0) {
       pageSoftFunnelCount = softHits;
@@ -2088,6 +2726,7 @@
       pageSoftFunnelCount = 0;
       lastProactiveBrainSig = "";
       lastProactiveBrainAt = 0;
+      try { chrome.runtime.sendMessage({ type: "cg_visual_cancel_tab" }); } catch {}
       applyPolicy(activePolicy, Date.now());
       scheduleBodyKeywordScan(1200);
     }
@@ -2125,7 +2764,12 @@
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (!message) return false;
       if (message.type === "cg_scan_telegram_chats") {
-        sendResponse({ ok: true, chats: scrapeTelegramChats() });
+        scanAllTelegramChats()
+          .then((chats) => sendResponse({ ok: true, chats, totalCount: chats.length }))
+          .catch(() => {
+            const fallback = scrapeTelegramChats();
+            sendResponse({ ok: true, chats: fallback, totalCount: fallback.length });
+          });
         return true;
       }
       if (message.type === "cg_policy_updated" && message.policy) {
@@ -2154,6 +2798,9 @@
   window.addEventListener("popstate", onNavigationTick);
   window.addEventListener("hashchange", onNavigationTick);
   window.addEventListener("yt-navigate-finish", onNavigationTick);
+  window.addEventListener("pagehide", () => {
+    try { chrome.runtime.sendMessage({ type: "cg_visual_cancel_tab" }); } catch {}
+  });
   // Lightweight URL-only watcher (zero DOM reflow on idle tabs)
   setInterval(onNavigationTick, 2000);
 })();

@@ -392,14 +392,11 @@ struct UnifiedDNSView: View {
                     dnsProviderPopover
                 }
 
-                // Compact 2-line active summary strip
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(selectedPreset.summary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    capabilityPillsRow(for: selectedPreset)
-                }
-                .padding(.horizontal, 2)
+                // Compact 1-line active summary strip (no capability badge clutter)
+                Text(selectedPreset.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 2)
 
                 if pendingTurnOff && dns.hasActiveRestrictions {
                     HStack(spacing: 10) {
@@ -584,46 +581,48 @@ struct UnifiedDNSView: View {
     // MARK: - Card 2: VPN & Proxy Blocking
 
     private var vpnProtectionCard: some View {
-        GroupBox {
-            VStack(spacing: 0) {
+        let vpnBlocked = viewModel.configuration.shields.blockVPNAndProxyAppsWhenLocked
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
                 PolicyToggleRow(
-                    title: "Block Third-Party VPN & Proxy Apps",
+                    title: "Block VPNs & Proxies",
                     subtitle: "Stops third-party VPN apps and tunnel ports from bypassing your DNS filter.",
                     isOn: Binding(
-                        get: { viewModel.configuration.shields.blockVPNAndProxyAppsWhenLocked },
+                        get: { vpnBlocked },
                         set: { value in
                             Task { await viewModel.submit(.setBlockVPNAndProxyApps(value)) }
                         }
                     ),
                     help: PolicyHelpContent(
-                        title: "Block Third-Party VPN & Proxy Apps",
+                        title: "Block VPNs & Proxies",
                         summary: "Prevents VPN apps and proxy tunnels from routing around CoreVeto's DNS and domain filters.",
                         howToUse: "Recommended whenever DNS Filtering is ON.",
                         cooldownNote: "Terminates VPN/proxy apps, blocks pf ports 500/1194/1701/1723/4500/51820, and sets ProxyMode=direct in managed browsers. Disabling requires a Critical cooldown."
                     )
                 )
-                .padding(.vertical, 4)
+                .padding(.vertical, 2)
 
-                Divider()
-                    .padding(.vertical, 4)
-
-                PolicyToggleRow(
-                    title: "Block Commercial VPN & Datacenter IP Ranges (PF)",
-                    subtitle: "Blocks unknown or custom OpenVPN/WireGuard tunnels using compiled IP/CIDR tables. LAN, loopback, and Apple services remain exempted.",
-                    isOn: Binding(
-                        get: { viewModel.configuration.dns.blockVPNDatacenterIPRanges },
-                        set: { value in
-                            Task { await viewModel.submit(.setBlockVPNDatacenterIPRanges(value)) }
-                        }
-                    ),
-                    help: PolicyHelpContent(
-                        title: "Block Commercial VPN & Datacenter IP Ranges (PF)",
-                        summary: "Syncs validated IPv4/IPv6 CIDR blocks from first-party compiled feeds into the macOS PF firewall table <coreguard_vpn_ip_ranges>.",
-                        howToUse: "Enable for stronger protection against custom VPN configs that aren't in the process kill-list.",
-                        cooldownNote: "Disabling requires a Critical cooldown."
+                if vpnBlocked {
+                    Divider()
+                    PolicyToggleRow(
+                        title: "Strict: also block VPN-over-HTTPS IPs",
+                        subtitle: "Blocks commercial VPN/datacenter IP ranges over port 443; may affect cloud/VPS SSH.",
+                        isOn: Binding(
+                            get: { viewModel.configuration.dns.blockVPNDatacenterIPRanges },
+                            set: { value in
+                                Task { await viewModel.submit(.setBlockVPNDatacenterIPRanges(value)) }
+                            }
+                        ),
+                        help: PolicyHelpContent(
+                            title: "VPN-over-HTTPS IP Blocking",
+                            summary: "Syncs validated IPv4/IPv6 CIDR blocks into the macOS PF firewall table <coreguard_vpn_ip_ranges>.",
+                            howToUse: "Enable only if you need stronger blocking against custom VPN configs tunneling over port 443.",
+                            cooldownNote: "Disabling requires a Critical cooldown."
+                        )
                     )
-                )
-                .padding(.vertical, 4)
+                    .padding(.leading, 18)
+                    .padding(.vertical, 2)
+                }
             }
         }
     }
@@ -687,98 +686,53 @@ struct UnifiedDNSView: View {
         }
     }
 
-    // MARK: - Card 3: Advanced & Compatibility
+    // MARK: - Card 3: Compatibility
 
     private var advancedAndCompatibilityCard: some View {
         GroupBox {
             ClickableDisclosureGroup(isExpanded: $showAdvancedSection) {
-                VStack(alignment: .leading, spacing: 14) {
-                    // 1. Compatibility
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Compatibility")
-                            .font(.subheadline.weight(.semibold))
-                            .id("advanced-compat-anchor")
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Compatibility")
+                        .font(.subheadline.weight(.semibold))
+                        .id("advanced-compat-anchor")
 
-                        PolicyToggleRow(
-                            title: "Allow QUIC / HTTP3 (Compatibility Opt-Out)",
-                            subtitle: "Only turn this on if video calls or specific sites break.",
-                            isOn: Binding(
-                                get: { viewModel.configuration.dns.allowQUICCompatibilityOptOut },
-                                set: { value in
-                                    Task { await viewModel.submit(.setAllowQUICCompatibilityOptOut(value)) }
-                                }
-                            ),
-                            help: PolicyHelpContent(
-                                title: "Allow QUIC / HTTP3",
-                                summary: "Lifts the blanket pf UDP port 443 block and browser HTTP/3 lock while keeping DoH bypass IP blocking (TCP/UDP 443), Ports 53/853/784/8853, ECH disable, and HTTPS/SVCB DNS stripping active.",
-                                howToUse: "Leave OFF unless a call app or website fails over TCP HTTPS. Ignored during Emergency Lockdown (Allowlist-Only / Blackout).",
-                                cooldownNote: "Enabling this opt-out requires a Critical cooldown; re-blocking QUIC applies immediately."
-                            )
+                    PolicyToggleRow(
+                        title: "Hotel & Airport Wi-Fi Sign-In (Captive Portals)",
+                        subtitle: "Automatically pauses DNS locks for up to 5 minutes when a public Wi-Fi login page is detected.",
+                        isOn: Binding(
+                            get: { viewModel.configuration.dns.captivePortalBypassAllowed },
+                            set: { value in
+                                Task { await viewModel.submit(.setCaptivePortalBypassAllowed(value)) }
+                            }
+                        ),
+                        help: PolicyHelpContent(
+                            title: "Captive Portal Auto-Detection",
+                            summary: "Probes http://captive.apple.com/hotspot-detect.html and opens a 5-minute sign-in window when a hotel or airport login page intercepts traffic.",
+                            howToUse: "Keep ON if you connect to public Wi-Fi networks.",
+                            cooldownNote: "Re-enabling captive portal detection requires a Critical cooldown."
                         )
+                    )
 
-                        PolicyToggleRow(
-                            title: "Auto-Detect Hotel & Airport Wi-Fi Sign-In (Captive Portals)",
-                            subtitle: "Automatically pauses DNS locks for up to 5 minutes when a public Wi-Fi login page is detected.",
-                            isOn: Binding(
-                                get: { viewModel.configuration.dns.captivePortalBypassAllowed },
-                                set: { value in
-                                    Task { await viewModel.submit(.setCaptivePortalBypassAllowed(value)) }
-                                }
-                            ),
-                            help: PolicyHelpContent(
-                                title: "Captive Portal Auto-Detection",
-                                summary: "Probes http://captive.apple.com/hotspot-detect.html and opens a 5-minute sign-in window when a hotel or airport login page intercepts traffic.",
-                                howToUse: "Keep ON if you connect to public Wi-Fi networks.",
-                                cooldownNote: "Re-enabling captive portal detection requires a Critical cooldown."
-                            )
+                    PolicyToggleRow(
+                        title: "Allow QUIC / HTTP3",
+                        subtitle: "Only turn this on if video calls or specific sites break over TCP HTTPS.",
+                        isOn: Binding(
+                            get: { viewModel.configuration.dns.allowQUICCompatibilityOptOut },
+                            set: { value in
+                                Task { await viewModel.submit(.setAllowQUICCompatibilityOptOut(value)) }
+                            }
+                        ),
+                        help: PolicyHelpContent(
+                            title: "Allow QUIC / HTTP3",
+                            summary: "Lifts the blanket pf UDP port 443 block and browser HTTP/3 lock while keeping DoH bypass IP blocking, Ports 53/853/784/8853, ECH disable, and HTTPS/SVCB DNS stripping active.",
+                            howToUse: "Leave OFF unless a call app or website fails over TCP HTTPS.",
+                            cooldownNote: "Enabling this opt-out requires a Critical cooldown; re-blocking QUIC applies immediately."
                         )
-                    }
-
-                    Divider()
-
-                    // 2. Individual Anti-Bypass Overrides
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Individual Anti-Bypass Overrides (Troubleshooting)")
-                            .font(.subheadline.weight(.semibold))
-
-                        PolicyToggleRow(
-                            title: "Block Direct DNS Bypass (Ports 53 / 853 / DoQ)",
-                            subtitle: "Prevents apps from querying external DNS servers directly via pf rules.",
-                            isOn: Binding(
-                                get: { viewModel.configuration.dns.pfPortBlockEnabled },
-                                set: { value in
-                                    Task { await viewModel.submit(.setPFPortBlock(value)) }
-                                }
-                            ),
-                            help: PolicyHelpContent(
-                                title: "PF Port 53/853/DoQ Lock",
-                                summary: "Uses macOS pf to drop direct outbound TCP/UDP 53, DoT 853, and DoQ 784/8853 traffic except to your active filtering DNS.",
-                                howToUse: "Controlled automatically by Enforce DNS Filtering; only toggle individually for diagnostics.",
-                                cooldownNote: "Disabling requires a Critical cooldown."
-                            )
-                        )
-
-                        PolicyToggleRow(
-                            title: "Block Encrypted DoH Bypass IPs (Port 443)",
-                            subtitle: "Blocks TCP/UDP 443 to known unfiltered DoH resolvers (<coreguard_doh_bypass_ips>).",
-                            isOn: Binding(
-                                get: { viewModel.configuration.dns.blockQUICAndDoHBypassIPs },
-                                set: { value in
-                                    Task { await viewModel.submit(.setBlockQUICAndDoHBypassIPs(value)) }
-                                }
-                            ),
-                            help: PolicyHelpContent(
-                                title: "DoH Bypass IP Blocking",
-                                summary: "Blocks connections to known public DoH servers on port 443 and strips HTTPS/SVCB DNS records.",
-                                howToUse: "Controlled automatically by Enforce DNS Filtering.",
-                                cooldownNote: "Disabling requires a Critical cooldown."
-                            )
-                        )
-                    }
+                    )
                 }
-                .padding(.top, 4)
+                .padding(.top, 6)
             } label: {
-                Text("Advanced & Compatibility")
+                Text("Compatibility")
                     .font(.subheadline.weight(.semibold))
             }
             .padding(.vertical, 2)
@@ -882,20 +836,38 @@ struct UnifiedDNSView: View {
                         .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
                     }
 
-                    let redditBlocked = viewModel.configuration.webFilter.blockedDomains.contains(where: { SafeSearchDNSCatalog.isRedditDomain($0) })
-                        || viewModel.configuration.webFilter.mixedServiceBlocks.contains(where: { $0.service == .reddit && $0.scope != .appOnly })
-                        || (viewModel.configuration.webFilter.serviceBlocks["reddit"].map { $0 != .appOnly } ?? false)
-                        || viewModel.configuration.webFilter.enabledCategoryPacks.contains(.socialMedia)
-                    if dns.provider == .cleanBrowsingFamily && (bh.youtubeMode != .strict || !redditBlocked) {
+                    if dns.provider == .cleanBrowsingFamily {
+                        HStack(alignment: .center, spacing: 8) {
+                            Image(systemName: "info.circle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(redditBlocked
+                                 ? "Reddit is blocked in Web & Keywords."
+                                 : "Reddit is automatically allowed via Split-DNS (redgifs.com stays blocked). Block or allow Reddit in Web & Keywords.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 6)
+                            Button("Web & Keywords →") {
+                                viewModel.selectedTab = .webFilter
+                            }
+                            .buttonStyle(.link)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    if viewModel.isProfileInstalled(.dns)
+                        && dns.provider == .cleanBrowsingFamily
+                        && (bh.youtubeMode != .strict || !redditBlocked)
+                    {
                         HStack(alignment: .center, spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
-                            Text("CleanBrowsing Family forces YouTube Restricted Mode & blocks Reddit server-side. Update the Split-DNS .mobileconfig profile to route YouTube & allowed Reddit via CleanBrowsing Adult while keeping redgifs.com and adult sites blocked.")
+                            Text("An optional DNS .mobileconfig profile is installed. Update it so macOS/Safari matches your YouTube & Reddit Split-DNS settings.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer(minLength: 6)
-                            Button("Update Split-DNS Profile (.mobileconfig)") {
+                            Button("Update Split-DNS Profile") {
                                 Task { await viewModel.installMobileConfig(.dns) }
                             }
                             .buttonStyle(.borderedProminent)
@@ -909,65 +881,82 @@ struct UnifiedDNSView: View {
 
                 Divider()
 
-                // Row 2: Browser Secure DNS (DoH)
+                // Row 2: Compact Search Protection (moved from Web & Keywords)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
                         HStack(spacing: 6) {
-                            Image(systemName: "network.badge.shield.half.filled")
+                            Image(systemName: "magnifyingglass.circle")
                                 .foregroundStyle(.secondary)
-                            Text("Browser Secure DNS (DoH)")
-                                .font(.subheadline.weight(.semibold))
-                            if dns.enforcementEnabled {
-                                Text(dohMode == .unlocked ? "Weakened" : "Locked")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(dohMode == .unlocked ? .orange : .green)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background((dohMode == .unlocked ? Color.orange : Color.green).opacity(0.14), in: Capsule())
-                            }
-                        }
-
-                        Spacer()
-
-                        Button {
-                            hoveredDoHMode = dohMode
-                            showDoHPopover.toggle()
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text(dohModeShortLabel(dohMode))
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(dns.enforcementEnabled ? .primary : .secondary)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.caption2)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Enforce SafeSearch")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Strict SafeSearch on Google, Bing, DuckDuckGo, Brave & Yahoo.")
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.secondary.opacity(0.28), lineWidth: 1))
                         }
-                        .buttonStyle(.plain)
-                        .disabled(!dns.enforcementEnabled)
-                        .popover(isPresented: $showDoHPopover, arrowEdge: .bottom) {
-                            browserDoHModePopover
-                        }
+                        Spacer()
+                        Toggle(
+                            "Enforce SafeSearch",
+                            isOn: Binding(
+                                get: { wf.safeSearchEnforced },
+                                set: { value in Task { await viewModel.submit(.setSafeSearchEnforced(value)) } }
+                            )
+                        )
+                        .toggleStyle(.switch)
+                        .tint(.green)
+                        .labelsHidden()
                     }
 
-                    if !dns.enforcementEnabled {
-                        Text("Turn on a Filtering DNS Provider above to enforce Browser Secure DNS policy.")
-                            .font(.caption)
+                    HStack(spacing: 10) {
+                        Text("Search Engines")
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
-                    } else if dohMode == .unlocked {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                            Text("Not recommended for anti-bypass: browser Secure DNS can be changed in browser settings. Public DoH bypass IPs stay blocked when Strict Anti-Bypass is on.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            .padding(.leading, 22)
+                        Spacer()
+                        Picker(
+                            "Search Engine Policy",
+                            selection: Binding(
+                                get: { wf.searchEngineMode },
+                                set: { mode in Task { await viewModel.submit(.setSearchEngineMode(mode)) } }
+                            )
+                        ) {
+                            ForEach(SearchEngineEnforcementMode.allCases, id: \.self) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
                         }
-                        .padding(7)
-                        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(width: 220)
+                    }
+
+                    if wf.searchEngineMode == .strictAllowlist {
+                        FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                            ForEach(SearchEngineCatalog.majorEngines) { engine in
+                                let allowed = wf.approvedSearchEngineIDs.contains(engine.id)
+                                Button {
+                                    var next = wf.approvedSearchEngineIDs
+                                    if allowed { next.remove(engine.id) } else { next.insert(engine.id) }
+                                    Task { await viewModel.submit(.setApprovedSearchEngines(next)) }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: allowed ? "checkmark.circle.fill" : "circle")
+                                            .font(.caption2)
+                                            .foregroundStyle(allowed ? Color.green : Color.secondary)
+                                        Text(engine.displayName)
+                                            .font(.caption)
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        (allowed ? Color.green : Color.secondary).opacity(allowed ? 0.12 : 0.08),
+                                        in: Capsule()
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.leading, 22)
                     }
                 }
             }

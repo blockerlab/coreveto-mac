@@ -49,6 +49,85 @@
     }
   }
 
+  function openExternalLink(url) {
+    try {
+      if (typeof chrome !== "undefined" && chrome.tabs && chrome.tabs.create) {
+        chrome.tabs.create({ url });
+        return;
+      }
+    } catch (_err) {}
+    window.open(url, "_blank");
+  }
+
+  /**
+   * Quiet "False positive? Request Allow" helper: only for CoreVeto-App-managed desktop installs.
+   * Picks the right exception (keyword vs site vs section) from the block attribution and hands it to the
+   * macOS app via `coreveto://request-allow`, which queues it behind the cooldown delay.
+   */
+  function setupFalsePositive(res, effectiveStyle) {
+    const toggle = document.getElementById("btn-fp-toggle");
+    const panel = document.getElementById("fp-panel");
+    const desc = document.getElementById("fp-desc");
+    const buttons = document.getElementById("fp-buttons");
+    if (!toggle || !panel || !desc || !buttons) return;
+    const detail = res && res.detail;
+    if (!detail || !res.managed || res.isMobile) return;
+    if (effectiveStyle === "blank" || detail.mode === "borderline" || initialMode === "borderline") return;
+
+    let parsed;
+    try {
+      parsed = new URL(detail.url || "");
+    } catch (_err) {
+      return;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (!host) return;
+
+    const attr = detail.attribution || {};
+    const reasonText = String(detail.reason || "");
+    const isKeywordBlock =
+      Boolean(attr.matched) &&
+      (/keyword/i.test(String(attr.layer || "")) || /^(Blocked|Flee) keyword/i.test(reasonText));
+
+    buttons.textContent = "";
+    const addButton = (label, url) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      b.addEventListener("click", () => openExternalLink(url));
+      buttons.appendChild(b);
+    };
+
+    if (isKeywordBlock) {
+      desc.textContent = "Blocked by keyword protection. Pick the exception that fits:";
+      addButton(
+        "Request Ignore Matched Keyword",
+        `coreveto://request-allow?kind=keyword&keyword=${encodeURIComponent(String(attr.matched).toLowerCase())}`
+      );
+    } else {
+      desc.textContent = "Think this page was blocked by mistake? Pick the exception that fits:";
+    }
+    addButton(
+      "Request Allow This Site",
+      `coreveto://request-allow?kind=site&host=${encodeURIComponent(host)}`
+    );
+    const segs = parsed.pathname.split("/").filter(Boolean);
+    if (segs.length > 0) {
+      const depth = ["r", "channel", "c"].includes(segs[0].toLowerCase()) && segs.length >= 2 ? 2 : 1;
+      const pattern = `${host}/${segs.slice(0, depth).join("/")}`;
+      addButton(
+        "Request Allow This Section",
+        `coreveto://request-allow?kind=subpath&pattern=${encodeURIComponent(pattern)}`
+      );
+    }
+
+    toggle.hidden = false;
+    toggle.addEventListener("click", () => {
+      panel.hidden = !panel.hidden;
+    });
+  }
+
   function setupButtons(isBorderline, detail, serverOffsetMs) {
     const actionsEl = document.getElementById("actions");
     const btnPivot = document.getElementById("btn-pivot");
@@ -157,27 +236,83 @@
     const messageEl = document.getElementById("message");
     const detailEl = document.getElementById("detail");
 
+    function maskMatchedText(raw) {
+      const s = String(raw || "").trim();
+      if (!s) return "";
+      if (s.length <= 2) return "***";
+      return `${s[0]}***${s[s.length - 1]}`;
+    }
+
+    function sanitizeBlockedReason(rawReason, matched) {
+      let text = String(rawReason || "");
+      if (matched) {
+        const masked = maskMatchedText(matched);
+        if (masked) {
+          text = text.split(String(matched)).join(masked);
+        }
+      }
+      text = text.replace(/^Smart Shield blocked/i, "Context Text Filter blocked");
+      return text;
+    }
+
+    function neutralBlockMessage(rawReason, attr) {
+      const r = String(rawReason || "");
+      const layer = String((attr && attr.layer) || "").toLowerCase();
+      if (layer === "adult_media_cdn" || layer === "adult_feed_embed" || layer === "outbound_funnel" || /outbound|adult site embed|adult media cdn|cascade/i.test(r)) {
+        return "Blocked because this page embeds, loads, or links to a protected domain.";
+      }
+      if (/keyword/i.test(layer) || /^(Blocked|Flee) keyword/i.test(r)) {
+        return "Blocked by keyword protection.";
+      }
+      if (/^Smart Shield blocked|^Context Text Filter blocked/i.test(r)) {
+        return "Blocked by Context Text Filter.";
+      }
+      if (/proxy/i.test(r)) {
+        return "Blocked because this URL routes through a restricted proxy or bypass.";
+      }
+      return "This page matches an active CoreVeto protection rule.";
+    }
+
+    const attrForMsg = detail && detail.attribution ? detail.attribution : null;
+    const safeReason = isBorderline ? reason : neutralBlockMessage(reason, attrForMsg);
+
     if (isBorderline) {
       document.title = "Pause — CoreVeto";
       titleEl.textContent = "Pause — Borderline Page";
-      messageEl.textContent = reason;
+      messageEl.textContent = safeReason;
     } else if (effectiveStyle === "simple") {
       titleEl.textContent = "Blocked";
-      messageEl.textContent = reason;
-    } else if (String(reason || "").startsWith("Smart Shield blocked")) {
-      titleEl.textContent = "Smart Shield";
-      messageEl.textContent = reason;
+      messageEl.textContent = safeReason;
+    } else if (/^(Smart Shield blocked|Context Text Filter blocked)/i.test(String(reason || ""))) {
+      titleEl.textContent = "Context Text Filter";
+      messageEl.textContent = safeReason;
     } else {
       titleEl.textContent = "Blocked by CoreVeto";
-      messageEl.textContent = reason;
+      messageEl.textContent = safeReason;
     }
 
+    // Keep the visible DOM neutral by default (no raw blocked domains, URLs, or keywords)
+    // to stay clean across OSes and prevent double-triggering Android CoreDPC Accessibility scans.
     if (detailEl) {
-      if (targetURL && (isBorderline || effectiveStyle !== "simple")) {
-        detailEl.textContent = targetURL;
-        detailEl.style.display = "";
+      detailEl.textContent = "";
+      detailEl.style.display = "none";
+    }
+
+    const attrEl = document.getElementById("attribution");
+    if (attrEl) {
+      const attr = detail && detail.attribution ? detail.attribution : null;
+      if (attr && effectiveStyle !== "blank" && effectiveStyle !== "simple") {
+        const parts = [];
+        if (attr.layer) parts.push(`Layer: ${attr.layer}`);
+        if (typeof attr.tier === "number") parts.push(`Tier ${attr.tier}`);
+        if (parts.length > 0) {
+          attrEl.textContent = parts.join(" · ");
+          attrEl.hidden = false;
+        } else {
+          attrEl.hidden = true;
+        }
       } else {
-        detailEl.style.display = "none";
+        attrEl.hidden = true;
       }
     }
 
@@ -206,6 +341,7 @@
         res.detail,
         offset
       );
+      setupFalsePositive(res, res.detail.style || style);
     });
   } else {
     renderBlock(style, legacyReason || "CoreVeto policy rule", legacyURL, false, null, 0);

@@ -217,7 +217,11 @@ struct ContentView: View {
                         connectionBanner
                         feedbackBanners
                         pendingCooldownBanner
-                        detailView
+                        if viewModel.isAwaitingInitialDaemonSnapshot {
+                            reconnectingServiceView
+                        } else {
+                            detailView
+                        }
                     }
                 }
             }
@@ -351,7 +355,38 @@ struct ContentView: View {
         .shadow(radius: 6)
     }
 
+    private var reconnectingServiceView: some View {
+        VStack(spacing: 14) {
+            ProgressView()
+                .controlSize(.large)
+            Text("Reconnecting to CoreVeto Service…")
+                .font(.title3.weight(.semibold))
+            Text("Your saved rules, DNS protection, firewall, and cooldowns remain active on disk while the background service restarts.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+            HStack(spacing: 10) {
+                Button("Retry Now") {
+                    Task { await viewModel.retryDaemonConnection() }
+                }
+                .buttonStyle(.borderedProminent)
+                Button("Start / Repair Service…") {
+                    Task { await viewModel.updateHelperDaemon() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(viewModel.isInstallingOSProtection)
+            }
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding()
+    }
+
     private func sidebarShieldActive(for tab: SidebarTab) -> Bool? {
+        if viewModel.isAwaitingInitialDaemonSnapshot {
+            return nil
+        }
         switch tab {
         case .dashboard:
             return nil
@@ -559,41 +594,60 @@ struct ContentView: View {
             }
 
         case let .disconnected(reason):
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                Text("Protection service disconnected: \(reason)")
-                    .font(.caption)
-                    .lineLimit(1)
-                Spacer()
-                if viewModel.isOSProtectionInstalled {
-                    Button(viewModel.isInstallingOSProtection ? "Repairing Service..." : "Start / Repair Service...") {
-                        Task { await viewModel.updateHelperDaemon() }
+            if viewModel.isAwaitingInitialDaemonSnapshot {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(reason)
+                        .font(.caption)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("Retry") {
+                        Task { await viewModel.retryDaemonConnection() }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(viewModel.isInstallingOSProtection)
-                } else {
-                    Button("Enable OS Protection...") {
-                        viewModel.explicitOnboardingRequested = true
-                    }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
-                Button("Retry") {
-                    Task { await viewModel.retryDaemonConnection() }
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .background(Color.blue.opacity(0.08))
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text("Protection service disconnected: \(reason)")
+                        .font(.caption)
+                        .lineLimit(1)
+                    Spacer()
+                    if viewModel.isOSProtectionInstalled {
+                        Button(viewModel.isInstallingOSProtection ? "Repairing Service..." : "Start / Repair Service...") {
+                            Task { await viewModel.updateHelperDaemon() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(viewModel.isInstallingOSProtection)
+                    } else {
+                        Button("Enable OS Protection...") {
+                            viewModel.explicitOnboardingRequested = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    Button("Retry") {
+                        Task { await viewModel.retryDaemonConnection() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button("Preview Locally") {
+                        viewModel.enableLocalSandbox()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                Button("Preview Locally") {
-                    viewModel.enableLocalSandbox()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.12))
             }
-            .padding(.horizontal)
-            .padding(.vertical, 8)
-            .background(Color.orange.opacity(0.12))
 
         case .localSandbox:
             HStack(spacing: 8) {

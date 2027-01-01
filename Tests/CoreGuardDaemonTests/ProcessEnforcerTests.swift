@@ -90,7 +90,7 @@ struct ProcessEnforcerTests {
         var config = PolicyConfiguration.recommendedHardened
         config.shields.blockTerminalAndActivityMonitorWhenLocked = true
         config.webFilter.blockedKeywords = ["pirateproxy"]
-        config.webFilter.keywordScope = .browsersAndApps
+        config.webFilter.keywordScope = .allApps
 
         let outcome = enforcer.enforce(with: config)
         #expect(Set(outcome.sentSIGTERM) == [301, 302])
@@ -295,7 +295,7 @@ struct ProcessEnforcerTests {
         ]
 
         var config = PolicyConfiguration.default
-        config.webFilter.keywordScope = .browsersAndApps
+        config.webFilter.keywordScope = .allApps
         config.webFilter.blockedKeywords = ["badword"]
         config.webFilter.trustedScannerAppBundleIdentifiers = ["com.test.trustednotes"]
         config.appBlocker.focusModeEnabled = true
@@ -1045,7 +1045,7 @@ struct ProcessEnforcerTests {
 
         var config = PolicyConfiguration.default
         config.webFilter.autoTrustSafeAppleApps = true
-        config.webFilter.keywordScope = .browsersAndApps
+        config.webFilter.keywordScope = .allApps
         config.webFilter.blockedKeywords = ["notes"]
 
         let keywordOutcome = ProcessEnforcer(controller: controller, selfPID: 999, gracePeriod: 2.0)
@@ -1903,5 +1903,37 @@ struct ProcessEnforcerTests {
         let allNew = enforcer.enforce(with: config)
         let calc = allNew.terminatedEvents.first { $0.pid == 3101 }
         #expect(calc?.reasonTag == "New-App Guard")
+    }
+
+    @Test("ProcessEnforcer never blocks or logs CoreVeto native-host signed with matching local signer")
+    func coreVetoNativeHostIsProtected() {
+        #expect(PolicyConfiguration.coreProtectedSystemAndSelfTokens.contains("com.blockerlab.coreguard.native-host"))
+        #expect(PolicyConfiguration.coreProtectedSystemAndSelfTokens.contains("coreguard-native-host"))
+
+        let nativeHost = RunningProcessInfo(
+            pid: 4512,
+            executablePath: "/Applications/CoreGuardApp.app/Contents/Helpers/coreguard-native-host",
+            processName: "coreguard-native-host",
+            bundleIdentifier: nil,
+            signingIdentifier: "com.blockerlab.coreguard.native-host",
+            hasValidCodeSignature: true,
+            hasTrustedSigningAuthority: true,
+            codeSignatureStatus: .validTrusted,
+            trustOrigin: .pinnedLocalMachineSigner(leafSHA256: "deadbeef")
+        )
+        let controller = MockProcessController()
+        controller.processes = [nativeHost]
+        let enforcer = ProcessEnforcer(
+            controller: controller,
+            selfPID: 999,
+            selfPinnedLeafCertSHA256: "deadbeef"
+        )
+        var config = PolicyConfiguration.default
+        config.appBlocker.protectionMode = .smartProtection
+        config.appBlocker.newAppGuardMode = .delayBeforeLaunch
+        config.appBlocker.smartQuarantineScope = .allNewApps
+        let result = enforcer.enforce(with: config)
+        #expect(result.sentSIGTERM.isEmpty)
+        #expect(result.terminatedEvents.isEmpty)
     }
 }
